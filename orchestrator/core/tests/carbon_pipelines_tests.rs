@@ -5,9 +5,9 @@
 //!
 //! `.carbon/pipelines/ci.yaml` is `.github/workflows/pipeline.yml`'s checks
 //! translated onto AEGIS: one inline manifest that Carbon Forge dispatches
-//! on every landing and every cut, and on a lane only when asked (`on:
-//! manual`), never on each of its patches. These tests read it as the
-//! two readers that will run it read it:
+//! on every cut's candidate, and on a lane or the trunk only when asked
+//! (`on: manual`). These tests read it as the two readers that will run it
+//! read it:
 //!
 //! - the envelope (`name`, `on`, `concurrency`, `spec`) as Carbon Forge's
 //!   pipeline reader takes it: exactly these keys, `name` the file's, `spec`
@@ -129,26 +129,203 @@ fn the_envelope_is_what_carbon_forge_reads() {
     );
 }
 
-/// A lane's patch starts no run: a lane is run when asked, once it is ready
-/// to land (Jeshua, 2026-12-23, zaru ITEM-1341). No trigger has a filter.
+/// One candidate starts the ci of every tree, and a concurrency group's name
+/// counts for all of them together: a name that another tree's pipeline also
+/// used would let one run cancel the other (zaru ITEM-1341).
 #[test]
-fn every_lane_landing_and_cut_starts_a_run() {
+fn the_concurrency_group_begins_with_the_pipelines_own_name() {
+    let ci = ci();
+    let group = key(&ci, "concurrency")
+        .and_then(|c| c.get("group"))
+        .and_then(Value::as_str)
+        .expect("ci.yaml names a concurrency group");
+    let spec = spec();
+    let name = spec["metadata"]["name"].as_str().expect("a name");
+    assert_eq!(name, "aegis-orchestrator-ci");
+    assert!(
+        group.starts_with(&format!("{name}-")),
+        "{group} does not begin with {name}-"
+    );
+}
+
+/// A cut's candidate starts a run, so what is cut has been tested. A lane's
+/// patch, a landing and the cut itself start none: a lane is run when asked
+/// (zaru ITEM-1341). No trigger has a filter.
+#[test]
+fn only_a_cuts_candidate_starts_a_run_by_itself() {
     let on = match key(&ci(), "on") {
         Some(Value::Mapping(m)) => m.clone(),
         other => panic!("ci.yaml's on is not a mapping: {other:?}"),
     };
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.taken", "lane.landed", "manual"]);
+    assert_eq!(events, ["cut.prepared", "manual"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
             filters.is_empty(),
-            "{} filters {:?}: every landing and cut runs ci",
+            "{} filters {:?}: every candidate runs ci",
             event.as_str().unwrap(),
             filters
         );
     }
+}
+
+/// The steps run one after another: of every two, one waits for the other.
+/// They share one large server with the other trees' runs (zaru ITEM-1341).
+#[test]
+fn the_steps_run_one_after_another() {
+    let spec = spec();
+    let states = spec["spec"]["states"].as_mapping().unwrap();
+    let mut waits_for = std::collections::BTreeMap::new();
+    for name in states.keys() {
+        let mut before = std::collections::BTreeSet::new();
+        let mut ask = vec![name.as_str().unwrap().to_string()];
+        while let Some(state) = ask.pop() {
+            let needs = states[state.as_str()]
+                .get("needs")
+                .and_then(Value::as_sequence)
+                .cloned()
+                .unwrap_or_default();
+            for need in needs {
+                let need = need.as_str().unwrap().to_string();
+                if before.insert(need.clone()) {
+                    ask.push(need);
+                }
+            }
+        }
+        waits_for.insert(before.len(), name.as_str().unwrap().to_string());
+    }
+    // One step waits for none, one for one, one for two and so on.
+    assert_eq!(
+        waits_for.len(),
+        states.len(),
+        "steps start together; one of each number waited for: {waits_for:?}"
+    );
+}
+
+/// `text`, a whole number of `Mi` or `Gi`, in MiB.
+fn mebibytes(text: &str) -> u64 {
+    let (number, unit) = match text.strip_suffix("Gi") {
+        Some(number) => (number, 1024),
+        None => (text.strip_suffix("Mi").expect("Mi or Gi"), 1),
+    };
+    number.parse::<u64>().expect("a whole number") * unit
+}
+
+/// A step takes room for itself and its services together, and the large
+/// server lends 7 CPUs and 16 GiB: a step that asks for more never starts. The steps
+/// run one after another. A step or service that names no size counts as
+/// 1 CPU and 2 GiB, so each names its own (zaru ITEM-1939).
+#[test]
+fn a_step_and_its_services_ask_for_at_most_four_cpus_and_fifteen_gibibytes() {
+    let spec = spec();
+    for (name, state) in spec["spec"]["states"].as_mapping().unwrap() {
+        if state["kind"].as_str() != Some("ContainerRun") {
+            continue;
+        }
+        let services = state
+            .get("services")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+        let (mut cpu, mut memory) = (0, 0);
+        for part in std::iter::once(state).chain(&services) {
+            let resources = part
+                .get("resources")
+                .unwrap_or_else(|| panic!("{name:?} has a part without a size: {part:?}"));
+            cpu += resources["cpu"].as_u64().expect("a number of millicores");
+            memory += mebibytes(resources["memory"].as_str().expect("an amount of memory"));
+        }
+        assert!(
+            cpu <= 4_000 && memory <= 15 * 1024,
+            "{name:?} asks for {cpu} millicores and {memory} MiB"
+        );
+    }
+}
+
+/// On 2026-12-26 the compiler of the core's tests took 9 GB with one of 3.5 GB
+/// beside it, and one Clippy 6.1 GB. A step's build jobs are what its own
+/// memory holds, and cargo's default is one to each processor (zaru ITEM-1939).
+#[test]
+fn a_steps_build_jobs_fit_its_own_memory() {
+    let spec = spec();
+    for (name, jobs, gibibytes) in [("TEST", "1", 12), ("CLIPPY", "2", 12), ("DOC", "2", 10)] {
+        let state = &spec["spec"]["states"][name];
+        assert_eq!(
+            state["env"]["CARGO_BUILD_JOBS"].as_str(),
+            Some(jobs),
+            "{name}"
+        );
+        let memory = state["resources"]["memory"]
+            .as_str()
+            .expect("an amount of memory");
+        assert!(mebibytes(memory) >= gibibytes * 1024, "{name} has {memory}");
+    }
+}
+
+/// Keycloak's Java heap may grow to 70% of its container's memory, and it needs
+/// about 300 MiB beside the heap. In less than 2 GiB it may be killed late in
+/// the run (zaru ITEM-1939).
+#[test]
+fn keycloak_has_at_least_two_gibibytes() {
+    let spec = spec();
+    let keycloak = spec["spec"]["states"]["TEST"]["services"]
+        .as_sequence()
+        .expect("TEST has services")
+        .iter()
+        .find(|service| service["name"].as_str() == Some("keycloak"))
+        .expect("TEST starts Keycloak");
+    let memory = keycloak["resources"]["memory"]
+        .as_str()
+        .expect("an amount of memory");
+    assert!(mebibytes(memory) >= 2 * 1024, "Keycloak has {memory}");
+}
+
+/// The hours a step waits for room count against the run, and a run that names
+/// no limit has six, while the steps' own limits come to almost nine
+/// (AEGIS ADR-015, Update of 2026-12-23).
+#[test]
+fn a_run_may_wait_for_room_for_hours() {
+    assert_eq!(spec()["spec"]["timeout"].as_str(), Some("12h"));
+}
+
+/// The first lines of every step: the most memory it used, printed at its
+/// end; the tree, or it fails, since an empty one could pass and say nothing;
+/// and the number of files it sees (zaru ITEM-1341).
+#[test]
+fn every_step_begins_by_saying_what_it_saw() {
+    let first = [
+        "set -eu",
+        "trap 'echo \"memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)\"' EXIT",
+        "[ -n \"$(ls -A /workspace)\" ] || { echo \"the tree is not mounted\"; exit 1; }",
+        "echo \"tree-files $(find /workspace ! -type d | wc -l)\"",
+    ]
+    .join("\n");
+    let spec = spec();
+    let silent: Vec<&Value> = spec["spec"]["states"]
+        .as_mapping()
+        .unwrap()
+        .iter()
+        .filter(|(_, state)| state["kind"].as_str() == Some("ContainerRun"))
+        .filter(|(_, state)| !script_of(state).starts_with(&first))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(silent.is_empty(), "{silent:?} do not");
+}
+
+/// GitHub's job runs the tests through scripts/ci/run-tests.sh, which fails
+/// when a test binary was not run, and then asks who still holds the tests'
+/// PostgreSQL, also after a red test. Without the two, a run here could be
+/// green where GitHub's is red (zaru ITEM-1939).
+#[test]
+fn test_runs_the_two_scripts_of_githubs_job() {
+    let script = script_of(&spec()["spec"]["states"]["TEST"]);
+    let tests = script.find("scripts/ci/run-tests.sh || status=$?");
+    let held =
+        script.find("scripts/ci/held-connections.sh \"$AEGIS_TEST_POSTGRES_URL\" || status=$?");
+    assert!(tests.is_some() && tests < held, "{script}");
+    assert!(script.trim_end().ends_with("exit \"$status\""), "{script}");
 }
 
 #[test]
@@ -279,6 +456,7 @@ const TEST_PROGRAMS: &[(&str, &str)] = &[
     ("node", "nodejs"),
     ("sshd and ssh-keygen", "openssh-server"),
     ("kill", "procps"),
+    ("psql, for held-connections.sh", "postgresql-client"),
 ];
 
 #[test]
@@ -342,7 +520,9 @@ fn every_state_that_compiles_can_build_the_vendored_openssl() {
 fn test_makes_the_directory_an_sshd_run_by_root_needs() {
     let script = script_of(&spec()["spec"]["states"]["TEST"]);
     let made = script.find("mkdir -p /run/sshd");
-    let tests = script.find("cargo test").expect("TEST runs cargo test");
+    let tests = script
+        .find("scripts/ci/run-tests.sh")
+        .expect("TEST runs the tests");
     assert!(
         made.is_some_and(|made| made < tests),
         "TEST does not make /run/sshd before its tests"
@@ -370,6 +550,26 @@ fn the_audit_tool_is_cached_with_its_install_record() {
         cached.contains(&"/cache/tools") && !cached.contains(&"/usr/local/cargo/bin"),
         "RUST_AUDIT does not cache /cache/tools whole: {cached:?}"
     );
+}
+
+/// TEST's PgBouncer opens connections to its Postgres, so it names it as a
+/// peer; without the rule the name does not exist for it and every query
+/// through it fails (zaru ITEM-1719).
+#[test]
+fn the_pgbouncer_service_names_its_postgres_as_a_peer() {
+    let spec = spec();
+    let services = spec["spec"]["states"]["TEST"]["services"]
+        .as_sequence()
+        .expect("TEST has services")
+        .clone();
+    let pgbouncer = services
+        .iter()
+        .find(|s| s["name"].as_str() == Some("pgbouncer"))
+        .expect("TEST runs pgbouncer");
+    assert_eq!(pgbouncer["env"]["DB_HOST"].as_str(), Some("postgres"));
+    let peer = &pgbouncer["network"]["peers"][0];
+    assert_eq!(peer["service"].as_str(), Some("postgres"));
+    assert_eq!(peer["ports"][0].as_u64(), Some(5432));
 }
 
 /// Every image a state or service pulls is ours or our mirror's

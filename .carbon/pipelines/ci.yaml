@@ -36,20 +36,22 @@
 #   keycloak  quay.io/keycloak/keycloak 26.8.0    sha256:d79bc4bf…  (AEGIS ADR-128)
 name: ci
 
-# push to main is lane.landed, a version tag is cut.taken. A lane runs this
-# only when asked, once it is ready to land (pipelines.run naming the lane,
-# on: manual), never on each patch (Jeshua, 2026-12-23, zaru ITEM-1341). The
-# definition is always the trunk's (ADR-0217 D2.3). merge_group is the ordered
-# landing of lanes (ITEM-223): lane.landed runs on what landed.
+# A cut's candidate runs this, once per candidate (cut.prepared), so what is cut
+# has been tested first. A landing starts nothing, and neither does the cut
+# itself, which names the state its candidate held (zaru ITEM-1341, 2026-12-25).
+# A lane runs this only when asked, once it is ready to land (pipelines.run
+# naming the lane, on: manual). The definition is always the trunk's (ADR-0217
+# D2.3).
 on:
-  lane.landed: {}
-  cut.taken: {}
+  cut.prepared: {}
   manual: {}
 
-# A trunk run's group is its revision, which no other run shares, so
-# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+# A candidate's group is its snapshot and a trunk run's its revision, so neither
+# cancels the other: cancel_in_progress cancels only a run of the same lane or
+# revision (ADR-0217 D3.10). A group's name counts for all trees together and one
+# candidate starts the ci of each, so the group begins with this pipeline's name.
 concurrency:
-  group: 'ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  group: 'aegis-orchestrator-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}{{#if input.carbon_pipeline.snapshot_id}}cut-{{input.carbon_pipeline.snapshot_id}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}{{/if}}'
   cancel_in_progress: true
 
 spec:
@@ -62,11 +64,17 @@ spec:
     labels:
       pipeline: ci
   spec:
+    # The time a step waits for room counts against the run, and a run that names
+    # no limit ends after 6 hours (AEGIS ADR-015, Update of 2026-12-23). The
+    # steps' own limits come to almost nine.
+    timeout: 12h
     initial_state: START
     states:
-      # Every job needs START, as every GitHub job starts from the event: the
-      # initial state cannot declare needs (AEGIS ADR-015, Update of
-      # 2026-12-19), and a needs state starts once START has ended.
+      # The steps run one after another, the short ones first: they share one
+      # large server with the other trees' runs, and steps that start together
+      # ask for more than it lends (zaru ITEM-1341, ITEM-1939). A failed step
+      # holds back the ones after it. The initial state cannot declare needs
+      # (AEGIS ADR-015, Update of 2026-12-19).
       START:
         kind: Action
         action: update_blackboard
@@ -85,6 +93,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             cargo fmt --all -- --check
         env:
@@ -105,12 +116,15 @@ spec:
       CLIPPY:
         kind: ContainerRun
         name: Clippy
-        needs: [START]
+        needs: [RUST_AUDIT]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -119,11 +133,14 @@ spec:
             cp -a /workspace/. /src/ && cd /src
             cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
         env:
+          # One clippy took 6.1 GB on 2026-12-26, and the core is checked twice,
+          # as a library and with its tests (zaru ITEM-1939).
+          CARGO_BUILD_JOBS: '2'
           CARGO_TERM_COLOR: always
           CARGO_TARGET_DIR: /cache/target
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 8000, memory: 16Gi, timeout: 60m }
+        resources: { cpu: 4000, memory: 12Gi, timeout: 120m }
         cache:
           key: cargo-aegis-orchestrator-clippy
           restore_keys: [cargo-aegis-orchestrator-]
@@ -139,12 +156,15 @@ spec:
       DOC:
         kind: ContainerRun
         name: Documentation
-        needs: [START]
+        needs: [CLIPPY]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -164,9 +184,11 @@ spec:
           CARGO_TERM_COLOR: always
           CARGO_TARGET_DIR: /cache/target
           RUSTDOCFLAGS: --cfg docsrs -D warnings
+          # Not measured: at most two at a time, as Clippy (zaru ITEM-1939).
+          CARGO_BUILD_JOBS: '2'
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 8000, memory: 16Gi, timeout: 60m }
+        resources: { cpu: 4000, memory: 10Gi, timeout: 90m }
         cache:
           key: cargo-aegis-orchestrator-doc
           restore_keys: [cargo-aegis-orchestrator-]
@@ -187,12 +209,15 @@ spec:
       SHELL:
         kind: ContainerRun
         name: Shell
-        needs: [START]
+        needs: [FMT]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
@@ -224,12 +249,15 @@ spec:
       RUST_AUDIT:
         kind: ContainerRun
         name: Rust Security Audit
-        needs: [START]
+        needs: [SHELL]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/ && cd /src
             cargo install cargo-audit --locked --root /cache/tools
             /cache/tools/bin/cargo-audit audit
@@ -249,32 +277,12 @@ spec:
             - { host: github.com, ports: [443], protocol: tls }
         transitions: []
 
-      # ---- test: Test -----------------------------------------------------
-      # PgBouncer in transaction pooling mode with one server connection, for
-      # the tests of two processes migrating at once: the image the
-      # deployment's database pod runs (docker/Dockerfile.pgbouncer). GitHub
-      # built it with `docker build`; here it is an image.build, run below as
-      # a service.
-      PGBOUNCER_IMAGE:
-        kind: image.build
-        name: The tests' PgBouncer (docker/Dockerfile.pgbouncer)
-        needs: [START]
-        source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
-        context: docker
-        file: docker/Dockerfile.pgbouncer
-        platforms: [linux/amd64]
-        destination: aegis-orchestrator/ci/pgbouncer
-        network:
-          egress:
-            - preset: apk-alpine
-            # The Dockerfile fetches PgBouncer's release tarball, checked by sha256.
-            - { host: www.pgbouncer.org, ports: [443], protocol: tls }
-        transitions: []
-
       # GitHub's job, step by step:
       # - the postgres service, Keycloak (`docker run … start-dev`) and
       #   PgBouncer (`docker run`) are this state's services, reached by name;
-      # - the tests are built, then run, with the job's environment;
+      # - the tests are built, then run by scripts/ci/run-tests.sh, with the
+      #   job's environment, and scripts/ci/held-connections.sh asks who still
+      #   holds the tests' PostgreSQL;
       # - openssh-server is installed, so the sshd tests run (AEGIS_TEST_SSHD);
       # - git, openssl, python3, nodejs and procps (kill) are installed: the
       #   tests run them, GitHub's runner had them, and the rust image has
@@ -291,26 +299,37 @@ spec:
       TEST:
         kind: ContainerRun
         name: Test
-        needs: [PGBOUNCER_IMAGE]
+        needs: [DOC]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/rust@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
         shell: true
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
             # make and perl build git2's vendored OpenSSL (ITEM-1343).
-            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl openssh-server git openssl python3 nodejs procps
+            apt-get install -y --no-install-recommends protobuf-compiler libfuse3-dev libpq-dev pkg-config libssl-dev make perl openssh-server git openssl python3 nodejs procps postgresql-client
             mkdir -p /run/sshd
             cp -a /workspace/. /src/ && cd /src
             # --keep-going: one run reports every target's compile errors.
             cargo build --workspace --tests --locked --keep-going
-            # --no-fail-fast: a red run reports every failing test.
-            cargo test --workspace --locked --no-fail-fast
+            # As GitHub's job: every test binary, some side by side, each run
+            # exactly once, or it fails. Then who still holds the tests'
+            # PostgreSQL, also after a red test.
+            status=0
+            scripts/ci/run-tests.sh || status=$?
+            scripts/ci/held-connections.sh "$AEGIS_TEST_POSTGRES_URL" || status=$?
+            exit "$status"
         env:
           CARGO_TERM_COLOR: always
           CARGO_TARGET_DIR: /cache/target
+          # One compiler at a time: the one of the core's tests took 9 GB and
+          # one beside it 3.5 GB on 2026-12-26 (zaru ITEM-1939).
+          CARGO_BUILD_JOBS: '1'
           # Line tables only in the test build's debug info: the test
           # binaries each link the whole workspace.
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -324,19 +343,27 @@ spec:
           AEGIS_TEST_SSHD: '1'
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
-        resources: { cpu: 8000, memory: 16Gi, timeout: 120m }
+        # With its services 4 CPUs and 15104 MiB of the 16 GiB the large server
+        # lends (zaru ITEM-1939). The services' sizes are estimates. The time
+        # is for a first build with nothing cached, which nobody has measured.
+        resources: { cpu: 3000, memory: 12Gi, timeout: 240m }
         services:
           - name: postgres
+            resources: { cpu: 400, memory: 640Mi }
             image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
             env: { POSTGRES_HOST_AUTH_METHOD: trust }
             ports: [5432]
           - name: keycloak
+            resources: { cpu: 500, memory: 2Gi }
             image: ghcr.io/100monkeys-ai/mirror/quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad
             command: [start-dev]
             env: { KC_BOOTSTRAP_ADMIN_USERNAME: admin, KC_BOOTSTRAP_ADMIN_PASSWORD: admin }
             ports: [8080]
           - name: pgbouncer
-            image: '{{{PGBOUNCER_IMAGE.output.image}}}'
+            resources: { cpu: 100, memory: 128Mi }
+            # The image the deployment's database pod runs, by digest. GitHub
+            # still checks that docker/Dockerfile.pgbouncer builds.
+            image: ghcr.io/100monkeys-ai/aegis-pgbouncer@sha256:bf78f069c6f559afe6881a485ead68fee1c8a692ae2e7161eb3c52e41097f2a5
             env:
               DB_HOST: postgres
               DB_USER: postgres
@@ -347,6 +374,9 @@ spec:
               LISTEN_ADDR: '*'
               LISTEN_PORT: '6432'
             ports: [6432]
+            network:
+              peers:
+                - { service: postgres, ports: [5432] }
         cache:
           key: cargo-aegis-orchestrator-test
           restore_keys: [cargo-aegis-orchestrator-]
