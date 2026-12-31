@@ -431,6 +431,10 @@ pub(crate) fn create_router(
         },
     ));
 
+    // The tenants, for operators to read (AEGIS ADR-073 §6, clause 13),
+    // over their own narrow state.
+    let router = router.merge(crate::daemon::handlers::admin_tenants::routes(&app_state));
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real
@@ -1025,6 +1029,18 @@ mod tests {
         assert!(
             src.contains("admin_nodes::admin_nodes_router("),
             "the node registry is not routed"
+        );
+    }
+
+    /// AEGIS ADR-073 §6, clause 13: the tenants' reads are mounted on the
+    /// daemon.
+    #[test]
+    fn operators_read_the_tenants() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("admin_tenants::routes("),
+            "the tenants are not routed"
         );
     }
 

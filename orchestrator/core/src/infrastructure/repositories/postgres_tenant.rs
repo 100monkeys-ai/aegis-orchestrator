@@ -20,6 +20,33 @@ impl PostgresTenantRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// The tenants that are not deleted, in the order of their slugs: `limit`
+    /// of them from `offset` on. The page an operator reads (AEGIS ADR-073
+    /// §6); a suspended tenant is in it, as it is in `find_by_slug`.
+    pub async fn list_not_deleted(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Tenant>, RepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT slug, display_name, status, keycloak_realm, openbao_namespace,
+                   created_at, updated_at, deleted_at
+            FROM tenants
+            WHERE status != 'deleted'
+            ORDER BY slug
+            LIMIT $1 OFFSET $2
+            "#,
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        rows.iter().map(row_to_tenant).collect()
+    }
 }
 
 fn parse_status(s: &str) -> TenantStatus {
