@@ -10,7 +10,8 @@
 //! link is followed: a link is an entry of its own, which is listed, moved and
 //! deleted, and any other operation at it or through it is refused. Only the
 //! storage root and the volumes' root under it, which the node's owner places,
-//! may be links.
+//! may be links. No link is moved into a repository's `.git`: git in this
+//! process opens the parts of one by their paths.
 //!
 //! # Architecture
 //!
@@ -27,6 +28,11 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// Held for each move, by every provider of this process: what a move looked
+/// at is then what it moves, and its place is still where its path says.
+static MOVES: Mutex<()> = Mutex::new(());
 
 /// The volumes' root under the storage root.
 const VOLUMES_ROOT: [&str; 2] = ["aegis", "volumes"];
@@ -99,6 +105,29 @@ fn failed(path: &str, e: io::Error, other: impl FnOnce(String) -> StorageError) 
         return StorageError::InvalidPath(format!("{} leads through a link", path.escape_debug()));
     }
     other(e.to_string())
+}
+
+/// Whether `path` is a link or a folder with one in it, at any depth; not when
+/// there is nothing at it.
+pub(crate) fn holds_link(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => return Ok(true),
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => return Ok(false),
+    }
+    for entry in std::fs::read_dir(path)? {
+        if holds_link(&entry?.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `names` lead to a `.git` or into one, in any case of the letters,
+/// since a host may not tell them apart.
+fn in_a_repository(names: &[OsString]) -> bool {
+    names.iter().any(|name| name.eq_ignore_ascii_case(".git"))
 }
 
 /// The path a handle holds.
@@ -496,11 +525,19 @@ impl StorageProvider for LocalHostStorageProvider {
             .map_err(|e| failed(path, e, StorageError::IoError))
     }
 
+    /// A link, or a folder that holds one, is not moved to a `.git` or into
+    /// one.
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
         let (from_names, to_names) = (self.names(from)?, self.names(to)?);
-        let source = self
-            .place(&from_names, false)
-            .map_err(|e| failed(from, e, StorageError::IoError))?;
+        let _moves = MOVES.lock().unwrap_or_else(PoisonError::into_inner);
+        let not_moved = |e| failed(from, e, StorageError::IoError);
+        let source = self.place(&from_names, false).map_err(not_moved)?;
+        if in_a_repository(&to_names) && holds_link(&source.path).map_err(not_moved)? {
+            return Err(StorageError::InvalidPath(format!(
+                "{} is or holds a link, and a repository's folder takes none",
+                from.escape_debug()
+            )));
+        }
         self.place(&to_names, false)
             .and_then(|target| std::fs::rename(&source.path, &target.path))
             .map_err(|e| failed(to, e, StorageError::IoError))
@@ -869,6 +906,54 @@ mod tests {
             .await
             .expect("delete the volume");
         assert!(!volume.exists());
+        assert_beside_is_as_it_was(&scratch);
+    }
+
+    /// ITEM-671: a repository's folder takes files and folders, and no link:
+    /// neither one itself, nor in a folder, nor by a folder taking its name.
+    #[tokio::test]
+    async fn a_repositorys_folder_takes_no_link() {
+        let (scratch, provider) = a_volume_with_links();
+        let volume = scratch.path().join("root/aegis/volumes/t/v");
+        let at = |name: &str| format!("/aegis/volumes/t/v/{name}");
+        std::fs::create_dir_all(volume.join(".git/refs")).unwrap();
+        std::fs::create_dir_all(volume.join("holds/deep")).unwrap();
+        std::os::unix::fs::symlink(
+            scratch.path().join("beside"),
+            volume.join("holds/deep/link"),
+        )
+        .unwrap();
+
+        for (from, to) in [
+            ("file", ".git/index"),
+            ("gone", ".git/index"),
+            ("folder", ".git/refs/heads"),
+            ("holds", ".git/refs/heads"),
+            ("folder", "sub/.git"),
+            ("holds", "sub/.git"),
+        ] {
+            std::fs::create_dir_all(volume.join("sub")).unwrap();
+            let answer = provider.rename(&at(from), &at(to)).await;
+            assert!(
+                matches!(answer, Err(StorageError::InvalidPath(_))),
+                "{from} to {to}: {answer:?}"
+            );
+            assert!(volume.join(from).symlink_metadata().is_ok(), "{from}");
+            assert!(volume.join(to).symlink_metadata().is_err(), "{to}");
+        }
+
+        std::fs::write(volume.join("plain"), b"plain").unwrap();
+        std::fs::create_dir_all(volume.join("heads/a")).unwrap();
+        for (from, to) in [
+            ("plain", ".git/index"),
+            ("heads", ".git/refs/heads"),
+            ("holds", "moved"),
+            (".git", "sub/.git"),
+        ] {
+            let answer = provider.rename(&at(from), &at(to)).await;
+            assert!(answer.is_ok(), "{from} to {to}: {answer:?}");
+        }
+        assert!(volume.join("sub/.git/refs/heads/a").is_dir());
         assert_beside_is_as_it_was(&scratch);
     }
 

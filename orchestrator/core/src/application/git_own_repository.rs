@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use git2::{Remote, Repository};
 
 use crate::application::git_clone_executor::{address_for_log, server_of};
+use crate::infrastructure::storage::local_host_provider::holds_link;
 
 /// A bare repository beside a tree's, removed when dropped.
 pub(crate) struct OwnRepository {
@@ -32,25 +33,11 @@ fn kind(path: &Path) -> io::Result<Option<std::fs::FileType>> {
     }
 }
 
-/// Whether `path` is a link or a folder with one in it, at any depth.
-fn holds_link(path: &Path) -> io::Result<bool> {
-    match kind(path)? {
-        Some(k) if k.is_symlink() => return Ok(true),
-        Some(k) if k.is_dir() => {}
-        _ => return Ok(false),
-    }
-    for entry in std::fs::read_dir(path)? {
-        if holds_link(&entry?.path())? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// The `.git` of the tree at `tree`, by its real path. A tree whose
 /// repository is not all its own (a `.git`, or a part of it libgit2 reads or
 /// writes, that is a link or a file naming another place) is refused, and so
-/// is one that takes objects from another repository.
+/// is one that takes objects from another repository. The storage
+/// (`LocalHostStorageProvider`) moves no link into one.
 fn own_git(tree: &Path) -> io::Result<PathBuf> {
     let git = tree.canonicalize()?.join(".git");
     let objects = git.join("objects");
@@ -259,6 +246,35 @@ mod tests {
         symlink(real.join(".git"), tree.join(".git")).unwrap();
         assert!(OwnRepository::beside(&tree, "https://git.example.invalid/r").is_err());
         assert!(OwnRepository::beside(&real, "https://git.example.invalid/r").is_ok());
+    }
+
+    /// ITEM-671: a tree that is open stays whole while its volume is in use:
+    /// what the storage is asked to move meanwhile leaves the index in place.
+    #[tokio::test]
+    async fn an_open_trees_index_is_written_in_its_own_folder() {
+        use crate::domain::storage::StorageProvider;
+        use crate::infrastructure::storage::LocalHostStorageProvider;
+
+        let dirs = tempfile::tempdir().unwrap();
+        let (tree, beside) = (dirs.path().join("root/tree"), dirs.path().join("beside"));
+        Repository::init(&tree).unwrap();
+        std::fs::write(tree.join("README.md"), "one\n").unwrap();
+        symlink(&beside, tree.join("link")).unwrap();
+        let storage = LocalHostStorageProvider::new(dirs.path().join("root")).unwrap();
+
+        let repo = open_tree(&tree).unwrap();
+        let moved = storage.rename("/tree/link", "/tree/.git/index").await;
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+
+        assert!(
+            kind(&beside).unwrap().is_none(),
+            "the index was written elsewhere"
+        );
+        assert!(moved.is_err(), "the link was moved");
+        let written = kind(&tree.join(".git/index")).unwrap();
+        assert!(written.is_some_and(|k| k.is_file()));
     }
 
     #[test]
