@@ -157,11 +157,7 @@ impl EnrollEdgeService {
             display_name,
         };
         self.edge_repo
-            .enroll(
-                &edge,
-                claims.issued_by.as_ref(),
-                claims.machine.runs_builds,
-            )
+            .enroll(&edge, claims.issued_by.as_ref(), claims.machine.runs_builds)
             .await?;
         Ok(claims)
     }

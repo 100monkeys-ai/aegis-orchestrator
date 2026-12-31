@@ -80,7 +80,11 @@ impl std::fmt::Debug for EdgeRunOrder {
             Self::Stop { step } => write!(f, "Stop {{ step: {step} }}"),
             Self::Close { run } => write!(f, "Close {{ run: {run} }}"),
             Self::Join { order } => {
-                write!(f, "Join {{ run: {}, service: {} }}", order.run, order.service)
+                write!(
+                    f,
+                    "Join {{ run: {}, service: {} }}",
+                    order.run, order.service
+                )
             }
             Self::Leave { run, service } => {
                 write!(f, "Leave {{ run: {run}, service: {service} }}")

@@ -516,6 +516,10 @@ async fn serve_commands<S>(
         None,
         answer,
     );
+    // Boxed here, where the borrows of `answer` are known: inside the join, the
+    // closure and its future are not general enough for `Send`, which the
+    // daemon's own future has to be.
+    let at_once = futures::FutureExt::boxed(at_once);
 
     tokio::join!(receive, in_turn(work_rx), at_once);
 }

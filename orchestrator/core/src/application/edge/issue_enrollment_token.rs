@@ -248,14 +248,8 @@ impl EnrollmentTokenIssuer for IssueEnrollmentToken {
                 (None, MachineChoice::default())
             }
         };
-        IssueEnrollmentToken::issue(
-            self,
-            tenant_id,
-            issued_to_sub,
-            issued_by.as_ref(),
-            &machine,
-        )
-        .await
+        IssueEnrollmentToken::issue(self, tenant_id, issued_to_sub, issued_by.as_ref(), &machine)
+            .await
     }
 }
 

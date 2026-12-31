@@ -156,28 +156,6 @@ fn machine_choice_arg(args: &Value) -> Result<MachineChoice, String> {
     MachineChoice::new(runs_builds, labels)
 }
 
-#[cfg(test)]
-mod machine_choice_tests {
-    use super::*;
-
-    #[test]
-    fn an_enrollment_chooses_builds_and_labels_only_when_it_says_so() {
-        let none = machine_choice_arg(&json!({ "issued_to": "laptop" })).unwrap();
-        assert!(none.is_none());
-        let chosen = json!({ "runs_builds": true, "labels": ["linux", "gpu"] });
-        let chosen = machine_choice_arg(&chosen).unwrap();
-        assert!(chosen.runs_builds);
-        assert_eq!(chosen.labels, ["linux", "gpu"]);
-        for bad in [
-            json!({ "runs_builds": "yes" }),
-            json!({ "labels": "linux" }),
-            json!({ "labels": ["two words"] }),
-        ] {
-            assert!(machine_choice_arg(&bad).is_err(), "{bad}");
-        }
-    }
-}
-
 fn node_id_arg(args: &Value) -> Result<NodeId, String> {
     let raw = args.get("node_id").and_then(Value::as_str).unwrap_or("");
     NodeId::from_string(raw.trim()).map_err(|_| format!("`node_id` {raw:?} is not a node id."))
@@ -811,6 +789,28 @@ impl ToolInvocationService {
                 serde_json::to_value(run).map_err(|e| e.to_string())
             }
             other => Err(format!("unknown tool {other}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod machine_choice_tests {
+    use super::*;
+
+    #[test]
+    fn an_enrollment_chooses_builds_and_labels_only_when_it_says_so() {
+        let none = machine_choice_arg(&json!({ "issued_to": "laptop" })).unwrap();
+        assert!(none.is_none());
+        let chosen = json!({ "runs_builds": true, "labels": ["linux", "gpu"] });
+        let chosen = machine_choice_arg(&chosen).unwrap();
+        assert!(chosen.runs_builds);
+        assert_eq!(chosen.labels, ["linux", "gpu"]);
+        for bad in [
+            json!({ "runs_builds": "yes" }),
+            json!({ "labels": "linux" }),
+            json!({ "labels": ["two words"] }),
+        ] {
+            assert!(machine_choice_arg(&bad).is_err(), "{bad}");
         }
     }
 }

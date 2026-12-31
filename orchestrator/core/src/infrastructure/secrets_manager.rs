@@ -1181,12 +1181,7 @@ impl SecretsManager {
     /// Refuse an engine or a path that is not a store path, before the cache
     /// and the store, whichever store it is. The refusal is recorded without
     /// the text, which is the caller's own.
-    fn admit(
-        &self,
-        engine: &str,
-        path: &str,
-        context: &AccessContext,
-    ) -> Result<(), SecretsError> {
+    fn admit(&self, engine: &str, path: &str, context: &AccessContext) -> Result<(), SecretsError> {
         let admitted = check_store_path(engine).and_then(|()| check_store_path(path));
         if let Err(e) = &admitted {
             warn!("refusing a secret call: its engine or path is not a store path");

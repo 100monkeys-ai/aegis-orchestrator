@@ -560,7 +560,11 @@ mod tests {
     /// working engine, both, make a runner; a tool list alone never does.
     #[test]
     fn a_runner_is_declared_only_by_its_setting_and_a_working_engine() {
-        let listed = || ["shell", "runner", "runner.services"].map(String::from).to_vec();
+        let listed = || {
+            ["shell", "runner", "runner.services"]
+                .map(String::from)
+                .to_vec()
+        };
         let shell = vec!["shell".to_string()];
         assert_eq!(declare_runner(listed(), false, Some("podman")), shell);
         assert_eq!(declare_runner(listed(), true, None), shell);
