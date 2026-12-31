@@ -10,6 +10,8 @@
 //! - **Layer:** Infrastructure Layer
 //! - **Purpose:** Implements internal responsibilities for mod
 
+pub mod filer_access;
+pub(crate) mod filer_grpc;
 pub mod local_host_provider;
 pub mod opendal_provider;
 pub mod remote_storage_server;
@@ -18,6 +20,11 @@ pub(crate) mod seaweedfs_chunks;
 pub(crate) mod seaweedfs_metadata_cache;
 pub(crate) mod seaweedfs_metadata_events;
 pub(crate) mod seaweedfs_write_back;
+
+#[cfg(test)]
+mod filer_access_tests;
+#[cfg(test)]
+mod filer_grpc_tests;
 
 use crate::domain::storage::{
     DirEntry, FileAttributes, FileHandle, FileType, OpenMode, StorageProvider,

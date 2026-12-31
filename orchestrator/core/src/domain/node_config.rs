@@ -1266,11 +1266,40 @@ pub struct GitStorageConfig {
     pub step_network: Option<String>,
 }
 
+/// The certificate shown to the SeaweedFS filer's gRPC
+/// (`spec.storage.seaweedfs.grpc_tls`). The files are read again when they are
+/// renewed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilerGrpcTlsConfig {
+    /// Path to the certificate, PEM.
+    pub cert_path: String,
+    /// Path to its private key, PEM.
+    pub key_path: String,
+    /// Path to the CA the filer's own certificate is checked against, PEM.
+    pub ca_cert: String,
+    /// The name the filer's certificate carries, when it is not the host of
+    /// `filer_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
 /// SeaweedFS distributed storage configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeaweedFSConfig {
     /// Filer endpoint URL (e.g., "http://seaweedfs-filer:8888")
     pub filer_url: SensitiveUrl,
+
+    /// Sign each HTTP call to the filer with the keys OpenBao holds at
+    /// `aegis-system/kv/storage/filer-signing` (fields `write` and `read`).
+    /// Set, the orchestrator does not start without them.
+    /// Default: false
+    #[serde(default)]
+    pub sign_calls: bool,
+
+    /// Speak TLS to the filer's gRPC, showing a certificate. Absent, that
+    /// connection is plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_tls: Option<FilerGrpcTlsConfig>,
 
     /// Host mount location for volumes
     /// Default: platform-specific aegis storage directory
@@ -1317,6 +1346,8 @@ impl Default for SeaweedFSConfig {
     fn default() -> Self {
         Self {
             filer_url: SensitiveUrl::new("http://localhost:8888"),
+            sign_calls: false,
+            grpc_tls: None,
             mount_point: default_seaweedfs_mount_point(),
             default_ttl_hours: default_ttl_hours(),
             default_size_limit_mb: default_size_limit_mb(),

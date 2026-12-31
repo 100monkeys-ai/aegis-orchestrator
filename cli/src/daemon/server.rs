@@ -1597,13 +1597,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // The SeaweedFS adapter itself, kept for the write-back queue (ADR-036
     // Updates, storage step 4): its batches go through the same adapter, so
     // the adapter's read cache forgets what they write.
-    let seaweedfs_adapter = (storage_config.backend == "seaweedfs").then(|| {
-        Arc::new(
-            aegis_orchestrator_core::infrastructure::storage::SeaweedFSAdapter::new(
+    let seaweedfs_adapter = if storage_config.backend == "seaweedfs" {
+        Some(Arc::new(
+            aegis_orchestrator_core::infrastructure::storage::SeaweedFSAdapter::configured(
                 filer_url.clone(),
-            ),
-        )
-    });
+                storage_config.seaweedfs.as_ref(),
+                &secrets_manager,
+            )
+            .await?,
+        ))
+    } else {
+        None
+    };
     let storage_provider: Arc<dyn aegis_orchestrator_core::domain::storage::StorageProvider> =
         match storage_config.backend.as_str() {
             "seaweedfs" => seaweedfs_adapter

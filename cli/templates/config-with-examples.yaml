@@ -368,6 +368,15 @@ spec:
     # SeaweedFS configuration (production multi-node deployments)
     seaweedfs:
       filer_url: "http://seaweedfs-filer:8888"
+      # Sign each call with the keys at aegis-system/kv/storage/filer-signing
+      # (fields write and read) in OpenBao
+      sign_calls: false
+      # Show the filer's gRPC a certificate, and trust only this CA
+      # grpc_tls:
+      #   cert_path: "/etc/aegis/storage/tls.crt"
+      #   key_path: "/etc/aegis/storage/tls.key"
+      #   ca_cert: "/etc/aegis/storage/ca.crt"
+      #   server_name: "filer.storage"
       mount_point: "/var/lib/aegis/storage"
       default_ttl_hours: 24
       default_size_limit_mb: 1000

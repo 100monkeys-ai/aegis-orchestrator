@@ -19,8 +19,7 @@
 use std::sync::Weak;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tonic::transport::Endpoint;
-
+use super::filer_grpc::FilerGrpc;
 use super::seaweedfs_chunks::filer_pb::seaweed_filer_client::SeaweedFilerClient;
 use super::seaweedfs_chunks::filer_pb::{SubscribeMetadataRequest, SubscribeMetadataResponse};
 use super::seaweedfs_metadata_cache::MetadataCache;
@@ -75,19 +74,18 @@ fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Follow the filer at `endpoint` (its gRPC, `http://host:port`) for as long
-/// as the cache exists.
+/// Follow the filer at `grpc` for as long as the cache exists.
 pub(crate) async fn follow_filer_events<E: Clone, L: Clone>(
-    endpoint: String,
+    grpc: FilerGrpc,
     cache: Weak<MetadataCache<E, L>>,
 ) {
-    let filer = crate::infrastructure::log_sanitizer::sanitize_url(&endpoint);
+    let filer = crate::infrastructure::log_sanitizer::sanitize_url(&grpc.uri());
     let client_id = (now_ns() as u64 % i32::MAX as u64) as i32;
     let mut epoch = 0i32;
     let mut pause = RETRY_FIRST;
     loop {
         epoch = epoch.wrapping_add(1);
-        match subscribe(&endpoint, client_id, epoch).await {
+        match subscribe(&grpc, client_id, epoch).await {
             Ok(mut stream) => {
                 let Some(live) = cache.upgrade() else { return };
                 live.set_live(true);
@@ -124,12 +122,13 @@ pub(crate) async fn follow_filer_events<E: Clone, L: Clone>(
 }
 
 async fn subscribe(
-    endpoint: &str,
+    grpc: &FilerGrpc,
     client_id: i32,
     client_epoch: i32,
 ) -> Result<tonic::Streaming<SubscribeMetadataResponse>, String> {
-    let channel = Endpoint::from_shared(endpoint.to_string())
-        .map_err(|e| e.to_string())?
+    let files = grpc.files().await?;
+    let channel = grpc
+        .endpoint(files.as_ref())?
         .connect_timeout(Duration::from_secs(5))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
@@ -272,7 +271,7 @@ mod tests {
     async fn without_a_filer_to_follow_the_cache_stays_off_and_the_follower_ends_with_it() {
         let cache = std::sync::Arc::new(Cache::new());
         let follower = tokio::spawn(follow_filer_events(
-            "http://127.0.0.1:1".to_string(),
+            FilerGrpc::at("127.0.0.1:1"),
             std::sync::Arc::downgrade(&cache),
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;

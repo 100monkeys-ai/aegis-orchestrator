@@ -26,13 +26,14 @@
 //! - **Purpose:** Chunk-level writes the SeaweedFS filer's HTTP API cannot
 //!   express (AEGIS ADR-036)
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::Deserialize;
-use tokio::sync::OnceCell;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
+use super::filer_grpc::{FilerChannel, FilerGrpc};
+use crate::domain::node_config::FilerGrpcTlsConfig;
 use crate::domain::storage::StorageError;
 
 /// The SeaweedFS filer's gRPC types and client, from the vendored
@@ -77,8 +78,7 @@ impl From<StorageError> for ChunkStepError {
 
 /// The filer's gRPC, opened on first use.
 pub(crate) struct FilerChunks {
-    endpoint: String,
-    channel: OnceCell<Channel>,
+    channel: FilerChannel,
     http: Client,
 }
 
@@ -91,35 +91,27 @@ impl FilerChunks {
         let port = url.port_or_known_default()?;
         let grpc_port = port.checked_add(GRPC_PORT_OFFSET)?;
         Some(Self {
-            endpoint: format!("http://{host}:{grpc_port}"),
-            channel: OnceCell::new(),
+            channel: FilerChannel::new(FilerGrpc::at(format!("{host}:{grpc_port}"))),
             http,
         })
     }
 
-    /// The filer's gRPC endpoint, `http://host:port`.
-    pub(crate) fn endpoint(&self) -> &str {
-        &self.endpoint
+    /// Speak TLS to the filer's gRPC.
+    pub(crate) fn with_tls(self, tls: FilerGrpcTlsConfig) -> Self {
+        Self {
+            channel: FilerChannel::new(self.grpc().clone().with_tls(tls)),
+            http: self.http,
+        }
+    }
+
+    /// Where the filer's gRPC is, and how it is spoken to.
+    pub(crate) fn grpc(&self) -> &FilerGrpc {
+        self.channel.grpc()
     }
 
     async fn client(&self) -> Result<SeaweedFilerClient<Channel>, StorageError> {
-        let channel = self
-            .channel
-            .get_or_try_init(|| async {
-                Endpoint::from_shared(self.endpoint.clone())
-                    .map_err(|e| {
-                        StorageError::Unavailable(format!("filer gRPC {}: {e}", self.endpoint))
-                    })?
-                    .connect_timeout(Duration::from_secs(5))
-                    .timeout(Duration::from_secs(30))
-                    .connect()
-                    .await
-                    .map_err(|e| {
-                        StorageError::Unavailable(format!("filer gRPC {}: {e}", self.endpoint))
-                    })
-            })
-            .await?;
-        Ok(SeaweedFilerClient::new(channel.clone()))
+        let channel = self.channel.get(Instant::now()).await?;
+        Ok(SeaweedFilerClient::new(channel))
     }
 
     /// The entry at `path`, or `NotFound`.
@@ -598,7 +590,7 @@ mod tests {
     fn the_grpc_endpoint_is_the_http_port_plus_ten_thousand() {
         let chunks =
             FilerChunks::for_filer_url("http://aegis-storage:8888", Client::new()).unwrap();
-        assert_eq!(chunks.endpoint, "http://aegis-storage:18888");
+        assert_eq!(chunks.grpc().uri(), "http://aegis-storage:18888");
     }
 
     #[test]

@@ -20,24 +20,28 @@
 //! - `POST /quota?path=/path&bytes=1000000` - Set quota
 //! - `GET /` - Health check
 
+use crate::domain::node_config::{FilerGrpcTlsConfig, SeaweedFSConfig};
 use crate::domain::storage::{
     check_plain_storage_path, volume_file_mode, DirEntry, FileAttributes, FileHandle, FileType,
     OpenMode, StorageError, StorageProvider, REGULAR_FILE_MODE,
 };
 use crate::domain::write_back::UploadedChunk;
+use crate::infrastructure::secrets_manager::SecretsManager;
 use async_trait::async_trait;
 use chrono;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use reqwest::{multipart, Client, Response, StatusCode};
+use reqwest::header::AUTHORIZATION;
+use reqwest::{multipart, Client, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use super::filer_access::FilerSigningKeys;
 use super::seaweedfs_chunks::{ChunkStepError, FilerChunks};
 use super::seaweedfs_metadata_cache::{Cached, MetadataCache};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Hard ceiling for any single response body materialised from SeaweedFS.
 /// Per security audit 002 §4.22, raw `.bytes()` reads are unbounded and a
@@ -149,6 +153,10 @@ pub struct SeaweedFSAdapter {
     /// Filer base URL (e.g., "http://localhost:8888")
     filer_url: String,
 
+    /// The keys each HTTP call is signed with (`filer_access`). `None`: the
+    /// calls carry no token.
+    signing: Option<FilerSigningKeys>,
+
     /// The filer's gRPC, for the writes its HTTP API cannot make: a write at
     /// offset 0 into a longer file and a cut to a length above 0
     /// (`seaweedfs_chunks`). `None` when the filer URL names no port the
@@ -196,19 +204,57 @@ impl SeaweedFSAdapter {
     /// # Returns
     /// * `Self` - Configured adapter instance
     pub fn new(filer_url: impl Into<String>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to create HTTP client");
+        Self::with_timeout(filer_url, Duration::from_secs(30))
+    }
 
-        let filer_url = filer_url.into();
-        Self {
-            chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
-            client,
-            filer_url,
-            metadata: Arc::new(FilerMetadataCache::new()),
-            following: AtomicBool::new(false),
+    /// The adapter as `spec.storage.seaweedfs` sets it up.
+    ///
+    /// # Errors
+    ///
+    /// `sign_calls` is set and the signing keys cannot be read or used: the
+    /// calls never go on unsigned. `grpc_tls` is set and the filer URL names
+    /// no gRPC port.
+    pub async fn configured(
+        filer_url: impl Into<String>,
+        config: Option<&SeaweedFSConfig>,
+        secrets: &SecretsManager,
+    ) -> anyhow::Result<Self> {
+        let mut adapter = Self::new(filer_url);
+        if config.is_some_and(|c| c.sign_calls) {
+            adapter = adapter.with_signing_keys(FilerSigningKeys::load(secrets).await?)?;
         }
+        if let Some(tls) = config.and_then(|c| c.grpc_tls.clone()) {
+            adapter = adapter.with_grpc_tls(tls)?;
+        }
+        Ok(adapter)
+    }
+
+    /// Speak TLS to the filer's gRPC (`filer_grpc`).
+    ///
+    /// # Errors
+    ///
+    /// The filer URL names no port the gRPC port can be derived from.
+    pub fn with_grpc_tls(mut self, tls: FilerGrpcTlsConfig) -> Result<Self, StorageError> {
+        self.chunks()?;
+        self.chunks = self.chunks.take().map(|chunks| chunks.with_tls(tls));
+        Ok(self)
+    }
+
+    /// Sign each call to the filer with `keys`.
+    ///
+    /// # Errors
+    ///
+    /// The filer URL holds a sign-in, which is sent in the same header.
+    pub fn with_signing_keys(mut self, keys: FilerSigningKeys) -> Result<Self, StorageError> {
+        let signs_in = reqwest::Url::parse(&self.filer_url)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
+        if signs_in {
+            return Err(StorageError::Unavailable(
+                "the filer URL holds a sign-in, and signed calls need its header".to_string(),
+            ));
+        }
+        self.signing = Some(keys);
+        Ok(self)
     }
 
     /// Create adapter with custom timeout
@@ -223,6 +269,7 @@ impl SeaweedFSAdapter {
             chunks: FilerChunks::for_filer_url(&filer_url, client.clone()),
             client,
             filer_url,
+            signing: None,
             metadata: Arc::new(FilerMetadataCache::new()),
             following: AtomicBool::new(false),
         }
@@ -250,12 +297,12 @@ impl SeaweedFSAdapter {
         if self.following.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(endpoint) = self.chunks.as_ref().map(|c| c.endpoint().to_string()) else {
+        let Some(grpc) = self.chunks.as_ref().map(|c| c.grpc().clone()) else {
             return;
         };
         let cache = Arc::downgrade(&self.metadata);
         tokio::spawn(super::seaweedfs_metadata_events::follow_filer_events(
-            endpoint, cache,
+            grpc, cache,
         ));
     }
 
@@ -287,6 +334,29 @@ impl SeaweedFSAdapter {
             )));
         }
         Ok(url)
+    }
+
+    /// A call of `method` on `path`, signed when the adapter holds keys.
+    fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, StorageError> {
+        self.request_moving(method, path, None)
+    }
+
+    /// [`Self::request`], for a move from `moved_from` when it is one.
+    fn request_moving(
+        &self,
+        method: Method,
+        path: &str,
+        moved_from: Option<&str>,
+    ) -> Result<RequestBuilder, StorageError> {
+        let url = self.build_url(path)?;
+        let request = self.client.request(method.clone(), url);
+        match &self.signing {
+            Some(keys) => {
+                let token = keys.authorization(&method, path, moved_from, SystemTime::now())?;
+                Ok(request.header(AUTHORIZATION, token))
+            }
+            None => Ok(request),
+        }
     }
 
     /// The sum of the file sizes under `root` by the filer's listing, or the
@@ -401,8 +471,8 @@ impl SeaweedFSAdapter {
         }
 
         let response = self
-            .client
-            .get(self.build_url(dir).map_err(|e| lasting(e.to_string()))?)
+            .request(Method::GET, dir)
+            .map_err(|e| lasting(e.to_string()))?
             .header("Accept", "application/json")
             .query(&query)
             .send()
@@ -438,7 +508,6 @@ impl SeaweedFSAdapter {
         max_entries: usize,
         keep: fn(DirectoryEntry) -> Option<T>,
     ) -> Result<Vec<T>, StorageError> {
-        let url = self.build_url(path)?;
         let mut kept = Vec::new();
         let mut seen: usize = 0;
         let mut after: Option<String> = None;
@@ -449,10 +518,10 @@ impl SeaweedFSAdapter {
             }
             let (status, body) = self
                 .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
-                    self.client
-                        .get(&url)
+                    Ok(self
+                        .request(Method::GET, path)?
                         .header("Accept", "application/json")
-                        .query(&query)
+                        .query(&query))
                 })
                 .await?;
             match status {
@@ -488,13 +557,13 @@ impl SeaweedFSAdapter {
         }
     }
 
-    /// The whole content of the file at `url`, for a write that splices
+    /// The whole content of the file at `path`, for a write that splices
     /// into it or a truncate that cuts or extends it. A file the filer does
     /// not have reads as empty, as a write creates it; any other failure is
     /// an error, never an empty file, so a failed read cannot replace a
     /// file's content with only the bytes being written.
-    async fn existing_content(&self, url: &str, path: &str) -> Result<Vec<u8>, StorageError> {
-        let response = self.client.get(url).send().await?;
+    async fn existing_content(&self, path: &str) -> Result<Vec<u8>, StorageError> {
+        let response = self.request(Method::GET, path)?.send().await?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(Vec::new()),
             status if status.is_success() => {
@@ -534,11 +603,10 @@ impl SeaweedFSAdapter {
         at: PutAt,
         body: bytes::Bytes,
     ) -> Result<(), StorageError> {
-        let url = self.build_url(path)?;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let request = self.client.put(&url).body(body.clone());
+            let request = self.request(Method::PUT, path)?.body(body.clone());
             let request = match at {
                 PutAt::Offset(offset) => request.query(&[("offset", offset.to_string())]),
                 PutAt::Whole { mode } => request.query(&[("mode", format!("{mode:o}"))]),
@@ -574,8 +642,7 @@ impl SeaweedFSAdapter {
             )));
         }
         let response = self
-            .client
-            .get(self.build_url(path)?)
+            .request(Method::GET, path)?
             .header("Range", format!("bytes=0-{}", size - 1))
             .send()
             .await?;
@@ -624,18 +691,19 @@ impl SeaweedFSAdapter {
     /// The filer's answer to the read `ask` builds: its status, and its body
     /// when it succeeded, of at most `most` bytes. A read changes nothing, so
     /// one whose answer was lost, or that the filer could not serve at that
-    /// moment, is asked again (ITEM-566). The last answer is given as it is.
+    /// moment, is asked again (ITEM-566), each time as a call of its own with
+    /// its own token. The last answer is given as it is.
     async fn read_answer(
         &self,
         path: &str,
         most: u64,
-        ask: impl Fn() -> reqwest::RequestBuilder,
+        ask: impl Fn() -> Result<RequestBuilder, StorageError>,
     ) -> Result<(StatusCode, Vec<u8>), StorageError> {
         let started = std::time::Instant::now();
         let mut wait = READ_FIRST_WAIT;
         let mut tries = 1;
         loop {
-            let (answer, may_pass) = match ask().send().await {
+            let (answer, may_pass) = match ask()?.send().await {
                 Err(e) => (Err(StorageError::from(e)), true),
                 Ok(response) if response.status().is_success() => {
                     let status = response.status();
@@ -679,13 +747,12 @@ impl SeaweedFSAdapter {
             });
         }
 
-        let url = self.build_url(path)?;
         let (status, body) = self
             .read_answer(path, SEAWEEDFS_MAX_RESPONSE_BYTES, || {
-                self.client
-                    .get(&url)
+                Ok(self
+                    .request(Method::GET, path)?
                     .header("Accept", "application/json")
-                    .query(&[("metadata", "true")])
+                    .query(&[("metadata", "true")]))
             })
             .await?;
 
@@ -773,8 +840,7 @@ impl StorageProvider for SeaweedFSAdapter {
         }
 
         let response = self
-            .client
-            .post(self.build_url(&format!("{dir}/"))?)
+            .request(Method::POST, &format!("{dir}/"))?
             .send()
             .await?;
 
@@ -815,11 +881,8 @@ impl StorageProvider for SeaweedFSAdapter {
                 "The filer's root is not deleted".to_string(),
             ));
         }
-        let url = self.build_url(&format!("{dir}/"))?;
-
         let response = self
-            .client
-            .delete(&url)
+            .request(Method::DELETE, &format!("{dir}/"))?
             .query(&[("recursive", "true")])
             .send()
             .await?;
@@ -848,13 +911,15 @@ impl StorageProvider for SeaweedFSAdapter {
             ));
         }
 
-        let url = self.build_url("/quota")?;
-
         let form = multipart::Form::new()
             .text("path", path.to_string())
             .text("bytes", bytes.to_string());
 
-        let response = self.client.post(&url).multipart(form).send().await?;
+        let response = self
+            .request(Method::POST, "/quota")?
+            .multipart(form)
+            .send()
+            .await?;
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => Ok(()),
@@ -894,7 +959,11 @@ impl StorageProvider for SeaweedFSAdapter {
     }
 
     async fn health_check(&self) -> Result<(), StorageError> {
-        let url = self.build_url("/")?;
+        // A filer that asks for a token asks for none on its health path.
+        let url = self.build_url(match self.signing {
+            Some(_) => "/healthz",
+            None => "/",
+        })?;
 
         let response = self
             .client
@@ -974,8 +1043,6 @@ impl StorageProvider for SeaweedFSAdapter {
             return Ok(Vec::new());
         }
 
-        let url = self.build_url(&path)?;
-
         // Use HTTP Range header for partial reads
         let range_header = format!("bytes={}-{}", offset, offset + length as u64 - 1);
 
@@ -987,7 +1054,9 @@ impl StorageProvider for SeaweedFSAdapter {
         let cap = std::cmp::min(length as u64, SEAWEEDFS_MAX_RESPONSE_BYTES);
         let (status, body) = self
             .read_answer(&path, cap, || {
-                self.client.get(&url).header("Range", &range_header)
+                Ok(self
+                    .request(Method::GET, &path)?
+                    .header("Range", &range_header))
             })
             .await?;
 
@@ -1057,8 +1126,7 @@ impl StorageProvider for SeaweedFSAdapter {
                 // Content held inline in the filer's entry is small by the
                 // filer's own limit; it is spliced whole.
                 tracing::debug!(%path, held_as, "write at 0 spliced into the whole file");
-                let url = self.build_url(&path)?;
-                let mut content = self.existing_content(&url, &path).await?;
+                let mut content = self.existing_content(&path).await?;
                 if content.len() < data.len() {
                     content.resize(data.len(), 0);
                 }
@@ -1215,13 +1283,10 @@ impl SeaweedFSAdapter {
     }
 
     async fn filer_create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
-        let url = self.build_url(path)?;
-
         // An empty file, with the mode it keeps: the filer's `PUT` takes it
         // as `mode=` in octal (ADR-036 Update `file-modes-2026-12-22`, M2).
         let response = self
-            .client
-            .put(&url)
+            .request(Method::PUT, path)?
             .query(&[("mode", format!("{mode:o}"))])
             .body(Vec::<u8>::new())
             .send()
@@ -1240,9 +1305,7 @@ impl SeaweedFSAdapter {
     }
 
     async fn filer_delete_file(&self, path: &str) -> Result<(), StorageError> {
-        let url = self.build_url(path)?;
-
-        let response = self.client.delete(&url).send().await?;
+        let response = self.request(Method::DELETE, path)?.send().await?;
 
         match response.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
@@ -1262,8 +1325,7 @@ impl SeaweedFSAdapter {
         // multipart.
         crate::domain::storage::check_plain_storage_path(from)?;
         let response = self
-            .client
-            .post(self.build_url(to)?)
+            .request_moving(Method::POST, to, Some(from))?
             .query(&[("mv.from", from)])
             .send()
             .await?;
@@ -1487,6 +1549,35 @@ mod tests {
             adapter.build_url("/v/100%/a b#c?d").unwrap(),
             "http://localhost:8888/v/100%25/a%20b%23c%3Fd"
         );
+    }
+
+    /// `spec.storage.seaweedfs.grpc_tls` reaches the filer's gRPC, and is off
+    /// until it is set.
+    #[tokio::test]
+    async fn the_filers_grpc_speaks_tls_when_the_node_says_so() {
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::secrets_manager::TestSecretStore;
+
+        let secrets = SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(EventBus::new(16)),
+        );
+        let mut config = serde_json::json!({ "filer_url": "http://filer:8888" });
+        for (tls, uri) in [
+            (serde_json::Value::Null, "http://filer:18888"),
+            (
+                serde_json::json!({ "cert_path": "/c", "key_path": "/k", "ca_cert": "/a" }),
+                "https://filer:18888",
+            ),
+        ] {
+            config["grpc_tls"] = tls;
+            let config: SeaweedFSConfig = serde_json::from_value(config.clone()).unwrap();
+            let adapter =
+                SeaweedFSAdapter::configured("http://filer:8888", Some(&config), &secrets)
+                    .await
+                    .unwrap();
+            assert_eq!(adapter.chunks().unwrap().grpc().uri(), uri);
+        }
     }
 
     #[tokio::test]
