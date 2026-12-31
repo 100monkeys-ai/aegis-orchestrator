@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
-use super::postgres_git_repo::hydrate_binding;
+use super::postgres_git_repo::{git_bindings, hydrate_binding};
 use super::postgres_volume_mount::work_holding;
 use crate::domain::git_repo::{GitRepoBinding, GitRepoBindingId};
 use crate::domain::left_behind_repository::{LeftBehindStore, Removal, REMOVED_ACTION};
@@ -78,12 +78,11 @@ impl LeftBehindStore for PostgresLeftBehindStore {
         &self,
         tenant: &TenantId,
     ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
-        let rows =
-            sqlx::query("SELECT * FROM git_repo_bindings WHERE tenant_id = $1 ORDER BY created_at")
-                .bind(tenant.as_str())
-                .fetch_all(&self.pool)
-                .await
-                .map_err(db)?;
+        let rows = sqlx::query(git_bindings!("WHERE tenant_id = $1 ORDER BY created_at"))
+            .bind(tenant.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
         rows.iter().map(hydrate_binding).collect()
     }
 

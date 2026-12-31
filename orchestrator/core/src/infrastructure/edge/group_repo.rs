@@ -15,6 +15,17 @@ use crate::domain::edge::{
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
+/// Reads the columns of `edge_groups` that [`row_to_group`] takes.
+macro_rules! groups {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, name, selector_json, pinned_members, created_by, created_at ",
+            "FROM edge_groups ",
+            $rest
+        )
+    };
+}
+
 pub struct PgEdgeGroupRepository {
     pool: PgPool,
 }
@@ -98,7 +109,7 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
     }
 
     async fn get(&self, id: &EdgeGroupId) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
-        let row = sqlx::query("SELECT * FROM edge_groups WHERE id = $1")
+        let row = sqlx::query(groups!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -110,7 +121,7 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
-        let rows = sqlx::query("SELECT * FROM edge_groups WHERE tenant_id = $1")
+        let rows = sqlx::query(groups!("WHERE tenant_id = $1"))
             .bind(tenant_id.as_str())
             .fetch_all(&self.pool)
             .await
@@ -123,7 +134,7 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
         tenant_id: &TenantId,
         name: &str,
     ) -> Result<Option<EdgeGroup>, EdgeGroupRepoError> {
-        let row = sqlx::query("SELECT * FROM edge_groups WHERE tenant_id = $1 AND name = $2")
+        let row = sqlx::query(groups!("WHERE tenant_id = $1 AND name = $2"))
             .bind(tenant_id.as_str())
             .bind(name)
             .fetch_optional(&self.pool)
@@ -133,7 +144,7 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
     }
 
     async fn list_all(&self) -> Result<Vec<EdgeGroup>, EdgeGroupRepoError> {
-        let rows = sqlx::query("SELECT * FROM edge_groups")
+        let rows = sqlx::query(groups!(""))
             .fetch_all(&self.pool)
             .await
             .map_err(|e| EdgeGroupRepoError::Other(e.into()))?;
@@ -187,7 +198,7 @@ impl EdgeGroupRepository for PgEdgeGroupRepository {
                 selector_json = COALESCE($3::jsonb, selector_json),
                 pinned_members = COALESCE($4::uuid[], pinned_members)
             WHERE id = $1
-            RETURNING *
+            RETURNING id, tenant_id, name, selector_json, pinned_members, created_by, created_at
             "#,
         )
         .bind(id.0)

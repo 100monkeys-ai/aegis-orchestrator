@@ -54,7 +54,8 @@ fn end_sql(which: &str) -> String {
     format!(
         "WITH ended AS ( \
              UPDATE provider_read_confirmations SET ended_at = now(), ended_by = $1 \
-             WHERE ended_at IS NULL AND {which} RETURNING * \
+             WHERE ended_at IS NULL AND {which} \
+             RETURNING id, tenant_id, registration, user_sub, server, covers_sha256 \
          ) \
          INSERT INTO admin_audit_log (actor_id, action, target_resource, after_state) \
          SELECT $1, $2, 'provider-registration:' || tenant_id || '/' || registration, \

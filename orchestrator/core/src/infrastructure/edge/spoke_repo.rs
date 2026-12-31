@@ -11,6 +11,17 @@ use crate::domain::edge_spoke::{Spoke, SpokeRepoError, SpokeRepository};
 use crate::domain::git_host_keys::SshHostKey;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
+/// Reads the columns of `edge_spokes` that [`row_to_spoke`] takes.
+macro_rules! spokes {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, name, hub_node_id, address, port, ssh_user, host_key, ssh_key, ",
+            "tags, labels, daemon_node_id, created_by, created_at FROM edge_spokes ",
+            $rest
+        )
+    };
+}
+
 pub struct PgSpokeRepository {
     pool: PgPool,
 }
@@ -91,7 +102,7 @@ impl SpokeRepository for PgSpokeRepository {
     }
 
     async fn get(&self, tenant: &TenantId, id: &NodeId) -> Result<Option<Spoke>, SpokeRepoError> {
-        let row = sqlx::query("SELECT * FROM edge_spokes WHERE tenant_id = $1 AND id = $2")
+        let row = sqlx::query(spokes!("WHERE tenant_id = $1 AND id = $2"))
             .bind(tenant.as_str())
             .bind(id.0)
             .fetch_optional(&self.pool)
@@ -101,7 +112,7 @@ impl SpokeRepository for PgSpokeRepository {
     }
 
     async fn list_by_tenant(&self, tenant: &TenantId) -> Result<Vec<Spoke>, SpokeRepoError> {
-        let rows = sqlx::query("SELECT * FROM edge_spokes WHERE tenant_id = $1 ORDER BY name")
+        let rows = sqlx::query(spokes!("WHERE tenant_id = $1 ORDER BY name"))
             .bind(tenant.as_str())
             .fetch_all(&self.pool)
             .await
@@ -137,9 +148,10 @@ impl SpokeRepository for PgSpokeRepository {
         tenant: &TenantId,
         daemon: &NodeId,
     ) -> Result<Vec<Spoke>, SpokeRepoError> {
-        let rows = sqlx::query(
-            "SELECT * FROM edge_spokes WHERE tenant_id = $1 AND daemon_node_id = $2 ORDER BY name",
-        )
+        let rows = sqlx::query(spokes!(
+            "WHERE tenant_id = $1 AND daemon_node_id = $2 \
+             ORDER BY name"
+        ))
         .bind(tenant.as_str())
         .bind(daemon.0)
         .fetch_all(&self.pool)

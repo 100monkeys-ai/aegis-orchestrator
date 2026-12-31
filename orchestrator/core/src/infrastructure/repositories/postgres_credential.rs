@@ -33,6 +33,19 @@ use sqlx::postgres::{PgConnection, PgPool};
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Reads the columns of `credential_bindings` that [`hydrate_binding`] takes.
+macro_rules! bindings {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, owner_user_id, tenant_id, credential_type, provider, label, secret_path, ",
+            "scope, scope_team_id, status, oauth_scopes, external_account_id, service_url, tags, ",
+            "mailbox_settings, reach, calendar_settings, credential_template, ",
+            "secret_replaced_at, app_settings, created_at, updated_at FROM credential_bindings ",
+            $rest
+        )
+    };
+}
+
 pub struct PostgresCredentialBindingRepository {
     pool: PgPool,
 }
@@ -48,7 +61,8 @@ impl PostgresCredentialBindingRepository {
         }
         let ids: Vec<Uuid> = bindings.iter().map(|b| b.id.0).collect();
         let rows = sqlx::query(
-            "SELECT * FROM credential_grants WHERE binding_id = ANY($1) ORDER BY granted_at",
+            "SELECT id, binding_id, target_type, target_value, granted_at, granted_by \
+             FROM credential_grants WHERE binding_id = ANY($1) ORDER BY granted_at",
         )
         .bind(&ids)
         .fetch_all(&self.pool)
@@ -560,7 +574,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         &self,
         id: &CredentialBindingId,
     ) -> anyhow::Result<Option<UserCredentialBinding>> {
-        let row = sqlx::query("SELECT * FROM credential_bindings WHERE id = $1")
+        let row = sqlx::query(bindings!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -580,9 +594,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         &self,
         tenant_id: &TenantId,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        let rows = sqlx::query(
-            "SELECT * FROM credential_bindings WHERE tenant_id = $1 ORDER BY created_at",
-        )
+        let rows = sqlx::query(bindings!(
+            "WHERE tenant_id = $1 \
+             ORDER BY created_at"
+        ))
         .bind(tenant_id.as_str())
         .fetch_all(&self.pool)
         .await
@@ -601,10 +616,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
     }
 
     async fn find_by_team_scope(&self, team: Uuid) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        let rows = sqlx::query(
-            "SELECT * FROM credential_bindings WHERE scope = 'team' AND scope_team_id = $1 \
-             ORDER BY created_at",
-        )
+        let rows = sqlx::query(bindings!(
+            "WHERE scope = 'team' AND scope_team_id = $1 \
+             ORDER BY created_at"
+        ))
         .bind(team)
         .fetch_all(&self.pool)
         .await
@@ -618,9 +633,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         // The suffix is a separator and hex (never `%` or `_`), so it is
         // matched literally.
-        let rows = sqlx::query(
-            "SELECT * FROM credential_bindings WHERE right(provider, char_length($1)) = $1 ORDER BY created_at",
-        )
+        let rows = sqlx::query(bindings!(
+            "WHERE right(provider, char_length($1)) = $1 \
+             ORDER BY created_at"
+        ))
         .bind(suffix)
         .fetch_all(&self.pool)
         .await
@@ -637,9 +653,10 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         tenant_id: &TenantId,
         owner_user_id: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        let rows = sqlx::query(
-            "SELECT * FROM credential_bindings WHERE tenant_id = $1 AND owner_user_id = $2 ORDER BY created_at",
-        )
+        let rows = sqlx::query(bindings!(
+            "WHERE tenant_id = $1 AND owner_user_id = $2 \
+             ORDER BY created_at"
+        ))
         .bind(tenant_id.as_str())
         .bind(owner_user_id)
         .fetch_all(&self.pool)
@@ -678,7 +695,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
 
         let rows = sqlx::query(
             r#"
-            SELECT g.*
+            SELECT g.id, g.binding_id, g.target_type, g.target_value, g.granted_at, g.granted_by
             FROM credential_grants g
             JOIN credential_bindings b ON b.id = g.binding_id
             WHERE b.tenant_id    = $1

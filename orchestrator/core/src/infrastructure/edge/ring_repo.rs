@@ -19,6 +19,18 @@ use crate::domain::edge_ring::{
 };
 use crate::domain::shared_kernel::{NodeId, TenantId};
 
+/// Reads the columns of `edge_hub_rings` that [`row_to_ring`] and
+/// [`PgHubRingRepository::state_of`] take.
+macro_rules! rings {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, name, members, grace_seconds, hold_seconds, created_by, ",
+            "created_at, revision FROM edge_hub_rings ",
+            $rest
+        )
+    };
+}
+
 /// The actor the healer's audit rows name.
 pub const RING_HEALER_ACTOR: &str = "aegis-edge-ring-healer";
 
@@ -34,12 +46,14 @@ impl PgHubRingRepository {
     async fn state_of(&self, row: &PgRow) -> Result<RingState, RingRepoError> {
         let ring = row_to_ring(row)?;
         let revision: i64 = row.try_get("revision").map_err(other)?;
-        let rows =
-            sqlx::query("SELECT * FROM edge_hub_ring_members WHERE ring_id = $1 ORDER BY position")
-                .bind(ring.id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(other)?;
+        let rows = sqlx::query(
+            "SELECT node_id, live, settled, changed_at, hub_node_id, hub_since \
+             FROM edge_hub_ring_members WHERE ring_id = $1 ORDER BY position",
+        )
+        .bind(ring.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(other)?;
         let health = rows
             .iter()
             .map(|r| {
@@ -155,7 +169,7 @@ impl HubRingRepository for PgHubRingRepository {
     }
 
     async fn get(&self, tenant: &TenantId, id: &Uuid) -> Result<Option<RingState>, RingRepoError> {
-        let row = sqlx::query("SELECT * FROM edge_hub_rings WHERE tenant_id = $1 AND id = $2")
+        let row = sqlx::query(rings!("WHERE tenant_id = $1 AND id = $2"))
             .bind(tenant.as_str())
             .bind(id)
             .fetch_optional(&self.pool)
@@ -168,7 +182,7 @@ impl HubRingRepository for PgHubRingRepository {
     }
 
     async fn list_by_tenant(&self, tenant: &TenantId) -> Result<Vec<RingState>, RingRepoError> {
-        let rows = sqlx::query("SELECT * FROM edge_hub_rings WHERE tenant_id = $1 ORDER BY name")
+        let rows = sqlx::query(rings!("WHERE tenant_id = $1 ORDER BY name"))
             .bind(tenant.as_str())
             .fetch_all(&self.pool)
             .await
@@ -177,7 +191,7 @@ impl HubRingRepository for PgHubRingRepository {
     }
 
     async fn list_all(&self) -> Result<Vec<RingState>, RingRepoError> {
-        let rows = sqlx::query("SELECT * FROM edge_hub_rings ORDER BY tenant_id, name")
+        let rows = sqlx::query(rings!("ORDER BY tenant_id, name"))
             .fetch_all(&self.pool)
             .await
             .map_err(other)?;
@@ -191,7 +205,9 @@ impl HubRingRepository for PgHubRingRepository {
     ) -> Result<Option<RingState>, RingRepoError> {
         let row = sqlx::query(
             r#"
-            SELECT r.* FROM edge_hub_rings r
+            SELECT r.id, r.tenant_id, r.name, r.members, r.grace_seconds, r.hold_seconds,
+                   r.created_by, r.created_at, r.revision
+            FROM edge_hub_rings r
             JOIN edge_hub_ring_members m ON m.ring_id = r.id
             WHERE r.tenant_id = $1 AND m.node_id = $2
             "#,
@@ -310,7 +326,9 @@ impl HubRingRepository for PgHubRingRepository {
         id: &Uuid,
     ) -> Result<Vec<RingMoveRecord>, RingRepoError> {
         let rows = sqlx::query(
-            "SELECT * FROM edge_hub_ring_moves WHERE tenant_id = $1 AND ring_id = $2 ORDER BY seq",
+            "SELECT ring_id, ring_name, member, from_hub, to_hub, reason, at, spoke_id, \
+                    prev_digest, digest \
+             FROM edge_hub_ring_moves WHERE tenant_id = $1 AND ring_id = $2 ORDER BY seq",
         )
         .bind(tenant.as_str())
         .bind(id)

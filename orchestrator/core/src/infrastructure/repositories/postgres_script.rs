@@ -271,7 +271,9 @@ impl ScriptRepository for PostgresScriptRepository {
     ) -> Result<Option<Script>, RepositoryError> {
         let row = sqlx::query(
             r#"
-            SELECT * FROM scripts
+            SELECT id, tenant_id, created_by, name, description, code, tags, visibility,
+                   version, created_at, updated_at, deleted_at
+            FROM scripts
             WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
             "#,
         )
@@ -294,7 +296,9 @@ impl ScriptRepository for PostgresScriptRepository {
     ) -> Result<Vec<Script>, RepositoryError> {
         let rows = sqlx::query(
             r#"
-            SELECT * FROM scripts
+            SELECT id, tenant_id, created_by, name, description, code, tags, visibility,
+                   version, created_at, updated_at, deleted_at
+            FROM scripts
             WHERE tenant_id = $1 AND created_by = $2 AND deleted_at IS NULL
             ORDER BY updated_at DESC
             "#,
@@ -324,7 +328,9 @@ impl ScriptRepository for PostgresScriptRepository {
     ) -> Result<Option<Script>, RepositoryError> {
         let row = sqlx::query(
             r#"
-            SELECT * FROM scripts
+            SELECT id, tenant_id, created_by, name, description, code, tags, visibility,
+                   version, created_at, updated_at, deleted_at
+            FROM scripts
             WHERE tenant_id = $1 AND name = $2 AND deleted_at IS NULL
             "#,
         )

@@ -335,7 +335,7 @@ impl StepLogs for PostgresStepLogs {
                  SELECT at, stream, text, printed_at, \
                         sum(bytes) OVER (ORDER BY at) - bytes AS before \
                  FROM ( \
-                     SELECT * FROM workflow_step_output \
+                     SELECT at, stream, text, printed_at, bytes FROM workflow_step_output \
                      WHERE log_id = $1 AND at > $2 AND at + bytes > $3 \
                      ORDER BY at LIMIT $4 \
                  ) near \

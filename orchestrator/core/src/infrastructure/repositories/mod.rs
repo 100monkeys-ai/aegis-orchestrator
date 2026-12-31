@@ -109,6 +109,8 @@ pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;
 pub mod postgres_workload_identity_exchange;
 #[cfg(test)]
+mod named_columns_tests;
+#[cfg(test)]
 pub(crate) mod test_db;
 
 use crate::domain::agent::AgentStatus;

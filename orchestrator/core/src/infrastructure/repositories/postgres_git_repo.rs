@@ -36,6 +36,21 @@ use sqlx::postgres::{PgConnection, PgPool};
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Reads the columns of `git_repo_bindings` that [`hydrate_binding`] takes.
+macro_rules! git_bindings {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, credential_binding_id, repo_url, git_ref_type, git_ref_value, ",
+            "sparse_paths, volume_id, label, status, status_error, clone_strategy, ",
+            "last_cloned_at, last_commit_sha, auto_refresh, webhook_secret_ciphertext, ",
+            "webhook_lookup_hash, shallow, ssh_host_keys, note, created_at, updated_at ",
+            "FROM git_repo_bindings ",
+            $rest
+        )
+    };
+}
+pub(super) use git_bindings;
+
 pub struct PostgresGitRepoBindingRepository {
     pool: PgPool,
 }
@@ -388,11 +403,10 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         &self,
         changed_before: DateTime<Utc>,
     ) -> Result<Vec<GitRepoBinding>, RepositoryError> {
-        let rows = sqlx::query(
-            "SELECT * FROM git_repo_bindings \
-             WHERE status IN ('Cloning', 'Refreshing') AND updated_at < $1 \
-             ORDER BY updated_at",
-        )
+        let rows = sqlx::query(git_bindings!(
+            "WHERE status IN ('Cloning', 'Refreshing') AND updated_at < $1 \
+             ORDER BY updated_at"
+        ))
         .bind(changed_before)
         .fetch_all(&self.pool)
         .await
@@ -472,7 +486,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         &self,
         id: &GitRepoBindingId,
     ) -> Result<Option<GitRepoBinding>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM git_repo_bindings WHERE id = $1")
+        let row = sqlx::query(git_bindings!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -494,17 +508,16 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         // ADR-081 Phase 1: bindings are tenant-scoped. The `owner` parameter
         // is retained for API symmetry with the credential repository and is
         // matched at the service layer via the authenticated user's tenant.
-        let rows =
-            sqlx::query("SELECT * FROM git_repo_bindings WHERE tenant_id = $1 ORDER BY created_at")
-                .bind(tenant_id.as_str())
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| {
-                    RepositoryError::Database(format!(
-                        "Failed to list git_repo_bindings for tenant {}: {e}",
-                        tenant_id.as_str()
-                    ))
-                })?;
+        let rows = sqlx::query(git_bindings!("WHERE tenant_id = $1 ORDER BY created_at"))
+            .bind(tenant_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                RepositoryError::Database(format!(
+                    "Failed to list git_repo_bindings for tenant {}: {e}",
+                    tenant_id.as_str()
+                ))
+            })?;
 
         let mut bindings = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -517,7 +530,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
         &self,
         volume_id: &VolumeId,
     ) -> Result<Option<GitRepoBinding>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM git_repo_bindings WHERE volume_id = $1")
+        let row = sqlx::query(git_bindings!("WHERE volume_id = $1"))
             .bind(volume_id.0)
             .fetch_optional(&self.pool)
             .await
@@ -539,7 +552,7 @@ impl GitRepoBindingRepository for PostgresGitRepoBindingRepository {
     ) -> Result<Option<GitRepoBinding>, RepositoryError> {
         // Audit 002 §4.37.13 — query by deterministic HMAC hash, never by
         // cleartext secret. The cleartext is no longer stored.
-        let row = sqlx::query("SELECT * FROM git_repo_bindings WHERE webhook_lookup_hash = $1")
+        let row = sqlx::query(git_bindings!("WHERE webhook_lookup_hash = $1"))
             .bind(hash)
             .fetch_optional(&self.pool)
             .await

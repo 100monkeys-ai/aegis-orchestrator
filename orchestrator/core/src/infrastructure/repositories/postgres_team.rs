@@ -25,6 +25,39 @@ use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 
 // ============================================================================
+// The columns the mapping helpers take
+// ============================================================================
+
+macro_rules! teams {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, slug, display_name, owner_user_id, tenant_id, tier, status, created_at, ",
+            "updated_at FROM teams ",
+            $rest
+        )
+    };
+}
+
+macro_rules! memberships {
+    ($rest:literal) => {
+        concat!(
+            "SELECT team_id, user_id, role, status, joined_at, revoked_at FROM team_memberships ",
+            $rest
+        )
+    };
+}
+
+macro_rules! invitations {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, team_id, invitee_email, token_hash, status, expires_at, invited_by, ",
+            "created_at, accepted_at, cancelled_at FROM team_invitations ",
+            $rest
+        )
+    };
+}
+
+// ============================================================================
 // Mapping helpers
 // ============================================================================
 
@@ -176,7 +209,7 @@ impl TeamRepository for PgTeamRepository {
     }
 
     async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM teams WHERE id = $1")
+        let row = sqlx::query(teams!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -185,7 +218,7 @@ impl TeamRepository for PgTeamRepository {
     }
 
     async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM teams WHERE slug = $1")
+        let row = sqlx::query(teams!("WHERE slug = $1"))
             .bind(slug.as_str())
             .fetch_optional(&self.pool)
             .await
@@ -194,7 +227,7 @@ impl TeamRepository for PgTeamRepository {
     }
 
     async fn find_by_owner(&self, owner_user_id: &str) -> Result<Vec<Team>, RepositoryError> {
-        let rows = sqlx::query("SELECT * FROM teams WHERE owner_user_id = $1 ORDER BY created_at")
+        let rows = sqlx::query(teams!("WHERE owner_user_id = $1 ORDER BY created_at"))
             .bind(owner_user_id)
             .fetch_all(&self.pool)
             .await
@@ -206,7 +239,7 @@ impl TeamRepository for PgTeamRepository {
         &self,
         tenant_id: &TenantId,
     ) -> Result<Option<Team>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM teams WHERE tenant_id = $1")
+        let row = sqlx::query(teams!("WHERE tenant_id = $1"))
             .bind(tenant_id.as_str())
             .fetch_optional(&self.pool)
             .await
@@ -307,7 +340,7 @@ impl MembershipRepository for PgMembershipRepository {
     }
 
     async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
-        let rows = sqlx::query("SELECT * FROM team_memberships WHERE team_id = $1")
+        let rows = sqlx::query(memberships!("WHERE team_id = $1"))
             .bind(team_id.0)
             .fetch_all(&self.pool)
             .await
@@ -316,7 +349,7 @@ impl MembershipRepository for PgMembershipRepository {
     }
 
     async fn find_by_user(&self, user_id: &str) -> Result<Vec<Membership>, RepositoryError> {
-        let rows = sqlx::query("SELECT * FROM team_memberships WHERE user_id = $1")
+        let rows = sqlx::query(memberships!("WHERE user_id = $1"))
             .bind(user_id)
             .fetch_all(&self.pool)
             .await
@@ -328,12 +361,11 @@ impl MembershipRepository for PgMembershipRepository {
         &self,
         user_id: &str,
     ) -> Result<Vec<Membership>, RepositoryError> {
-        let rows =
-            sqlx::query("SELECT * FROM team_memberships WHERE user_id = $1 AND status = 'active'")
-                .bind(user_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        let rows = sqlx::query(memberships!("WHERE user_id = $1 AND status = 'active'"))
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
         rows.iter().map(row_to_membership).collect()
     }
 
@@ -468,7 +500,7 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
         &self,
         id: &TeamInvitationId,
     ) -> Result<Option<TeamInvitation>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM team_invitations WHERE id = $1")
+        let row = sqlx::query(invitations!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -480,7 +512,7 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
         &self,
         token_hash: &InvitationTokenDigest,
     ) -> Result<Option<TeamInvitation>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM team_invitations WHERE token_hash = $1")
+        let row = sqlx::query(invitations!("WHERE token_hash = $1"))
             .bind(token_hash.as_str())
             .fetch_optional(&self.pool)
             .await
@@ -492,12 +524,11 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
         &self,
         team_id: &TeamId,
     ) -> Result<Vec<TeamInvitation>, RepositoryError> {
-        let rows =
-            sqlx::query("SELECT * FROM team_invitations WHERE team_id = $1 AND status = 'pending'")
-                .bind(team_id.0)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        let rows = sqlx::query(invitations!("WHERE team_id = $1 AND status = 'pending'"))
+            .bind(team_id.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
         rows.iter().map(row_to_invitation).collect()
     }
 
@@ -541,13 +572,12 @@ impl TeamInvitationRepository for PgTeamInvitationRepository {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        let stored =
-            sqlx::query("SELECT * FROM team_memberships WHERE team_id = $1 AND user_id = $2")
-                .bind(membership.team_id.0)
-                .bind(&membership.user_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(failed)?;
+        let stored = sqlx::query(memberships!("WHERE team_id = $1 AND user_id = $2"))
+            .bind(membership.team_id.0)
+            .bind(&membership.user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failed)?;
         let stored = row_to_membership(&stored)?;
         tx.commit().await.map_err(failed)?;
         Ok(Some(stored))

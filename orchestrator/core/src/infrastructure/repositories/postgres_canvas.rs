@@ -34,6 +34,18 @@ use sqlx::postgres::PgPool;
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Reads the columns of `canvas_sessions` that [`hydrate_session`] takes.
+macro_rules! sessions {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, tenant_id, conversation_id, workspace_volume_id, git_binding_id, ",
+            "workspace_mode_kind, workspace_mode_label, person, status, name, archived, ",
+            "created_at, last_active_at FROM canvas_sessions ",
+            $rest
+        )
+    };
+}
+
 pub struct PostgresCanvasSessionRepository {
     pool: PgPool,
 }
@@ -242,7 +254,7 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         &self,
         id: &CanvasSessionId,
     ) -> Result<Option<CanvasSession>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM canvas_sessions WHERE id = $1")
+        let row = sqlx::query(sessions!("WHERE id = $1"))
             .bind(id.0)
             .fetch_optional(&self.pool)
             .await
@@ -260,7 +272,7 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         &self,
         conversation_id: &ConversationId,
     ) -> Result<Option<CanvasSession>, RepositoryError> {
-        let row = sqlx::query("SELECT * FROM canvas_sessions WHERE conversation_id = $1")
+        let row = sqlx::query(sessions!("WHERE conversation_id = $1"))
             .bind(conversation_id.0)
             .fetch_optional(&self.pool)
             .await
@@ -284,7 +296,9 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
     ) -> Result<Option<CanvasSession>, RepositoryError> {
         let row = sqlx::query(
             r#"
-            SELECT s.*
+            SELECT s.id, s.tenant_id, s.conversation_id, s.workspace_volume_id, s.git_binding_id,
+                   s.workspace_mode_kind, s.workspace_mode_label, s.person, s.status, s.name,
+                   s.archived, s.created_at, s.last_active_at
             FROM canvas_sessions s
             JOIN volumes v ON v.id = s.workspace_volume_id
             WHERE s.id = $1 AND s.tenant_id = $2 AND v.owner_user_id = $3
@@ -309,7 +323,9 @@ impl CanvasSessionRepository for PostgresCanvasSessionRepository {
         include_archived: bool,
     ) -> Result<Vec<CanvasSession>, RepositoryError> {
         let query = r#"
-            SELECT s.*
+            SELECT s.id, s.tenant_id, s.conversation_id, s.workspace_volume_id, s.git_binding_id,
+                   s.workspace_mode_kind, s.workspace_mode_label, s.person, s.status, s.name,
+                   s.archived, s.created_at, s.last_active_at
             FROM canvas_sessions s
             JOIN volumes v ON v.id = s.workspace_volume_id
             WHERE s.tenant_id = $1
