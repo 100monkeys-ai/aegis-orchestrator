@@ -6902,6 +6902,59 @@ async fn an_own_server_tool_the_conversation_lists_is_called_through_the_invoke_
     assert_eq!(sent[0].server_url, "https://mcp.example.com/mcp");
 }
 
+/// AEGIS ADR-137 clause 7: a conversation's call of a tool on the person's
+/// own server waits for the person's answer. No capability entry names the
+/// tool: that the server is the person's own is what gates it. The server is
+/// not dialled while the call waits; approved, it is dialled once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_of_a_persons_own_server_waits_for_their_approval() {
+    use crate::domain::own_mcp::OwnMcpListing;
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let approvals: Approvals = approval_store();
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        approvals: Some(approvals.0.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let owner = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+
+    let answer = h
+        .route_with_meta(
+            &token,
+            "acme.whoami",
+            Some(json!({ "contexts": { "acme": owner.id.0.to_string() } })),
+        )
+        .await
+        .expect("the gate answers");
+    assert_eq!(answer["status"], "approval_pending", "{answer}");
+    assert!(
+        stub.received.lock().unwrap().tools.is_empty(),
+        "the person's server was dialled before their answer"
+    );
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+    assert_eq!(row.tool_name, "acme.whoami");
+
+    let decided = approve_once(&h, &approvals, &row).await;
+    assert_eq!(decided.error, None, "the approved call failed");
+    let sent = stub.received.lock().unwrap().tools.clone();
+    assert_eq!(sent.len(), 1, "the approved call was dialled once");
+    assert_eq!(
+        (sent[0].server.as_str(), sent[0].tool.as_str()),
+        ("acme", "whoami")
+    );
+}
+
 /// AEGIS ADR-137 R8, R9: admission never reaches another account's server.
 /// With only `user-2`'s `acme` stored, the person's call of `acme.*` through
 /// the invoke route, naming that binding in `_meta.contexts` and in
