@@ -725,6 +725,17 @@ impl HostStateManifest {
                 "firewall" => need(&["rule"], &mut p),
                 "pod" => {
                     need(&["name", "spec", "user"], &mut p);
+                    // A fixed address, for a pod something else pins (AEGIS
+                    // DEC-132 clause 13).
+                    if r.get("ip").is_some()
+                        && (str_field(r, "network").is_none()
+                            || !str_field(r, "ip")
+                                .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()))
+                    {
+                        p.push(format!(
+                            "{at} (pod): ip must be one IPv4 address, beside a network"
+                        ));
+                    }
                     let within =
                         |v: &Value, most: u64| v.as_u64().is_some_and(|n| (1..=most).contains(&n));
                     if r.get("healthy_within").is_some_and(|v| !within(v, 300)) {
@@ -1206,6 +1217,31 @@ spec:
             all.contains("a certificate is always written 0600"),
             "{all}"
         );
+    }
+
+    /// AEGIS DEC-132 clause 13: a pod may have one fixed address.
+    #[test]
+    fn a_pods_fixed_address_is_one_ipv4_address_on_a_named_network() {
+        let with = |fields: &str| {
+            WITH_CERTIFICATE.replace(
+                "      spec: \"kind: Pod\"\n",
+                &format!("      spec: \"kind: Pod\"\n{fields}"),
+            )
+        };
+        HostStateManifest::parse(&with(
+            "      network: aegis-network\n      ip: 10.89.0.253\n",
+        ))
+        .expect("valid");
+        for bad in [
+            "      ip: 10.89.0.253\n",
+            "      network: aegis-network\n      ip: 10.89.0.0/24\n",
+            "      network: aegis-network\n      ip: \"*\"\n",
+            "      network: aegis-network\n      ip: \"\"\n",
+            "      network: aegis-network\n      ip: 10\n",
+        ] {
+            let all = HostStateManifest::parse(&with(bad)).unwrap_err().join("\n");
+            assert!(all.contains("ip must be one IPv4 address"), "{bad}: {all}");
+        }
     }
 
     #[test]

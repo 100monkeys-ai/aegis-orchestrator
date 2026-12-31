@@ -21,6 +21,7 @@
 //! the apply waits until each container runs and answers its readiness probe.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,10 +70,27 @@ struct Wanted<'a> {
     name: &'a str,
     spec: &'a str,
     network: Option<&'a str>,
+    /// Its one fixed address on `network`, for a pod something else pins
+    /// (AEGIS DEC-132 clause 13).
+    ip: Option<Ipv4Addr>,
     healthy_within: Duration,
     /// Containers beside the pod that end before it is stopped: the start of
     /// their names, and how long to wait for them at most.
     wait_for: Option<(&'a str, Duration)>,
+}
+
+impl Wanted<'_> {
+    /// Where the pod is played is part of what it is: a change replaces it. A
+    /// network name holds no `:`, so an address never reads as part of one.
+    fn fingerprint(&self) -> String {
+        let mut whole = self.network.unwrap_or("").to_string();
+        if let Some(ip) = self.ip {
+            whole.push_str(&format!(":{ip}"));
+        }
+        whole.push('\0');
+        whole.push_str(self.spec);
+        hex::encode(Sha256::digest(whole.as_bytes()))
+    }
 }
 
 /// The pod that runs, as Podman describes it.
@@ -87,6 +105,9 @@ struct Running {
     held: HashMap<String, String>,
     /// The sysctls the spec sets, as the pod's network has them.
     sysctls: BTreeMap<String, String>,
+    /// The address it has on the network the state names, empty when it has
+    /// none there. Looked at only when the state fixes one.
+    address: Option<String>,
 }
 
 #[derive(Default)]
@@ -123,6 +144,13 @@ pub(super) async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) ->
             return failed(format!("pod network {n:?} is not a network name"));
         }
     }
+    let ip = match r.get("ip") {
+        None | Some(Value::Null) => None,
+        Some(given) => match given.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
+            Some(ip) if network.is_some() => Some(ip),
+            _ => return failed(format!("pod ip {given} is not one IPv4 address on a network")),
+        },
+    };
     let seconds = |v: Option<&Value>, default: u64, most: u64| match v {
         None | Some(Value::Null) => Some(default),
         Some(v) => whole(v).filter(|n| (1..=most).contains(n)),
@@ -174,6 +202,7 @@ pub(super) async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) ->
         name,
         spec,
         network,
+        ip,
         healthy_within: Duration::from_secs(healthy),
         wait_for,
     };
@@ -219,10 +248,7 @@ impl Host {
     }
 
     async fn converge(&self, want: &Wanted<'_>, check: bool, restart: bool) -> Report {
-        // The network is part of what the pod is: a change replaces it.
-        let fingerprint = hex::encode(Sha256::digest(
-            format!("{}\0{}", want.network.unwrap_or(""), want.spec).as_bytes(),
-        ));
+        let fingerprint = want.fingerprint();
         let marker = self.dir.join(format!("{}.sha256", want.name));
         let own = std::fs::read_to_string(&marker).ok().as_deref() == Some(fingerprint.as_str());
         match self.podman_coded(&["pod", "exists", want.name]).await.0 {
@@ -349,9 +375,13 @@ impl Host {
         // From here on the mark is not true until the new pod is ready.
         let _ = std::fs::remove_file(self.dir.join(format!("{}.sha256", want.name)));
         let path = spec_path.display().to_string();
+        let ip = want.ip.map(|ip| ip.to_string());
         let mut args = vec!["kube", "play", "--replace"];
         if let Some(n) = want.network {
             args.extend(["--network", n]);
+        }
+        if let Some(ip) = &ip {
+            args.extend(["--ip", ip.as_str()]);
         }
         args.push(path.as_str());
         let (code, _, err) = self.podman_coded(&args).await;
@@ -561,6 +591,14 @@ impl Host {
         for name in names {
             let seen = self.inspect("container", &name).await;
             running.containers.insert(name, seen);
+        }
+        if want.ip.is_some() {
+            // The infra container holds the pod's network.
+            let seen = self.inspect("container", infra).await;
+            let on = &seen["NetworkSettings"]["Networks"][want.network.unwrap_or("")];
+            running.address = seen
+                .is_object()
+                .then(|| s(on, "IPAddress").unwrap_or("").to_string());
         }
         for id in running.containers.values().filter_map(image_id) {
             if !running.images.contains_key(id) {
@@ -882,6 +920,17 @@ fn compare_pod(pod: &Value, want: &Wanted<'_>, running: &Running, out: &mut Comp
             to: Some(network.to_string()),
             ..change("network", network, "changed")
         });
+    }
+    if let Some(ip) = want.ip.map(|ip| ip.to_string()) {
+        match &running.address {
+            None => out.unseen.push("the pod's address".into()),
+            Some(is) if *is != ip => out.changes.push(Change {
+                from: Some(is.clone()),
+                to: Some(ip.clone()),
+                ..change("address", ip, "changed")
+            }),
+            Some(_) => {}
+        }
     }
 
     // Podman writes one entry for each name, or one for all names of an

@@ -173,6 +173,7 @@ fn wanted(spec: &str) -> Wanted<'_> {
         name: "web",
         spec,
         network: Some("apps"),
+        ip: None,
         healthy_within: Duration::from_millis(40),
         wait_for: None,
     }
@@ -390,6 +391,62 @@ async fn a_limit_the_state_names_is_not_called_removed() {
         f.settle(&spec, true).await.diff,
         "would replace: could not compare resources of app"
     );
+}
+
+/// AEGIS DEC-132 clause 13: a pod's fixed address reaches Podman, and a pod
+/// that runs at another one is not the one described.
+#[tokio::test]
+async fn a_pods_fixed_address_is_given_to_podman_and_compared() {
+    let at = |ip: &str| {
+        let mut container = running_container();
+        container["NetworkSettings"] = json!({ "Networks": { "apps": { "IPAddress": ip } } });
+        container
+    };
+    let pinned = Wanted {
+        ip: Some(Ipv4Addr::new(10, 89, 0, 253)),
+        ..wanted(SPEC)
+    };
+    let f = fake(Some(running_pod()), at("10.89.0.7"));
+    f.write("container.after", &json!([at("10.89.0.253")]).to_string());
+    let plan = f.host.settle(&pinned, true, false).await;
+    assert_eq!(named(&plan), ["address 10.89.0.253 changed"]);
+
+    let applied = f.host.settle(&pinned, false, false).await;
+    assert!(applied.diff.starts_with("replaced"), "{}", applied.diff);
+    let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
+    let played = "kube play --replace --network apps --ip 10.89.0.253 ";
+    assert!(calls.contains(played), "{calls}");
+    let again = f.host.settle(&pinned, false, false).await;
+    assert_eq!(again.diff, "pod unchanged");
+}
+
+/// A pod with no fixed address keeps the mark it had before there was one, so
+/// this daemon's update replaces no pod.
+#[tokio::test]
+async fn a_pod_with_no_fixed_address_keeps_its_mark() {
+    let f = fake(Some(running_pod()), running_container());
+    f.settle(SPEC, false).await;
+    let mark = hex::encode(Sha256::digest(format!("apps\0{SPEC}").as_bytes()));
+    assert_eq!(f.mark(), Some(mark));
+}
+
+#[tokio::test]
+async fn a_fixed_address_that_is_not_one_address_on_a_network_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [
+        json!({ "ip": "10.89.0.253" }),
+        json!({ "network": "apps", "ip": "10.89.0.0/24" }),
+        json!({ "network": "apps", "ip": "*" }),
+        json!({ "network": "apps", "ip": 10 }),
+    ] {
+        let mut pod = json!({ "name": "web", "spec": SPEC, "user": "nobody" });
+        for (key, value) in bad.as_object().unwrap() {
+            pod[key] = value.clone();
+        }
+        let report = pod_in(dir.path(), &pod, true, false).await;
+        assert_eq!(report.outcome, Outcome::Failed, "{bad}");
+        assert!(report.diff.contains("one IPv4 address"), "{}", report.diff);
+    }
 }
 
 #[tokio::test]
