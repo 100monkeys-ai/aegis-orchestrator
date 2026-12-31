@@ -711,9 +711,8 @@ impl AegisFSAL {
                 path.trim_start_matches('/')
             ),
             crate::domain::volume::VolumeBackend::OpenDal { .. } => format!(
-                "/aegis/opendal/volumes/{}/{}/{}",
-                volume.tenant_id,
-                volume.id,
+                "{}/{}",
+                volume.opendal_files_root(),
                 path.trim_start_matches('/')
             ),
             crate::domain::volume::VolumeBackend::Seal {
@@ -757,9 +756,7 @@ impl AegisFSAL {
             crate::domain::volume::VolumeBackend::SeaweedFS { remote_path, .. } => {
                 remote_path.clone()
             }
-            crate::domain::volume::VolumeBackend::OpenDal { .. } => {
-                format!("/aegis/opendal/volumes/{}/{}", volume.tenant_id, volume.id)
-            }
+            crate::domain::volume::VolumeBackend::OpenDal { .. } => volume.opendal_files_root(),
             crate::domain::volume::VolumeBackend::Seal {
                 node_id,
                 remote_volume_id,

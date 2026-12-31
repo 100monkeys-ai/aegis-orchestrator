@@ -691,6 +691,14 @@ impl Volume {
         Utc::now() - self.created_at
     }
 
+    /// The directory the files of a [`VolumeBackend::OpenDal`] volume lie
+    /// under in the node's storage: where the file gateway writes them and
+    /// what a delete of the volume removes. The path holds the volume's
+    /// tenant and id, so what lies there is this volume's.
+    pub fn opendal_files_root(&self) -> String {
+        format!("/aegis/opendal/volumes/{}/{}", self.tenant_id, self.id)
+    }
+
     /// Create volume mount specification
     pub fn to_mount(&self, mount_point: PathBuf, access_mode: AccessMode) -> VolumeMount {
         // Fallback for Phase 1 code expecting SeaweedFS

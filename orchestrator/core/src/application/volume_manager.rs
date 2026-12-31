@@ -1005,10 +1005,17 @@ const FINISH_DELETES_PER_PASS: i64 = 500;
 impl StandardVolumeService {
     /// Remove the volume's directory and everything in it from the storage. A
     /// directory that is not there is removed already.
+    ///
+    /// Only a path the volume's own record gives is removed. An `OpenDal`
+    /// volume whose record names no store of its own has its files in the
+    /// node's storage, under [`Volume::opendal_files_root`]. One whose record
+    /// names a store (a manifest's `config`), and another node's volume, are
+    /// not this node's to remove: nothing is removed for them.
     async fn remove_files(&self, volume: &Volume) -> Result<(), StorageError> {
         let path = match &volume.backend {
             VolumeBackend::SeaweedFS { remote_path, .. } => remote_path.clone(),
             VolumeBackend::HostPath { path } => path.to_string_lossy().to_string(),
+            VolumeBackend::OpenDal { config: None, .. } => volume.opendal_files_root(),
             // Not this node's to remove.
             VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => return Ok(()),
         };
@@ -2152,5 +2159,176 @@ mod tests {
             "volume name should retain the first execution's name, got: {}",
             volume.name
         );
+    }
+
+    /// The service on the `opendal` storage mode, over `storage`.
+    fn create_opendal_test_service(
+        storage: Arc<dyn StorageProvider>,
+    ) -> (StandardVolumeService, Arc<TestVolumeRepository>) {
+        let repository = Arc::new(TestVolumeRepository::new());
+        let service = StandardVolumeService::new(
+            repository.clone(),
+            storage,
+            Arc::new(EventBus::with_default_capacity()),
+            "http://localhost:8888".to_string(),
+            "opendal",
+        )
+        .expect("Failed to create opendal test service");
+        (service, repository)
+    }
+
+    /// On the `opendal` storage mode the file gateway keeps a volume's files
+    /// under `/aegis/opendal/volumes/<tenant>/<volume>`: a delete of the
+    /// volume removes them (aegis-architecture ITEM-622).
+    #[tokio::test]
+    async fn a_deleted_volume_on_the_opendal_mode_has_no_files_left() {
+        use crate::domain::events::StorageEvent;
+        use crate::domain::fsal::{AegisFSAL, EventPublisher};
+        use crate::infrastructure::storage::{create_storage_provider, StorageBackend};
+
+        struct NoEvents;
+
+        #[async_trait]
+        impl EventPublisher for NoEvents {
+            async fn publish_storage_event(&self, _event: StorageEvent) {}
+        }
+
+        let storage = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+        let (service, repository) = create_opendal_test_service(storage.clone());
+        let tenant_id = TenantId::default();
+        let volume_id = service
+            .create_volume(
+                "notes".to_string(),
+                tenant_id.clone(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("alice"),
+            )
+            .await
+            .expect("Failed to create volume");
+
+        // A file, written as a person writes one: through the file gateway.
+        let fsal = AegisFSAL::new(
+            storage.clone(),
+            repository.clone(),
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(NoEvents),
+        );
+        let volume = fsal
+            .authorize_for_user(&tenant_id, "alice", &volume_id)
+            .await
+            .expect("the owner reaches the volume");
+        let file = format!("/aegis/opendal/volumes/{tenant_id}/{volume_id}/notes/a.txt");
+        let admission = fsal
+            .admit_user_write(&volume, &file, 5)
+            .await
+            .expect("the write is within the quota");
+        fsal.write_for_user(&volume, "alice", "/notes/a.txt", b"hello", &admission)
+            .await
+            .expect("the file is written");
+        storage
+            .stat(&file)
+            .await
+            .expect("the file lies under the volume's directory");
+
+        service
+            .delete_volume(volume_id)
+            .await
+            .expect("Failed to delete volume");
+
+        let volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
+        let left = storage.stat(&file).await;
+        assert!(
+            matches!(left, Err(StorageError::NotFound(_))),
+            "the file is still in the storage: {left:?}"
+        );
+    }
+
+    /// On the `opendal` storage mode too, a storage that refuses the removal
+    /// leaves the volume in `Deleting`, and the next clean-up pass finishes
+    /// it (aegis-architecture ITEM-622, as ITEM-372 for the other backends).
+    #[tokio::test]
+    async fn a_refused_removal_on_the_opendal_mode_is_finished_by_the_next_pass() {
+        use std::sync::atomic::Ordering;
+
+        let storage = Arc::new(TestStorageProvider::new());
+        let (service, repository) = create_opendal_test_service(storage.clone());
+        let volume_id = service
+            .create_volume(
+                "kept-volume".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("test-owner"),
+            )
+            .await
+            .expect("Failed to create volume");
+        let files = format!(
+            "/aegis/opendal/volumes/{}/{}",
+            TenantId::default(),
+            volume_id
+        );
+        storage.create_directory(&files).await.unwrap();
+        let status = || async {
+            repository
+                .find_by_id(volume_id)
+                .await
+                .expect("Repository error")
+                .expect("Volume not found")
+                .status
+        };
+
+        storage.refuse_deletes.store(true, Ordering::SeqCst);
+        service
+            .delete_volume(volume_id)
+            .await
+            .expect_err("a delete whose files stay is not answered as done");
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        assert!(storage.directories.lock().await.contains_key(&files));
+
+        storage.refuse_deletes.store(false, Ordering::SeqCst);
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        assert_eq!(status().await, VolumeStatus::Deleted);
+        assert!(!storage.directories.lock().await.contains_key(&files));
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+    }
+
+    /// An `OpenDal` volume whose record names a store of its own (a
+    /// manifest's `config`): its delete ends the record and removes nothing
+    /// from the storage.
+    #[tokio::test]
+    async fn a_delete_removes_nothing_for_a_volume_that_names_a_store_of_its_own() {
+        let storage = Arc::new(TestStorageProvider::new());
+        let (service, repository) = create_opendal_test_service(storage.clone());
+        let mut volume = Volume::new(
+            "own-store".to_string(),
+            TenantId::default(),
+            StorageClass::persistent(),
+            VolumeBackend::OpenDal {
+                provider: "s3".to_string(),
+                config: Some(serde_json::json!({ "bucket": "a-bucket" })),
+                cache_path: None,
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent("test-owner"),
+        )
+        .unwrap();
+        volume.mark_available().unwrap();
+        repository.save(&volume).await.unwrap();
+        let files = format!("/aegis/opendal/volumes/{}/{}", volume.tenant_id, volume.id);
+        storage.create_directory(&files).await.unwrap();
+
+        service.delete_volume(volume.id).await.unwrap();
+
+        let deleted = repository.find_by_id(volume.id).await.unwrap().unwrap();
+        assert_eq!(deleted.status, VolumeStatus::Deleted);
+        assert!(storage.directories.lock().await.contains_key(&files));
     }
 }
