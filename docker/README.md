@@ -111,6 +111,8 @@ To build the Temporal Worker image locally, clone [aegis-temporal-worker](https:
 - **TEMPORAL_WORKER_URL**: Temporal worker HTTP API URL (default: `http://temporal-worker:3000`)
 - **AEGIS_AGENT_DEFAULT_MEMORY_BYTES**: memory cap, in bytes, for an agent container whose manifest sets none (for example `2147483648` for 2 GiB). A manifest's own `memory` wins. Unset or empty: no default, and such a container has no memory cap. Anything other than a positive integer stops the orchestrator at startup.
 - **AEGIS_AGENT_DEFAULT_CPU_MILLIS**: CPU cap, in millicores (`1000` is one core), for an agent container whose manifest sets none. A manifest's own `cpu` wins. Unset or empty: no default, and such a container has no CPU cap. Anything other than a positive integer stops the orchestrator at startup.
+- **AEGIS_AGENT_MAX_STDOUT_BYTES**: the most bytes an agent may print to stdout in one try (default `2097152`, 2 MiB). A try that prints more is stopped and fails, and its error says so. Anything other than a positive integer stops the orchestrator at startup.
+- **AEGIS_AGENT_KEPT_STDERR_BYTES**: the most bytes kept of what an agent writes to stderr in one try (default `262144`, 256 KiB). A longer one keeps its beginning and its end; a try that writes 256 times as much there is stopped and fails. Anything other than a positive integer stops the orchestrator at startup.
 
 ## Development
 

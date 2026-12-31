@@ -48,6 +48,7 @@
 
 pub mod aegis_presets;
 pub mod agent;
+pub mod agent_output;
 pub mod api_key;
 pub mod api_scope;
 pub mod billing;

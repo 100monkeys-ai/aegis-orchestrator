@@ -32,6 +32,7 @@
 // See: adrs/003-firecracker-isolation.md
 // ============================================================================
 
+use crate::domain::agent_output::{AgentOutput, AgentOutputLimits};
 use crate::domain::events::ImageManagementEvent;
 use crate::domain::runtime::{
     AgentRuntime, ContainerEngineKind, InstanceId, InstanceStatus, ResourceLimits, RuntimeConfig,
@@ -181,6 +182,28 @@ where
             "{name} must be a positive integer, got {trimmed:?}"
         ))),
     }
+}
+
+/// Environment variable holding the most bytes an agent may print to stdout in
+/// one try.
+pub const AGENT_MAX_STDOUT_BYTES_ENV: &str = "AEGIS_AGENT_MAX_STDOUT_BYTES";
+
+/// Environment variable holding the most bytes kept of what an agent writes to
+/// stderr in one try.
+pub const AGENT_KEPT_STDERR_BYTES_ENV: &str = "AEGIS_AGENT_KEPT_STDERR_BYTES";
+
+/// The limits on what an agent prints, through `lookup`, which maps a variable
+/// name to its value. An unset or empty variable means the default.
+fn agent_output_limits(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<AgentOutputLimits, RuntimeError> {
+    let defaults = AgentOutputLimits::default();
+    Ok(AgentOutputLimits {
+        stdout_bytes: parse_agent_default(&lookup, AGENT_MAX_STDOUT_BYTES_ENV)?
+            .unwrap_or(defaults.stdout_bytes),
+        kept_stderr_bytes: parse_agent_default(&lookup, AGENT_KEPT_STDERR_BYTES_ENV)?
+            .unwrap_or(defaults.kept_stderr_bytes),
+    })
 }
 
 /// Apply the memory and CPU caps to an agent container's host config: for each
@@ -448,6 +471,8 @@ pub struct ContainerRuntime {
     /// Memory and CPU caps for an agent container whose manifest sets none
     /// (AEGIS ADR-123, trigger clause 6).
     agent_resource_defaults: AgentResourceDefaults,
+    /// How much of what an agent prints in one try is read and kept.
+    agent_output_limits: AgentOutputLimits,
 }
 
 /// Configuration bundle for constructing a [`ContainerRuntime`].
@@ -567,6 +592,7 @@ impl ContainerRuntime {
         };
         info!(engine = ?engine, "Container engine detected");
 
+        let agent_output_limits = agent_output_limits(|name| std::env::var(name).ok())?;
         let agent_resource_defaults = AgentResourceDefaults::from_env()?;
         info!(
             memory_bytes = ?agent_resource_defaults.memory_bytes,
@@ -592,6 +618,7 @@ impl ContainerRuntime {
             fuse_mount_handles: RwLock::new(HashMap::new()),
             grpc_fuse_mounts: RwLock::new(HashMap::new()),
             agent_resource_defaults,
+            agent_output_limits,
         })
     }
 
@@ -927,6 +954,25 @@ impl ContainerRuntime {
         input.write_all(payload).await?;
         input.flush().await?;
         input.shutdown().await
+    }
+
+    /// Kills a container that printed more than it may, so that it prints no
+    /// more while its try is settled. `terminate` removes it afterwards.
+    async fn kill_at_once(&self, container_id: &str) {
+        let options = KillContainerOptions {
+            signal: "SIGKILL".to_string(),
+        };
+        let killed = self
+            .docker
+            .kill_container(container_id, Some(options))
+            .await;
+        if let Err(error) = killed {
+            warn!(
+                container_id = container_id,
+                error = %error,
+                "A container that printed more than it may was not killed"
+            );
+        }
     }
 
     /// The outcome of one run of the bootstrap script, from its exit code and
@@ -1903,8 +1949,7 @@ impl AgentRuntime for ContainerRuntime {
             .await
             .map_err(|e| RuntimeError::ExecutionFailed(e.to_string()))?;
 
-        let mut stdout_logs = Vec::new();
-        let mut stderr_logs = Vec::new();
+        let mut printed = AgentOutput::new(self.agent_output_limits);
 
         debug!(
             container_id = container_id,
@@ -1933,7 +1978,11 @@ impl AgentRuntime for ContainerRuntime {
                                 );
                             }
                         }
-                        stdout_logs.push(content.to_string());
+                        if let Err(too_much) = printed.take_stdout(&message) {
+                            stdin_writer.abort();
+                            self.kill_at_once(container_id).await;
+                            return Err(too_much);
+                        }
                     }
                     Ok(LogOutput::StdErr { message }) => {
                         let content = String::from_utf8_lossy(&message);
@@ -1947,7 +1996,11 @@ impl AgentRuntime for ContainerRuntime {
                                 );
                             }
                         }
-                        stderr_logs.push(content.to_string());
+                        if let Err(too_much) = printed.take_stderr(&message) {
+                            stdin_writer.abort();
+                            self.kill_at_once(container_id).await;
+                            return Err(too_much);
+                        }
                     }
                     _ => {}
                 }
@@ -1969,6 +2022,8 @@ impl AgentRuntime for ContainerRuntime {
             }
         }
 
+        let (stdout_logs, stderr_logs) = printed.finish()?;
+
         // Get exit code from exec
         let exec_inspect =
             self.docker.inspect_exec(&exec.id).await.map_err(|e| {
@@ -1980,7 +2035,7 @@ impl AgentRuntime for ContainerRuntime {
         debug!(
             container_id = container_id,
             exit_code = exit_code,
-            stdout_lines = stdout_logs.len(),
+            stdout_bytes = stdout_logs.iter().map(String::len).sum::<usize>(),
             stderr_lines = stderr_logs.len(),
             "Bootstrap execution completed"
         );
@@ -3121,6 +3176,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_output_limits_are_read_from_the_two_variables() {
+        let limits = super::agent_output_limits(lookup_from(&[
+            (super::AGENT_MAX_STDOUT_BYTES_ENV, "1000"),
+            (super::AGENT_KEPT_STDERR_BYTES_ENV, " 2000 "),
+        ]))
+        .expect("valid values parse");
+        assert_eq!((limits.stdout_bytes, limits.kept_stderr_bytes), (1000, 2000));
+
+        let unset = super::agent_output_limits(lookup_from(&[])).expect("unset parses");
+        assert_eq!(unset, super::AgentOutputLimits::default());
+
+        for name in [
+            super::AGENT_MAX_STDOUT_BYTES_ENV,
+            super::AGENT_KEPT_STDERR_BYTES_ENV,
+        ] {
+            for value in ["0", "-1", "2m"] {
+                let refused = super::agent_output_limits(lookup_from(&[(name, value)]));
+                assert!(refused.is_err(), "{name}={value}");
+            }
+        }
+    }
+
     // ── Agent container stop (the stop paid about 5 s on every iteration) ───
 
     /// A Docker Engine API stand-in on a unix socket: answers `/version` and
@@ -3809,6 +3887,178 @@ mod tests {
             HashMap::new(),
             bollard::models::HostConfig::default(),
         )
+    }
+
+    /// A Docker Engine API stand-in whose one container prints `pieces` pieces
+    /// of 64 KiB to `stream` (1 is stdout, 2 is stderr), with no line's end,
+    /// and exits 0. It keeps the method and the path of every request.
+    async fn printing_engine(
+        socket: std::path::PathBuf,
+        stream: u8,
+        pieces: usize,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(move |mut request: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {path}", request.method()));
+                let json = |status: StatusCode, body: &'static str| {
+                    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+                };
+                if path.ends_with("/version") {
+                    json(StatusCode::OK, "{}")
+                } else if path.ends_with("/containers/printing/exec") {
+                    json(StatusCode::CREATED, r#"{"Id":"fake-exec"}"#)
+                } else if path.ends_with("/exec/fake-exec/json") {
+                    json(StatusCode::OK, r#"{"ExitCode":0}"#)
+                } else if path.ends_with("/containers/printing/kill") {
+                    StatusCode::NO_CONTENT.into_response()
+                } else if path.ends_with("/exec/fake-exec/start") {
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    let _ = axum::body::to_bytes(request.into_body(), 4096).await;
+                    tokio::spawn(async move {
+                        let Ok(upgraded) = upgrade.await else {
+                            return;
+                        };
+                        let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                        let mut prompt = [0u8; PRINTING_PROMPT.len()];
+                        if io.read_exact(&mut prompt).await.is_err() {
+                            return;
+                        }
+                        let piece = vec![b'x'; 64 * 1024];
+                        let [a, b, c, d] = (piece.len() as u32).to_be_bytes();
+                        for _ in 0..pieces {
+                            let header = [stream, 0, 0, 0, a, b, c, d];
+                            if io.write_all(&header).await.is_err()
+                                || io.write_all(&piece).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let _ = io.shutdown().await;
+                    });
+                    (
+                        StatusCode::SWITCHING_PROTOCOLS,
+                        [
+                            (header::CONNECTION, "Upgrade"),
+                            (header::UPGRADE, "tcp"),
+                            (
+                                header::CONTENT_TYPE,
+                                "application/vnd.docker.multiplexed-stream",
+                            ),
+                        ],
+                    )
+                        .into_response()
+                } else {
+                    json(
+                        StatusCode::NOT_FOUND,
+                        r#"{"message":"not in the stand-in"}"#,
+                    )
+                }
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        requests
+    }
+
+    const PRINTING_PROMPT: &str = "say hello";
+
+    /// How a try ends whose container prints `pieces` pieces of 64 KiB to
+    /// `stream`, and whether the engine was asked to kill the container.
+    async fn a_try_that_prints(
+        stream: u8,
+        pieces: usize,
+    ) -> (
+        Result<crate::domain::runtime::TaskOutput, super::RuntimeError>,
+        bool,
+    ) {
+        use crate::domain::runtime::{AgentRuntime, InstanceId, TaskInput};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let requests = printing_engine(socket.clone(), stream, pieces).await;
+        let bootstrap = dir.path().join("bootstrap.py");
+        std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+        let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            network_mode: None,
+            orchestrator_url: "http://127.0.0.1:9".to_string(),
+            nfs_server_host: None,
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        })
+        .await
+        .unwrap();
+        let input = TaskInput {
+            prompt: PRINTING_PROMPT.to_string(),
+            context: HashMap::new(),
+        };
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            runtime.execute(&InstanceId::new("printing"), input),
+        )
+        .await
+        .expect("the try ends");
+        let killed = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.ends_with("/containers/printing/kill"));
+        (ended, killed)
+    }
+
+    /// An answer of 1 MiB in one line is the agent's output, whole.
+    #[tokio::test]
+    async fn a_long_answer_in_one_line_arrives_whole() {
+        let (ended, killed) = a_try_that_prints(1, 16).await;
+        let output = ended.expect("the try succeeds");
+        assert_eq!(output.result.as_str().map(str::len), Some(1024 * 1024));
+        assert!(!killed, "a container that ended by itself is not killed");
+    }
+
+    /// An answer of 3 MiB, more than the 2 MiB a try may print, ends the try
+    /// with a sentence that says so, and its container is stopped at once.
+    #[tokio::test]
+    async fn a_try_that_prints_more_than_it_may_ends_and_says_so() {
+        let (ended, killed) = a_try_that_prints(1, 48).await;
+        match ended {
+            Err(super::RuntimeError::ExecutionFailed(sentence)) => {
+                assert!(sentence.contains("2097152 bytes"), "{sentence}")
+            }
+            Err(other) => panic!("another failure: {other:?}"),
+            Ok(output) => panic!(
+                "the try succeeded with {:?} bytes",
+                output.result.as_str().map(str::len)
+            ),
+        }
+        assert!(killed, "the container is stopped");
+    }
+
+    /// Of 3 MiB of error output the try keeps the beginning and the end, and
+    /// it does not fail for it.
+    #[tokio::test]
+    async fn a_long_error_output_keeps_its_two_ends() {
+        let (ended, killed) = a_try_that_prints(2, 48).await;
+        let output = ended.expect("the try succeeds");
+        let kept: usize = output.logs.iter().map(String::len).sum();
+        assert!(kept < 512 * 1024, "{kept} bytes are kept");
+        assert!(kept > 128 * 1024, "{kept} bytes are kept");
+        assert!(!killed, "a container that ended by itself is not killed");
     }
 
     /// Regression: the agent container's main process is PID 1, and the

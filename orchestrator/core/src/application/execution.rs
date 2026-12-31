@@ -11657,7 +11657,11 @@ impl SupervisorObserver for ExecutionMonitor {
                 agent_id: self.agent_id,
                 iteration_number: iteration,
                 stream: stream.to_string(),
-                content: content.to_string(),
+                content: if stream == "stdout" {
+                    crate::domain::agent_output::shown_in_an_event(content)
+                } else {
+                    content.to_string()
+                },
                 timestamp: now,
             });
     }
