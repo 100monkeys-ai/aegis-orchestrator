@@ -12,7 +12,7 @@ use super::*;
 mod host_state_card;
 mod unlanded_runs;
 
-use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
+use crate::application::edge::dispatch_to_edge::{DispatchRequest, DispatchToEdgeService};
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetRegistry};
 use crate::application::edge::issue_enrollment_token::{
     EnrollmentCaller, EnrollmentTokenIssuer, IssuedEnrollmentToken,
@@ -23,7 +23,8 @@ use crate::application::host_state_service::HostStateService;
 use crate::domain::cluster::NodePeerStatus;
 use crate::domain::edge::{
     EdgeCapabilities, EdgeConnectionState, EdgeDaemon, EdgeDaemonRepository, EdgeGroup,
-    EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository,
+    EdgeGroupId, EdgeGroupRepoError, EdgeGroupRepository, EdgeRouterError, EdgeSelector,
+    EdgeTarget,
 };
 use crate::domain::edge_ring::InMemoryHubRingRepository;
 use crate::domain::edge_spoke::{InMemorySpokeRepository, SpokeRepository, SSH_HUB_CAPABILITY};
@@ -574,6 +575,107 @@ async fn store_key(w: &World, sub: &str, name: &str) {
 
 fn release() -> Value {
     json!({ "url": "https://releases.example/aegis-x86_64", "sha256": SHA })
+}
+
+/// AEGIS ADR-115 clause 4 and ADR-100 clause 5: a call for one tenant is
+/// refused at another tenant's edge, whether made here or forwarded by a peer,
+/// and the edge is sent nothing.
+#[tokio::test]
+async fn a_dispatch_to_another_tenants_edge_is_refused_and_never_sent() {
+    let w = world();
+    let host = edge(&tenant(ALICE), &["cmd.run"]);
+    w.edges.upsert(&host).await.unwrap();
+    let (guard, calls) = hub(&w, host.node_id, installed);
+    let dispatch = DispatchToEdgeService::new(w.edges.clone(), w.registry.clone());
+    let request = |caller: &str| DispatchRequest {
+        node_id: host.node_id,
+        tenant_id: tenant(caller),
+        tool_name: "cmd.run".into(),
+        args: crate::application::edge::json_value_to_prost_struct(json!({})).unwrap(),
+        security_context_name: "zaru-pro".into(),
+        user_seal_envelope: Default::default(),
+        deadline: std::time::Duration::from_secs(5),
+        stop_if_abandoned: false,
+    };
+
+    for refused in [
+        dispatch.dispatch(request(BOB)).await,
+        dispatch.dispatch_forwarded(request(BOB)).await,
+    ] {
+        assert_eq!(
+            refused.unwrap_err(),
+            EdgeRouterError::CrossTenantAccessDenied {
+                node_id: host.node_id,
+                tenant: tenant(BOB).as_str().to_string(),
+            }
+        );
+    }
+    assert!(dispatch.dispatch(request(ALICE)).await.unwrap().ok);
+
+    drop(guard);
+    assert_eq!(calls.await.unwrap().len(), 1, "only its own tenant's call");
+}
+
+/// AEGIS ADR-100 clause 5: every kind of target resolves to the calling
+/// tenant's own edges, also where a group pins another tenant's edge.
+#[tokio::test]
+async fn every_target_resolves_to_the_callers_own_edges_only() {
+    let w = world();
+    let hers = edge(&tenant(ALICE), &[]);
+    let his = edge(&tenant(BOB), &[]);
+    w.edges.upsert(&hers).await.unwrap();
+    w.edges.upsert(&his).await.unwrap();
+    let (hers_tx, _hers_rx) = tokio::sync::mpsc::channel::<EdgeCommand>(1);
+    let (his_tx, _his_rx) = tokio::sync::mpsc::channel::<EdgeCommand>(1);
+    let _hers_stream = w.registry.register(hers.node_id, hers_tx);
+    let _his_stream = w.registry.register(his.node_id, his_tx);
+
+    let groups = Arc::new(Groups::default());
+    let group = |owner: &str| EdgeGroup {
+        id: EdgeGroupId::new(),
+        tenant_id: tenant(owner),
+        name: "hosts".into(),
+        selector: EdgeSelector::default(),
+        pinned_members: vec![hers.node_id],
+        created_by: owner.into(),
+        created_at: chrono::Utc::now(),
+    };
+    let (her_group, his_group) = (group(ALICE), group(BOB));
+    groups.create(&her_group).await.unwrap();
+    groups.create(&his_group).await.unwrap();
+    let resolver = EdgeFleetResolver::new(
+        w.edges.clone(),
+        groups.clone(),
+        w.registry.clone(),
+        w.spokes.clone(),
+    );
+
+    for target in [
+        EdgeTarget::Node(his.node_id),
+        EdgeTarget::Group(his_group.id),
+        EdgeTarget::Selector(EdgeSelector::default()),
+        EdgeTarget::All,
+    ] {
+        let resolved = resolver.resolve(&tenant(BOB), &target).await.unwrap();
+        assert_eq!(resolved, vec![his.node_id], "{target:?}");
+    }
+    assert_eq!(
+        resolver
+            .resolve(&tenant(BOB), &EdgeTarget::Node(hers.node_id))
+            .await
+            .unwrap_err(),
+        EdgeRouterError::CrossTenantAccessDenied {
+            node_id: hers.node_id,
+            tenant: tenant(BOB).as_str().to_string(),
+        }
+    );
+    assert_eq!(
+        resolver
+            .resolve(&tenant(BOB), &EdgeTarget::Group(her_group.id))
+            .await
+            .unwrap_err(),
+        EdgeRouterError::GroupNotFound(her_group.id)
+    );
 }
 
 #[tokio::test]
