@@ -1199,6 +1199,27 @@ mod tests {
         );
     }
 
+    /// An output that does not fit its declared schema is told where and what
+    /// belongs there, which is enough to mend it, and not what it wrote.
+    #[test]
+    fn an_output_that_does_not_fit_is_told_the_place_and_not_its_value() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "size": { "type": "integer" } }
+        });
+        let validator = OutputGradientValidator::new("json".to_string(), Some(schema), None);
+        let result = validator
+            .check(r#"{"size": "cornerstone"}"#)
+            .expect("it is checked");
+        assert_eq!(result.score, 0.0);
+        assert_eq!(
+            result.reasoning,
+            "Output does not conform to declared schema: at /size: value is not of type \"integer\""
+        );
+        assert_eq!(result.signals.len(), 1);
+        assert_eq!(result.signals[0].message, "at /size: value is not of type \"integer\"");
+    }
+
     #[test]
     fn a_pattern_that_asks_for_too_much_is_refused_in_a_sentence() {
         let pattern = Some(r"\w{150}".to_string());

@@ -194,6 +194,37 @@ async fn workflow_dispatch_rejects_input_missing_required_field() {
     );
 }
 
+/// A refused input is answered with the place, not with what stands there.
+#[tokio::test]
+async fn workflow_dispatch_names_the_place_of_a_refused_value() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "size": { "type": "integer" } }
+    });
+    let workflow = workflow_with_schema("dispatch-names-the-place", schema);
+    let repo = Arc::new(InMemoryWorkflowRepository::new());
+    repo.save_for_tenant(&TenantId::consumer(), &workflow)
+        .await
+        .unwrap();
+    let err = make_service(repo)
+        .start_execution(StartWorkflowExecutionRequest {
+            workload_initiator: None,
+            seal_attestation: None,
+            workflow_id: workflow.metadata.name.clone(),
+            input: json!({ "size": "cornerstone" }),
+            blackboard: None,
+            version: None,
+            tenant_id: Some(TenantId::consumer()),
+            security_context_name: None,
+            intent: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Input validation failed: at /size: "), "{err}");
+    assert!(!err.contains("cornerstone"), "{err}");
+}
+
 /// A workflow with a required field must accept input that satisfies the schema.
 #[tokio::test]
 async fn workflow_dispatch_accepts_valid_input() {

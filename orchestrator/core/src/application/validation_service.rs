@@ -2797,13 +2797,13 @@ mod judge_input_contract_tests {
     #[test]
     fn a_judge_that_cannot_start_is_named_with_its_start_error() {
         let refused = crate::domain::execution::ExecutionError::InvalidExecutionInput(
-            "Input validation failed: null is not of type \"object\"".to_string(),
+            "Input validation failed: value is not of type \"object\"".to_string(),
         );
         let error =
             judge_could_not_start("code-quality-judge", ExecutionId::new(), refused.into());
         assert_eq!(
             format!("{error:#}"),
-            "judge code-quality-judge could not start: Input validation failed: null is not of \
+            "judge code-quality-judge could not start: Input validation failed: value is not of \
              type \"object\""
         );
     }

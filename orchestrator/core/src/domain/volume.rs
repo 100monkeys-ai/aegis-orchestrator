@@ -127,10 +127,14 @@ mod duration_serialization {
         parse_iso8601_duration(&s).map_err(serde::de::Error::custom)
     }
 
-    fn parse_iso8601_duration(s: &str) -> Result<Duration, String> {
+    /// What a text that is no duration is told. No part of the text is in it:
+    /// the refusal of a manifest is kept in records and logs.
+    const NO_DURATION: &str = "a duration such as PT24H or PT1H30M belongs here";
+
+    fn parse_iso8601_duration(s: &str) -> Result<Duration, &'static str> {
         // Simple ISO 8601 duration parser (supports PTnHnM format)
         if !s.starts_with("PT") {
-            return Err(format!("Invalid ISO 8601 duration: {s}"));
+            return Err(NO_DURATION);
         }
 
         let rest = &s[2..];
@@ -139,29 +143,25 @@ mod duration_serialization {
 
         let parts: Vec<&str> = rest.split('H').collect();
         if parts.len() == 2 {
-            hours = parts[0]
-                .parse()
-                .map_err(|_| format!("Invalid hours: {}", parts[0]))?;
+            hours = parts[0].parse().map_err(|_| NO_DURATION)?;
             if !parts[1].is_empty() {
                 let min_part = parts[1].trim_end_matches('M');
                 if !min_part.is_empty() {
-                    minutes = min_part
-                        .parse()
-                        .map_err(|_| format!("Invalid minutes: {min_part}"))?;
+                    minutes = min_part.parse().map_err(|_| NO_DURATION)?;
                 }
             }
         } else if rest.ends_with('H') {
             hours = rest
                 .trim_end_matches('H')
                 .parse()
-                .map_err(|_| format!("Invalid hours: {rest}"))?;
+                .map_err(|_| NO_DURATION)?;
         } else if rest.ends_with('M') {
             minutes = rest
                 .trim_end_matches('M')
                 .parse()
-                .map_err(|_| format!("Invalid minutes: {rest}"))?;
+                .map_err(|_| NO_DURATION)?;
         } else {
-            return Err(format!("Invalid duration format: {s}"));
+            return Err(NO_DURATION);
         }
 
         Ok(Duration::hours(hours) + Duration::minutes(minutes))
@@ -796,6 +796,33 @@ mod tests {
         let storage = StorageClass::ephemeral_hours(24);
         assert!(storage.is_ephemeral());
         assert_eq!(storage.ttl(), Some(Duration::hours(24)));
+    }
+
+    /// A time to live that is no duration is refused in one sentence, which
+    /// repeats no part of it.
+    #[test]
+    fn a_ttl_that_is_no_duration_is_refused_without_a_part_of_it() {
+        for ttl in [
+            "cornerstone",
+            "PTcornerstone",
+            "PT1Hcornerstone",
+            "PTcornerstoneH",
+            "PTcornerstoneH5M",
+            "PTcornerstoneM",
+        ] {
+            let class = serde_json::json!({ "type": "ephemeral", "ttl": ttl });
+            let why = serde_json::from_value::<StorageClass>(class)
+                .expect_err("no duration")
+                .to_string();
+            assert!(
+                why.contains("a duration such as PT24H or PT1H30M belongs here"),
+                "{ttl}: {why}"
+            );
+            assert!(!why.contains("cornerstone"), "{ttl}: {why}");
+        }
+        let class = serde_json::json!({ "type": "ephemeral", "ttl": "PT1H30M" });
+        let read: StorageClass = serde_json::from_value(class).expect("a duration");
+        assert_eq!(read.ttl(), Some(Duration::minutes(90)));
     }
 
     #[test]

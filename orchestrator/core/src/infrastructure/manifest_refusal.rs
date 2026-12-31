@@ -137,7 +137,11 @@ impl Refusal {
     }
 }
 
-/// The texts and long numbers in `value`, also as a quoted text writes them.
+/// The texts and long numbers in `value`, also as a quoted text writes them
+/// and as small letters do: a type may have read a text so, as a host's name is
+/// read, before it refused it. Only that form is added, and capital letters are
+/// not ignored as a whole, so that a sentence keeps its own `TCP` where the
+/// manifest says `tcp`.
 fn add_texts(value: &Value, held: &mut Vec<String>) {
     let mut add = |text: &str| {
         if !text.is_empty() {
@@ -156,6 +160,8 @@ fn add_texts(value: &Value, held: &mut Vec<String>) {
             add(text);
             add(text.trim());
             add(&text.escape_debug().to_string());
+            add(&text.trim().to_lowercase());
+            add(&text.trim().to_ascii_lowercase());
         }
         Value::Sequence(list) => list.iter().for_each(|value| add_texts(value, held)),
         Value::Mapping(map) => map.values().for_each(|value| add_texts(value, held)),

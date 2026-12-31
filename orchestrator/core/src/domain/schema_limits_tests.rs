@@ -92,7 +92,9 @@ fn a_tree_is_checked_to_its_last_level() {
     let Err(Unmet::Value(why)) = check_tenant_value(&tree, &folders(40, &json!(7))) else {
         panic!("a name is a text");
     };
-    assert!(why.contains("7 is not of type \"string\""), "{why}");
+    // The place and what belongs there, not what stands there.
+    assert!(why.starts_with("at /folders/0/folders/0/"), "{why}");
+    assert!(why.ends_with("/name: value is not of type \"string\""), "{why}");
 }
 
 /// Several branches name the whole, and a value goes down only one of them.
@@ -311,13 +313,14 @@ fn many_mismatches_are_told_in_a_bounded_text() {
         panic!("text is not a number");
     };
     assert_eq!(why.matches("is not of type").count(), 20, "{why}");
+    assert!(why.starts_with("at /0: value is not of type \"integer\"; at /1: "), "{why}");
     assert!(why.ends_with("; and more"), "{why}");
 
     let long = json!("é".repeat(1024 * 1024));
     let Err(Unmet::Value(why)) = check_tenant_value(&json!({ "type": "integer" }), &long) else {
         panic!("text is not a number");
     };
-    assert!(why.len() < 3_000, "{} bytes", why.len());
+    assert_eq!(why, "value is not of type \"integer\"");
 }
 
 #[test]

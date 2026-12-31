@@ -25,6 +25,8 @@ struct Sample {
     #[serde(default)]
     word: Option<Word>,
     #[serde(default)]
+    host: Option<Host>,
+    #[serde(default)]
     either: Option<Either>,
 }
 
@@ -69,6 +71,20 @@ impl TryFrom<String> for Word {
 
     fn try_from(text: String) -> Result<Self, String> {
         Err(format!("{text:?} is no word: write {text} in one word"))
+    }
+}
+
+/// A type that writes what it refuses in small letters, as a host's name is
+/// read.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+struct Host(#[allow(dead_code)] String);
+
+impl TryFrom<String> for Host {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Err(format!("{} is no TEXT of a host", text.to_lowercase()))
     }
 }
 
@@ -143,6 +159,17 @@ fn a_types_own_sentence_shows_no_text_of_the_manifest() {
         refused(json!({ "name": "n", "word": HELD })),
         "word: \"…\" is no word: write … in one word"
     );
+}
+
+/// Also where the type wrote it in small letters. The sentence's own capital
+/// letters stay, though the manifest holds the same word in small ones.
+#[test]
+fn a_types_own_sentence_shows_no_text_it_wrote_in_small_letters() {
+    assert_eq!(
+        refused(json!({ "name": "n", "host": "Corner.Example" })),
+        "host: … is no TEXT of a host"
+    );
+    assert_eq!(refused(json!({ "name": "n", "host": "text" })), "host: … is no TEXT of a host");
 }
 
 #[test]

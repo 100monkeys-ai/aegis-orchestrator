@@ -179,17 +179,14 @@ fn check(schema: &Value, value: &Value) -> Result<(), Unmet> {
                 .to_string(),
         ));
     }
-    Err(Unmet::Value(mismatches(&compiled, value).join("; ")))
+    Err(Unmet::Value(findings(&compiled, value).join("; ")))
 }
 
-/// What of `value` does not match, the first of it and each text cut.
-pub fn mismatches(compiled: &jsonschema::Validator, value: &Value) -> Vec<String> {
-    the_first(compiled.iter_errors(value).map(|e| cut(&e)))
-}
-
-/// What of `value` does not match, each mismatch with its place (a JSON
-/// pointer) and without the value that stands there, for a text that is kept
-/// in records and logs. As many as [`mismatches`] tells, and each cut alike.
+/// What of `value` does not match, the first of it and each text cut: each
+/// mismatch with its place (a JSON pointer) and the schema's own words, and
+/// without the value that stands there. The text is kept in records and logs,
+/// and what a run is given or an agent writes may hold a secret. The place and
+/// what belongs there are enough to mend it.
 pub fn findings(compiled: &jsonschema::Validator, value: &Value) -> Vec<String> {
     the_first(compiled.iter_errors(value).map(|error| {
         let at = error.instance_path().to_string();
@@ -211,7 +208,8 @@ fn the_first(told: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// A text that takes no more than [`LONGEST_MISMATCH`] bytes: a mismatch quotes
-/// the value it is about, whatever its size.
+/// the schema's own words, the choices of an `enum` for one, whatever their
+/// size.
 struct Cut(String);
 
 impl Write for Cut {
@@ -308,6 +306,32 @@ mod tests {
         assert!(found.starts_with("at /size: "), "{found}");
         assert!(found.contains("integer"), "{found}");
         assert!(!found.contains("cornerstone"), "{found}");
+    }
+
+    /// A run's input and a declared output are told the place, the schema's
+    /// own words and nothing of what stands there.
+    #[test]
+    fn a_value_that_does_not_fit_is_not_repeated() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "size": { "type": "integer" },
+                "pace": { "enum": ["slow", "fast"] },
+                "word": { "type": "string", "maxLength": 4 }
+            }
+        });
+        let value = json!({ "size": "cornerstone", "pace": "cornerstone", "word": "cornerstone" });
+        let Err(Unmet::Value(why)) = check_tenant_value(&schema, &value) else {
+            panic!("it does not fit");
+        };
+        assert!(!why.contains("cornerstone"), "{why}");
+        for told in [
+            "at /size: value is not of type \"integer\"",
+            "at /pace: value is not one of \"slow\" or \"fast\"",
+            "at /word: value is longer than 4 characters",
+        ] {
+            assert!(why.contains(told), "{told}: {why}");
+        }
     }
 
     #[test]
