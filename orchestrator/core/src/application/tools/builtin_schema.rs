@@ -43,11 +43,11 @@ pub fn invoke_schema_get(
         Some(schema) => Ok(ToolInvocationResult::Direct(schema.clone())),
         None => {
             let msg = format!(
-                "Unknown schema key '{key}'. Supported keys: agent/manifest/v1, workflow/manifest/v1"
+                "Unknown schema key '{key}'. Supported keys: agent/manifest/v1, workflow/manifest/v1, host-state/manifest/v1"
             );
             Ok(ToolInvocationResult::Direct(json!({
                 "error": msg,
-                "supported_keys": ["agent/manifest/v1", "workflow/manifest/v1"]
+                "supported_keys": ["agent/manifest/v1", "workflow/manifest/v1", "host-state/manifest/v1"]
             })))
         }
     }

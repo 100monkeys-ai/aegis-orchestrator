@@ -25,6 +25,7 @@
 //! | Key | Struct |
 //! |-----|--------|
 //! | `"agent/manifest/v1"` | [`AgentManifest`] (full top-level schema) |
+//! | `"host-state/manifest/v1"` | [`crate::domain::host_state::fields`] |
 
 use crate::domain::agent::AgentManifest;
 use crate::infrastructure::workflow_parser::WorkflowManifest;
@@ -127,6 +128,11 @@ impl SchemaRegistry {
 
         schemas.insert("workflow/manifest/v1", workflow_schema);
 
+        schemas.insert(
+            "host-state/manifest/v1",
+            crate::domain::host_state::fields::schema(),
+        );
+
         Self { schemas }
     }
 
@@ -146,6 +152,17 @@ impl SchemaRegistry {
     /// vector on success, or `valid: false` with human-readable error messages
     /// on failure (YAML parse errors, schema violations, or unknown kind).
     pub fn validate(&self, kind: &str, manifest_yaml: &str) -> ValidationResult {
+        // A host state is held to the check that registering it makes, which
+        // comes from the same table as its schema.
+        if kind == "host-state" {
+            let errors = crate::domain::host_state::HostStateManifest::parse(manifest_yaml)
+                .err()
+                .unwrap_or_default();
+            return ValidationResult {
+                valid: errors.is_empty(),
+                errors,
+            };
+        }
         let schema_key = match kind {
             "agent" => "agent/manifest/v1",
             "workflow" => "workflow/manifest/v1",
@@ -153,7 +170,7 @@ impl SchemaRegistry {
                 return ValidationResult {
                     valid: false,
                     errors: vec![format!(
-                        "Unknown kind '{}'. Supported kinds: agent, workflow",
+                        "Unknown kind '{}'. Supported kinds: agent, workflow, host-state",
                         other
                     )],
                 };
@@ -335,6 +352,29 @@ mod tests {
         );
         let parsed: Result<WorkflowManifest, _> = serde_yaml::from_str(&unknown);
         assert!(parsed.is_err(), "parser accepted an unknown field");
+    }
+
+    #[test]
+    fn the_host_state_schema_is_published_and_validates() {
+        let registry = SchemaRegistry::build();
+        assert_eq!(
+            registry.get("host-state/manifest/v1"),
+            Some(&crate::domain::host_state::fields::schema())
+        );
+        let state = |field: &str| {
+            format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: web }}\nspec:\n  target: All\n  resources:\n    - {{ id: a, kind: directory, path: /srv, {field}: root }}\n"
+            )
+        };
+        let good = registry.validate("host-state", &state("owner"));
+        assert!(good.valid, "{:?}", good.errors);
+        let bad = registry.validate("host-state", &state("onwer"));
+        assert!(!bad.valid);
+        assert!(
+            bad.errors[0].contains("did you mean owner?"),
+            "{:?}",
+            bad.errors
+        );
     }
 
     #[test]

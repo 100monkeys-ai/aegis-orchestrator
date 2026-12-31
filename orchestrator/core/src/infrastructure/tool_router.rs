@@ -1849,7 +1849,7 @@ impl ToolRouter {
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "Schema key to retrieve. Supported: \"agent/manifest/v1\", \"workflow/manifest/v1\""
+                    "description": "Schema key to retrieve. Supported: \"agent/manifest/v1\", \"workflow/manifest/v1\", \"host-state/manifest/v1\""
                 }
             },
             "required": ["key"]
@@ -1863,7 +1863,7 @@ impl ToolRouter {
             "properties": {
                 "kind": {
                     "type": "string",
-                    "description": "Manifest kind to validate against. Supported: \"agent\", \"workflow\""
+                    "description": "Manifest kind to validate against. Supported: \"agent\", \"workflow\", \"host-state\""
                 },
                 "manifest_yaml": {
                     "type": "string",

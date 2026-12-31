@@ -28,6 +28,7 @@ use crate::domain::edge::EdgeTarget;
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
+pub mod fields;
 mod tree_files;
 pub use tree_files::{files_named, named_text, with_named_texts, CONTENT_FROM_MAX_BYTES};
 
@@ -794,6 +795,7 @@ impl HostStateManifest {
                     "{at}: content_from names a file of a deploy's tree, which only a host_state_apply with `path` reads; give the text itself as content"
                 ));
             }
+            p.extend(fields::problems(&at, kind, r));
             let absent = str_field(r, "state") == Some("absent");
             match kind {
                 "file" => {
@@ -810,43 +812,25 @@ impl HostStateManifest {
                     need(&["name", "spec", "user"], &mut p);
                     // A fixed address, for a pod something else pins (AEGIS
                     // DEC-132 clause 13).
-                    if r.get("ip").is_some()
-                        && (str_field(r, "network").is_none()
-                            || !str_field(r, "ip")
-                                .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()))
-                    {
+                    if r.get("ip").is_some() && str_field(r, "network").is_none() {
                         p.push(format!(
                             "{at} (pod): ip must be one IPv4 address, beside a network"
                         ));
-                    }
-                    let within =
-                        |v: &Value, most: u64| v.as_u64().is_some_and(|n| (1..=most).contains(&n));
-                    if r.get("healthy_within").is_some_and(|v| !within(v, 300)) {
-                        p.push(format!("{at} (pod): healthy_within must be 1 to 300 seconds"));
-                    }
-                    if let Some(w) = r.get("wait_for") {
-                        let named = str_field(w, "containers").is_some_and(|c| !c.is_empty());
-                        if !named || w.get("seconds").is_some_and(|v| !within(v, 240)) {
-                            p.push(format!(
-                                "{at} (pod): wait_for needs containers, the start of their names, and at most 240 seconds"
-                            ));
-                        }
                     }
                 }
                 "command" => {
                     need(&["run"], &mut p);
                     let guards = ["creates", "unless", "onlyif"];
                     let guarded = guards.iter().any(|g| r.get(*g).is_some());
-                    let read = r.get("read").map(|v| v.as_bool());
-                    if read == Some(None) {
-                        p.push(format!("{at} (command): read must be true or false"));
-                    } else if read == Some(Some(true)) {
+                    // None: it holds something else, which `fields` refuses.
+                    let read = r.get("read").map_or(Some(false), Value::as_bool);
+                    if read == Some(true) {
                         if guarded {
                             p.push(format!(
                                 "{at} (command) is a read, which takes no creates, unless or onlyif"
                             ));
                         }
-                    } else if !guarded {
+                    } else if read == Some(false) && !guarded {
                         p.push(format!(
                             "{at} (command) needs creates, unless or onlyif, so it is idempotent"
                         ));
@@ -890,17 +874,10 @@ impl HostStateManifest {
                     // A key for a rootless container's own user (zaru
                     // ITEM-1549 v6): the edge maps the id through owner's
                     // /etc/subuid range.
-                    if let Some(v) = r.get("container_uid") {
-                        if v.as_u64().and_then(|n| u32::try_from(n).ok()).is_none() {
-                            p.push(format!(
-                                "{at} (certificate): container_uid must be a uid, not {v}"
-                            ));
-                        }
-                        if str_field(r, "owner").is_none() {
-                            p.push(format!(
-                                "{at} (certificate): container_uid needs owner, the user whose rootless containers it is in"
-                            ));
-                        }
+                    if r.get("container_uid").is_some() && str_field(r, "owner").is_none() {
+                        p.push(format!(
+                            "{at} (certificate): container_uid needs owner, the user whose rootless containers it is in"
+                        ));
                     }
                 }
                 _ => {}
@@ -1416,8 +1393,14 @@ spec:
         for (bad, says) in [
             ("healthy_within: 301", "healthy_within must be 1 to 300 seconds"),
             ("healthy_within: \"60\"", "healthy_within must be 1 to 300 seconds"),
-            ("wait_for: { seconds: 5 }", "wait_for needs containers"),
-            ("wait_for: { containers: a, seconds: 0 }", "at most 240 seconds"),
+            (
+                "wait_for: { seconds: 5 }",
+                "wait_for must be a map with containers",
+            ),
+            (
+                "wait_for: { containers: a, seconds: 0 }",
+                "seconds from 1 to 240",
+            ),
         ] {
             let all = with(bad).unwrap_err();
             assert!(all.contains(says), "{bad}: {all}");

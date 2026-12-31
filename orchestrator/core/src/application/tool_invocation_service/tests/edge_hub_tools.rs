@@ -315,6 +315,8 @@ impl crate::domain::edge_secrets::EdgeSecretLog for AnySecretIsRecorded {
 struct World {
     service: ToolInvocationService,
     host_states: Arc<HostStateService>,
+    /// What `host_states` keeps, to store a state as it was once registered.
+    states: Arc<States>,
     registry: EdgeConnectionRegistry,
     edges: Arc<Edges>,
     spokes: Arc<InMemorySpokeRepository>,
@@ -374,8 +376,9 @@ fn world_splitting(
             Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
         ),
     );
+    let states = Arc::new(States::default());
     let host_states = HostStateService::new(
-        Arc::new(States::default()),
+        states.clone(),
         resolver,
         dispatcher,
         Some(secrets),
@@ -451,6 +454,7 @@ fn world_splitting(
     World {
         service,
         host_states,
+        states,
         registry,
         edges,
         spokes,

@@ -403,9 +403,13 @@ impl ToolInvocationService {
         let (Some(service), Some(name)) = (self.host_state_service.as_ref(), name) else {
             return Ok(());
         };
-        let (yaml, from) = if let Some(path) = args.get("path").and_then(Value::as_str) {
+        let valid = |yaml: &str| {
+            HostStateManifest::parse(yaml)
+                .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))
+        };
+        let (manifest, from) = if let Some(path) = args.get("path").and_then(Value::as_str) {
             let given = self.host_state_of_tree(tenant, run, name, path, args).await?;
-            (given.yaml, None)
+            (valid(&given.yaml)?, None)
         } else {
             let vars = match arg_json(args, "vars") {
                 Some(vars) => string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?,
@@ -413,11 +417,13 @@ impl ToolInvocationService {
             };
             let active = service.get(tenant, name).await.map_err(|e| e.to_string())?;
             let from = HostStatePin::of(&active);
-            let yaml = with_vars(&active.manifest_yaml, &vars)?.unwrap_or(active.manifest_yaml);
-            (yaml, Some(from))
+            let manifest = match with_vars(&active.manifest_yaml, &vars)? {
+                Some(yaml) => valid(&yaml)?,
+                // Registered already: a check that is newer does not stop it.
+                None => active.manifest,
+            };
+            (manifest, Some(from))
         };
-        let manifest = HostStateManifest::parse(&yaml)
-            .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))?;
         let card = service
             .apply_card(tenant, &manifest.spec)
             .await

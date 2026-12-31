@@ -271,6 +271,42 @@ async fn a_step_that_sets_vars_applies_nothing_once_its_state_changed() {
     assert_eq!(active.version, 2, "nothing was registered either");
 }
 
+/// A state registered before its fields were checked goes on while a step's
+/// `vars` change nothing in it. A new version is held to the check.
+#[tokio::test]
+async fn a_registered_state_with_an_unknown_field_goes_on_and_makes_no_new_version() {
+    let gate = approvals();
+    let w = world_with(None, Some(gate.clone()));
+    let a = enrolled(&w).await;
+    let (_guard, _seen) = hub(&w, a, changed);
+    let rest = r#"  vars: { tag: "1" }
+  resources:
+    - { id: motd, kind: file, path: /etc/motd, content: "((vars.tag))", onwer: root }
+"#;
+    let yaml = state("All", rest);
+    let manifest = HostStateManifest::from_yaml(&yaml).unwrap();
+    w.states
+        .save_version(&tenant(ALICE), &yaml, &manifest, ALICE)
+        .await
+        .unwrap();
+
+    let same = json!({ "name": "motd", "vars": "{\"tag\":\"1\"}" });
+    let asked = ask(&w, &gate, same).await;
+    let hosts = asked.card["hosts"].as_str().unwrap();
+    assert!(hosts.contains(&a.to_string()), "{hosts}");
+
+    let run = run_of(&w, ALICE).await;
+    let other = json!({ "name": "motd", "vars": "{\"tag\":\"2\"}" }).to_string();
+    let answer = w
+        .service
+        .run_host_action(&tenant(ALICE), run, None, "host_state_apply", &other)
+        .await;
+    assert!(!answer.ok);
+    assert!(answer.result.get("approval_pending").is_none());
+    let said = format!("{:?} {}", answer.sentence, answer.result);
+    assert!(said.contains("did you mean owner?"), "{said}");
+}
+
 /// A step that sets `vars` makes the version it applies: its card names the
 /// hosts too, and its yes keeps to them.
 #[tokio::test]

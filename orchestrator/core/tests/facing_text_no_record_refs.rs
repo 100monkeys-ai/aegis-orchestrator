@@ -597,7 +597,11 @@ fn manifest_schemas_name_no_decision_record() {
     let pat = pattern();
     let registry = SchemaRegistry::build();
     let mut found = Vec::new();
-    for key in ["agent/manifest/v1", "workflow/manifest/v1"] {
+    for key in [
+        "agent/manifest/v1",
+        "workflow/manifest/v1",
+        "host-state/manifest/v1",
+    ] {
         let schema = registry.get(key).expect("the schema is registered");
         let text = serde_json::to_string(schema).expect("the schema serialises");
         for m in pat.find_iter(&text) {
