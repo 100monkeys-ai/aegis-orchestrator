@@ -238,14 +238,14 @@ async fn start(input: Value) -> (anyhow::Result<String>, Arc<Stores>, Arc<Engine
         .save_for_tenant(&stores.tenant, &workflow())
         .await
         .unwrap();
-    let use_case = StandardStartWorkflowExecutionUseCase::new(
+    let use_case = Arc::new(StandardStartWorkflowExecutionUseCase::new(
         workflows,
         stores.runs.clone(),
         Arc::new(tokio::sync::RwLock::new(Some(
             engine.clone() as Arc<dyn WorkflowEnginePort>
         ))),
         Arc::new(EventBus::new(8)),
-    );
+    ));
     use_case.set_run_contexts(Arc::new(TenantTier));
     use_case.set_run_starts(stores.starts.clone());
     let started = use_case

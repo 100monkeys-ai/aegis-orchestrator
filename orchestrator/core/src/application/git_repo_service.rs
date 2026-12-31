@@ -1189,11 +1189,11 @@ impl GitRepoService {
     /// D1 (d)): with none named, refused with the run sentence. The
     /// person's own binding of that URL and ref when they have one made with
     /// that credential or with none; else one made from the named
-    /// credential, labelled with the repository's name, its clone awaited. A
-    /// clone that fails is refused with the clone's own sentence, and its
-    /// binding is kept `Failed` with that sentence, where a caller that gave
-    /// up can still read why (ITEM-758). The next run naming the URL clones
-    /// it again on that binding.
+    /// credential, labelled with the repository's name, its clone begun and
+    /// added to `clones`. A binding whose clone fails is kept `Failed` with
+    /// the clone's own sentence, where a caller that gave up can still read
+    /// why (ITEM-758). The next run naming the URL clones it again on that
+    /// binding.
     async fn binding_for_url(
         &self,
         tenant_id: &TenantId,
@@ -1201,6 +1201,7 @@ impl GitRepoService {
         tier: ZaruTier,
         github: &ServerChoice,
         by_url: RepositoryByUrl,
+        clones: &mut CloneTasks,
     ) -> Result<RunRepository, RunRepositoryError> {
         let entry = |binding_id: GitRepoBindingId| RunRepository {
             binding_id,
@@ -1245,8 +1246,9 @@ impl GitRepoService {
             }
             // A binding whose clone failed is cloned again on it: the
             // run names the URL, not the failure.
-            if clone_failed(&binding) {
-                self.clone_in_own_task(binding.id).await?;
+            let begun = clones.iter().any(|(id, _)| *id == binding.id);
+            if clone_failed(&binding) && !begun {
+                clones.push((binding.id, self.clone_in_own_task(binding.id)?));
             }
             return Ok(entry(binding.id));
         }
@@ -1259,30 +1261,22 @@ impl GitRepoService {
         cmd.git_ref = wanted_ref;
         cmd.shallow = !by_url.full_history;
         let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
-        self.clone_in_own_task(binding.id).await?;
+        clones.push((binding.id, self.clone_in_own_task(binding.id)?));
         info!(binding_id = %binding.id, "a binding was made for a repository a run named by its URL");
         Ok(entry(binding.id))
     }
 
-    /// Clone the binding `id` in a task of its own, awaited: a caller that
-    /// gives up never leaves the binding `Cloning`, and a clone that fails
-    /// leaves it `Failed` with the clone's own sentence (`clone_repo`
-    /// records it), which is also the refusal.
-    async fn clone_in_own_task(&self, id: GitRepoBindingId) -> Result<(), RunRepositoryError> {
+    /// Begin the clone of the binding `id` in a task of its own: a caller
+    /// that gives up never leaves the binding `Cloning`, and a clone that
+    /// fails leaves it `Failed` with the clone's own sentence (`clone_repo`
+    /// records it).
+    fn clone_in_own_task(&self, id: GitRepoBindingId) -> Result<CloneTask, RunRepositoryError> {
         let Some(this) = self.this.upgrade() else {
             return Err(refusal_of(GitRepoError::Internal(
                 "the git repository service was not shared".to_string(),
             )));
         };
-        let cloned = tokio::spawn(async move { this.clone_repo(&id).await })
-            .await
-            .map_err(|e| {
-                refusal_of(GitRepoError::Internal(format!("the clone task ended: {e}")))
-            })?;
-        cloned.map_err(|e| match e {
-            GitRepoError::CloneFailed(sentence) => RunRepositoryError::Refused(sentence),
-            other => refusal_of(other),
-        })
+        Ok(tokio::spawn(async move { this.clone_repo(&id).await }))
     }
 
     /// The credential `named` for a clone made inside a run whose GitHub
@@ -3204,6 +3198,26 @@ pub const URL_NOT_RESOLVED: &str =
 /// agent executions, released when it ends (AEGIS ADR-136 G3 to G5).
 #[async_trait]
 pub trait RunRepositories: Send + Sync {
+    /// [`Self::resolve_requested`], without waiting for the clones it begins:
+    /// what only a clone can tell is answered by
+    /// [`NamedRepositories::cloning`], everything else is refused here.
+    async fn name_requested(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        tier: ZaruTier,
+        github: &ServerChoice,
+        requested: Vec<RequestedRepository>,
+    ) -> Result<NamedRepositories, RunRepositoryError> {
+        let entries = self
+            .resolve_requested(tenant_id, person, tier, github, requested)
+            .await?;
+        Ok(NamedRepositories {
+            entries,
+            cloning: None,
+        })
+    }
+
     /// At a run's start, before any container: every entry checked (G3,
     /// G3a), every binding held for `run` (G4a), each work branch checked
     /// out (G5, G5a). Answers the entries with each branch filled in, the
@@ -3262,6 +3276,38 @@ pub trait RunRepositories: Send + Sync {
     fn take_prepared(&self, run: uuid::Uuid) -> Vec<PreparedRepository>;
 }
 
+/// A clone that runs in a task of its own.
+type CloneTask = tokio::task::JoinHandle<Result<(), GitRepoError>>;
+
+/// The clones begun for one run, each with its binding.
+type CloneTasks = Vec<(GitRepoBindingId, CloneTask)>;
+
+/// The end of the clones a run waits for: a clone that failed is refused with
+/// its own sentence. The clones go on when this is dropped.
+pub type Cloning = futures::future::BoxFuture<'static, Result<(), RunRepositoryError>>;
+
+/// A run's repositories, each a binding by now.
+#[derive(Default)]
+pub struct NamedRepositories {
+    pub entries: Vec<RunRepository>,
+    /// The clones the run has to wait for, where it has to.
+    pub cloning: Option<Cloning>,
+}
+
+/// Wait for `clones`, and answer the first failure in their order.
+async fn all_cloned(clones: CloneTasks) -> Result<(), RunRepositoryError> {
+    for (_, clone) in clones {
+        let cloned = clone.await.map_err(|e| {
+            refusal_of(GitRepoError::Internal(format!("the clone task ended: {e}")))
+        })?;
+        cloned.map_err(|e| match e {
+            GitRepoError::CloneFailed(sentence) => RunRepositoryError::Refused(sentence),
+            other => refusal_of(other),
+        })?;
+    }
+    Ok(())
+}
+
 /// The bindings runs hold, and what their preparation did.
 #[async_trait]
 impl crate::application::held_runs::HeldByRuns for GitRepoService {
@@ -3301,17 +3347,37 @@ impl RunRepositories for GitRepoService {
         github: &ServerChoice,
         requested: Vec<RequestedRepository>,
     ) -> Result<Vec<RunRepository>, RunRepositoryError> {
-        let mut resolved = Vec::with_capacity(requested.len());
+        let named = self
+            .name_requested(tenant_id, person, tier, github, requested)
+            .await?;
+        if let Some(cloning) = named.cloning {
+            cloning.await?;
+        }
+        Ok(named.entries)
+    }
+
+    async fn name_requested(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        tier: ZaruTier,
+        github: &ServerChoice,
+        requested: Vec<RequestedRepository>,
+    ) -> Result<NamedRepositories, RunRepositoryError> {
+        let mut entries = Vec::with_capacity(requested.len());
+        let mut clones = CloneTasks::new();
         for entry in requested {
-            resolved.push(match entry {
+            entries.push(match entry {
                 RequestedRepository::Binding(entry) => entry,
                 RequestedRepository::Url(by_url) => {
-                    self.binding_for_url(tenant_id, person, tier.clone(), github, by_url)
+                    let tier = tier.clone();
+                    self.binding_for_url(tenant_id, person, tier, github, by_url, &mut clones)
                         .await?
                 }
             });
         }
-        Ok(resolved)
+        let cloning = (!clones.is_empty()).then(|| Box::pin(all_cloned(clones)) as Cloning);
+        Ok(NamedRepositories { entries, cloning })
     }
 
     async fn prepare_for_run(

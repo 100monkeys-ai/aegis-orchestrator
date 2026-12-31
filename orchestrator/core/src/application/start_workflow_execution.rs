@@ -22,12 +22,16 @@ use crate::application::edge::run_placement::{
     HOSTED_INSTEAD_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN, LOOK_EVERY, NOT_STARTED, WAITING_AT_MOST,
     WAITS_AT_MOST,
 };
+use crate::application::git_repo_service::{
+    Cloning, NamedRepositories, RunHoldGuard, RunRepositoryError,
+};
 use crate::application::ports::WorkflowEnginePort;
 use crate::application::run_start::Starting;
 use crate::application::stimulus_router::StartHold;
 use crate::application::work_apart;
 use crate::domain::edge::Enrolment;
 use crate::domain::execution::ExecutionId;
+use crate::domain::git_repo::RunRepository;
 use crate::domain::iam::UserIdentity;
 use crate::domain::proposed_run::{carries_lane_code, is_proposed, HeldRun};
 use crate::domain::rate_limit::{
@@ -50,7 +54,12 @@ use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::error;
+
+/// How often a run whose repository is being cloned is looked at, to see
+/// whether it was ended meanwhile.
+const LOOK_AT_A_CLONING_RUN_EVERY: Duration = Duration::from_secs(2);
 
 /// Workflow execution start request
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -108,7 +117,10 @@ pub struct StartedWorkflowExecution {
     pub workflow_id: String,
     /// The version started, `<name>@<version>` (AEGIS ADR-173 D7, U4).
     pub workflow: String,
+    /// Empty while the run is `pending`.
     pub temporal_run_id: String,
+    /// `running`, or `pending` for a run that is accepted and starts by
+    /// itself once its runner is free or its repository is cloned.
     pub status: String,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -233,6 +245,10 @@ pub struct StandardStartWorkflowExecutionUseCase {
     /// at the composition root via `set_run_starts()`; unset, a run is on
     /// record once its repositories and trees are prepared.
     run_starts: std::sync::OnceLock<Arc<dyn RunStarts>>,
+    /// This use case itself, which a run whose repository is being cloned is
+    /// started by after its start was answered. Set with `run_starts`: such a
+    /// run is on record while it waits.
+    me: std::sync::OnceLock<std::sync::Weak<Self>>,
     /// The room the servers have for steps (AEGIS ADR-152, Update
     /// `steps-by-size-2026-12-23`, P4). Set once at the composition root via
     /// `set_step_rooms()`; unset, no run is refused for its steps' size.
@@ -272,6 +288,17 @@ struct WaitingRun {
     place: WaitingPlace,
 }
 
+/// A run that is on record and waits until its repositories are cloned.
+struct CloningRun {
+    tenant_id: TenantId,
+    request: StartWorkflowExecutionRequest,
+    identity: Option<UserIdentity>,
+    charge: StartCharge,
+    accepted: Accepted,
+    starting: Starting,
+    cloning: Cloning,
+}
+
 /// A run whose request passed every check that needs nothing prepared.
 struct Accepted {
     workflow: Workflow,
@@ -286,6 +313,9 @@ struct Accepted {
     context: Result<String, String>,
     /// The edge host the run has taken; `None` for a run on our servers.
     edge: Option<Enrolment>,
+    /// The run's repositories once each is a binding; `None` until its start
+    /// has named them. They are cloned by the time the run is prepared.
+    repositories: Option<Vec<RunRepository>>,
 }
 
 /// Whether `input` says that the run's files are a fork's. What does not read
@@ -419,6 +449,7 @@ impl StandardStartWorkflowExecutionUseCase {
             execution_tokens: std::sync::OnceLock::new(),
             run_contexts: std::sync::OnceLock::new(),
             run_starts: std::sync::OnceLock::new(),
+            me: std::sync::OnceLock::new(),
             step_rooms: std::sync::OnceLock::new(),
             carbon_pipelines: std::sync::OnceLock::new(),
             run_places: std::sync::OnceLock::new(),
@@ -556,9 +587,9 @@ impl StandardStartWorkflowExecutionUseCase {
             tenant_id,
             request,
             identity,
-            mut charge,
+            charge,
             mut accepted,
-            mut starting,
+            starting,
             runs_on,
             found,
             place,
@@ -579,29 +610,64 @@ impl StandardStartWorkflowExecutionUseCase {
             }
             taken => taken,
         };
-        let started = match ready {
+        match ready {
             Ok(edge) => {
                 starting.enter(StartPhase::Accepted);
                 accepted.edge = edge;
-                self.start_accepted(
-                    &tenant_id,
-                    request,
-                    identity.as_ref(),
-                    &mut charge,
-                    accepted,
-                    Some(&mut starting),
-                    None,
-                )
-                .await
-                .map(|_| ())
+                self.start_alone(tenant_id, request, identity, charge, accepted, starting)
+                    .await;
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = started {
-            tracing::warn!(tenant_id = %tenant_id, error = %error, "a run that waited for its runner did not start");
-            starting.failed(&error.to_string()).await;
+            Err(error) => leave_failed(&tenant_id, &error, starting, charge).await,
         }
-        charge.settle().await;
+    }
+
+    /// Wait until the repositories of `run` are cloned, then start it, or
+    /// leave it failed with the clone's own sentence (zaru ITEM-758).
+    async fn start_when_cloned(self: Arc<Self>, run: CloningRun) {
+        let CloningRun {
+            tenant_id,
+            request,
+            identity,
+            charge,
+            accepted,
+            starting,
+            cloning,
+        } = run;
+        match cloned(cloning, &starting).await {
+            Ok(()) => {
+                self.start_alone(tenant_id, request, identity, charge, accepted, starting)
+                    .await;
+            }
+            Err(error) => leave_failed(&tenant_id, &error, starting, charge).await,
+        }
+    }
+
+    /// Start the run `accepted`, whose start was answered before, or leave it
+    /// failed with the reason.
+    async fn start_alone(
+        &self,
+        tenant_id: TenantId,
+        request: StartWorkflowExecutionRequest,
+        identity: Option<UserIdentity>,
+        mut charge: StartCharge,
+        accepted: Accepted,
+        mut starting: Starting,
+    ) {
+        let started = self
+            .start_accepted(
+                &tenant_id,
+                request,
+                identity.as_ref(),
+                &mut charge,
+                accepted,
+                Some(&mut starting),
+                None,
+            )
+            .await;
+        match started {
+            Ok(_) => charge.settle().await,
+            Err(error) => leave_failed(&tenant_id, &error, starting, charge).await,
+        }
     }
 
     /// Note on `accepted`, which was for `runs_on`, that it starts on our
@@ -705,8 +771,9 @@ impl StandardStartWorkflowExecutionUseCase {
 
     /// Keep each run on record from its acceptance on, with what its start
     /// is doing in `starts` (zaru ITEM-2054). Wired once at startup.
-    pub fn set_run_starts(&self, starts: Arc<dyn RunStarts>) {
+    pub fn set_run_starts(self: &Arc<Self>, starts: Arc<dyn RunStarts>) {
         // OnceLock silently ignores a second set; the store is wired once at startup.
+        let _ = self.me.set(Arc::downgrade(self));
         let _ = self.run_starts.set(starts);
     }
 
@@ -1073,56 +1140,37 @@ impl StandardStartWorkflowExecutionUseCase {
         }
     }
 
-    /// AEGIS ADR-136 G3 to G5: a workflow execution is its run. Before
-    /// anything is recorded or started, its repositories are checked, held
-    /// and their work branches checked out, and each entry's branch is
-    /// written back into `input` for the agent states to inherit. Each
-    /// entry also carries how its tree is reset and which test files it
-    /// lists, from the run's `tree_reset`, `purge` and `test_globs` or the
-    /// workflow's `input_schema` defaults for them (AEGIS ADR-141's Update
-    /// of 2026-10-14, R1 and R5). Answers the guard that releases them
-    /// should the start not complete.
-    async fn prepare_repositories(
+    /// The repositories `input` names, each entry naming one by its URL
+    /// replaced by a binding of the person's, whose clone may still run
+    /// (AEGIS ADR-141 F2a). Each entry also carries how its tree is reset and
+    /// which test files it lists, from the run's `tree_reset`, `purge` and
+    /// `test_globs` or the workflow's `input_schema` defaults for them (AEGIS
+    /// ADR-141's Update of 2026-10-14, R1 and R5). Nothing is held yet.
+    async fn name_repositories(
         &self,
         tenant_id: &TenantId,
         identity: Option<&UserIdentity>,
-        run: ExecutionId,
-        input: &mut serde_json::Value,
+        input: &serde_json::Value,
         input_schema: Option<&serde_json::Value>,
-    ) -> Result<crate::application::git_repo_service::RunHoldGuard> {
-        use crate::application::git_repo_service::{RunHoldGuard, RunRepositoryError};
+    ) -> Result<NamedRepositories> {
         use crate::domain::execution::ExecutionError;
         use crate::domain::git_repo::{
             parse_requested_repositories, RunTreePreparation, REPOSITORIES_INPUT_KEY,
         };
         let requested = match input.get(REPOSITORIES_INPUT_KEY) {
-            None => return Ok(RunHoldGuard::new(None, run.0)),
+            None => return Ok(NamedRepositories::default()),
             Some(value) => parse_requested_repositories(value).map_err(|sentence| {
                 anyhow::Error::new(ExecutionError::Refused(sentence.to_string()))
             })?,
         };
         if requested.is_empty() {
-            return Ok(RunHoldGuard::new(None, run.0));
+            return Ok(NamedRepositories::default());
         }
         // Refused before anything is held.
         let tree = RunTreePreparation::from_input(input, input_schema)
             .map_err(|sentence| anyhow::Error::new(ExecutionError::Refused(sentence)))?;
-        let Some(repositories) = self.run_repositories.get() else {
-            return Err(ExecutionError::Refused(
-                "this node has no git repository service, so a run cannot be given repositories"
-                    .to_string(),
-            )
-            .into());
-        };
+        let repositories = self.repositories()?;
         let person = crate::application::execution::person_sub(identity);
-        let refused = |e: RunRepositoryError| match e {
-            RunRepositoryError::Refused(sentence) => {
-                anyhow::Error::new(ExecutionError::Refused(sentence))
-            }
-            RunRepositoryError::Failed(e) => {
-                anyhow::anyhow!("preparing the run's repositories failed: {e}")
-            }
-        };
         // AEGIS ADR-141 F2a: a repository named by its URL becomes a binding
         // of the person's before anything is held.
         // Zaru ADR-0071 D1 (d): only through the GitHub binding the run
@@ -1131,8 +1179,8 @@ impl StandardStartWorkflowExecutionUseCase {
             input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
         )
         .server(crate::application::git_repo_service::GITHUB_PROVIDER);
-        let mut entries = repositories
-            .resolve_requested(
+        let mut named = repositories
+            .name_requested(
                 tenant_id,
                 person.as_deref(),
                 crate::application::git_repo_service::zaru_tier_of(identity),
@@ -1140,17 +1188,51 @@ impl StandardStartWorkflowExecutionUseCase {
                 requested,
             )
             .await
-            .map_err(refused)?;
-        for entry in &mut entries {
+            .map_err(repository_refusal)?;
+        for entry in &mut named.entries {
             tree.apply_to(entry);
         }
+        Ok(named)
+    }
+
+    /// Where a run's repositories are prepared, or the refusal of a node that
+    /// has none.
+    fn repositories(
+        &self,
+    ) -> Result<&Arc<dyn crate::application::git_repo_service::RunRepositories>> {
+        self.run_repositories.get().ok_or_else(|| {
+            anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(
+                "this node has no git repository service, so a run cannot be given repositories"
+                    .to_string(),
+            ))
+        })
+    }
+
+    /// AEGIS ADR-136 G3 to G5: a workflow execution is its run. Before it is
+    /// started, its repositories `entries` are checked, held and their work
+    /// branches checked out, and each entry's branch is written back into
+    /// `input` for the agent states to inherit. Answers the guard that
+    /// releases them should the start not complete.
+    async fn prepare_repositories(
+        &self,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &mut serde_json::Value,
+        entries: &[RunRepository],
+    ) -> Result<RunHoldGuard> {
+        if entries.is_empty() {
+            return Ok(RunHoldGuard::new(None, run.0));
+        }
+        let repositories = self.repositories()?;
+        let person = crate::application::execution::person_sub(identity);
         let filled = repositories
-            .prepare_for_run(tenant_id, person.as_deref(), run.0, &entries)
+            .prepare_for_run(tenant_id, person.as_deref(), run.0, entries)
             .await
-            .map_err(refused)?;
+            .map_err(repository_refusal)?;
         if let serde_json::Value::Object(map) = input {
             map.insert(
-                REPOSITORIES_INPUT_KEY.to_string(),
+                crate::domain::git_repo::REPOSITORIES_INPUT_KEY.to_string(),
                 serde_json::to_value(&filled)?,
             );
         }
@@ -1718,6 +1800,7 @@ impl StandardStartWorkflowExecutionUseCase {
             connections_dropped,
             context,
             edge: None,
+            repositories: None,
         };
         // A run with no context is on no record and is refused below, before
         // it is saved.
@@ -1735,23 +1818,7 @@ impl StandardStartWorkflowExecutionUseCase {
             let waits = starting.take_if(|_| accepted.edge.is_none());
             if let Some(mut waits) = waits {
                 waits.enter(StartPhase::WaitingForRunner);
-                // This call ends before the run starts, and its lease with
-                // it, so the key answers the run before the run waits alone.
-                if let Some(claim) = claim {
-                    let version = started_version(&accepted.workflow);
-                    if let Err(error) = claim.answer(&version).await {
-                        waits.failed(&error.to_string()).await;
-                        return Err(error);
-                    }
-                }
-                let answer = StartedWorkflowExecution {
-                    execution_id: execution_id.0.to_string(),
-                    workflow_id: accepted.workflow.id.to_string(),
-                    workflow: started_version(&accepted.workflow),
-                    temporal_run_id: String::new(),
-                    status: "pending".to_string(),
-                    started_at: waits.accepted_at(),
-                };
+                let answer = answer_pending(claim, &accepted, &mut waits).await?;
                 tokio::spawn(placing.starts.start_when_free(WaitingRun {
                     tenant_id: tenant_id.clone(),
                     request,
@@ -1764,6 +1831,41 @@ impl StandardStartWorkflowExecutionUseCase {
                     place: placing.place,
                 }));
                 return Ok(answer);
+            }
+        }
+        // zaru ITEM-758: a clone may take longer than a caller waits. What
+        // can be refused without it is refused here; the run then waits for
+        // it alone, and is pending.
+        let me = self.me.get().and_then(std::sync::Weak::upgrade);
+        if let (Some(starts), true) = (me, starting.is_some()) {
+            let schema = accepted.workflow.metadata.input_schema.as_ref();
+            let named = self
+                .name_repositories(tenant_id, identity, &accepted.input, schema)
+                .await;
+            let named = match named {
+                Ok(named) => named,
+                Err(error) => {
+                    if let Some(starting) = &mut starting {
+                        starting.failed(&error.to_string()).await;
+                    }
+                    return Err(error);
+                }
+            };
+            accepted.repositories = Some(named.entries);
+            if let Some(cloning) = named.cloning {
+                if let Some(mut starting) = starting.take() {
+                    let answer = answer_pending(claim, &accepted, &mut starting).await?;
+                    tokio::spawn(starts.start_when_cloned(CloningRun {
+                        tenant_id: tenant_id.clone(),
+                        request,
+                        identity: identity.cloned(),
+                        charge: std::mem::take(charge),
+                        accepted,
+                        starting,
+                        cloning,
+                    }));
+                    return Ok(answer);
+                }
             }
         }
         let started = self
@@ -1806,10 +1908,26 @@ impl StandardStartWorkflowExecutionUseCase {
             connections_dropped,
             context,
             edge,
+            repositories,
         } = accepted;
         let enter = |starting: &Option<&mut Starting>, phase| {
             if let Some(starting) = starting {
                 starting.enter(phase);
+            }
+        };
+        let repositories = match repositories {
+            Some(named) => named,
+            // A run that waited for its runner, or a node that keeps no
+            // starts: its clones are awaited here.
+            None => {
+                let schema = workflow.metadata.input_schema.as_ref();
+                let named = self
+                    .name_repositories(tenant_id, identity, &persisted_input, schema)
+                    .await?;
+                if let Some(cloning) = named.cloning {
+                    cloning.await.map_err(repository_refusal)?;
+                }
+                named.entries
             }
         };
         let hold = self
@@ -1818,7 +1936,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 identity,
                 execution_id,
                 &mut persisted_input,
-                workflow.metadata.input_schema.as_ref(),
+                &repositories,
             )
             .await?;
         // AEGIS ADR-147 Update `execution-token-2026-10-17` X2: the run's
@@ -2080,6 +2198,74 @@ fn tree_error(e: crate::domain::run_tree::RunTreeError) -> anyhow::Error {
         RunTreeError::Unavailable(sentence) => TreeHostUnavailable(sentence).into(),
         RunTreeError::Failed(sentence) => anyhow::Error::msg(sentence),
     }
+}
+
+/// Why a run is not given its repositories, as the error of its start.
+fn repository_refusal(error: RunRepositoryError) -> anyhow::Error {
+    match error {
+        RunRepositoryError::Refused(sentence) => {
+            anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(sentence))
+        }
+        RunRepositoryError::Failed(e) => {
+            anyhow::anyhow!("preparing the run's repositories failed: {e}")
+        }
+    }
+}
+
+/// Wait for `cloning`, or until the run `starting` was ended meanwhile. The
+/// clone goes on without the run.
+async fn cloned(mut cloning: Cloning, starting: &Starting) -> Result<()> {
+    loop {
+        tokio::select! {
+            cloned = &mut cloning => return cloned.map_err(repository_refusal),
+            () = tokio::time::sleep(LOOK_AT_A_CLONING_RUN_EVERY) => {
+                if starting.over().await {
+                    return Err(crate::domain::execution::ExecutionError::Refused(
+                        "This run was ended while its repository was being cloned.".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a start whose run goes on alone. The call ends before the
+/// run starts, and its lease on `claim` with it, so the key answers the run
+/// first; when it cannot, the run is left failed.
+async fn answer_pending(
+    claim: Option<&StartHold>,
+    accepted: &Accepted,
+    starting: &mut Starting,
+) -> Result<StartedWorkflowExecution> {
+    let version = started_version(&accepted.workflow);
+    if let Some(claim) = claim {
+        if let Err(error) = claim.answer(&version).await {
+            starting.failed(&error.to_string()).await;
+            return Err(error);
+        }
+    }
+    Ok(StartedWorkflowExecution {
+        execution_id: accepted.execution_id.0.to_string(),
+        workflow_id: accepted.workflow.id.to_string(),
+        workflow: version,
+        temporal_run_id: String::new(),
+        status: "pending".to_string(),
+        started_at: starting.accepted_at(),
+    })
+}
+
+/// Leave a run whose start was answered before failed with `error`, and give
+/// back what it was charged.
+async fn leave_failed(
+    tenant_id: &TenantId,
+    error: &anyhow::Error,
+    mut starting: Starting,
+    charge: StartCharge,
+) {
+    tracing::warn!(tenant_id = %tenant_id, error = %error, "an accepted run did not start");
+    starting.failed(&error.to_string()).await;
+    charge.settle().await;
 }
 
 /// The version a run is started with, `<name>@<version>` (AEGIS ADR-173 D7).
