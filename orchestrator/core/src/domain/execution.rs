@@ -2304,7 +2304,7 @@ mod tests {
             system: None,
             output: None,
             semantic: None,
-            gradient: None,
+            gradients: vec![],
             consensus: None,
         };
         exec.store_validation_results(1, results).unwrap();
@@ -2325,7 +2325,7 @@ mod tests {
             system: None,
             output: None,
             semantic: None,
-            gradient: None,
+            gradients: vec![],
             consensus: None,
         };
         let err = exec.store_validation_results(99, results).unwrap_err();

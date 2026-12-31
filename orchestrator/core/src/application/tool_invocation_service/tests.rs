@@ -8295,7 +8295,7 @@ fn execution_rejected_by_its_judge(tenant: TenantId) -> Execution {
                 score: 0.0,
                 reasoning: "the reply answers none of the questions".to_string(),
             }),
-            gradient: None,
+            gradients: vec![],
             consensus: None,
         },
     )

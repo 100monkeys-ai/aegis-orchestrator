@@ -12665,9 +12665,9 @@ impl SupervisorObserver for ExecutionMonitor {
         passed: bool,
     ) {
         // Derive score + confidence from the pipeline result for the event payload.
-        // Prefer the gradient field (last validator's raw score) for richness;
-        // fall back to a binary 1.0/0.0 based on `passed`.
-        let (score, confidence) = match &results.gradient {
+        // Prefer the last validator's raw score for richness; fall back to a
+        // binary 1.0/0.0 based on `passed`.
+        let (score, confidence) = match results.last_gradient() {
             Some(g) => (g.score, g.confidence),
             None => (if passed { 1.0 } else { 0.0 }, 1.0),
         };
@@ -16740,7 +16740,7 @@ impl StandardExecutionService {
                         let score = last_iter
                             .validation_results
                             .as_ref()
-                            .and_then(|vr| vr.gradient.as_ref())
+                            .and_then(|vr| vr.last_gradient())
                             .map(|g| g.score)
                             .unwrap_or(1.0);
 

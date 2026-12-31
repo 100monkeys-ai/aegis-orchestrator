@@ -290,13 +290,42 @@ pub struct ValidationRequest {
 // ── Validation Results (moved here from execution.rs — belong to validation domain) ──
 
 /// All validation results collected for a single iteration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ValidationResults {
     pub system: Option<SystemValidationResult>,
     pub output: Option<OutputValidationResult>,
     pub semantic: Option<SemanticValidationResult>,
-    pub gradient: Option<GradientResult>,
+    /// The result of every validator that ran, in the order they ran; the last
+    /// one is the validator that rejected the output, when one did. An
+    /// iteration stored before every result was kept holds only the last, under
+    /// `gradient`, and is read with that one.
+    #[serde(default, alias = "gradient", deserialize_with = "one_or_every_gradient")]
+    pub gradients: Vec<GradientResult>,
     pub consensus: Option<MultiJudgeConsensus>,
+}
+
+impl ValidationResults {
+    /// The result of the last validator that ran.
+    pub fn last_gradient(&self) -> Option<&GradientResult> {
+        self.gradients.last()
+    }
+}
+
+/// Read a stored list of results, or the one result or null that iterations
+/// stored before the list hold.
+fn one_or_every_gradient<'de, D>(deserializer: D) -> Result<Vec<GradientResult>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored = match Value::deserialize(deserializer)? {
+        Value::Null => Vec::new(),
+        Value::Array(every) => every,
+        one => vec![one],
+    };
+    stored
+        .into_iter()
+        .map(|value| GradientResult::from_verdict_value(value).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,11 +735,7 @@ impl ValidationPipeline {
         &self,
         ctx: &ValidationContext,
     ) -> anyhow::Result<ValidationPipelineResult> {
-        let mut system: Option<SystemValidationResult> = None;
-        let mut output: Option<OutputValidationResult> = None;
-        let mut semantic: Option<SemanticValidationResult> = None;
-        let mut gradient: Option<GradientResult> = None;
-        let mut consensus: Option<MultiJudgeConsensus> = None;
+        let mut results = ValidationResults::default();
 
         for entry in &self.entries {
             let result = entry.validator.validate(ctx).await?;
@@ -736,30 +761,15 @@ impl ValidationPipeline {
 
             match entry.kind {
                 ValidatorKind::System => {
-                    system = Some(SystemValidationResult {
+                    results.system = Some(SystemValidationResult {
                         success: passed,
                         exit_code: ctx.exit_code as i32,
                         stdout: ctx.output.clone(),
                         stderr: ctx.stderr.clone(),
                     });
-                    if !passed {
-                        gradient = Some(result);
-                        return Ok(ValidationPipelineResult {
-                            results: ValidationResults {
-                                system,
-                                output,
-                                semantic,
-                                gradient,
-                                consensus,
-                            },
-                            passed: false,
-                            blocking_reason,
-                        });
-                    }
-                    gradient = Some(result);
                 }
                 ValidatorKind::Output => {
-                    output = Some(OutputValidationResult {
+                    results.output = Some(OutputValidationResult {
                         success: passed,
                         error: if passed {
                             None
@@ -767,21 +777,6 @@ impl ValidationPipeline {
                             Some(result.reasoning.clone())
                         },
                     });
-                    if !passed {
-                        gradient = Some(result);
-                        return Ok(ValidationPipelineResult {
-                            results: ValidationResults {
-                                system,
-                                output,
-                                semantic,
-                                gradient,
-                                consensus,
-                            },
-                            passed: false,
-                            blocking_reason,
-                        });
-                    }
-                    gradient = Some(result);
                 }
                 ValidatorKind::Semantic | ValidatorKind::MultiJudge => {
                     // For MultiJudge, try to reconstruct the consensus struct from metadata.
@@ -790,44 +785,30 @@ impl ValidationPipeline {
                             if let Ok(c) =
                                 serde_json::from_value::<MultiJudgeConsensus>(raw.clone())
                             {
-                                consensus = Some(c);
+                                results.consensus = Some(c);
                             }
                         }
                     }
-                    let sem = SemanticValidationResult {
+                    results.semantic = Some(SemanticValidationResult {
                         success: passed,
                         score: result.score,
                         reasoning: result.reasoning.clone(),
-                    };
-                    if !passed {
-                        semantic = Some(sem);
-                        gradient = Some(result);
-                        return Ok(ValidationPipelineResult {
-                            results: ValidationResults {
-                                system,
-                                output,
-                                semantic,
-                                gradient,
-                                consensus,
-                            },
-                            passed: false,
-                            blocking_reason,
-                        });
-                    }
-                    semantic = Some(sem);
-                    gradient = Some(result);
+                    });
                 }
+            }
+            results.gradients.push(result);
+
+            if !passed {
+                return Ok(ValidationPipelineResult {
+                    results,
+                    passed: false,
+                    blocking_reason,
+                });
             }
         }
 
         Ok(ValidationPipelineResult {
-            results: ValidationResults {
-                system,
-                output,
-                semantic,
-                gradient,
-                consensus,
-            },
+            results,
             passed: true,
             blocking_reason: None,
         })
@@ -997,6 +978,109 @@ mod tests {
             text.contains("judge fault") && text.contains("haiku-judge-agent"),
             "got: {text}"
         );
+    }
+
+    // ── Every validator's score (ADR-017) ─────────────────────────────────────
+
+    /// A validator that always answers the same score and confidence.
+    struct Fixed(f64, f64);
+
+    #[async_trait::async_trait]
+    impl GradientValidator for Fixed {
+        async fn validate(&self, _ctx: &ValidationContext) -> anyhow::Result<GradientResult> {
+            Ok(make_gradient_result(self.0, self.1))
+        }
+    }
+
+    fn entry(kind: ValidatorKind, score: f64, confidence: f64) -> ValidatorEntry {
+        ValidatorEntry {
+            kind,
+            validator: Box::new(Fixed(score, confidence)),
+            min_score: 0.7,
+            min_confidence: 0.0,
+        }
+    }
+
+    async fn run(entries: Vec<ValidatorEntry>) -> ValidationPipelineResult {
+        let ctx = ValidationContext {
+            task: "test".to_string(),
+            output: "done".to_string(),
+            exit_code: 0,
+            stderr: String::new(),
+            worker_mounts: vec![],
+            policy_violations: vec![],
+            tool_trajectory: vec![],
+        };
+        ValidationPipeline::new(entries)
+            .validate(&ctx)
+            .await
+            .expect("the pipeline runs")
+    }
+
+    /// The score and confidence of each validator, as they are stored.
+    fn stored_scores(results: &ValidationResults) -> Vec<(f64, f64)> {
+        serde_json::to_value(results).unwrap()["gradients"]
+            .as_array()
+            .expect("the results hold a list of scores")
+            .iter()
+            .map(|g| {
+                (
+                    g["score"].as_f64().unwrap(),
+                    g["confidence"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_validators_score_is_kept_in_the_order_they_ran() {
+        let result = run(vec![
+            entry(ValidatorKind::System, 0.85, 1.0),
+            entry(ValidatorKind::Output, 1.0, 0.95),
+            entry(ValidatorKind::Semantic, 0.75, 0.6),
+            entry(ValidatorKind::Semantic, 0.9, 0.7),
+        ])
+        .await;
+        assert!(result.passed);
+        assert_eq!(
+            stored_scores(&result.results),
+            vec![(0.85, 1.0), (1.0, 0.95), (0.75, 0.6), (0.9, 0.7)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_output_keeps_the_scores_up_to_the_one_that_rejected_it() {
+        let result = run(vec![
+            entry(ValidatorKind::System, 0.85, 1.0),
+            entry(ValidatorKind::Semantic, 0.3, 0.9),
+            entry(ValidatorKind::Semantic, 1.0, 1.0),
+        ])
+        .await;
+        assert!(!result.passed);
+        assert_eq!(
+            stored_scores(&result.results),
+            vec![(0.85, 1.0), (0.3, 0.9)],
+            "the validator after the rejection did not run"
+        );
+    }
+
+    /// An iteration stored before every score was kept holds one, or none,
+    /// under `gradient`: it is read with the score it has.
+    #[test]
+    fn results_stored_with_one_score_are_read_with_it() {
+        let stored = |gradient: Value| {
+            serde_json::from_value::<ValidationResults>(serde_json::json!({
+                "system": null,
+                "output": null,
+                "semantic": null,
+                "gradient": gradient,
+                "consensus": null,
+            }))
+            .expect("results stored before are read")
+        };
+        let one = stored(serde_json::to_value(make_gradient_result(0.85, 0.9)).unwrap());
+        assert_eq!(stored_scores(&one), vec![(0.85, 0.9)]);
+        assert!(stored_scores(&stored(Value::Null)).is_empty());
     }
 
     // ── MultiJudgeConsensus ───────────────────────────────────────────────────

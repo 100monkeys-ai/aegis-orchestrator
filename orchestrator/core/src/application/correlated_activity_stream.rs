@@ -485,7 +485,7 @@ fn execution_to_history(execution: &Execution) -> Vec<CorrelatedActivityEvent> {
         }
 
         if let Some(results) = &iteration.validation_results {
-            if let Some(gradient) = &results.gradient {
+            if let Some(gradient) = results.last_gradient() {
                 history.push(normalize_domain_event(
                     &DomainEvent::Execution(ExecutionEvent::Validation(
                         ValidationEvent::GradientValidationPerformed {

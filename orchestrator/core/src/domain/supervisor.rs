@@ -1356,8 +1356,7 @@ impl Supervisor {
                         // a metadata HashMap catchall so no judge-emitted data is lost.
                         let feedback = pipeline_result
                             .results
-                            .gradient
-                            .as_ref()
+                            .last_gradient()
                             .and_then(|g| serde_json::to_string_pretty(g).ok())
                             .unwrap_or_else(|| blocking_reason.clone());
                         last_end = Some(AttemptEnd::Cause(format!(

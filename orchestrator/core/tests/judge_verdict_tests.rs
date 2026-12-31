@@ -441,7 +441,8 @@ async fn iteration_2_verdict_is_read_as_score_one_and_passes_the_threshold() {
         "a verdict scoring 1.0 must pass a 0.7 threshold, blocked by: {:?}",
         result.blocking_reason
     );
-    let gradient = result.results.gradient.expect("the verdict is recorded");
+    let gradient = result.results.last_gradient();
+    let gradient = gradient.expect("the verdict is recorded");
     assert_eq!(gradient.score, 1.0, "the verdict's score is read as given");
 }
 
