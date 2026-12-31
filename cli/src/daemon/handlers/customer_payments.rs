@@ -23,6 +23,11 @@ use stripe_core::charge::ListCharge;
 
 use super::*;
 
+#[path = "billing_comparison.rs"]
+mod billing_comparison;
+
+pub(crate) use billing_comparison::{BillingComparison, INTERVAL as COMPARISON_INTERVAL};
+
 /// All that is asked of Stripe for one answer takes no longer than this.
 const STRIPE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Stripe's pages of 100 that are read, of subscriptions and of invoices.
@@ -312,15 +317,30 @@ async fn read_stripe(stripe: &stripe::Client) -> Result<AtStripe, stripe::Stripe
     Ok(found)
 }
 
-/// The operators' route, over the daemon's own store and Stripe key.
-pub(crate) fn routes(state: &AppState) -> Router {
-    customer_payments_router(Arc::new(Books {
+/// The daemon's own store and Stripe key.
+fn books_of(state: &AppState) -> Books {
+    Books {
         kept: state.billing_repo.clone(),
         stripe: state
             .billing_config
             .as_ref()
             .and_then(stripe_client_from_config),
-    }))
+    }
+}
+
+/// The operators' route.
+pub(crate) fn routes(state: &AppState) -> Router {
+    customer_payments_router(Arc::new(books_of(state)))
+}
+
+/// The daily comparison, where there is a store and a Stripe key to compare.
+pub(crate) fn comparison(state: &AppState) -> Option<Arc<BillingComparison>> {
+    comparison_over(books_of(state))
+}
+
+fn comparison_over(books: Books) -> Option<Arc<BillingComparison>> {
+    (books.kept.is_some() && books.stripe.is_some())
+        .then(|| Arc::new(BillingComparison::new(Arc::new(books))))
 }
 
 fn customer_payments_router(books: Arc<dyn PaymentBooks>) -> Router {

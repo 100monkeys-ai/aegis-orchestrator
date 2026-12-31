@@ -216,6 +216,9 @@ fn the_daemon_routes_customers_payments() {
     assert!(src.contains("customer_payments::routes("));
 }
 
+#[path = "billing_comparison_tests.rs"]
+mod compared_daily;
+
 /// What is read from Stripe itself, at the stand-in for Stripe.
 mod at_the_stand_in {
     use super::*;

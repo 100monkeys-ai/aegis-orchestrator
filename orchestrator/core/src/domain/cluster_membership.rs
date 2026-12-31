@@ -171,9 +171,10 @@ impl ClusterDutyName {
     pub const ENDED_RUNS: Self = Self("ended-runs");
     pub const SEAL_RUN_SESSION_END: Self = Self("seal-run-session-end");
     pub const TOOL_APPROVAL_NOTICES: Self = Self("tool-approval-notices");
+    pub const BILLING_COMPARISON: Self = Self("billing-comparison");
 
     /// Every cluster duty this binary knows (ADR-152 D2.4).
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::VOLUME_TTL_CLEANUP,
         Self::RATE_LIMIT_COUNTER_CLEANUP,
         Self::DISCOVERY_BACKFILL,
@@ -190,6 +191,7 @@ impl ClusterDutyName {
         Self::ENDED_RUNS,
         Self::SEAL_RUN_SESSION_END,
         Self::TOOL_APPROVAL_NOTICES,
+        Self::BILLING_COMPARISON,
     ];
 
     /// A name for a duty the catalogue above does not hold (tests).
@@ -304,6 +306,7 @@ mod tests {
                 "ended-runs",
                 "seal-run-session-end",
                 "tool-approval-notices",
+                "billing-comparison",
             ]
         );
     }

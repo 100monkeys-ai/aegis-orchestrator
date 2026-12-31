@@ -5699,6 +5699,20 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         );
     }
+    if let Some(comparison) =
+        crate::daemon::handlers::billing::customer_payments::comparison(&app_state)
+    {
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::BILLING_COMPARISON,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                crate::daemon::handlers::billing::customer_payments::COMPARISON_INTERVAL,
+            ),
+            move |tenure| {
+                let comparison = comparison.clone();
+                async move { comparison.tick(tenure).await }
+            },
+        );
+    }
 
     let team_entry = app_state.tenant_middleware_state();
     let app = create_router(Arc::new(app_state), iam_service.clone(), vault_audit);

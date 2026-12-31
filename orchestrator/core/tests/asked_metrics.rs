@@ -15,6 +15,8 @@ use aegis_orchestrator_core::infrastructure::cluster::overview::METRIC_SERIES;
 /// metric renamed here is renamed there too.
 const ASKED: &[&str] = &[
     "aegis_agent_lifecycle_operations_total",
+    "aegis_billing_comparison_last_success_timestamp_seconds",
+    "aegis_billing_differences",
     "aegis_cluster_health_status",
     "aegis_cluster_heartbeat_age_seconds",
     "aegis_cluster_peers",
