@@ -17,6 +17,7 @@
 use crate::domain::step_log::{LiveOutput, LogStream};
 use crate::domain::workspace_secrets::{scrubbed_as, SecretRef, SHORTEST_SCRUBBED};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// How much of the beginning of each stream a run's step keeps.
@@ -90,14 +91,87 @@ impl KeptOutput {
     }
 }
 
-/// The line that stands for `bytes` left out. The worker, which may shorten
-/// an output again, reads the number back.
-fn left_out_line(bytes: u64) -> String {
-    format!(
-        "\n[{bytes} bytes left out here. AEGIS keeps the beginning and the end of a step's \
-         output and no copy of the rest; to keep all of it, write it to a file and keep that \
-         as an artifact.]\n"
-    )
+/// What a cut says to a step, which can keep a file as an artifact. The worker,
+/// which may shorten an output again, knows the line by these words.
+const OF_A_STEP: &str = "AEGIS keeps the beginning and the end of a step's output and no copy of the rest; to keep all of it, write it to a file and keep that as an artifact.";
+/// What a cut says to a command on a host, which can keep none.
+const OF_A_COMMAND: &str =
+    "AEGIS keeps the beginning and the end of a command's output and no copy of the rest.";
+
+/// The line that stands for `bytes` left out, with the words for whose output
+/// it is.
+fn left_out_line(bytes: u64, words: &str) -> String {
+    format!("\n[{bytes} bytes left out here. {words}]\n")
+}
+
+/// Each such line of `text`: where it stands, and the bytes it names.
+fn left_out_lines(text: &str) -> Vec<(Range<usize>, u64)> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find("\n[").map(|found| found + at) {
+        at = open + 1;
+        let named = &text[open + 2..];
+        let digits = named.bytes().take_while(u8::is_ascii_digit).count();
+        let Ok(bytes) = named[..digits].parse::<u64>() else {
+            continue;
+        };
+        let line = [OF_A_STEP, OF_A_COMMAND]
+            .map(|words| left_out_line(bytes, words))
+            .into_iter()
+            .find(|line| text[open..].starts_with(line));
+        if let Some(line) = line {
+            at = open + line.len();
+            lines.push((open..at, bytes));
+        }
+    }
+    lines
+}
+
+/// `text`, a command's output that may have been cut already, with at most
+/// `first` bytes of its beginning and `last` of its end. The line of an earlier
+/// cut is kept whole or counted into the new one, so the number stays true.
+pub fn cut_again(text: &str, first: usize, last: usize) -> String {
+    if text.len() <= first.saturating_add(last) {
+        return text.to_string();
+    }
+    let mut head = text.floor_char_boundary(first);
+    let mut tail = text.ceil_char_boundary(text.len() - last);
+    let (mut earlier, mut lines) = (0u64, 0);
+    for (line, bytes) in left_out_lines(text) {
+        if line.start < tail && line.end > head {
+            head = head.min(line.start);
+            tail = tail.max(line.end);
+            earlier = earlier.saturating_add(bytes);
+            lines += line.len();
+        }
+    }
+    let left_out = earlier.saturating_add((tail - head - lines) as u64);
+    let line = left_out_line(left_out, OF_A_COMMAND);
+    format!("{}{line}{}", &text[..head], &text[tail..])
+}
+
+/// Values that are taken out of any number of texts, and each line of one. What
+/// finds them is made once: that is what takes time and memory.
+pub struct HiddenValues(Arc<Known>);
+
+impl HiddenValues {
+    pub fn new(secrets: &HashMap<SecretRef, String>) -> Self {
+        let mut secrets = named(secrets);
+        secrets.extend(lines_of(&secrets));
+        Self(Arc::new(Known::new(secrets)))
+    }
+
+    /// All of `text` with each value replaced by its name.
+    pub fn taken_out_of(&self, text: &str) -> String {
+        if text.is_empty() || self.0.secrets.is_empty() {
+            return text.to_string();
+        }
+        let mut left = Vec::with_capacity(text.len());
+        let mut filter = SecretFilter::of(self.0.clone());
+        filter.take(text.as_bytes(), &mut |bytes| left.extend_from_slice(bytes));
+        filter.finish(&mut |bytes| left.extend_from_slice(bytes));
+        String::from_utf8_lossy(&left).into_owned()
+    }
 }
 
 /// One stream of a step, read as it is written.
@@ -130,6 +204,20 @@ impl StreamCapture {
             live: keep.live.clone(),
             stream,
         }
+    }
+
+    /// Hide each line of a secret of several lines too, where it stands
+    /// alone: a program may print one line of a key.
+    pub fn each_line_hidden(mut self) -> Self {
+        self.secrets.hide_lines();
+        self
+    }
+
+    /// It is the output of a command on a host, not of a run's step: where it
+    /// is cut, no artifact is advised.
+    pub fn of_a_command(mut self) -> Self {
+        self.kept.words = OF_A_COMMAND;
+        self
     }
 
     /// Take in the next piece of the stream, however it was divided.
@@ -178,52 +266,173 @@ impl StreamCapture {
     }
 }
 
-/// One value looked for in the stream, byte by byte (Knuth, Morris, Pratt).
+/// One value looked for in the stream.
+#[derive(Clone)]
 struct Secret {
     value: Vec<u8>,
     shown: String,
-    /// For each length of a matched beginning, the next shorter beginning
-    /// that also ends there.
-    shorter: Vec<usize>,
-    /// How much of the value the stream's last bytes match.
-    matched: usize,
 }
 
 impl Secret {
     fn new(value: &str, shown: String) -> Self {
-        let value = value.as_bytes().to_vec();
-        let mut shorter = vec![0; value.len() + 1];
-        let mut length = 0;
-        for at in 1..value.len() {
-            while length > 0 && value[at] != value[length] {
-                length = shorter[length];
-            }
-            if value[at] == value[length] {
-                length += 1;
-            }
-            shorter[at + 1] = length;
-        }
         Self {
-            value,
+            value: value.as_bytes().to_vec(),
             shown,
-            shorter,
-            matched: 0,
+        }
+    }
+}
+
+/// The `secrets` that are long enough to be looked for.
+fn named(secrets: &HashMap<SecretRef, String>) -> Vec<Secret> {
+    secrets
+        .iter()
+        .filter(|(_, value)| value.len() >= SHORTEST_SCRUBBED)
+        .map(|(reference, value)| Secret::new(value, scrubbed_as(reference)))
+        .collect()
+}
+
+/// Each line of those of `secrets` that have several, by the same name.
+fn lines_of(secrets: &[Secret]) -> Vec<Secret> {
+    let mut lines = Vec::new();
+    for secret in secrets {
+        let value = String::from_utf8_lossy(&secret.value);
+        for line in value.lines() {
+            if line.len() >= SHORTEST_SCRUBBED && line.len() < value.len() {
+                lines.push(Secret::new(line, secret.shown.clone()));
+            }
+        }
+    }
+    lines
+}
+
+/// The values looked for, and what finds them.
+struct Known {
+    secrets: Vec<Secret>,
+    search: Search,
+}
+
+impl Known {
+    fn new(secrets: Vec<Secret>) -> Self {
+        Self {
+            search: Search::new(&secrets),
+            secrets,
+        }
+    }
+}
+
+/// A beginning of one or more of the values, as a [`Search`] holds it; the
+/// first one is the empty beginning. Others are named by their place there, so
+/// a 0 stands for the empty one, or for none.
+#[derive(Clone, Copy, Default)]
+struct Beginning {
+    /// Its last byte.
+    byte: u8,
+    /// The first of the beginnings that are one byte longer.
+    longer: u32,
+    /// The next of those that are one byte longer than the same one.
+    beside: u32,
+    /// The longest shorter beginning that it ends with.
+    shorter: u32,
+    /// The longest value that it ends with.
+    ends: Option<u32>,
+    /// How many of its last bytes may still turn out to begin a value.
+    open: u32,
+}
+
+/// Looks for all values at once, byte by byte (Aho and Corasick), so a byte
+/// costs the same however many values there are.
+struct Search {
+    beginnings: Vec<Beginning>,
+    /// The beginnings of one byte, by that byte: most bytes of a stream ask
+    /// for one.
+    of_one: Vec<u32>,
+}
+
+impl Search {
+    fn new(secrets: &[Secret]) -> Self {
+        let mut search = Self {
+            beginnings: vec![Beginning::default()],
+            of_one: vec![0; 256],
+        };
+        for (index, secret) in secrets.iter().enumerate() {
+            search.add(&secret.value, index as u32);
+        }
+        search.link();
+        search
+    }
+
+    fn beginning(&self, at: u32) -> Beginning {
+        self.beginnings[at as usize]
+    }
+
+    fn add(&mut self, value: &[u8], index: u32) {
+        let mut at = 0;
+        for &byte in value {
+            let mut longer = self.longer_by(at, byte);
+            if longer == 0 {
+                longer = self.beginnings.len() as u32;
+                let beside = std::mem::replace(&mut self.beginnings[at as usize].longer, longer);
+                self.beginnings.push(Beginning {
+                    byte,
+                    beside,
+                    ..Beginning::default()
+                });
+                if at == 0 {
+                    self.of_one[usize::from(byte)] = longer;
+                }
+            }
+            at = longer;
+        }
+        let ends = &mut self.beginnings[at as usize].ends;
+        *ends = ends.or(Some(index));
+    }
+
+    /// Fill in what each beginning ends with, the shorter ones first.
+    fn link(&mut self) {
+        let mut next = VecDeque::from([(0, 0)]);
+        while let Some((at, length)) = next.pop_front() {
+            let mut longer = self.beginning(at).longer;
+            while longer != 0 {
+                let shorter = match at {
+                    0 => 0,
+                    _ => self.after(self.beginning(at).shorter, self.beginning(longer).byte),
+                };
+                let ending = self.beginning(shorter);
+                let this = &mut self.beginnings[longer as usize];
+                this.shorter = shorter;
+                this.ends = this.ends.or(ending.ends);
+                this.open = if this.longer == 0 {
+                    ending.open
+                } else {
+                    length + 1
+                };
+                next.push_back((longer, length + 1));
+                longer = this.beside;
+            }
         }
     }
 
-    /// Whether `byte` ends an occurrence of the value.
-    fn ends_with(&mut self, byte: u8) -> bool {
-        while self.matched > 0 && self.value[self.matched] != byte {
-            self.matched = self.shorter[self.matched];
+    /// The beginning that is `at` and `byte`, or 0.
+    fn longer_by(&self, at: u32, byte: u8) -> u32 {
+        if at == 0 {
+            return self.of_one[usize::from(byte)];
         }
-        if self.value[self.matched] == byte {
-            self.matched += 1;
+        let mut longer = self.beginning(at).longer;
+        while longer != 0 && self.beginning(longer).byte != byte {
+            longer = self.beginning(longer).beside;
         }
-        let whole = self.matched == self.value.len();
-        if whole {
-            self.matched = self.shorter[self.matched];
+        longer
+    }
+
+    /// The longest beginning that `at` and `byte` end with.
+    fn after(&self, mut at: u32, byte: u8) -> u32 {
+        loop {
+            let longer = self.longer_by(at, byte);
+            if longer != 0 || at == 0 {
+                return longer;
+            }
+            at = self.beginning(at).shorter;
         }
-        whole
     }
 }
 
@@ -239,7 +448,9 @@ struct Covered {
 /// the bytes that may still turn out to begin one, so never more than the
 /// longest secret and the piece at hand.
 struct SecretFilter {
-    secrets: Vec<Secret>,
+    known: Arc<Known>,
+    /// The longest beginning that the stream's last bytes are.
+    at: u32,
     /// The bytes held back, and the place of the first of them.
     held: Vec<u8>,
     held_from: u64,
@@ -251,12 +462,14 @@ struct SecretFilter {
 
 impl SecretFilter {
     fn new(secrets: &HashMap<SecretRef, String>) -> Self {
+        Self::of(Arc::new(Known::new(named(secrets))))
+    }
+
+    /// Look for what is `known`, from the beginning of a stream.
+    fn of(known: Arc<Known>) -> Self {
         Self {
-            secrets: secrets
-                .iter()
-                .filter(|(_, value)| value.len() >= SHORTEST_SCRUBBED)
-                .map(|(reference, value)| Secret::new(value, scrubbed_as(reference)))
-                .collect(),
+            known,
+            at: 0,
             held: Vec::new(),
             held_from: 0,
             found: VecDeque::new(),
@@ -264,22 +477,31 @@ impl SecretFilter {
         }
     }
 
+    /// Look for each line of the secrets as well, by the same name.
+    fn hide_lines(&mut self) {
+        let mut secrets = self.known.secrets.clone();
+        secrets.extend(lines_of(&secrets));
+        self.known = Arc::new(Known::new(secrets));
+    }
+
     fn take(&mut self, piece: &[u8], pass: &mut impl FnMut(&[u8])) {
-        if self.secrets.is_empty() {
+        let known = self.known.clone();
+        if known.secrets.is_empty() {
             return pass(piece);
         }
         let mut at = self.held_from + self.held.len() as u64;
         self.held.extend_from_slice(piece);
         for &byte in piece {
             at += 1;
-            for index in 0..self.secrets.len() {
-                if self.secrets[index].ends_with(byte) {
-                    self.cover(at - self.secrets[index].value.len() as u64, at, index);
-                }
+            self.at = known.search.after(self.at, byte);
+            // The longest value that ends here. The others are parts of it.
+            if let Some(index) = known.search.beginning(self.at).ends {
+                let index = index as usize;
+                self.cover(at - known.secrets[index].value.len() as u64, at, index);
             }
         }
-        let undecided = self.secrets.iter().map(|s| s.matched).max().unwrap_or(0);
-        self.pass_on(at - undecided as u64, pass);
+        let open = known.search.beginning(self.at).open;
+        self.pass_on(at - u64::from(open), pass);
     }
 
     fn finish(&mut self, pass: &mut impl FnMut(&[u8])) {
@@ -310,7 +532,7 @@ impl SecretFilter {
         let mut from = self.hidden_to.max(self.held_from);
         while let Some(next) = self.found.front().filter(|next| next.from < to) {
             pass(&self.held[place(from)..place(next.from)]);
-            pass(self.secrets[next.secret].shown.as_bytes());
+            pass(self.known.secrets[next.secret].shown.as_bytes());
             from = next.to;
             self.hidden_to = from;
             self.found.pop_front();
@@ -374,6 +596,8 @@ struct Ends {
     first_full: bool,
     last: String,
     left_out: u64,
+    /// What the line for the rest says.
+    words: &'static str,
 }
 
 impl Ends {
@@ -385,6 +609,7 @@ impl Ends {
             first_full: false,
             last: String::new(),
             left_out: 0,
+            words: OF_A_STEP,
         }
     }
 
@@ -414,7 +639,8 @@ impl Ends {
     fn finish(mut self) -> String {
         self.leave_out();
         if self.left_out > 0 {
-            self.first.push_str(&left_out_line(self.left_out));
+            let line = left_out_line(self.left_out, self.words);
+            self.first.push_str(&line);
         }
         self.first.push_str(&self.last);
         self.first
@@ -574,6 +800,106 @@ mod tests {
             assert!(stream.kept.last.capacity() <= 1024 * 1024);
         }
         assert_eq!(stream.finish().written, 2000 * piece.len() as u64);
+    }
+
+    /// A line of a secret is hidden alone, and the whole of it still as one.
+    #[test]
+    fn each_line_of_a_secret_is_hidden_alone_and_together() {
+        let keep = keep(1024, 1024, &[("ci#key", "BEGIN\nabcdef\nxy\nEND.")]);
+        for (output, text) in [
+            ("<abcdef>", "<[secret ci#key]>"),
+            ("<BEGIN\nabcdef>", "<[secret ci#key]\n[secret ci#key]>"),
+            ("<BEGIN\nabcdef\nxy\nEND.>", "<[secret ci#key]>"),
+            // Too short to be looked for alone.
+            ("<xy>", "<xy>"),
+        ] {
+            for size in 1..=output.len() {
+                let mut stream = StreamCapture::of(&keep, LogStream::Stdout).each_line_hidden();
+                for piece in output.as_bytes().chunks(size) {
+                    stream.take(piece);
+                }
+                assert_eq!(stream.finish().text, text, "{output:?} in {size}");
+            }
+        }
+    }
+
+    /// The search costs the same for each byte however many lines a secret
+    /// has: looked for one by one, these take many times as long.
+    #[test]
+    fn a_secret_of_thousands_of_lines_does_not_slow_the_reading() {
+        let lines: Vec<String> = (0..8000).map(|n| format!("line-{n:05}-of-a-key")).collect();
+        let keep = keep(1024, 1024, &[("ci#key", &lines.join("\n"))]);
+        let mut output = "an ordinary line of a build\n".repeat(10_000);
+        output.push_str("line-07999-of-a-key\nline-07999-of-another\n");
+        let began = std::time::Instant::now();
+        let mut stream = StreamCapture::of(&keep, LogStream::Stdout).each_line_hidden();
+        for piece in output.as_bytes().chunks(4096) {
+            stream.take(piece);
+        }
+        let text = stream.finish().text;
+        let took = began.elapsed();
+        assert!(text.ends_with("build\n[secret ci#key]\nline-07999-of-another\n"));
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    /// The worker knows a step's line by these very words.
+    #[test]
+    fn the_line_of_a_steps_cut_is_as_the_worker_reads_it() {
+        let text = captured(&[b'x'; 100], 7, &keep(10, 10, &[]));
+        let (first, last) = ("x".repeat(10), "x".repeat(10));
+        assert_eq!(
+            text,
+            format!("{first}\n[80 bytes left out here. AEGIS keeps the beginning and the end of a step's output and no copy of the rest; to keep all of it, write it to a file and keep that as an artifact.]\n{last}")
+        );
+    }
+
+    /// All of a text is kept, and nothing of a value or of one of its lines.
+    #[test]
+    fn a_text_without_its_secrets_is_whole() {
+        let secrets = keep(0, 0, &[("ci#key", "abcdef\nghijkl")]).secrets;
+        let hidden = HiddenValues::new(&secrets);
+        let long = "─".repeat(200_000);
+        let text = hidden.taken_out_of(&format!("ghijkl{long}abcdef\nghijkl"));
+        assert_eq!(text, format!("[secret ci#key]{long}[secret ci#key]"));
+        // Each text is one of its own: what one ends with begins no value in
+        // the next.
+        for (text, left) in [
+            ("", ""),
+            ("an abc", "an abc"),
+            ("def", "def"),
+            ("ghijkl", "[secret ci#key]"),
+        ] {
+            assert_eq!(hidden.taken_out_of(text), left);
+        }
+        let none = HiddenValues::new(&HashMap::new());
+        assert_eq!(none.taken_out_of("ghijkl"), "ghijkl");
+    }
+
+    /// An output cut twice still says how much of the first is missing,
+    /// wherever the first cut's line stands to the second's.
+    #[test]
+    fn an_output_cut_again_names_all_that_is_missing() {
+        let output = format!("it began\n{}\n97 passed\n", "é".repeat(5000));
+        let once = captured(output.as_bytes(), 4096, &keep(1000, 3000, &[]));
+        for first in [0, 1, 10, 500, 999, 1000, 1001, 1100, 1300, 2000] {
+            for last in [0, 1, 11, 500, 2999, 3000, 3001, 3100] {
+                let twice = cut_again(&once, first, last);
+                // Two, where the first cut's line is in what is kept.
+                let lines = left_out_lines(&twice);
+                let begin = &twice[..lines[0].0.start];
+                let end = &twice[lines[lines.len() - 1].0.end..];
+                assert!(output.starts_with(begin), "{first} and {last}");
+                assert!(output.ends_with(end), "{first} and {last}");
+                let named: usize = lines.iter().map(|(_, bytes)| *bytes as usize).sum();
+                let theirs: usize = lines.iter().map(|(line, _)| line.len()).sum();
+                assert_eq!(
+                    twice.len() - theirs + named,
+                    output.len(),
+                    "{first} and {last}"
+                );
+            }
+        }
+        assert_eq!(cut_again("all of it\n", 4, 6), "all of it\n");
     }
 
     /// Whoever reads such an output as a whole tells a cut one by its length.

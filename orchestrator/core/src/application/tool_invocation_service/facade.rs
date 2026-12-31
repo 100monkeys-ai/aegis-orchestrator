@@ -5158,6 +5158,7 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_scope: &TenantScope,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
+        use crate::application::edge::fleet::answered_output::AnsweredOutput;
         let dispatcher = self.edge_dispatcher.as_ref()?;
         let resolver = self.edge_resolver.as_ref()?;
 
@@ -5224,6 +5225,10 @@ impl ToolInvocationService {
         };
 
         let node_id = resolved_node?;
+        let answered = match AnsweredOutput::new(tool_name, args, 1) {
+            Ok(answered) => answered,
+            Err(e) => return Some(Err(edge_refusal("edge dispatch", e.into()))),
+        };
 
         // Build args struct.
         let args_struct: prost_types::Struct =
@@ -5253,14 +5258,25 @@ impl ToolInvocationService {
         };
 
         match dispatcher.dispatch(dispatch_req).await {
-            Ok(result) => Some(Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "ok": result.ok,
-                "exit_code": result.exit_code,
-                "stdout": String::from_utf8_lossy(&result.stdout).to_string(),
-                "stderr": String::from_utf8_lossy(&result.stderr).to_string(),
-                "error_kind": result.error_kind,
-                "error_message": result.error_message,
-            })))),
+            Ok(result) => {
+                let whole = answered.may_be_structured() && result.structured_result.is_some();
+                let told = |stream: &[u8]| {
+                    let text = String::from_utf8_lossy(stream);
+                    if whole {
+                        text.into_owned()
+                    } else {
+                        answered.stream(&text)
+                    }
+                };
+                Some(Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "ok": result.ok,
+                    "exit_code": result.exit_code,
+                    "stdout": told(&result.stdout),
+                    "stderr": told(&result.stderr),
+                    "error_kind": answered.error(&result.error_kind),
+                    "error_message": answered.error(&result.error_message),
+                }))))
+            }
             Err(e) => Some(Err(edge_refusal("edge dispatch", e))),
         }
     }
@@ -5308,6 +5324,7 @@ impl ToolInvocationService {
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_scope: &TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::application::edge::fleet::answered_output::AnsweredOutput;
         use crate::application::edge::fleet::dispatcher::FleetEvent;
         let resolver = self.edge_resolver.as_ref().ok_or_else(|| {
             SealSessionError::InternalError(
@@ -5347,6 +5364,12 @@ impl ToolInvocationService {
             .resolve(tenant, &target)
             .await
             .map_err(|e| edge_refusal("resolve", e))?;
+        let answered = AnsweredOutput::new(
+            &tool_name,
+            args.get("args").unwrap_or(&Value::Null),
+            resolved.len(),
+        )
+        .map_err(|e| edge_refusal("edge dispatch", e.into()))?;
 
         // The caller may name the run's id, so it can cancel the run while
         // this call waits for it.
@@ -5410,19 +5433,22 @@ impl ToolInvocationService {
                         "ok": ok,
                         "exit_code": exit_code,
                     });
+                    let result = result.filter(|_| answered.may_be_structured());
+                    let whole = result.is_some();
                     if let Some(result) = result {
                         host["result"] = result;
                     }
-                    if !stdout.is_empty() {
-                        host["stdout"] = serde_json::json!(stdout);
-                    }
-                    if !stderr.is_empty() {
-                        host["stderr"] = serde_json::json!(stderr);
+                    for (name, text) in [("stdout", stdout), ("stderr", stderr)] {
+                        if whole && !text.is_empty() {
+                            host[name] = serde_json::json!(text);
+                        } else if !text.is_empty() {
+                            host[name] = serde_json::json!(answered.stream(&text));
+                        }
                     }
                     if !ok {
-                        host["error"] = serde_json::json!(error_message
-                            .or(error_kind)
-                            .unwrap_or_else(|| "failed".to_string()));
+                        let why = error_message.or(error_kind);
+                        let why = why.as_deref().unwrap_or("failed");
+                        host["error"] = serde_json::json!(answered.error(why));
                     }
                     hosts.push(host);
                 }
@@ -5523,7 +5549,7 @@ fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealS
         EdgeRouterError::CrossTenantAccessDenied { node_id, .. } => {
             CallerAnswer::TenantMismatch(format!("Edge {node_id} is not in your tenant."))
         }
-        EdgeRouterError::InsufficientTargets { .. } => {
+        EdgeRouterError::InsufficientTargets { .. } | EdgeRouterError::SecretsTooLarge(_) => {
             CallerAnswer::InvalidArguments(format!("Invalid tool arguments: {e}"))
         }
         EdgeRouterError::EdgeUnavailable { .. }

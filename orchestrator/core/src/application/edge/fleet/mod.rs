@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! ADR-117 §D — fleet (multi-target) operations.
 
+pub(crate) mod answered_output;
 pub mod cancel;
 pub mod dispatcher;
 pub mod registry;

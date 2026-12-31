@@ -39,6 +39,8 @@ use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::security_context::SecurityContext;
+use aegis_orchestrator_core::domain::step_log::{LiveOutput, LogStream, StepPhase};
+use aegis_orchestrator_core::domain::step_output::{KeptOutput, StreamCapture};
 
 use crate::commands::edge::{grpc, pinned_keys};
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
@@ -1124,7 +1126,6 @@ async fn run_local_cmd(
     args_json: &serde_json::Value,
 ) -> EdgeResult {
     use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::Command;
 
     let command = match args_json.get("command").and_then(|v| v.as_str()) {
@@ -1146,7 +1147,7 @@ async fn run_local_cmd(
         })
         .unwrap_or_default();
     let step_env = match crate::daemon::edge_step_env::StepEnv::from_args(args_json) {
-        Ok(env) => Arc::new(env),
+        Ok(env) => env,
         Err(e) => return error_result("envelope_invalid", format!("cmd.run: {e}")),
     };
     let cwd = args_json
@@ -1198,49 +1199,29 @@ async fn run_local_cmd(
     let stdout = guard.child_mut().stdout.take();
     let stderr = guard.child_mut().stderr.take();
 
-    let cmd_id = inv.command_id.clone();
-    let tx_out = tx.clone();
-    let tx_err = tx.clone();
-    let parts_out = (
+    let parts = (
         session.creds.signing_key.clone(),
         session.creds.node_security_token.clone(),
         node_id_str.to_string(),
         stream_id.to_string(),
-        cmd_id.clone(),
+        inv.command_id.clone(),
     );
-    let parts_err = parts_out.clone();
-    let env_out = step_env.clone();
-    let env_err = step_env;
 
     // Stream stdout and stderr concurrently so the orchestrator sees progress.
-    let stdout_task = tokio::spawn(async move {
-        let Some(s) = stdout else { return Vec::new() };
-        let mut reader = BufReader::new(s).lines();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut seq: u32 = 0;
-        while let Ok(Some(line)) = reader.next_line().await {
-            let mut chunk = env_out.scrub(&line).into_bytes();
-            chunk.push(b'\n');
-            buf.extend_from_slice(&chunk);
-            send_progress_inline(&tx_out, &parts_out, seq, chunk, false).await;
-            seq += 1;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let Some(s) = stderr else { return Vec::new() };
-        let mut reader = BufReader::new(s).lines();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut seq: u32 = 0;
-        while let Ok(Some(line)) = reader.next_line().await {
-            let mut chunk = env_err.scrub(&line).into_bytes();
-            chunk.push(b'\n');
-            buf.extend_from_slice(&chunk);
-            send_progress_inline(&tx_err, &parts_err, seq, chunk, true).await;
-            seq += 1;
-        }
-        buf
-    });
+    let stdout_task = tokio::spawn(read_output(
+        stdout,
+        LogStream::Stdout,
+        step_env.kept(),
+        tx.clone(),
+        parts.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_output(
+        stderr,
+        LogStream::Stderr,
+        step_env.kept(),
+        tx.clone(),
+        parts,
+    ));
 
     let wait_fut = guard.child_mut().wait();
     let timeout = tokio::time::timeout_at(deadline, wait_fut);
@@ -1271,7 +1252,7 @@ async fn run_local_cmd(
     // A process the command left running may hold its output open for good;
     // the command's deadline bounds that wait too.
     let output = async { (stdout_task.await, stderr_task.await) };
-    let Ok((stdout_bytes, stderr_bytes)) = tokio::time::timeout_at(deadline, output).await else {
+    let Ok((stdout, stderr)) = tokio::time::timeout_at(deadline, output).await else {
         return error_result(
             "timeout",
             format!(
@@ -1279,15 +1260,13 @@ async fn run_local_cmd(
             ),
         );
     };
-    let stdout_bytes = stdout_bytes.unwrap_or_default();
-    let stderr_bytes = stderr_bytes.unwrap_or_default();
 
     let code = exit.code().unwrap_or(-1);
     EdgeResult {
         ok: exit.success(),
         exit_code: code,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        stdout: stdout.unwrap_or_default().into_bytes(),
+        stderr: stderr.unwrap_or_default().into_bytes(),
         structured_result: None,
         error_kind: if exit.success() {
             String::new()
@@ -1357,10 +1336,92 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Who a command's progress is from and about: the daemon's key and token, its
+/// node, the stream and the command.
+type ProgressParts = (Arc<SigningKey>, SensitiveString, String, String, String);
+
+/// How much of a command's output is read at once.
+const READ_AT_ONCE: usize = 32 * 1024;
+/// The most bytes of output in one progress event. A gRPC peer refuses a
+/// message over 4 MiB, and that breaks the stream every command shares.
+const PROGRESS_MOST: usize = 64 * 1024;
+
+/// The text of an output, its secrets taken out, that is still to be sent.
+#[derive(Default)]
+struct Unsent(parking_lot::Mutex<String>);
+
+impl LiveOutput for Unsent {
+    fn text(&self, _: LogStream, text: &str) {
+        self.0.lock().push_str(text);
+    }
+    fn from_the_beginning(&self) {}
+    fn phase(&self, _: StepPhase) {}
+    fn container(&self, _: &str) {}
+}
+
+/// Read one stream of a command to its end, in memory that does not grow with
+/// it, and send each piece as progress. Answers what is kept of it: its
+/// beginning and its end, with a line between them that says what is missing,
+/// and one at its end where the reading broke off.
+async fn read_output(
+    source: Option<impl tokio::io::AsyncRead + Unpin>,
+    stream: LogStream,
+    kept: KeptOutput,
+    tx: mpsc::Sender<EdgeEvent>,
+    parts: ProgressParts,
+) -> String {
+    use tokio::io::AsyncReadExt;
+    let Some(mut source) = source else {
+        return String::new();
+    };
+    let unsent = Arc::new(Unsent::default());
+    let mut capture = StreamCapture::of(&kept.told_to(unsent.clone()), stream)
+        .each_line_hidden()
+        .of_a_command();
+    let mut sequence = 0;
+    let mut piece = vec![0; READ_AT_ONCE];
+    let broke = loop {
+        match source.read(&mut piece).await {
+            Ok(0) => break None,
+            Ok(read) => {
+                capture.take(&piece[..read]);
+                send_unsent(&unsent, stream, &mut sequence, &tx, &parts).await;
+            }
+            Err(e) => break Some(e),
+        }
+    };
+    let mut text = capture.finish().text;
+    send_unsent(&unsent, stream, &mut sequence, &tx, &parts).await;
+    if let Some(e) = broke {
+        let line = format!("\n[The reading of this output broke off here, before its end: {e}]\n");
+        text.push_str(&line);
+    }
+    text
+}
+
+/// Send what is unsent of `stream`, in events of at most [`PROGRESS_MOST`].
+async fn send_unsent(
+    unsent: &Unsent,
+    stream: LogStream,
+    sequence: &mut u32,
+    tx: &mpsc::Sender<EdgeEvent>,
+    parts: &ProgressParts,
+) {
+    let text = std::mem::take(&mut *unsent.0.lock());
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        let (chunk, after) = rest.split_at(rest.floor_char_boundary(PROGRESS_MOST));
+        let is_stderr = stream == LogStream::Stderr;
+        send_progress_inline(tx, parts, *sequence, chunk.into(), is_stderr).await;
+        *sequence = sequence.wrapping_add(1);
+        rest = after;
+    }
+}
+
 /// Inline variant of CommandProgress emission used inside the cmd.run streamers.
 async fn send_progress_inline(
     tx: &mpsc::Sender<EdgeEvent>,
-    parts: &(Arc<SigningKey>, SensitiveString, String, String, String),
+    parts: &ProgressParts,
     sequence: u32,
     chunk: Vec<u8>,
     is_stderr: bool,
@@ -1689,6 +1750,158 @@ mod tests {
             }
         }
         assert_eq!(chunks, 2);
+    }
+
+    /// What the daemon answers to a `cmd.run` of `script` with `more`
+    /// arguments, the progress it sent meanwhile, and the size of the largest
+    /// event it sent.
+    #[cfg(target_os = "linux")]
+    async fn ran(script: &str, more: serde_json::Value) -> (EdgeResult, Vec<u8>, usize) {
+        use prost::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EdgeLifecycleConfig {
+            controller_endpoint: "controller.example.test:443".into(),
+            state_dir: dir.path().to_path_buf(),
+            heartbeat_interval: Duration::from_secs(30),
+            reconnect_backoff: vec![Duration::from_secs(1)],
+            capabilities: EdgeCapabilities::default(),
+            security_contexts: vec![],
+            ssh_hub: false,
+            runner: None,
+        };
+        let admitted = admitted_commands(dir.path());
+        let session = EdgeSession {
+            cfg: &cfg,
+            admitted: &admitted,
+            creds: EdgeCredentials {
+                signing_key: Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+                node_security_token: "node-token".into(),
+                node_id_str: SEAL_NODE.to_string(),
+                tenant_id: Some("t-1".to_string()),
+            },
+        };
+        let inv = probe_command("82100000-0000-0000-0000-000000000001", None);
+        let mut args = more;
+        args["command"] = serde_json::json!("/bin/sh");
+        args["args"] = serde_json::json!(["-c", script]);
+        let (tx, mut rx) = mpsc::channel::<EdgeEvent>(8);
+        let running = async move {
+            let result = run_local_cmd(&session, &tx, SEAL_NODE, "stream-821", &inv, &args).await;
+            let id = &inv.command_id;
+            send_result(&tx, &session, SEAL_NODE, "stream-821", id, result)
+                .await
+                .unwrap();
+        };
+        let reading = async move {
+            let (mut result, mut progress, mut largest) = (None, Vec::new(), 0usize);
+            while let Some(event) = rx.recv().await {
+                largest = largest.max(event.encoded_len());
+                match event.event {
+                    Some(OutEv::CommandProgress(p)) => progress.extend(p.chunk),
+                    Some(OutEv::CommandResult(r)) => result = r.result,
+                    _ => {}
+                }
+            }
+            (result.expect("the command is answered"), progress, largest)
+        };
+        tokio::join!(running, reading).1
+    }
+
+    /// zaru ITEM-821: whatever a command prints, here 50 MiB on one line, no
+    /// message is larger than a gRPC peer reads by default (4 MiB), above
+    /// which the stream breaks and the command has no answer. The answer
+    /// holds the beginning and the end, and says what is missing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_that_prints_50_mib_is_answered_within_one_message() {
+        const PRINTED: usize = 50 * 1024 * 1024;
+        let script = format!(
+            "echo it began; head -c {PRINTED} /dev/zero | tr '\\0' x; echo; echo 97 passed; exit 3"
+        );
+        let (result, progress, largest) = ran(&script, serde_json::json!({})).await;
+        assert!(largest < 4 * 1024 * 1024, "a message of {largest} bytes");
+        assert_eq!(result.exit_code, 3);
+        assert_eq!(result.error_kind, "nonzero_exit");
+        assert!(result.stdout.len() < 512 * 1024, "{}", result.stdout.len());
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(stdout.starts_with("it began\nxxx"));
+        assert!(stdout.ends_with("xxx\n97 passed\n"));
+        assert!(stdout.contains(" bytes left out here."));
+        // A command has none: only a run's step can keep one.
+        assert!(!stdout.contains("artifact"));
+        // All of it was told while it ran.
+        assert_eq!(
+            progress.len(),
+            "it began\n".len() + PRINTED + "\n97 passed\n".len()
+        );
+    }
+
+    /// Bytes that are no UTF-8 do not end the reading of a command's output.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_output_that_is_no_text_is_read_to_its_end() {
+        let (result, _, _) = ran("printf 'before\\377\\nafter\\n'", serde_json::json!({})).await;
+        assert!(result.ok, "{} {}", result.error_kind, result.error_message);
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            "before\u{FFFD}\nafter\n"
+        );
+    }
+
+    /// A stream that breaks when it is read.
+    struct Breaks;
+
+    impl tokio::io::AsyncRead for Breaks {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("the pipe broke")))
+        }
+    }
+
+    /// An output whose reading breaks off does not look whole.
+    #[tokio::test]
+    async fn an_output_whose_reading_breaks_off_says_so() {
+        use tokio::io::AsyncReadExt;
+        let kept = crate::daemon::edge_step_env::StepEnv::from_args(&serde_json::json!({}))
+            .unwrap()
+            .kept();
+        let parts = (
+            Arc::new(SigningKey::from_bytes(&[7u8; 32])),
+            "node-token".into(),
+            SEAL_NODE.to_string(),
+            "stream-821".to_string(),
+            "82100000-0000-0000-0000-000000000002".to_string(),
+        );
+        let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
+        let source = Some((&b"before\n"[..]).chain(Breaks));
+        let text = read_output(source, LogStream::Stdout, kept, tx, parts).await;
+        assert!(text.starts_with("before\n"), "{text}");
+        assert!(text.contains("broke off"), "{text}");
+        assert!(text.contains("the pipe broke"), "{text}");
+    }
+
+    /// One line of a secret of several lines is hidden too: a command may
+    /// print a key's line alone, or a word between its lines.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_line_of_a_secret_is_hidden_from_a_commands_output() {
+        let more = serde_json::json!({
+            "env_additions": { "KEY": "((secret.registry/push#key))" },
+            "secrets": { "registry/push#key": "canary-821-a\ncanary-821-b" },
+        });
+        let script = "echo \"$KEY\" | tail -n 1; echo \"$KEY\" | head -n 1 >&2";
+        let (result, progress, _) = ran(script, more).await;
+        assert!(result.ok, "{} {}", result.error_kind, result.error_message);
+        for said in [&result.stdout, &result.stderr] {
+            assert_eq!(
+                String::from_utf8_lossy(said),
+                "[secret registry/push#key]\n"
+            );
+        }
+        assert!(!String::from_utf8_lossy(&progress).contains("canary"));
     }
 
     fn assert_refused(r: &EdgeResult, why: &str) {

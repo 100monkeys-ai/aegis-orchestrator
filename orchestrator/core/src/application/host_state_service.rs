@@ -1967,7 +1967,8 @@ impl HostStateService {
                     hosts.push(HostRun {
                         node_id: node_id.to_string(),
                         ok,
-                        report: result,
+                        // A command has none, whatever its host sends.
+                        report: result.filter(|_| tool != "cmd.run"),
                         error: if ok {
                             None
                         } else {
@@ -2755,6 +2756,39 @@ mod tests {
                 seen
             });
         (guard, task)
+    }
+
+    /// zaru ITEM-821: `cmd.run` has no structured result. One that a host sends
+    /// all the same does not reach the answer of the step that ran it.
+    #[tokio::test]
+    async fn a_structured_result_of_a_command_is_left_out_of_the_steps_answer() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let edge = hub_edge(&tenant, &["shell"]);
+        w.edges.upsert(&edge).await.unwrap();
+        let (guard, seen) = fake_hub(
+            &w,
+            edge.node_id,
+            |_, _| serde_json::json!({ "all": "x".repeat(3 * 1024 * 1024) }),
+        );
+        let run = w
+            .service
+            .invoke_fleet(
+                &tenant,
+                &crate::domain::edge::EdgeTarget::Node(edge.node_id),
+                "cmd.run",
+                serde_json::json!({ "command": "make" }),
+                "host-admin",
+                FleetMode::Sequential,
+                &principal(),
+            )
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(seen.await.unwrap().len(), 1);
+        assert!(run.hosts[0].ok);
+        let size = format!("{run:?}").len();
+        assert!(size < 16 * 1024, "{size} bytes");
     }
 
     /// A host state named for a host by its daemon's id is applied through

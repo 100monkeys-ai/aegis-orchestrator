@@ -313,6 +313,8 @@ pub enum EdgeRouterError {
     DaemonTooOld { node_id: NodeId, needs: EdgeSupport },
     #[error(transparent)]
     SecretsNotRecorded(#[from] crate::domain::edge_secrets::NotRecorded),
+    #[error(transparent)]
+    SecretsTooLarge(#[from] crate::domain::workspace_secrets::SecretsTooLarge),
 }
 
 /// What an edge daemon must declare, among its advertised `local_tools`,

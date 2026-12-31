@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::domain::edge::{EdgeDaemonRepository, EdgeRouterError, EdgeSupport, Enrolment};
 use crate::domain::edge_secrets::{record_before_sending, EdgeSecretLog};
 use crate::domain::shared_kernel::{NodeId, TenantId};
-use crate::domain::workspace_secrets::{SecretRef, EDGE_STEP_SECRETS_ARG};
+use crate::domain::workspace_secrets::{fit_one_command, SecretRef, EDGE_STEP_SECRETS_ARG};
 use crate::infrastructure::aegis_cluster_proto::{
     edge_command::Command as OutCmd, EdgeCommand, EdgeResult, InvokeToolCommand, SealEnvelope,
 };
@@ -119,18 +119,30 @@ impl Drop for Unanswered {
 }
 
 impl DispatchRequest {
-    /// The secrets of its workspace that a `cmd.run` is given, by name.
+    /// The secrets that a `cmd.run` is given.
+    fn secrets(&self) -> Option<&Struct> {
+        let sent = self.args.fields.get(EDGE_STEP_SECRETS_ARG);
+        match &sent.filter(|_| self.tool_name == "cmd.run")?.kind {
+            Some(Kind::StructValue(sent)) => Some(sent),
+            _ => None,
+        }
+    }
+
+    /// Those of its workspace, by name.
     fn secret_names(&self) -> BTreeSet<String> {
-        let sent = match self.args.fields.get(EDGE_STEP_SECRETS_ARG) {
-            Some(sent) if self.tool_name == "cmd.run" => sent,
-            _ => return BTreeSet::new(),
-        };
-        let Some(Kind::StructValue(sent)) = &sent.kind else {
-            return BTreeSet::new();
-        };
+        let names = self.secrets().into_iter().flat_map(|s| s.fields.keys());
         // The edge refuses a name that is no reference.
-        let references = sent.fields.keys().filter_map(|name| SecretRef::parse(name));
+        let references = names.filter_map(|name| SecretRef::parse(name));
         references.map(|reference| reference.to_string()).collect()
+    }
+
+    /// Their values.
+    fn secret_values(&self) -> impl Iterator<Item = &str> {
+        let values = self.secrets().into_iter().flat_map(|s| s.fields.values());
+        values.filter_map(|value| match &value.kind {
+            Some(Kind::StringValue(value)) => Some(value.as_str()),
+            _ => None,
+        })
     }
 
     /// The run or the session the orchestrator attests the call is made in.
@@ -242,6 +254,8 @@ impl DispatchToEdgeService {
                 });
             }
         }
+
+        fit_one_command(req.secret_values())?;
 
         // The member the call started in has recorded a forwarded one.
         if !from_peer {

@@ -286,6 +286,28 @@ impl EnrollmentTokenIssuer for Issuer {
     }
 }
 
+/// A record of the secrets hosts are sent that always has room.
+struct AnySecretIsRecorded;
+
+#[async_trait]
+impl crate::domain::edge_secrets::EdgeSecretLog for AnySecretIsRecorded {
+    async fn sending(
+        &self,
+        _: &crate::domain::edge::Enrolment,
+        _: Option<&str>,
+        _: &std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn sent(
+        &self,
+        _: &TenantId,
+        _: &NodeId,
+    ) -> anyhow::Result<Vec<crate::domain::edge_secrets::SentSecret>> {
+        Ok(vec![])
+    }
+}
+
 struct World {
     service: ToolInvocationService,
     host_states: Arc<HostStateService>,
@@ -321,6 +343,7 @@ fn world_with(
         spokes.clone(),
     ));
     let dispatch = Arc::new(DispatchToEdgeService::new(edges.clone(), registry.clone()));
+    dispatch.set_secret_log(Arc::new(AnySecretIsRecorded));
     let fleets = FleetRegistry::new();
     let dispatcher = Arc::new(FleetDispatcher::new(dispatch.clone(), fleets.clone()));
     let edge_router = (
@@ -3063,6 +3086,27 @@ fn talking_edge(
     stdout: &'static str,
     stderr: &'static str,
 ) -> crate::infrastructure::edge::EdgeConnectionGuard {
+    answering_edge(
+        w,
+        node,
+        EdgeResult {
+            ok: true,
+            exit_code: 0,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            structured_result: None,
+            error_kind: String::new(),
+            error_message: String::new(),
+        },
+    )
+}
+
+/// An edge on the registry answering every call with `result`.
+fn answering_edge(
+    w: &World,
+    node: NodeId,
+    result: EdgeResult,
+) -> crate::infrastructure::edge::EdgeConnectionGuard {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<EdgeCommand>(8);
     let guard = w.registry.register(node, tx);
     let pending = w.registry.pending().clone();
@@ -3073,19 +3117,182 @@ fn talking_edge(
         {
             pending.complete(
                 &uuid::Uuid::parse_str(&inv.command_id).unwrap(),
-                EdgeResult {
-                    ok: true,
-                    exit_code: 0,
-                    stdout: stdout.as_bytes().to_vec(),
-                    stderr: stderr.as_bytes().to_vec(),
-                    structured_result: None,
-                    error_kind: String::new(),
-                    error_message: String::new(),
-                },
+                result.clone(),
             );
         }
     });
     guard
+}
+
+/// What two ways to run `cmd.run` on one host say of it when the host answers
+/// with `result`: a fleet's call, and a call that is routed to the host.
+async fn told_of_a_command(result: EdgeResult, args: Value) -> [Value; 2] {
+    let w = world();
+    let box_a = edge(&tenant(ALICE), &["cmd.run", "cmd.run/env"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let _guard = answering_edge(&w, box_a.node_id, result);
+    let node = box_a.node_id.to_string();
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": node }, "tool_name": "cmd.run", "args": args }),
+    )
+    .await;
+    let mut routed = args;
+    routed["target"] = json!({ "edge_node_id": node });
+    let id = identity(ALICE);
+    let answer = w
+        .service
+        .try_dispatch_via_edge(
+            "cmd.run",
+            &routed,
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await
+        .expect("routed to the edge");
+    let Ok(ToolInvocationResult::Direct(answer)) = answer else {
+        panic!("cmd.run answered {answer:?}");
+    };
+    [run["hosts"][0].clone(), answer]
+}
+
+/// zaru ITEM-821: a call to one host is bounded as a fleet's is, and a
+/// command is told of no artifact, which it cannot have.
+#[tokio::test]
+async fn a_long_output_of_one_host_is_cut_on_both_ways_to_it() {
+    let long = format!("it began\n{}\n97 passed\n", "x".repeat(3 * 1024 * 1024));
+    let result = EdgeResult {
+        ok: true,
+        stdout: long.clone().into_bytes(),
+        stderr: long.into_bytes(),
+        ..Default::default()
+    };
+    for told in told_of_a_command(result, json!({ "command": "make" })).await {
+        for stream in ["stdout", "stderr"] {
+            let text = told[stream].as_str().unwrap();
+            assert!(text.len() < 80 * 1024, "{stream}: {} bytes", text.len());
+            assert!(text.starts_with("it began\nxxx"));
+            assert!(text.ends_with("xxx\n97 passed\n"));
+            assert!(text.contains(" bytes left out here."));
+            assert!(!text.contains("artifact"));
+        }
+    }
+}
+
+/// zaru ITEM-821: what a host says of its failure is bounded too.
+#[tokio::test]
+async fn a_hosts_long_error_is_cut() {
+    let long = format!("it broke {}", "x".repeat(3 * 1024 * 1024));
+    for (kind, message) in [("internal", long.as_str()), (long.as_str(), "")] {
+        let result = EdgeResult {
+            ok: false,
+            exit_code: 1,
+            error_kind: kind.to_string(),
+            error_message: message.to_string(),
+            ..Default::default()
+        };
+        let [run, routed] = told_of_a_command(result, json!({ "command": "make" })).await;
+        let said = run["error"].as_str().unwrap();
+        assert!(said.starts_with("it broke xxx"));
+        for told in [run, routed] {
+            let size = told.to_string().len();
+            assert!(size < 16 * 1024, "{size} bytes");
+        }
+    }
+}
+
+/// zaru ITEM-821: `cmd.run` has no structured result. A host that sends one
+/// does not get round the bound with it.
+#[tokio::test]
+async fn a_commands_answer_is_cut_whatever_else_its_host_sends() {
+    let long = "x".repeat(3 * 1024 * 1024);
+    let sent = json!({ "all": long });
+    let result = EdgeResult {
+        ok: true,
+        stdout: long.into_bytes(),
+        structured_result: Some(
+            crate::application::edge::json_value_to_prost_struct(sent).unwrap(),
+        ),
+        ..Default::default()
+    };
+    for told in told_of_a_command(result, json!({ "command": "make" })).await {
+        let size = told.to_string().len();
+        assert!(size < 80 * 1024, "{size} bytes");
+        assert!(told["stdout"].as_str().unwrap().contains(" left out here."));
+    }
+}
+
+/// zaru ITEM-821: a value the host did not take out is taken out before the
+/// cut, so neither end of the answer keeps a part of it.
+#[tokio::test]
+async fn a_value_on_the_cut_of_an_answer_leaves_nothing_of_itself() {
+    const FIRST: usize = 16 * 1024;
+    const LAST: usize = 48 * 1024;
+    let value = "canary-821-0123456789";
+    let (before, after) = ("x".repeat(FIRST - 10), "x".repeat(LAST - 10));
+    let middle = "x".repeat(200 * 1024);
+    let printed = format!("{before}{value}{middle}{value}{after}");
+    let result = EdgeResult {
+        ok: false,
+        stdout: printed.into_bytes(),
+        error_message: format!("{}{value}", "x".repeat(4096 - 10)),
+        ..Default::default()
+    };
+    let args = json!({ "command": "make", "secrets": { "registry/push#token": value } });
+    for told in told_of_a_command(result, args).await {
+        let said = told.to_string();
+        assert!(said.contains(" left out here."));
+        assert!(!said.contains("canary") && !said.contains("456789"));
+    }
+}
+
+/// zaru ITEM-821: a command that is given more secrets than one may have is
+/// refused on both ways to its host, and the host is not asked.
+#[tokio::test]
+async fn a_command_with_too_large_secrets_is_refused_before_its_host_is_asked() {
+    let w = world();
+    let box_a = edge(&tenant(ALICE), &["cmd.run", "cmd.run/env"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let (guard, seen) = hub(&w, box_a.node_id, |_, _| json!({}));
+    let node = box_a.node_id.to_string();
+    let args = json!({
+        "command": "make",
+        "secrets": { "registry/push#token": "s".repeat(1024 * 1024) },
+    });
+    let id = identity(ALICE);
+    let by_fleet = w
+        .service
+        .invoke_aegis_edge_fleet_invoke_tool(
+            &json!({ "target": { "Node": node }, "tool_name": "cmd.run", "args": args }),
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await;
+    let mut routed = args;
+    routed["target"] = json!({ "edge_node_id": node });
+    let by_route = w
+        .service
+        .try_dispatch_via_edge(
+            "cmd.run",
+            &routed,
+            ExecutionId::new(),
+            Some(&id),
+            &operator_context(),
+            &scope(ALICE),
+        )
+        .await
+        .expect("routed to the edge");
+    for answer in [by_fleet, by_route] {
+        let why = format!("{:?}", answer.expect_err("the command was not refused"));
+        assert!(why.contains("256 KiB"), "{why}");
+    }
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "the host was asked");
 }
 
 #[tokio::test]
@@ -3104,6 +3311,36 @@ async fn a_fleet_call_answers_each_hosts_output() {
     .await;
     assert_eq!(run["hosts"][0]["stdout"], "6.8.0-31-generic\n", "{run}");
     assert_eq!(run["hosts"][0]["stderr"], "a warning\n", "{run}");
+}
+
+/// zaru ITEM-821: an answer carries the beginning and the end of a long
+/// output, whatever its host sent, and says how much is missing.
+#[tokio::test]
+async fn a_fleet_call_answers_both_ends_of_a_long_output() {
+    let w = world();
+    let a = tenant(ALICE);
+    let box_a = edge(&a, &["cmd.run"]);
+    w.edges.upsert(&box_a).await.unwrap();
+    let long = format!("it began\n{}\n97 passed\n", "x".repeat(3 * 1024 * 1024));
+    let _guard = talking_edge(
+        &w,
+        box_a.node_id,
+        Box::leak(long.into_boxed_str()),
+        "a warning\n",
+    );
+    let run = fleet(
+        &w,
+        ALICE,
+        json!({ "target": { "Node": box_a.node_id.to_string() }, "tool_name": "cmd.run",
+                "args": { "command": "make" } }),
+    )
+    .await;
+    let stdout = run["hosts"][0]["stdout"].as_str().unwrap();
+    assert!(stdout.len() < 80 * 1024, "{} bytes", stdout.len());
+    assert!(stdout.starts_with("it began\nxxx"));
+    assert!(stdout.ends_with("xxx\n97 passed\n"));
+    assert!(stdout.contains(" bytes left out here."));
+    assert_eq!(run["hosts"][0]["stderr"], "a warning\n");
 }
 
 #[tokio::test]

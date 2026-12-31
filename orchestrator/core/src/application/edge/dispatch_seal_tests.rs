@@ -294,6 +294,41 @@ async fn a_step_whose_secrets_cannot_be_recorded_is_not_sent() {
     }
 }
 
+/// zaru ITEM-821: a command is given at most 256 KiB of secrets together. One
+/// with more is not sent, and nothing is recorded of it.
+#[tokio::test]
+async fn a_command_with_too_large_secrets_is_not_sent() {
+    const KIB: usize = 1024;
+    for (one, other, fits) in [
+        (128 * KIB, 128 * KIB, true),
+        (128 * KIB, 128 * KIB + 1, false),
+        (KIB * KIB, 0, false),
+    ] {
+        let core = dispatcher(EdgeConnectionRegistry::new());
+        let log = Arc::new(SecretLog::default());
+        let relay = Arc::new(Forwarded::default());
+        core.set_command_signer(signer());
+        core.set_secret_log(log.clone());
+        core.set_remote(relay.clone());
+        let args = serde_json::json!({
+            "command": "make",
+            "secrets": { "a/b#c": "s".repeat(one), "d/e#f": "s".repeat(other) },
+        });
+        let answer = core
+            .dispatch(DispatchRequest {
+                args: crate::application::edge::json_value_to_prost_struct(args).unwrap(),
+                ..step_with_secrets()
+            })
+            .await;
+        assert_eq!(answer.is_ok(), fits, "{one} and {other}");
+        assert_eq!(relay.0.lock().unwrap().len(), usize::from(fits));
+        assert_eq!(log.kept.lock().unwrap().len(), usize::from(fits));
+        if let Err(refused) = answer {
+            assert!(refused.to_string().contains("256 KiB"), "{refused}");
+        }
+    }
+}
+
 /// zaru ITEM-907: what is for one enrolment of an edge is not sent to another,
 /// of the same tenant too.
 #[tokio::test]

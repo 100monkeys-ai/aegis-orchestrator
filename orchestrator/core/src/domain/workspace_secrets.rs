@@ -178,6 +178,30 @@ pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) 
 /// command; a step that gives it is refused.
 pub const EDGE_STEP_SECRETS_ARG: &str = "secrets";
 
+/// The most bytes of values one `cmd.run` is given together. Each is looked
+/// for in all that the command prints, and that takes many times its size in
+/// memory.
+const EDGE_STEP_SECRETS_MOST: usize = 256 * 1024;
+
+/// A `cmd.run` was given more than that, so it was not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the command was not run: its secrets may have {} KiB together, and they have more",
+    EDGE_STEP_SECRETS_MOST / 1024
+)]
+pub struct SecretsTooLarge;
+
+/// Whether one `cmd.run` may be given `values`.
+pub fn fit_one_command<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Result<(), SecretsTooLarge> {
+    let bytes: usize = values.into_iter().map(str::len).sum();
+    if bytes > EDGE_STEP_SECRETS_MOST {
+        return Err(SecretsTooLarge);
+    }
+    Ok(())
+}
+
 /// `text` with every line of every value replaced by `[secret PATH#FIELD]`,
 /// longest first: for output read a line at a time, where a value of several
 /// lines never appears whole.

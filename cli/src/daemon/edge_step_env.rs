@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 
+use aegis_orchestrator_core::domain::step_output::KeptOutput;
 use aegis_orchestrator_core::domain::workspace_secrets::{
-    render, scrub_lines, SecretRef, EDGE_STEP_SECRETS_ARG,
+    fit_one_command, render, SecretRef, EDGE_STEP_SECRETS_ARG,
 };
 use serde_json::Value;
 
@@ -31,6 +32,8 @@ impl StepEnv {
         match args.get(EDGE_STEP_SECRETS_ARG) {
             None | Some(Value::Null) => {}
             Some(Value::Object(sent)) => {
+                fit_one_command(sent.values().filter_map(Value::as_str))
+                    .map_err(|e| e.to_string())?;
                 for (name, value) in sent {
                     let reference = SecretRef::parse(name)
                         .ok_or_else(|| format!("the secret {name:?} is not PATH#FIELD"))?;
@@ -72,10 +75,10 @@ impl StepEnv {
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
 
-    /// One line of the child's output, with every secret value replaced by
-    /// its reference.
-    pub fn scrub(&self, line: &str) -> String {
-        scrub_lines(line, &self.secrets)
+    /// What is kept of each of the child's two streams: as much as of any
+    /// run's step, with every secret value replaced by its reference.
+    pub fn kept(&self) -> KeptOutput {
+        KeptOutput::of_a_run_step(self.secrets.clone())
     }
 }
 
@@ -94,9 +97,9 @@ mod tests {
     }
 
     /// A reference is filled from the values sent beside it, and the value
-    /// is scrubbed from what the step prints.
+    /// is among those never kept of what the step prints.
     #[test]
-    fn a_reference_is_filled_and_its_value_scrubbed() {
+    fn a_reference_is_filled_and_its_value_is_not_kept() {
         let env = StepEnv::from_args(&json!({
             "command": "make",
             "env_additions": { "PLAIN": "1", "TOKEN": "Bearer ((secret.registry/push#token))" },
@@ -110,11 +113,25 @@ mod tests {
                 ("TOKEN".to_string(), "Bearer canary-818".to_string()),
             ]
         );
-        assert_eq!(
-            env.scrub("got canary-818"),
-            "got [secret registry/push#token]"
-        );
+        let reference = SecretRef::parse("registry/push#token").unwrap();
+        assert_eq!(env.kept().secrets[&reference], "canary-818");
         assert!(vars(&StepEnv::from_args(&json!({ "command": "make" })).unwrap()).is_empty());
+    }
+
+    /// zaru ITEM-821: whoever sent the command, its secrets have a limit
+    /// together, and the refusal shows none of them.
+    #[test]
+    fn secrets_that_are_too_large_together_are_refused() {
+        let half = "s".repeat(128 * 1024);
+        let given = |other: &str| {
+            StepEnv::from_args(&json!({
+                "command": "make",
+                "secrets": { "a/b#c": half, "d/e#f": other },
+            }))
+        };
+        assert!(given(&half).is_ok());
+        let refused = given(&format!("{half}s")).err().expect("refused");
+        assert!(refused.contains("256 KiB") && refused.len() < 200);
     }
 
     /// A reference no value came for, a name no process may be given, or a
