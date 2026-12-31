@@ -3436,8 +3436,9 @@ pub enum ActionName {
     /// (AEGIS ADR-149 C2).
     ArchivePush,
     /// Waits for the deploy runs on the remote of the pushed cut `cut` to
-    /// conclude, up to `timeout_seconds`, answering `no_run` when none
-    /// appeared within `no_run_grace_seconds` (AEGIS ADR-149 C2).
+    /// conclude and for each workflow the push should run to have one, up to
+    /// `timeout_seconds`, answering `no_run` when none appeared within
+    /// `no_run_grace_seconds` and none is missing (AEGIS ADR-149 C2).
     ArchiveDeployWait,
     /// Raises an alert in the run's tree's workspace with `alerts.raise`
     /// (Carbon Forge ADR-0228 D2, D5): from `source`, at `severity`, with

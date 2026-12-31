@@ -327,8 +327,9 @@ const DEPLOY_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 const DEPLOY_WAIT_TIMEOUT_SECONDS: u64 = 1800;
 
 /// How long the deploy wait waits for a first run to appear when its
-/// `message` names no `no_run_grace_seconds`; a remote with none by then
-/// has no pipeline for the tag, and the wait answers `no_run`.
+/// `message` names no `no_run_grace_seconds`; a remote with none by then,
+/// and no workflow missing, has no pipeline for the tag, and the wait
+/// answers `no_run`.
 const DEPLOY_NO_RUN_GRACE_SECONDS: u64 = 300;
 
 /// The refusal of a deploy wait's JSON `message` that does not parse, or
@@ -440,16 +441,20 @@ impl DeployWait {
 /// the wait; `None` while it waits on.
 #[derive(Debug, Clone, PartialEq)]
 enum DeployVerdict {
-    /// Every run of the commit concluded `success`; the first is named.
+    /// Every run of the commit concluded `success` and no workflow is
+    /// missing; the first run is named.
     Succeeded(Value),
     /// Every run concluded and this one, the first not `success`, failed.
     Failed(Value),
-    /// No run appeared within the grace: the remote runs no pipeline for
-    /// the tag.
+    /// No run appeared within the grace and none is missing: the remote runs
+    /// no pipeline for the tag.
     NoRun,
     /// The timeout passed with this run, the first not concluded `success`,
     /// still unconcluded, or with no run at all.
     TimedOut(Option<Value>),
+    /// The timeout passed with no run of these workflows, which the push
+    /// should run; every run there is concluded `success`.
+    Unreported(Vec<String>),
 }
 
 /// The runs of an `archives.deploy_status` answer: its `runs`, none when it
@@ -462,6 +467,21 @@ fn deploy_runs(status: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The workflows the cut's push should run that have no run, as an
+/// `archives.deploy_status` answer names them in `missing` (Carbon Forge
+/// ADR-0242 D5); none when it names none. Carbon Forge leaves out a workflow
+/// the push may rightly skip once the remote has answered, so `expected` is
+/// not read here.
+fn missing_workflows(status: &Value) -> Vec<String> {
+    status
+        .get("missing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
+}
+
 fn run_conclusion(run: &Value) -> Option<&str> {
     run.get("conclusion")
         .and_then(Value::as_str)
@@ -470,23 +490,26 @@ fn run_conclusion(run: &Value) -> Option<&str> {
 
 fn deploy_verdict(status: &Value, elapsed: u64, wait: &DeployWait) -> Option<DeployVerdict> {
     let runs = deploy_runs(status);
-    if runs.is_empty() {
+    let missing = missing_workflows(status);
+    let timed_out = elapsed >= wait.timeout_seconds;
+    if runs.is_empty() && missing.is_empty() {
         if elapsed >= wait.no_run_grace_seconds {
             return Some(DeployVerdict::NoRun);
         }
-        return (elapsed >= wait.timeout_seconds).then_some(DeployVerdict::TimedOut(None));
+        return timed_out.then_some(DeployVerdict::TimedOut(None));
     }
     let not_success = runs
         .iter()
         .find(|run| run_conclusion(run) != Some("success"))
         .cloned();
     if runs.iter().all(|run| run_conclusion(run).is_some()) {
-        return Some(match not_success {
-            Some(failed) => DeployVerdict::Failed(failed),
-            None => DeployVerdict::Succeeded(runs[0].clone()),
-        });
+        return match not_success {
+            Some(failed) => Some(DeployVerdict::Failed(failed)),
+            None if missing.is_empty() => Some(DeployVerdict::Succeeded(runs[0].clone())),
+            None => timed_out.then_some(DeployVerdict::Unreported(missing)),
+        };
     }
-    (elapsed >= wait.timeout_seconds).then_some(DeployVerdict::TimedOut(not_success))
+    timed_out.then_some(DeployVerdict::TimedOut(not_success))
 }
 
 /// A run's `id`, a number or a string, as text.
@@ -551,6 +574,16 @@ impl DeployVerdict {
                 diff: Some(status.to_string()),
                 sentence: Some(format!(
                     "no deploy run of cut '{cut}' appeared on the remote within {} seconds",
+                    wait.timeout_seconds
+                )),
+                ..RepositoryActionAnswer::default()
+            },
+            DeployVerdict::Unreported(missing) => RepositoryActionAnswer {
+                branch: "timed_out".to_string(),
+                diff: Some(status.to_string()),
+                sentence: Some(format!(
+                    "the deploy of cut '{cut}' is not complete: no run of {} was reported within {} seconds",
+                    missing.join(", "),
                     wait.timeout_seconds
                 )),
                 ..RepositoryActionAnswer::default()
@@ -3265,8 +3298,9 @@ impl ToolInvocationService {
     /// The wait for the deploy runs on the remote of the pushed cut (AEGIS
     /// ADR-149 C2): `archives.deploy_status` of the tree and the cut read
     /// every [`DEPLOY_POLL`] until every run of the tag's commit has a
-    /// conclusion, no run appeared within `no_run_grace_seconds`, or
-    /// `timeout_seconds` passed. Answers the last read and its verdict.
+    /// conclusion and no workflow is missing, a run failed with every run
+    /// concluded, no run appeared within `no_run_grace_seconds` and none is
+    /// missing, or `timeout_seconds` passed. Answers the last read and its verdict.
     async fn archive_deploy_wait(
         &self,
         tenant_id: &TenantId,
@@ -4267,6 +4301,70 @@ mod tests {
         .unwrap_err();
         assert_eq!(remote_tool_error(&error), Some("Lane x has 1 conflict(s)"));
         assert_eq!(tool_answer(json!({ "a": 1 })).unwrap(), json!({ "a": 1 }));
+    }
+
+    /// What the deploy wait answers of `status` after `elapsed` seconds, or
+    /// `None` while it waits on.
+    fn deploy_answer(status: Value, elapsed: u64) -> Option<RepositoryActionAnswer> {
+        let wait = DeployWait::of_message("v1.2").unwrap();
+        deploy_verdict(&status, elapsed, &wait).map(|verdict| verdict.answer(&wait, &status))
+    }
+
+    /// ITEM-688: while Carbon Forge names a workflow in `missing`, the wait
+    /// goes on whatever the runs there say, past the grace for a first run
+    /// too, and at its limit it fails naming the workflow.
+    #[test]
+    fn a_deploy_with_a_missing_workflow_is_waited_for_and_never_succeeds() {
+        let succeeded = json!([{ "id": 1, "name": "ci", "conclusion": "success" }]);
+        for runs in [succeeded, json!([])] {
+            let status = json!({ "runs": runs, "missing": ["publish", "docs"] });
+            for elapsed in [
+                0,
+                DEPLOY_NO_RUN_GRACE_SECONDS,
+                DEPLOY_WAIT_TIMEOUT_SECONDS - 1,
+            ] {
+                let answer = deploy_answer(status.clone(), elapsed);
+                assert!(
+                    answer.is_none(),
+                    "the wait ended after {elapsed} seconds with {status}: {answer:?}"
+                );
+            }
+            let answer = deploy_answer(status.clone(), DEPLOY_WAIT_TIMEOUT_SECONDS)
+                .expect("the wait ends at its limit");
+            let sentence = answer.sentence.clone().unwrap_or_default();
+            assert!(
+                sentence.contains("publish") && sentence.contains("docs"),
+                "the missing workflows are not named with {status}: {answer:?}"
+            );
+            assert_eq!(answer.branch, "timed_out", "{answer:?}");
+        }
+    }
+
+    /// ITEM-688: a run that failed ends the wait at once, whatever is
+    /// missing; an empty `missing` reads as an answer without one, so a
+    /// workflow the push rightly skips, which Carbon Forge leaves out of
+    /// `missing`, holds nothing up.
+    #[test]
+    fn a_failed_run_or_nothing_missing_ends_the_deploy_wait() {
+        let run = |conclusion: &str| json!([{ "id": 1, "name": "ci", "conclusion": conclusion }]);
+        let failed = deploy_answer(json!({ "runs": run("failure"), "missing": ["docs"] }), 0)
+            .expect("a failed run ends the wait");
+        assert_eq!(failed.branch, "failure", "{failed:?}");
+        for status in [
+            json!({ "runs": run("success") }),
+            json!({
+                "runs": run("success"),
+                "expected": [{ "workflow": "docs", "always": false }],
+                "missing": []
+            }),
+        ] {
+            let answer = deploy_answer(status, 0).expect("every run succeeded");
+            assert_eq!(
+                (answer.sentence.as_deref(), answer.branch.as_str()),
+                (None, "success"),
+                "{answer:?}"
+            );
+        }
     }
 
     fn entry(path: &str, mode: &str) -> ManifestEntry {

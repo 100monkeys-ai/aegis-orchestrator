@@ -1412,19 +1412,23 @@ fn deploy_run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> Va
     })
 }
 
-/// A fixture whose `archives.deploy_status` answers `runs`.
+/// A fixture whose `archives.deploy_status` answers `runs` and names no
+/// `missing`.
 async fn deploy_status_answering(runs: Value) -> Fixture {
+    deploy_status_whole(json!({
+        "tree": TREE_PATH,
+        "cut": "v1.2",
+        "commit_sha1": "0123456789abcdef0123456789abcdef01234567",
+        "runs": runs
+    }))
+    .await
+}
+
+/// A fixture whose `archives.deploy_status` answers `whole`.
+async fn deploy_status_whole(whole: Value) -> Fixture {
     fixture_of(
         move |_, answers| {
-            answers.insert(
-                "archives.deploy_status".to_string(),
-                Answer::Result(json!({
-                    "tree": TREE_PATH,
-                    "cut": "v1.2",
-                    "commit_sha1": "0123456789abcdef0123456789abcdef01234567",
-                    "runs": runs
-                })),
-            );
+            answers.insert("archives.deploy_status".to_string(), Answer::Result(whole));
         },
         false,
     )
@@ -1567,6 +1571,33 @@ async fn archive_deploy_wait_refuses_a_run_not_concluded_by_its_timeout() {
             ),
         "AEGIS ADR-149 C2: a run unconcluded at the timeout was not refused by its name and html_url: {answer:?}"
     );
+}
+
+/// ITEM-688: a workflow the push should run and that has no run is in
+/// `missing` only; the runs that did succeed are not the whole deploy.
+#[tokio::test]
+async fn archive_deploy_wait_refuses_a_workflow_that_has_not_reported_by_its_timeout() {
+    let fx = deploy_status_whole(json!({
+        "cut": "v1.2",
+        "summary": "incomplete",
+        "runs": [deploy_run(9001, "ci", "completed", Some("success"))],
+        "missing": ["publish-site"]
+    }))
+    .await;
+    let answer = answered(run_action(
+        &fx,
+        "archive_deploy_wait",
+        Some(r#"{"cut": "v1.2", "timeout_seconds": 0}"#),
+    ))
+    .await;
+    assert!(
+        answer
+            .sentence
+            .as_deref()
+            .is_some_and(|s| s.contains("publish-site")),
+        "a deploy with a workflow that never reported was not refused by its name: {answer:?}"
+    );
+    assert_eq!(answer.branch, "timed_out", "{answer:?}");
 }
 
 #[tokio::test]

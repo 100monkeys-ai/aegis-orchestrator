@@ -24,7 +24,8 @@
 # concluded, answering the run's id in `commit_sha`, its conclusion (or
 # `no_run` when the remote ran none) in `branch` and its html_url in `ref`;
 # a failed run, or one unconcluded at the timeout, goes to DEPLOY_FAILED
-# with its name and html_url. COMPLETE records the deploy on the blackboard
+# with its name and html_url, and so does a workflow the push should run
+# that has no run at the timeout, with its name. COMPLETE records the deploy on the blackboard
 # (C3): cut, environment, snapshot_id, commit_sha1, push_job_id,
 # deploy_run_id and deploy_conclusion.
 
