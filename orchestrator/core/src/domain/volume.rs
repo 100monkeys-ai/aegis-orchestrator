@@ -691,6 +691,13 @@ impl Volume {
         Utc::now() - self.created_at
     }
 
+    /// The directory a volume made by the node's storage mode has in the
+    /// node's storage: `/aegis/volumes/<tenant>/<volume>`. The path holds the
+    /// volume's tenant and id, so what lies there is this volume's.
+    pub fn node_files_root(&self) -> String {
+        format!("/aegis/volumes/{}/{}", self.tenant_id, self.id)
+    }
+
     /// The directory the files of a [`VolumeBackend::OpenDal`] volume lie
     /// under in the node's storage: where the file gateway writes them and
     /// what a delete of the volume removes. The path holds the volume's

@@ -73,6 +73,13 @@ impl StorageProvider for LocalHostStorageProvider {
 
     async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
         let fs_path = self.resolve_path(path)?;
+        // `/` and an empty path name the root itself, which holds every
+        // volume: it is not a directory to delete.
+        if fs_path == self.mount_point {
+            return Err(StorageError::InvalidPath(
+                "The storage root is not deleted".to_string(),
+            ));
+        }
         let is_there = |p: &std::path::Path| {
             p.try_exists()
                 .map_err(|e| StorageError::IoError(format!("Delete dir failed: {e}")))
@@ -419,6 +426,31 @@ mod tests {
             matches!(answer, Err(StorageError::NotFound(_))),
             "once it is deleted: {answer:?}"
         );
+    }
+
+    /// The provider's own root is not a directory to delete: `/` and an
+    /// empty path are refused, and what lies under the root stays
+    /// (aegis-architecture ITEM-623).
+    #[tokio::test]
+    async fn delete_directory_of_the_root_is_refused() {
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(scratch.path()).expect("provider");
+        let volume = scratch.path().join("aegis/volumes/tenant/volume");
+        std::fs::create_dir_all(&volume).expect("fixture");
+        std::fs::write(scratch.path().join("kept.txt"), b"kept").expect("fixture");
+
+        for path in ["/", ""] {
+            let answer = provider.delete_directory(path).await;
+            assert!(
+                matches!(answer, Err(StorageError::InvalidPath(_))),
+                "delete of {path:?}: {answer:?}"
+            );
+        }
+        assert!(
+            scratch.path().join("kept.txt").exists(),
+            "a file under the root was removed"
+        );
+        assert!(volume.is_dir(), "a directory under the root was removed");
     }
 
     /// ITEM-1516: a path that would leave the provider's root, by a `..`

@@ -1006,18 +1006,35 @@ impl StandardVolumeService {
     /// Remove the volume's directory and everything in it from the storage. A
     /// directory that is not there is removed already.
     ///
-    /// Only a path the volume's own record gives is removed. An `OpenDal`
-    /// volume whose record names no store of its own has its files in the
-    /// node's storage, under [`Volume::opendal_files_root`]. One whose record
-    /// names a store (a manifest's `config`), and another node's volume, are
-    /// not this node's to remove: nothing is removed for them.
+    /// Only a path the volume's own record gives is removed.
+    ///
+    /// - A `HostPath` volume of the local storage mode lies under
+    ///   [`Volume::node_files_root`], which holds its tenant and id. Any
+    ///   other host path is one a manifest named: it is not the node's to
+    ///   remove, and the storage would read it as a path under its own root,
+    ///   so nothing is removed for it.
+    /// - An `OpenDal` volume has its files in the node's storage, under
+    ///   [`Volume::opendal_files_root`], whether or not its record names a
+    ///   store of its own (a manifest's `config`): nothing connects to such a
+    ///   store, so nothing is removed in one.
+    /// - Another node's volume is not this node's to remove.
     async fn remove_files(&self, volume: &Volume) -> Result<(), StorageError> {
         let path = match &volume.backend {
             VolumeBackend::SeaweedFS { remote_path, .. } => remote_path.clone(),
-            VolumeBackend::HostPath { path } => path.to_string_lossy().to_string(),
-            VolumeBackend::OpenDal { config: None, .. } => volume.opendal_files_root(),
+            VolumeBackend::HostPath { path } => {
+                let own = volume.node_files_root();
+                if path.as_path() != std::path::Path::new(&own) {
+                    debug!(
+                        "Volume {} names a host path of its own: its directory stays",
+                        volume.id
+                    );
+                    return Ok(());
+                }
+                own
+            }
+            VolumeBackend::OpenDal { .. } => volume.opendal_files_root(),
             // Not this node's to remove.
-            VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => return Ok(()),
+            VolumeBackend::Seal { .. } => return Ok(()),
         };
         match self.storage_provider.delete_directory(&path).await {
             Ok(()) | Err(StorageError::NotFound(_)) => {
@@ -2301,10 +2318,11 @@ mod tests {
     }
 
     /// An `OpenDal` volume whose record names a store of its own (a
-    /// manifest's `config`): its delete ends the record and removes nothing
-    /// from the storage.
+    /// manifest's `config`) has its files in the node's storage all the
+    /// same, under the volume's own tenant and id: its delete removes them
+    /// (aegis-architecture ITEM-622, event 8).
     #[tokio::test]
-    async fn a_delete_removes_nothing_for_a_volume_that_names_a_store_of_its_own() {
+    async fn a_delete_removes_the_nodes_files_of_a_volume_that_names_a_store_of_its_own() {
         let storage = Arc::new(TestStorageProvider::new());
         let (service, repository) = create_opendal_test_service(storage.clone());
         let mut volume = Volume::new(
@@ -2329,6 +2347,88 @@ mod tests {
 
         let deleted = repository.find_by_id(volume.id).await.unwrap().unwrap();
         assert_eq!(deleted.status, VolumeStatus::Deleted);
-        assert!(storage.directories.lock().await.contains_key(&files));
+        assert!(!storage.directories.lock().await.contains_key(&files));
+    }
+
+    /// A volume of a host path that a manifest named: its delete ends the
+    /// record and removes nothing, neither at the named place nor at the same
+    /// path under the storage's root (aegis-architecture ITEM-623).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_keeps_the_directory_a_manifest_named() {
+        let (service, repository, tempdir) = create_local_host_test_service();
+        let named = tempfile::Builder::new()
+            .prefix("named")
+            .tempdir()
+            .expect("the named place");
+        std::fs::write(named.path().join("kept.txt"), b"kept").unwrap();
+        // The same path once more, under the storage's root.
+        let under_root = tempdir.path().join(
+            named
+                .path()
+                .strip_prefix("/")
+                .expect("the named place is an absolute path"),
+        );
+        std::fs::create_dir_all(&under_root).unwrap();
+        std::fs::write(under_root.join("kept.txt"), b"kept").unwrap();
+
+        let mut volume = Volume::new(
+            "named".to_string(),
+            TenantId::system(),
+            StorageClass::persistent(),
+            VolumeBackend::HostPath {
+                path: named.path().to_path_buf(),
+            },
+            1024 * 1024,
+            VolumeOwnership::persistent("test-owner"),
+        )
+        .unwrap();
+        volume.mark_available().unwrap();
+        repository.save(&volume).await.unwrap();
+
+        service.delete_volume(volume.id).await.unwrap();
+
+        let deleted = repository.find_by_id(volume.id).await.unwrap().unwrap();
+        assert_eq!(deleted.status, VolumeStatus::Deleted);
+        assert!(
+            named.path().join("kept.txt").exists(),
+            "the named place lost a file"
+        );
+        assert!(
+            under_root.join("kept.txt").exists(),
+            "the same path under the storage's root lost a file"
+        );
+    }
+
+    /// On the local storage mode a volume's own directory, which its record
+    /// gives by the volume's tenant and id, is removed by its delete.
+    #[tokio::test]
+    async fn a_delete_on_the_local_storage_removes_the_volumes_own_directory() {
+        let (service, repository, tempdir) = create_local_host_test_service();
+        let volume_id = service
+            .create_volume(
+                "local".to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("test-owner"),
+            )
+            .await
+            .expect("Failed to create volume");
+        let directory = tempdir.path().join(format!(
+            "aegis/volumes/{}/{}",
+            TenantId::default(),
+            volume_id
+        ));
+        std::fs::write(directory.join("a.txt"), b"hello").expect("a file in the volume");
+
+        service
+            .delete_volume(volume_id)
+            .await
+            .expect("Failed to delete volume");
+
+        let deleted = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(deleted.status, VolumeStatus::Deleted);
+        assert!(!directory.exists(), "the volume's directory is still there");
     }
 }
