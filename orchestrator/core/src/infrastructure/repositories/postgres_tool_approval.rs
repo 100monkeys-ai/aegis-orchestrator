@@ -62,7 +62,7 @@ use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
     LostRun, RequestFields, RequestPage, ToolApprovalId, ToolApprovalPolicy,
     ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository, ToolApprovalRequest,
-    ToolApprovalStatus, RUN_LEASE_SECONDS,
+    ToolApprovalStatus, RUN_LEASE_SECONDS, STATE_APPLY_TOOLS,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
 
@@ -648,6 +648,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
              OR security_context_name = $9))) \
              AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
+             AND (NOT $10::BOOL OR tool_name = ANY($11::TEXT[])) \
              ORDER BY created_at DESC, id DESC LIMIT $6"
         ))
         .bind(tenant_id.as_str())
@@ -659,6 +660,8 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(workloads)
         .bind(crate::domain::tool_approval::ENVIRONMENT_ENTER_TOOL)
         .bind(crate::domain::tool_approval::TEAM_HOST_ADMIN_STEP_CONTEXT)
+        .bind(page.state_applies)
+        .bind(STATE_APPLY_TOOLS.map(String::from).to_vec())
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;
@@ -675,12 +678,15 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
              WHERE ($1::TEXT IS NULL OR status = $1) \
              AND ($2::TIMESTAMPTZ IS NULL OR (created_at, id) < ($2, $3)) \
+             AND (NOT $5::BOOL OR tool_name = ANY($6::TEXT[])) \
              ORDER BY created_at DESC, id DESC LIMIT $4"
         ))
         .bind(status.map(|s| s.as_str()))
         .bind(before_at)
         .bind(before_id)
         .bind(limit)
+        .bind(page.state_applies)
+        .bind(STATE_APPLY_TOOLS.map(String::from).to_vec())
         .fetch_all(&self.pool)
         .await?;
         // The operator's read: answered sealed, nothing decrypted.

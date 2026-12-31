@@ -37,6 +37,10 @@ pub const INFRASTRUCTURE_WARNED_TOOLS: [&str; 3] = [
     "aegis.edge.fleet.invoke",
 ];
 
+/// The tools that apply a saved state: a host state to its hosts, a provider
+/// state at its provider. The request of each keeps the apply's whole report.
+pub const STATE_APPLY_TOOLS: [&str; 2] = ["aegis.host_state.apply", "aegis.provider_state.apply"];
+
 /// The tools whose standing allow lets workload identity change with no one
 /// asked: which outside workloads may act in the workspace, under which
 /// profile, reading which secrets (AEGIS ADR-164 W2, as its Update of
@@ -660,6 +664,9 @@ impl std::fmt::Display for RequestCursor {
 pub struct RequestPage {
     pub limit: Option<usize>,
     pub before: Option<RequestCursor>,
+    /// Only the requests of [`STATE_APPLY_TOOLS`]: the page is made of these
+    /// alone, so other calls take no place in it.
+    pub state_applies: bool,
 }
 
 impl RequestPage {
@@ -667,6 +674,7 @@ impl RequestPage {
     pub const ALL: Self = Self {
         limit: None,
         before: None,
+        state_applies: false,
     };
 
     /// Order `requests` newest first (ties by id, descending) and keep this
@@ -675,6 +683,7 @@ impl RequestPage {
         requests.sort_by_key(|r| std::cmp::Reverse(RequestCursor::key_of(r)));
         requests
             .into_iter()
+            .filter(|r| !self.state_applies || STATE_APPLY_TOOLS.contains(&r.tool_name.as_str()))
             .filter(|r| self.before.is_none_or(|c| c.precedes(r)))
             .take(self.limit.unwrap_or(usize::MAX))
             .collect()

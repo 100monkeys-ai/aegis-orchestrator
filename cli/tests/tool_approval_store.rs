@@ -1349,6 +1349,7 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
                 RequestPage {
                     limit: Some(4),
                     before,
+                    state_applies: false,
                 },
                 RequestFields::Whole,
             )
@@ -1382,6 +1383,49 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
         "a page of 4 opened {} fields, not its own 4 requests' arguments and summaries",
         decrypts[0]
     );
+    db.remove().await;
+}
+
+/// zaru ITEM-2060: a page of the applies of states is read in SQL, for the
+/// person and for the operator: no other call takes a place in it.
+#[tokio::test]
+async fn a_page_of_state_applies_holds_no_other_call() {
+    use aegis_orchestrator_core::domain::tool_approval::{RequestFields, RequestPage};
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let store = repo_with(&db.pool, &Arc::new(TransitStandIn::default()));
+    let base = chrono::DateTime::from_timestamp_micros(1_765_600_000_000_000).unwrap();
+    let mut applies = Vec::new();
+    for (ago, tool) in [
+        (0, "outbound.send"),
+        (1, "aegis.provider_state.apply"),
+        (2, "outbound.send"),
+        (3, "aegis.host_state.apply"),
+        (4, "aegis.host_state.apply"),
+    ] {
+        let mut request = request_in(None);
+        request.tool_name = tool.to_string();
+        request.created_at = base - chrono::Duration::microseconds(ago);
+        store.insert_request(&request).await.unwrap();
+        if tool != "outbound.send" {
+            applies.push(request.id);
+        }
+    }
+    let page = RequestPage {
+        limit: Some(2),
+        before: None,
+        state_applies: true,
+    };
+
+    let own = store
+        .list_requests_for_user(&tenant(), USER, false, None, page, RequestFields::Listed)
+        .await
+        .unwrap();
+    let every = store.list_requests(None, page).await.unwrap();
+    let ids = |rows: &[ToolApprovalRequest]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(&own), applies[..2]);
+    assert_eq!(ids(&every), applies[..2]);
     db.remove().await;
 }
 

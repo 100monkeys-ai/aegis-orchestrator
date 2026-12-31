@@ -7,7 +7,7 @@
 //!
 //! | Route | Caller | Scope |
 //! |-------|--------|-------|
-//! | `GET /v1/tool-approvals?status=` | the user (own requests); an operator (every request) | `tool_approval:read` |
+//! | `GET /v1/tool-approvals?status=&only=` | the user (own requests); an operator (every request) | `tool_approval:read` |
 //! | `GET /v1/tool-approvals/{id}` | the request's own user | `tool_approval:read` |
 //! | `POST /v1/tool-approvals/{id}/decision` | the request's own user | `tool_approval:decide` |
 //! | `GET /v1/tool-approval-policies` | the user (own policies) | `tool_approval:read` |
@@ -328,6 +328,7 @@ pub(crate) struct ListQuery {
     status: Option<String>,
     limit: Option<String>,
     before: Option<String>,
+    only: Option<String>,
 }
 
 /// The most requests one page of `GET /v1/tool-approvals` carries.
@@ -340,6 +341,9 @@ pub(crate) const MAX_PAGE: usize = 200;
 /// most that many do, and `next` carries the cursor to pass as `before` for
 /// the page after, absent on the last page: only that page is read and
 /// opened, so a long history costs what one page does.
+///
+/// `only=state_applies` lists the applies of host states and provider states
+/// alone, whose whole reports `GET /v1/tool-approvals/{id}` answers.
 pub(crate) async fn list_tool_approvals_handler(
     State(state): State<ToolApprovalsState>,
     scope_guard: ScopeGuard,
@@ -378,10 +382,16 @@ pub(crate) async fn list_tool_approvals_handler(
             )
         })?),
     };
+    let state_applies = match query.only.as_deref() {
+        None | Some("") => false,
+        Some("state_applies") => true,
+        Some(_) => return Err(refusal(StatusCode::BAD_REQUEST, "only takes state_applies")),
+    };
     // One more than the page, to know whether another follows it.
     let page = RequestPage {
         limit: limit.map(|n| n + 1),
         before,
+        state_applies,
     };
     let own = matches!(caller, Caller::User { .. });
     let mut requests = match caller {
@@ -1242,6 +1252,68 @@ mod tests {
             let (status, body) = get(bad.to_string()).await;
             assert_eq!(status, 400, "{bad}: {body}");
         }
+    }
+
+    /// zaru ITEM-2060: `only=state_applies` answers the applies of host
+    /// states and provider states alone, and a page of them is as long as
+    /// `limit` says, however many other calls lie between them.
+    #[tokio::test]
+    async fn only_state_applies_lists_the_applies_of_states_alone_and_pages_them() {
+        use aegis_orchestrator_core::domain::tool_approval::ToolApprovalRepository;
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let first = pending(&f.service, json!({"mailbox": "b-1"})).await;
+        let template = f.repo.find_request(first).await.unwrap().unwrap();
+        let mut applies = Vec::new();
+        for (ago, tool) in [
+            (1, "aegis.host_state.apply"),
+            (2, "mail.send"),
+            (3, "aegis.host_state.plan"),
+            (4, "aegis.provider_state.apply"),
+            (5, "aegis.host_state.apply"),
+        ] {
+            let mut request = template.clone();
+            request.id = ToolApprovalId::new();
+            request.tool_name = tool.to_string();
+            request.created_at = template.created_at - chrono::Duration::microseconds(ago);
+            f.repo.insert_request(&request).await.unwrap();
+            if tool.ends_with("_state.apply") {
+                applies.push(request.id.to_string());
+            }
+        }
+        let get = |query: String| {
+            let base = f.base.clone();
+            async move {
+                send(
+                    &base,
+                    &Method::GET,
+                    &format!("/v1/tool-approvals?{query}"),
+                    &None,
+                    Some("owner"),
+                )
+                .await
+            }
+        };
+
+        let mut listed = Vec::new();
+        let mut query = "only=state_applies&limit=2".to_string();
+        let mut lengths = Vec::new();
+        loop {
+            let (status, body) = get(query).await;
+            assert_eq!(status, 200, "{body}");
+            let page = body["requests"].as_array().unwrap();
+            lengths.push(page.len());
+            listed.extend(page.iter().map(|r| r["id"].as_str().unwrap().to_string()));
+            match body.get("next").and_then(Value::as_str) {
+                Some(next) => query = format!("only=state_applies&limit=2&before={next}"),
+                None => break,
+            }
+            assert!(lengths.len() < 5, "next never ended");
+        }
+        assert_eq!(listed, applies);
+        assert_eq!(lengths, [2, 1]);
+
+        let (status, body) = get("only=mail".to_string()).await;
+        assert_eq!(status, 400, "{body}");
     }
 
     /// ADR-126, Update of 2026-10-07 (2), clause 1: the list answers each
