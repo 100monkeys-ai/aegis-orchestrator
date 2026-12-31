@@ -446,7 +446,10 @@ async fn registered_delivery(
     headers: &HeaderMap,
     req: Request,
 ) -> axum::response::Response {
-    let guard = match WebhookHmacGuard::from_request(req, sources.as_ref(), tenants).await {
+    let read = aegis_orchestrator_core::application::webhook_source_service::DeliverySources::new(
+        sources.as_ref(),
+    );
+    let guard = match WebhookHmacGuard::from_request(req, &read, tenants).await {
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };
@@ -463,7 +466,8 @@ async fn registered_delivery(
             return refused;
         }
     };
-    let answer = start_registered_delivery(state, sources.as_ref(), source, &guard, headers).await;
+    let answer =
+        start_registered_delivery(state, sources.as_ref(), &read, source, &guard, headers).await;
     settle_delivery(
         answer,
         &guard,
@@ -500,18 +504,29 @@ async fn settle_delivery(
 
 /// What a registered delivery that passed its replay checks starts: the
 /// source's event filter and input map decide, and the run acts as the
-/// source's owner in the source's tenant.
+/// source's owner in the source's tenant. `read` is what the delivery was
+/// verified with: a source that has another secret by now starts nothing
+/// (aegis-architecture ITEM-506).
 async fn start_registered_delivery(
     state: &AppState,
     sources: &aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService,
+    read: &aegis_orchestrator_core::application::webhook_source_service::DeliverySources<'_>,
     source: &str,
     guard: &WebhookHmacGuard,
     headers: &HeaderMap,
 ) -> axum::response::Response {
     use aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionUseCase as _;
+    use aegis_orchestrator_core::application::webhook_source_service::WebhookSourceError;
     use aegis_orchestrator_core::domain::webhook_source::Delivery;
-    let registered = match sources.get(&guard.tenant_id, source).await {
+    let registered = match read.verified(&guard.tenant_id, source).await {
         Ok(s) => s,
+        Err(e @ WebhookSourceError::ChangedMeanwhile(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "source_changed", "message": e.to_string() })),
+            )
+                .into_response()
+        }
         Err(e) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -924,7 +939,7 @@ mod unregistered_source_tests {
         let start = src.find("async fn start_registered_delivery(").unwrap();
         let body = &src[start..];
         let read = body
-            .find("sources.get(&guard.tenant_id, source)")
+            .find("read.verified(&guard.tenant_id, source)")
             .expect("the source is read");
         let left = body
             .find("sources.owner_left(&registered)")

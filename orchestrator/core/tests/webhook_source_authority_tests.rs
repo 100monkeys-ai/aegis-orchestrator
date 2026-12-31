@@ -15,7 +15,7 @@
 use std::sync::{Arc, Mutex};
 
 use aegis_orchestrator_core::application::webhook_source_service::{
-    secret_path, WebhookSourceError, WebhookSourceService,
+    secret_path, DeliverySources, WebhookSourceError, WebhookSourceService,
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::repository::RepositoryError;
@@ -31,6 +31,7 @@ use aegis_orchestrator_core::domain::webhook_source::{
 };
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+use aegis_orchestrator_core::presentation::webhook_guard::WebhookSecretProvider;
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -63,9 +64,10 @@ fn spec(workflow: &str) -> WebhookSourceSpec {
     serde_json::from_value(serde_json::json!({ "workflow": workflow })).unwrap()
 }
 
-/// The registered sources, in memory.
+/// The registered sources, in memory; the second is a row that another
+/// request stores right after the next read.
 #[derive(Default)]
-struct Sources(Mutex<Vec<WebhookSource>>);
+struct Sources(Mutex<Vec<WebhookSource>>, Mutex<Option<WebhookSource>>);
 
 #[async_trait]
 impl WebhookSourceRepository for Sources {
@@ -100,13 +102,16 @@ impl WebhookSourceRepository for Sources {
         tenant: &TenantId,
         name: &str,
     ) -> Result<Option<WebhookSource>, RepositoryError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let mut all = self.0.lock().unwrap();
+        let read = all
             .iter()
             .find(|s| &s.tenant_id == tenant && s.name == name)
-            .cloned())
+            .cloned();
+        if let Some(next) = self.1.lock().unwrap().take() {
+            all.retain(|s| !(s.tenant_id == next.tenant_id && s.name == next.name));
+            all.push(next);
+        }
+        Ok(read)
     }
     async fn list(&self, tenant: &TenantId) -> Result<Vec<WebhookSource>, RepositoryError> {
         Ok(self
@@ -228,6 +233,8 @@ impl MembershipRepository for TeamMembers {
 
 struct World {
     service: WebhookSourceService,
+    sources: Arc<Sources>,
+    vault: Arc<TestSecretStore>,
     secrets: Arc<SecretsManager>,
     team: TenantId,
 }
@@ -250,16 +257,20 @@ fn world(wired: bool) -> World {
             ..Membership::new_active(team.id, EVE.into(), MembershipRole::Member)
         },
     ]);
+    let vault = Arc::new(TestSecretStore::new());
     let secrets = Arc::new(SecretsManager::from_store(
-        Arc::new(TestSecretStore::new()),
+        vault.clone(),
         Arc::new(EventBus::new(64)),
     ));
-    let mut service = WebhookSourceService::new(Arc::new(Sources::default()), secrets.clone());
+    let sources = Arc::new(Sources::default());
+    let mut service = WebhookSourceService::new(sources.clone(), secrets.clone());
     if wired {
         service = service.with_teams(Arc::new(OneTeam(team)), Arc::new(members));
     }
     World {
         service,
+        sources,
+        vault,
         secrets,
         team: tenant,
     }
@@ -387,6 +398,94 @@ async fn a_source_with_a_new_owner_has_a_new_secret() {
     let new = answered.expect("the new owner is answered a new secret");
     assert_ne!(new, first);
     assert_eq!(w.stored("ci").await.as_deref(), Some(new.as_str()));
+}
+
+/// Another process that read the former owner's secret a moment ago verifies
+/// with the new owner's at once (aegis-architecture ITEM-506).
+#[tokio::test]
+async fn a_new_owners_secret_counts_on_every_process_at_once() {
+    let w = world(true);
+    let first = w.daves_source().await;
+    let other_secrets = SecretsManager::from_store(w.vault.clone(), Arc::new(EventBus::new(64)));
+    let other = WebhookSourceService::new(w.sources.clone(), Arc::new(other_secrets));
+    let read = other.get_secret(&w.team, "ci").await;
+    assert_eq!(read, Some(first.into_bytes()));
+
+    let (_, new) = w
+        .service
+        .register(&w.team, "ci", spec("ci"), &person(ALICE))
+        .await
+        .expect("the team's owner registers over it");
+
+    let read = other.get_secret(&w.team, "ci").await;
+    assert_eq!(read, new.map(String::into_bytes));
+}
+
+/// A delivery starts its run only as the owner its secret was made for: when
+/// the source has another secret by then, or is gone, it starts nothing
+/// (aegis-architecture ITEM-506).
+#[tokio::test]
+async fn a_delivery_runs_only_as_the_owner_its_secret_was_made_for() {
+    let w = world(true);
+    let first = w.daves_source().await;
+
+    let delivery = DeliverySources::new(&w.service);
+    let read = delivery.get_secret(&w.team, "ci").await;
+    assert_eq!(read, Some(first.into_bytes()));
+    let runs = delivery.verified(&w.team, "ci").await.expect("unchanged");
+    assert_eq!(runs.owner.sub, DAVE);
+
+    w.service
+        .register(&w.team, "ci", spec("ci"), &person(ALICE))
+        .await
+        .expect("the team's owner registers over it");
+    let refused = delivery.verified(&w.team, "ci").await.unwrap_err();
+    assert!(
+        matches!(refused, WebhookSourceError::ChangedMeanwhile(_)),
+        "{refused:?}"
+    );
+
+    // The next delivery reads the new secret, and runs as the new owner.
+    let next = DeliverySources::new(&w.service);
+    assert!(next.verified(&w.team, "ci").await.is_err(), "not verified");
+    assert!(next.get_secret(&w.team, "ci").await.is_some());
+    let runs = next.verified(&w.team, "ci").await.expect("unchanged");
+    assert_eq!(runs.owner.sub, ALICE);
+
+    w.service
+        .delete(&w.team, "ci", &person(ALICE))
+        .await
+        .expect("deleted");
+    let gone = next.verified(&w.team, "ci").await.unwrap_err();
+    assert!(matches!(gone, WebhookSourceError::NotFound(_)), "{gone:?}");
+}
+
+/// A rotation that a former owner began before the source got its new owner
+/// answers no secret, and changes nothing for the new one (ITEM-506).
+#[tokio::test]
+async fn a_rotation_that_a_new_owner_overtakes_answers_no_secret() {
+    let w = world(true);
+    w.daves_source().await;
+    let daves = w.service.get(&w.team, "ci").await.unwrap();
+    let (alices, new) = w
+        .service
+        .register(&w.team, "ci", spec("ci"), &person(ALICE))
+        .await
+        .expect("the team's owner registers over it");
+    // Dave's rotation reads the source just before Alice's row is stored.
+    *w.sources.0.lock().unwrap() = vec![daves];
+    *w.sources.1.lock().unwrap() = Some(alices);
+
+    let refused = w
+        .service
+        .rotate_secret(&w.team, "ci", &person(DAVE))
+        .await
+        .expect_err("the source is no longer his");
+    assert!(
+        matches!(refused, WebhookSourceError::ChangedMeanwhile(_)),
+        "{refused:?}"
+    );
+    assert_eq!(w.stored("ci").await, new);
 }
 
 /// A source whose owner stays the same keeps its secret when it is updated,

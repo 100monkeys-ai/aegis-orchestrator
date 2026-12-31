@@ -4,7 +4,7 @@
 //! secret in the tenant's own secret store, and verify deliveries with it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -239,7 +239,9 @@ impl WebhookSourceService {
     }
 
     /// A new secret for `name`, answered once to `caller`, who must be
-    /// allowed to change the source; the old one stops verifying.
+    /// allowed to change the source; the old one stops verifying. When the
+    /// source was registered anew or got a new owner meanwhile, the secret is
+    /// not the source's, and is not answered.
     pub async fn rotate_secret(
         &self,
         tenant: &TenantId,
@@ -248,7 +250,11 @@ impl WebhookSourceService {
     ) -> Result<String, WebhookSourceError> {
         let source = self.get(tenant, name).await?;
         self.may_change(tenant, &source, caller).await?;
-        self.store_secret(tenant, name, source.secret_id).await
+        let secret = self.store_secret(tenant, name, source.secret_id).await?;
+        if self.get(tenant, name).await?.secret_id != source.secret_id {
+            return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
+        }
+        Ok(secret)
     }
 
     async fn store_secret(
@@ -319,21 +325,22 @@ impl WebhookSourceService {
     pub async fn tenants_for(&self, name: &str) -> Vec<TenantId> {
         self.repo.tenants_for(name).await.unwrap_or_default()
     }
-}
 
-#[async_trait]
-impl WebhookSecretProvider for WebhookSourceService {
-    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
-        // The place is read from the row at each delivery, so a new owner's
-        // secret counts on every node at once.
-        let source = match self.repo.get(tenant_id, source_name).await {
-            Ok(source) => source?,
+    /// The source `name` as a delivery to it is verified. It is read at each
+    /// delivery, so a new owner's secret counts on every node at once.
+    async fn source_to_verify(&self, tenant: &TenantId, name: &str) -> Option<WebhookSource> {
+        match self.repo.get(tenant, name).await {
+            Ok(source) => source,
             Err(e) => {
-                tracing::error!(source = %source_name, error = %e, "a webhook source could not be read");
-                return None;
+                tracing::error!(source = %name, error = %e, "a webhook source could not be read");
+                None
             }
-        };
-        let at = secret_path(tenant_id, source_name, source.secret_id);
+        }
+    }
+
+    /// The secret kept at the place `source` names.
+    async fn secret_of(&self, source: &WebhookSource) -> Option<Vec<u8>> {
+        let at = secret_path(&source.tenant_id, &source.name, source.secret_id);
         let fields = self
             .secrets
             .read_secret(
@@ -347,6 +354,14 @@ impl WebhookSecretProvider for WebhookSourceService {
             .get(SECRET_FIELD)
             .map(|s| s.expose().as_bytes().to_vec())
     }
+}
+
+#[async_trait]
+impl WebhookSecretProvider for WebhookSourceService {
+    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
+        let source = self.source_to_verify(tenant_id, source_name).await?;
+        self.secret_of(&source).await
+    }
 
     /// The source's own signed-timestamp setting (aegis-architecture
     /// ITEM-14). A registry that cannot answer fails closed: a source that
@@ -358,6 +373,68 @@ impl WebhookSecretProvider for WebhookSourceService {
             Ok(None) => false,
             Err(_) => true,
         }
+    }
+}
+
+/// The sources one delivery is verified against. It remembers which secret of
+/// each was read, so that the delivery runs only as the owner that secret was
+/// made for: a new owner always comes with a new one.
+pub struct DeliverySources<'a> {
+    sources: &'a WebhookSourceService,
+    /// The `secret_id` read, by tenant and source name.
+    read: Mutex<HashMap<(String, String), Option<Uuid>>>,
+}
+
+impl<'a> DeliverySources<'a> {
+    pub fn new(sources: &'a WebhookSourceService) -> Self {
+        Self {
+            sources,
+            read: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The source a verified delivery starts its run from, read now with its
+    /// owner. Refused when its secret is not the one the delivery was
+    /// verified with.
+    pub async fn verified(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<WebhookSource, WebhookSourceError> {
+        let source = self.sources.get(tenant, name).await?;
+        let key = (tenant.as_str().to_string(), name.to_string());
+        let read = self
+            .read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        if read != Some(source.secret_id) {
+            return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
+        }
+        Ok(source)
+    }
+}
+
+#[async_trait]
+impl WebhookSecretProvider for DeliverySources<'_> {
+    async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
+        let source = self
+            .sources
+            .source_to_verify(tenant_id, source_name)
+            .await?;
+        let key = (tenant_id.as_str().to_string(), source_name.to_string());
+        self.read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, source.secret_id);
+        self.sources.secret_of(&source).await
+    }
+
+    async fn requires_timestamp(&self, tenant_id: &TenantId, source_name: &str) -> bool {
+        self.sources
+            .requires_timestamp(tenant_id, source_name)
+            .await
     }
 }
 
