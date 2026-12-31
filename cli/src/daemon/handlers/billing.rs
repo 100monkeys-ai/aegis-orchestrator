@@ -2174,19 +2174,22 @@ async fn apply_seat_update(
             .into_response();
     }
 
-    match UpdateSubscription::new(stripe_sub_id.clone())
+    let newest_before = newest_invoice(&stripe_sub);
+    let changed = match UpdateSubscription::new(stripe_sub_id)
         .items(items)
         .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
         .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete)
+        .expand(vec!["latest_invoice".to_string()])
         .send(&stripe)
         .await
     {
-        Ok(_) => {
+        Ok(changed) => {
             info!(
                 tenant_id = %tenant_id,
                 extra_seats = body.extra_seats,
                 "Seat count updated on subscription"
             );
+            changed
         }
         Err(e) if is_payment_refused(&e) => {
             info!(tenant_id = %tenant_id, "More seats not given: the payment was refused");
@@ -2200,51 +2203,18 @@ async fn apply_seat_update(
             )
                 .into_response();
         }
-    }
+    };
 
-    // Immediately collect any open proration invoice so the customer is charged
-    // now rather than at the next billing cycle.
-    if body.extra_seats > 0 {
-        match ListInvoice::new()
-            .subscription(stripe_sub_id.as_str().to_string())
-            .status(InvoiceStatus::Open)
-            .limit(1)
-            .send(&stripe)
-            .await
-        {
-            Ok(invoices) => {
-                if let Some(invoice) = invoices.data.into_iter().next() {
-                    // Invoice.id is Option<InvoiceId> in the new API
-                    if let Some(inv_id) = invoice.id.clone() {
-                        match PayInvoice::new(inv_id.clone()).send(&stripe).await {
-                            Ok(_) => {
-                                info!(
-                                    tenant_id = %tenant_id,
-                                    invoice_id = %inv_id,
-                                    "Proration invoice paid immediately"
-                                );
-                            }
-                            Err(e) => {
-                                warn!(error = %e, invoice_id = %inv_id, "Failed to pay proration invoice");
-                                return (
-                                    StatusCode::PAYMENT_REQUIRED,
-                                    Json(json!({"error": "Seat update succeeded but payment failed"})),
-                                )
-                                    .into_response();
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to list open invoices after seat update");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": "Seat update succeeded but could not retrieve invoice"})),
-                )
-                    .into_response();
-            }
-        }
+    // Stripe pays the invoice of the change with the change. Only that one
+    // is this change's price: where Stripe left it open it is paid now, and
+    // an older invoice of the subscription is not touched.
+    if let Err(e) = charged_for_the_change(&stripe, newest_before, changed).await {
+        warn!(error = %e, "Failed to pay the invoice of a seat update");
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({"error": "Seat update succeeded but payment failed"})),
+        )
+            .into_response();
     }
 
     (
@@ -2252,6 +2222,54 @@ async fn apply_seat_update(
         Json(json!({"success": true, "extra_seats": body.extra_seats})),
     )
         .into_response()
+}
+
+/// What a change of a subscription was charged.
+#[derive(Debug, Default)]
+struct Charged {
+    /// The invoice the change made, where it made one.
+    invoice: Option<String>,
+    cents: i64,
+}
+
+/// The newest invoice Stripe names on `subscription`.
+fn newest_invoice(subscription: &stripe_billing::Subscription) -> Option<String> {
+    let newest = subscription.latest_invoice.as_ref()?;
+    newest.id().as_ref().map(|id| id.to_string())
+}
+
+/// What the change that Stripe answered with `changed` was charged: the
+/// invoice that change made, and no other. Stripe names a subscription's
+/// newest invoice, and it is the change's own only when it was not the newest
+/// before. Stripe pays it with the change; one it left open is paid here. An
+/// older invoice that is still open is not this change's price, and whether
+/// it can be paid says nothing of this change (aa ITEM-354).
+async fn charged_for_the_change(
+    stripe: &stripe::Client,
+    newest_before: Option<String>,
+    changed: stripe_billing::Subscription,
+) -> Result<Charged, stripe::StripeError> {
+    let newest = newest_invoice(&changed);
+    if newest.is_none() || newest == newest_before {
+        return Ok(Charged::default());
+    }
+    let Some(invoice) = changed.latest_invoice.and_then(|invoice| invoice.into_object()) else {
+        warn!("Stripe named the invoice of a change and did not send it");
+        return Ok(Charged {
+            invoice: newest,
+            cents: 0,
+        });
+    };
+    let paid = invoice.amount_paid;
+    let open = invoice.status == Some(InvoiceStatus::Open);
+    let cents = match invoice.id.filter(|_| open) {
+        Some(id) => PayInvoice::new(id).send(stripe).await?.amount_paid,
+        None => paid,
+    };
+    Ok(Charged {
+        invoice: newest,
+        cents,
+    })
 }
 
 // ── Tier-change handlers (preview + execute) ────────────────────────────────
@@ -3013,73 +3031,47 @@ async fn apply_tier_change(
 
             // If a prior cancel_at_period_end was set, clear it so the
             // upgrade actually takes effect.
+            let newest_before = newest_invoice(&stripe_sub);
             let mut update = UpdateSubscription::new(stripe_sub_id.clone())
                 .items(items)
                 .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
                 // A renewal that fails has 14 days; a higher plan whose first
                 // payment fails is not given (DEC-111, aa ITEM-354).
-                .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete);
+                .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete)
+                .expand(vec!["latest_invoice".to_string()]);
             if stripe_sub.cancel_at_period_end {
                 update = update.cancel_at_period_end(false);
             }
 
-            if let Err(e) = update.send(&stripe).await {
-                if is_payment_refused(&e) {
+            let changed = match update.send(&stripe).await {
+                Ok(changed) => changed,
+                Err(e) if is_payment_refused(&e) => {
                     info!(tenant_id = %tenant_id, "Plan not changed: the payment was refused");
                     return payment_refused();
                 }
-                warn!(error = %e, "Failed to apply tier upgrade");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({"error": "Failed to apply tier change"})),
-                )
-                    .into_response();
-            }
-
-            // Pay the resulting open invoice immediately — same flow as
-            // update_seats_handler.
-            let mut proration_invoice_id: Option<String> = None;
-            let mut proration_amount: i64 = 0;
-            match ListInvoice::new()
-                .subscription(stripe_sub_id.as_str().to_string())
-                .status(InvoiceStatus::Open)
-                .limit(1)
-                .send(&stripe)
-                .await
-            {
-                Ok(invoices) => {
-                    if let Some(invoice) = invoices.data.into_iter().next() {
-                        if let Some(inv_id) = invoice.id.clone() {
-                            match PayInvoice::new(inv_id.clone()).send(&stripe).await {
-                                Ok(paid) => {
-                                    info!(
-                                        tenant_id = %tenant_id,
-                                        invoice_id = %inv_id,
-                                        "Proration invoice paid immediately"
-                                    );
-                                    proration_invoice_id = Some(inv_id.to_string());
-                                    proration_amount = paid.amount_paid;
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, invoice_id = %inv_id, "Failed to pay proration invoice");
-                                    return (
-                                        StatusCode::PAYMENT_REQUIRED,
-                                        Json(json!({
-                                            "error": "Tier change applied but payment failed"
-                                        })),
-                                    )
-                                        .into_response();
-                                }
-                            }
-                        }
-                    }
-                }
                 Err(e) => {
-                    warn!(error = %e, "Failed to list open invoices after tier change");
-                    // Non-fatal — the subscription update succeeded. Stripe
-                    // will collect on the next billing cycle.
+                    warn!(error = %e, "Failed to apply tier upgrade");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": "Failed to apply tier change"})),
+                    )
+                        .into_response();
                 }
-            }
+            };
+
+            // The price of the change is the invoice the change made: the
+            // same flow as apply_seat_update.
+            let charged = match charged_for_the_change(&stripe, newest_before, changed).await {
+                Ok(charged) => charged,
+                Err(e) => {
+                    warn!(error = %e, "Failed to pay the invoice of a tier change");
+                    return (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": "Tier change applied but payment failed"})),
+                    )
+                        .into_response();
+                }
+            };
 
             (
                 StatusCode::OK,
@@ -3087,8 +3079,8 @@ async fn apply_tier_change(
                     action: "upgrade_immediate".into(),
                     target_tier: body.target_tier.clone(),
                     seats: body.seats,
-                    proration_invoice_id,
-                    proration_amount_cents: proration_amount,
+                    proration_invoice_id: charged.invoice,
+                    proration_amount_cents: charged.cents,
                     effective_at: None,
                 }),
             )

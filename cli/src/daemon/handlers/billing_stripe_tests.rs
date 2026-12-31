@@ -114,6 +114,7 @@ fn upgrade_to_enterprise() -> Call {
     Call::of(
         CHANGE,
         &[
+            ("expand[0]", "latest_invoice"),
             ("items[0][id]", "si_base"),
             ("items[0][price]", "price_base_enterprise_month"),
             ("payment_behavior", "error_if_incomplete"),
@@ -316,8 +317,7 @@ async fn an_upgrade_is_invoiced_at_once_for_the_difference() {
     let stripe = StripeStandIn::start().await;
     stripe
         .answers("GET /v1/prices", Answer::ok(prices()))
-        .answers(CHANGE, Answer::ok(on("enterprise", 29_900)))
-        .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+        .answers(CHANGE, Answer::ok(on("enterprise", 29_900)));
 
     let (status, answer) = change(&stripe, on("business", 9_900), "enterprise", 10).await;
 
@@ -376,8 +376,7 @@ async fn more_seats_are_not_given_when_the_payment_is_refused() {
         stripe
             .answers(read, Answer::ok(on("business", 9_900)))
             .answers("GET /v1/prices", Answer::ok(prices()))
-            .answers(CHANGE, paid)
-            .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+            .answers(CHANGE, paid);
         let id: SubscriptionId = "sub_1".parse().expect("an id");
         let held = RetrieveSubscription::new(id.clone())
             .send(&stripe.client)
@@ -397,6 +396,7 @@ async fn more_seats_are_not_given_when_the_payment_is_refused() {
     let two_more = Call::of(
         CHANGE,
         &[
+            ("expand[0]", "latest_invoice"),
             ("items[0][price]", "price_seat_business_month"),
             ("items[0][quantity]", "2"),
             ("payment_behavior", "error_if_incomplete"),
@@ -410,6 +410,149 @@ async fn more_seats_are_not_given_when_the_payment_is_refused() {
     assert_eq!(status, 402, "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("refused"));
     assert!(done.is_empty());
+}
+
+/// An invoice of `sub_1`, with Stripe's word for its `status` and what was
+/// `paid` of its 200.00.
+fn invoice(id: &str, status: &str, paid: i64) -> Value {
+    json!({
+        "id": id,
+        "object": "invoice",
+        "amount_due": 20_000,
+        "amount_overpaid": 0,
+        "amount_paid": paid,
+        "amount_remaining": 20_000 - paid,
+        "amount_shipping": 0,
+        "attempt_count": 1,
+        "attempted": true,
+        "automatic_tax": {"enabled": false},
+        "collection_method": "charge_automatically",
+        "created": 1_700_000_000,
+        "currency": "usd",
+        "customer": "cus_1",
+        "default_tax_rates": [],
+        "discounts": [],
+        "issuer": {"type": "self"},
+        "lines": list(vec![]),
+        "livemode": false,
+        "payment_settings": {},
+        "period_end": 1_700_000_000,
+        "period_start": 1_700_000_000,
+        "post_payment_credit_notes_amount": 0,
+        "pre_payment_credit_notes_amount": 0,
+        "starting_balance": 0,
+        "status": status,
+        "status_transitions": {},
+        "subtotal": 20_000,
+        "total": 20_000
+    })
+}
+
+/// `subscription` as Stripe answers it when `invoice` is its newest: the id
+/// alone, or the invoice whole where that was asked for.
+fn newest(subscription: Value, invoice: Value) -> Value {
+    with(subscription, json!({ "latest_invoice": invoice }))
+}
+
+/// The calls that asked Stripe about an invoice, or to pay one.
+fn asked_of_invoices(stripe: &StripeStandIn) -> Vec<String> {
+    stripe
+        .received()
+        .into_iter()
+        .map(|call| call.call)
+        .filter(|call| call.contains("/v1/invoices"))
+        .collect()
+}
+
+/// An older invoice of the subscription that is still open is not the price
+/// of this change. It is neither paid here nor answered as what the change
+/// cost, and a change that made no invoice cost nothing.
+#[tokio::test]
+async fn a_change_is_charged_its_own_invoice_and_no_older_one() {
+    for (made, charged, cents) in [
+        (invoice("in_new", "paid", 20_000), json!("in_new"), 20_000),
+        (json!("in_old"), Value::Null, 0),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let older = list(vec![invoice("in_old", "open", 0)]);
+        let pay_older = "POST /v1/invoices/in_old/pay";
+        let older_paid = Answer::ok(invoice("in_old", "paid", 9_900));
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, Answer::ok(newest(on("enterprise", 29_900), made)))
+            .answers("GET /v1/invoices", Answer::ok(older))
+            .answers(pay_older, older_paid);
+
+        let held = newest(on("business", 9_900), json!("in_old"));
+        let (status, answer) = change(&stripe, held, "enterprise", 10).await;
+
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["proration_invoice_id"], charged);
+        assert_eq!(answer["proration_amount_cents"], cents);
+        assert!(asked_of_invoices(&stripe).is_empty());
+    }
+}
+
+/// Stripe pays the invoice of a change with the change. One it left open all
+/// the same is paid at once, that one and no other, and the person is told
+/// when its payment is refused.
+#[tokio::test]
+async fn an_invoice_the_change_left_open_is_paid_at_once() {
+    let pay = "POST /v1/invoices/in_new/pay";
+    let declined = Answer::refused(402, "card_error", "card_declined");
+    for (paid, expected) in [
+        (Answer::ok(invoice("in_new", "paid", 20_000)), 200),
+        (declined, 402),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let left_open = newest(on("enterprise", 29_900), invoice("in_new", "open", 0));
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, Answer::ok(left_open))
+            .answers(pay, paid);
+
+        let (status, answer) = change(&stripe, on("business", 9_900), "enterprise", 10).await;
+
+        assert_eq!(status, expected, "{answer}");
+        assert_eq!(asked_of_invoices(&stripe), [pay]);
+        if expected == 200 {
+            assert_eq!(answer["proration_invoice_id"], "in_new");
+            assert_eq!(answer["proration_amount_cents"], 20_000);
+        }
+    }
+}
+
+/// More seats cost their own invoice too: an older one that is still open is
+/// left to Stripe, and its refused payment is not told as theirs.
+#[tokio::test]
+async fn more_seats_are_charged_their_own_invoice_and_no_older_one() {
+    let stripe = StripeStandIn::start().await;
+    let read = "GET /v1/subscriptions/sub_1";
+    let held = newest(on("business", 9_900), json!("in_old"));
+    let changed = newest(on("business", 9_900), invoice("in_new", "paid", 3_000));
+    let older = list(vec![invoice("in_old", "open", 0)]);
+    let declined = Answer::refused(402, "card_error", "card_declined");
+    stripe
+        .answers(read, Answer::ok(held))
+        .answers("GET /v1/prices", Answer::ok(prices()))
+        .answers(CHANGE, Answer::ok(changed))
+        .answers("GET /v1/invoices", Answer::ok(older))
+        .answers("POST /v1/invoices/in_old/pay", declined);
+    let id: SubscriptionId = "sub_1".parse().expect("an id");
+    let held = RetrieveSubscription::new(id.clone())
+        .send(&stripe.client)
+        .await
+        .expect("the subscription held");
+    let request = UpdateSeatsRequest {
+        extra_seats: 2,
+        seat_price_id: "price_seat_business_month".to_string(),
+    };
+
+    let answer = apply_seat_update(stripe.client.clone(), tenant(), held, id, request).await;
+    let (status, answer) = told(answer).await;
+
+    assert_eq!(status, 200, "{answer}");
+    assert!(asked_of_invoices(&stripe).is_empty());
 }
 
 #[tokio::test]
@@ -459,8 +602,7 @@ async fn the_same_plan_paid_by_the_year_is_a_change() {
     let changed = subscription(vec![line("si_base", yearly.clone(), 1)]);
     stripe
         .answers("GET /v1/prices", Answer::ok(list(vec![yearly])))
-        .answers(CHANGE, Answer::ok(changed))
-        .answers("GET /v1/invoices", Answer::ok(list(vec![])));
+        .answers(CHANGE, Answer::ok(changed));
 
     let held = on("business", 9_900);
     let (status, answer) = change_paid_by(&stripe, held, "business", "year", 5).await;
