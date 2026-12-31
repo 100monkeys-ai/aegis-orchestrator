@@ -19,7 +19,7 @@ use crate::domain::storage::{FileType, StorageError};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::{Volume, VolumeId};
 
-/// The most bytes of one piece, which a core holds in memory.
+/// The most bytes of one piece.
 pub const UPLOAD_PIECE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The most bytes a download reads from storage at once.
@@ -58,7 +58,7 @@ pub struct OpenedFile {
 
 /// Where the pieces of `upload_id` are gathered: beside `path`, which is
 /// sanitized and starts at the volume's root.
-fn gathering_path(path: &str, upload_id: Uuid) -> String {
+pub(super) fn gathering_path(path: &str, upload_id: Uuid) -> String {
     format!("{}/.upload-{upload_id}", folder_of(path))
 }
 
@@ -253,7 +253,7 @@ impl FileOperationsService {
 
     /// The size of the file at `path`, `None` when nothing is there. A folder
     /// there is refused.
-    async fn file_size(
+    pub(super) async fn file_size(
         &self,
         volume: &Volume,
         path: &str,

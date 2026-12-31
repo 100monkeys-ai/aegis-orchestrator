@@ -24,6 +24,11 @@ mod pieces;
 
 pub use pieces::{OpenedFile, UploadPiece, UploadPieceError, UPLOAD_PIECE_MAX_BYTES};
 
+mod uploads;
+
+use uploads::UploadPlaces;
+pub use uploads::{FileUpload, PieceUpload, UploadError, UPLOAD_PART_BYTES};
+
 // ============================================================================
 // Value types
 // ============================================================================
@@ -191,6 +196,8 @@ pub struct FileOperationsService {
     agents: Arc<dyn AgentRepository>,
     /// The folder ZIPs being made on this core.
     zips: Arc<FolderZips>,
+    /// The uploads that run on this core.
+    uploads: UploadPlaces,
 }
 
 impl FileOperationsService {
@@ -205,6 +212,7 @@ impl FileOperationsService {
             executions,
             agents,
             zips: Arc::default(),
+            uploads: UploadPlaces::default(),
         }
     }
 

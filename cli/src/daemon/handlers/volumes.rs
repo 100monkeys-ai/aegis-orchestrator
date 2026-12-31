@@ -17,8 +17,8 @@ use sha2::Digest;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::application::file_operations_service::{
-    FileOperationsError, FileOperationsService, FolderZipError, UploadPiece, UploadPieceError,
-    UPLOAD_PIECE_MAX_BYTES,
+    FileOperationsError, FileOperationsService, FileUpload, FolderZipError, UploadError,
+    UploadPiece, UploadPieceError, UPLOAD_PART_BYTES, UPLOAD_PIECE_MAX_BYTES,
 };
 use aegis_orchestrator_core::application::user_volume_service::{
     QuotaReading, UserVolumeError, UserVolumeService, VolumeWithUsage, CHAT_ATTACHMENTS_VOLUME_NAME,
@@ -133,6 +133,8 @@ fn user_volume_error_response(e: UserVolumeError) -> (StatusCode, Json<serde_jso
     };
     (status, Json(serde_json::json!({"error": message})))
 }
+
+const UPLOAD_ROUTE: &str = "POST /v1/volumes/{id}/files/upload";
 
 /// The answer of the volume file API to a storage failure: its cause is in
 /// the server's log, never the answer, which would name the storage.
@@ -784,41 +786,168 @@ enum UploadSize {
     ReceivedSoFar(u64),
 }
 
-/// Stream a raw HTTP request body into a `Vec<u8>`, enforcing a tier cap on
-/// the running byte count. Returns:
-///
-/// * `Ok(buf)` when the body finishes at or below `cap`.
-/// * `Err(413)` the moment the running count exceeds `cap` — the partial
-///   buffer is dropped immediately and no further chunks are accumulated.
-///
-/// Extracted as a free function so the streaming behaviour can be tested
-/// directly without wiring a full Axum handler. This is the regression
-/// surface for security audit 002 §4.20.
-pub(crate) async fn read_body_capped(
-    body: axum::body::Body,
+/// The answer to an upload that was refused.
+type UploadRefusal = (StatusCode, Json<serde_json::Value>);
+
+/// How slow the sender of an upload may be.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The longest wait for the next bytes.
+    longest_pause: std::time::Duration,
+    /// How long all waits together may take: this, and one second more for
+    /// every `bytes_per_second` that have arrived.
+    head_start: std::time::Duration,
+    bytes_per_second: u64,
+}
+
+const UPLOAD_PACE: Pace = Pace {
+    longest_pause: std::time::Duration::from_secs(60),
+    head_start: std::time::Duration::from_secs(60),
+    bytes_per_second: 16 * 1024,
+};
+
+/// What has arrived of the body of one upload: at most `cap` bytes, at least
+/// as fast as `pace`.
+struct Arriving {
     cap: u64,
-) -> Result<Vec<u8>, (StatusCode, Json<serde_json::Value>)> {
-    let mut stream = body.into_data_stream();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut total: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| {
+    pace: Pace,
+    bytes: u64,
+    waited: std::time::Duration,
+}
+
+impl Arriving {
+    fn up_to(cap: u64, pace: Pace) -> Self {
+        Self {
+            cap,
+            pace,
+            bytes: 0,
+            waited: std::time::Duration::ZERO,
+        }
+    }
+
+    /// What `next` brings, when the sender brings it in time. The time core
+    /// takes to store what came does not count.
+    async fn wait<T>(
+        &mut self,
+        next: impl std::future::Future<Output = T>,
+    ) -> Result<T, UploadRefusal> {
+        let earned = std::time::Duration::from_secs(self.bytes / self.pace.bytes_per_second);
+        let left = (self.pace.head_start + earned).saturating_sub(self.waited);
+        let asked = std::time::Instant::now();
+        let brought = tokio::time::timeout(left.min(self.pace.longest_pause), next).await;
+        self.waited += asked.elapsed();
+        brought.map_err(|_| {
             (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("body read error: {e}")})),
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({"error": "the upload was ended: it came too slowly"})),
             )
-        })?;
-        total = total.saturating_add(chunk.len() as u64);
-        if total > cap {
-            drop(buf);
+        })
+    }
+
+    /// Count `bytes` more, and refuse the body the moment it passes the cap.
+    fn count(&mut self, bytes: usize) -> Result<(), UploadRefusal> {
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        if self.bytes > self.cap {
             return Err(payload_too_large_response(
-                cap,
-                UploadSize::ReceivedSoFar(total),
+                self.cap,
+                UploadSize::ReceivedSoFar(self.bytes),
             ));
         }
-        buf.extend_from_slice(&chunk);
+        Ok(())
     }
-    Ok(buf)
+}
+
+/// A body in parts of [`UPLOAD_PART_BYTES`]; the last is as long as it comes.
+struct UploadParts<S> {
+    chunks: S,
+    /// What came with the part before and belongs to the next.
+    left: axum::body::Bytes,
+}
+
+impl<S, E> UploadParts<S>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    fn of(chunks: S) -> Self {
+        Self {
+            chunks,
+            left: axum::body::Bytes::new(),
+        }
+    }
+
+    /// The next part, and whether it is the last. Only a body without a byte
+    /// has an empty one.
+    async fn next_part(
+        &mut self,
+        arriving: &mut Arriving,
+    ) -> Result<(Vec<u8>, bool), UploadRefusal> {
+        let mut part = Vec::new();
+        loop {
+            let room = UPLOAD_PART_BYTES - part.len();
+            part.extend_from_slice(&self.left.split_to(self.left.len().min(room)));
+            if !self.left.is_empty() {
+                return Ok((part, false));
+            }
+            match arriving.wait(self.chunks.next()).await? {
+                Some(Ok(chunk)) => {
+                    arriving.count(chunk.len())?;
+                    self.left = chunk;
+                }
+                Some(Err(e)) => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": format!("body read error: {e}")})),
+                    ))
+                }
+                None => return Ok((part, true)),
+            }
+        }
+    }
+}
+
+/// What the answer to an upload says of its file.
+#[derive(Default)]
+struct Stored {
+    size: u64,
+    mime_type: String,
+    sha256: sha2::Sha256,
+}
+
+impl Stored {
+    fn add(&mut self, part: &[u8]) {
+        if self.size == 0 {
+            self.mime_type = sniff_upload_mime(part);
+        }
+        self.size += part.len() as u64;
+        self.sha256.update(part);
+    }
+}
+
+/// Store the file that `parts` bring, except its last part, which is answered:
+/// the file comes to its place with it.
+async fn store_until_the_last<S, E>(
+    upload: &mut FileUpload,
+    parts: &mut UploadParts<S>,
+    arriving: &mut Arriving,
+    stored: &mut Stored,
+    volume_id: &VolumeId,
+) -> Result<Vec<u8>, UploadRefusal>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    loop {
+        let (part, last) = parts.next_part(arriving).await?;
+        stored.add(&part);
+        if last {
+            return Ok(part);
+        }
+        upload
+            .take(&part, false)
+            .await
+            .map_err(|e| file_ops_error_response(UPLOAD_ROUTE, volume_id, e))?;
+    }
 }
 
 /// Reject early when the caller advertises a `Content-Length` larger than the
@@ -828,11 +957,17 @@ pub(crate) async fn read_body_capped(
 /// frames when the caller has already declared they will exceed the cap.
 /// Answers the advertised length when it is over the cap.
 fn content_length_exceeds_cap(headers: &axum::http::HeaderMap, cap: u64) -> Option<u64> {
+    announced_length(headers).filter(|len| *len > cap)
+}
+
+/// The `Content-Length` of a request, when it has one.
+fn announced_length(headers: &axum::http::HeaderMap) -> Option<u64> {
     headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|len| *len > cap)
+        .get(axum::http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// POST /v1/volumes/:id/files/upload (ADR-079, ADR-113)
@@ -917,8 +1052,31 @@ pub(crate) async fn upload_file(
         .and_then(|v| v.to_str().ok())
         .map(decode_x_filename);
 
-    let (data, supplied_name) = if is_multipart {
-        let mut mp = axum::extract::Multipart::from_request(request, &())
+    // The volume, its owner and its free space are checked, and the upload has
+    // a place, before a byte of the body is read. A form is longer than the
+    // file in it, so the room of that file is checked as it arrives.
+    let announced = if is_multipart {
+        0
+    } else {
+        announced_length(request.headers()).unwrap_or(0)
+    };
+    let mut upload = state
+        .file_operations_service
+        .begin_file(
+            &vol_id,
+            &tenant_id,
+            &owner,
+            &params.path,
+            announced,
+            max_file_size,
+        )
+        .await
+        .map_err(|e| upload_error_response(UPLOAD_ROUTE, &vol_id, e))?;
+    let mut arriving = Arriving::up_to(max_file_size, UPLOAD_PACE);
+    let mut stored = Stored::default();
+
+    let (last, supplied_name) = if is_multipart {
+        let mut form = axum::extract::Multipart::from_request(request, &())
             .await
             .map_err(|e| {
                 (
@@ -927,73 +1085,52 @@ pub(crate) async fn upload_file(
                 )
             })?;
         let mut found: Option<(Vec<u8>, Option<String>)> = None;
-        // Running byte count across *all* file-field bytes. We treat the
-        // upload-tier cap as the budget for the whole upload, not per-field,
-        // so a hostile client cannot bypass it with multiple sub-cap fields.
-        let mut total_bytes: u64 = 0;
         loop {
-            let field_res = mp.next_field().await;
-            let mut field = match field_res {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
-                Err(e) => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({"error": format!("multipart parse error: {e}")})),
-                    ))
-                }
-            };
-            // Only the first file field is honoured; additional fields are
-            // dropped rather than failing the upload, since browsers may
-            // include hidden CSRF/metadata fields.
+            let field = arriving.wait(form.next_field()).await?.map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("multipart parse error: {e}")})),
+                )
+            })?;
+            let Some(field) = field else { break };
             let file_name = field.file_name().map(|s| s.to_string());
-            // 4.20: Stream the field chunk-by-chunk, enforcing the running
-            // byte count against the tier cap. Abort the moment the cap is
-            // exceeded — never buffer the whole field first.
-            let mut buf: Vec<u8> = Vec::new();
-            loop {
-                match field.chunk().await {
-                    Ok(Some(chunk)) => {
-                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-                        if total_bytes > max_file_size {
-                            return Err(payload_too_large_response(
-                                max_file_size,
-                                UploadSize::ReceivedSoFar(total_bytes),
-                            ));
-                        }
-                        if found.is_none() {
-                            buf.extend_from_slice(&chunk);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            Json(
-                                serde_json::json!({"error": format!("multipart read error: {e}")}),
-                            ),
-                        ))
-                    }
-                }
+            let mut parts = UploadParts::of(Box::pin(field));
+            if found.is_some() {
+                // Only the first file field is honoured; what comes after it
+                // is dropped rather than failing the upload, since browsers
+                // may include hidden CSRF/metadata fields. It counts toward
+                // the cap all the same, which is one for the whole upload.
+                while !parts.next_part(&mut arriving).await?.1 {}
+                continue;
             }
-            if found.is_none() && !buf.is_empty() {
-                found = Some((buf, file_name));
+            let last = store_until_the_last(
+                &mut upload,
+                &mut parts,
+                &mut arriving,
+                &mut stored,
+                &vol_id,
+            )
+            .await?;
+            if stored.size > 0 {
+                found = Some((last, file_name));
             }
         }
-        match found {
-            Some((bytes, name)) => (bytes, name),
-            None => {
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({"error": "multipart body contained no file"})),
-                ))
-            }
-        }
+        found.ok_or_else(|| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": "multipart body contained no file"})),
+            )
+        })?
     } else {
-        // 4.20: Stream the raw body, aborting the moment the running byte
-        // count exceeds the tier cap — never buffer the whole body before
-        // checking. See `read_body_capped` for the regression surface.
-        let buf = read_body_capped(request.into_body(), max_file_size).await?;
+        let mut parts = UploadParts::of(request.into_body().into_data_stream());
+        let last = store_until_the_last(
+            &mut upload,
+            &mut parts,
+            &mut arriving,
+            &mut stored,
+            &vol_id,
+        )
+        .await?;
         // Honor the X-Filename header on the raw-body branch (ADR-113).
         // Validation rejects path separators, `..`, control chars, NUL,
         // empty, or overlong values; an invalid header falls through to the
@@ -1002,27 +1139,18 @@ pub(crate) async fn upload_file(
             .as_deref()
             .filter(|n| validate_supplied_filename(n))
             .map(|n| n.to_string());
-        (buf, header_name)
+        (last, header_name)
     };
-
-    let mime_type = sniff_upload_mime(&data);
-    let size = data.len() as u64;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(&data);
-    let sha256 = format!("{:x}", hasher.finalize());
-
-    state
-        .file_operations_service
-        .write_file(
-            &vol_id,
-            &tenant_id,
-            &owner,
-            &params.path,
-            &data,
-            max_file_size,
-        )
+    upload
+        .take(&last, true)
         .await
-        .map_err(|e| file_ops_error_response("POST /v1/volumes/{id}/files/upload", &vol_id, e))?;
+        .map_err(|e| file_ops_error_response(UPLOAD_ROUTE, &vol_id, e))?;
+    let Stored {
+        size,
+        mime_type,
+        sha256,
+    } = stored;
+    let sha256 = format!("{:x}", sha256.finalize());
 
     // Validate any client-supplied filename (multipart `filename` field or
     // X-Filename header). If invalid, fall through to the path-derived name.
@@ -1044,6 +1172,22 @@ pub(crate) async fn upload_file(
         "size": size,
         "sha256": sha256,
     })))
+}
+
+/// The answer to an upload that was not begun: 429 when no place came free,
+/// and otherwise the file API's own.
+fn upload_error_response(
+    route: &'static str,
+    volume_id: &VolumeId,
+    e: UploadError,
+) -> UploadRefusal {
+    match e {
+        UploadError::Busy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": UploadError::Busy.to_string()})),
+        ),
+        UploadError::File(e) => file_ops_error_response(route, volume_id, e),
+    }
 }
 
 /// The answer to a piece that was not taken: 409 with the bytes that have
@@ -1105,20 +1249,39 @@ pub(crate) async fn upload_piece(
             UploadSize::Declared(params.total),
         ));
     }
-    let data = read_body_capped(request.into_body(), UPLOAD_PIECE_MAX_BYTES).await?;
+    if let Some(declared) = content_length_exceeds_cap(request.headers(), UPLOAD_PIECE_MAX_BYTES) {
+        return Err(payload_too_large_response(
+            UPLOAD_PIECE_MAX_BYTES,
+            UploadSize::Declared(declared),
+        ));
+    }
 
     let piece = UploadPiece {
         upload_id: params.upload_id,
         path: &params.path,
         offset: params.offset,
         total: params.total,
-        data: &data,
+        data: &[],
     };
-    let received = state
+    let mut upload = state
         .file_operations_service
-        .write_piece(&vol_id, &tenant_id, &owner, &piece, max_file_size)
+        .begin_piece(&vol_id, &tenant_id, &owner, &piece, max_file_size)
         .await
-        .map_err(|e| upload_piece_error_response(&vol_id, e))?;
+        .map_err(|e| {
+            upload_error_response("POST /v1/volumes/{id}/files/upload/pieces", &vol_id, e)
+        })?;
+    let mut arriving = Arriving::up_to(UPLOAD_PIECE_MAX_BYTES, UPLOAD_PACE);
+    let mut parts = UploadParts::of(request.into_body().into_data_stream());
+    let received = loop {
+        let (part, last) = parts.next_part(&mut arriving).await?;
+        let received = upload
+            .take(&part, last)
+            .await
+            .map_err(|e| upload_piece_error_response(&vol_id, e))?;
+        if last {
+            break received;
+        }
+    };
     Ok(Json(serde_json::json!({
         "received": received,
         "complete": received == params.total,
@@ -1512,9 +1675,10 @@ mod tests {
     //
     //   1. `content_length_exceeds_cap` rejects an advertised oversize
     //      Content-Length up-front, before any body frame is read.
-    //   2. `read_body_capped` rejects a body that exceeds the cap *during*
-    //      streaming and bounds the materialised buffer to `<= cap` bytes.
+    //   2. `UploadParts` refuses a body that exceeds the cap *during*
+    //      streaming and never holds more than one part of it.
     //   3. A body whose length is at or below the cap streams through.
+    //   4. A sender that pauses or drips is ended.
     // ========================================================================
 
     #[test]
@@ -1556,90 +1720,109 @@ mod tests {
         assert_eq!(content_length_exceeds_cap(&headers, 1024), None);
     }
 
-    /// Regression for §4.20: a body whose mid-stream running count exceeds
-    /// the cap is rejected as soon as the threshold is crossed. The bytes
-    /// accepted before the rejection are bounded by the cap — proof that
-    /// the handler does not buffer the full body before checking.
-    #[tokio::test]
-    async fn read_body_capped_aborts_when_running_count_exceeds_cap() {
-        // Build a body as a stream of small chunks summing to 4 KiB.
-        // The cap is 1 KiB. The 5th chunk (5 * 256 = 1280) crosses it.
-        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = (0..16)
-            .map(|_| Ok(axum::body::Bytes::from(vec![0u8; 256])))
-            .collect();
-        let stream = futures::stream::iter(chunks);
-        let body = axum::body::Body::from_stream(stream);
+    type Chunk = Result<axum::body::Bytes, std::io::Error>;
 
-        let cap: u64 = 1024;
-        let result = read_body_capped(body, cap).await;
-        let (status, Json(body)) = result.expect_err("must reject oversize body");
+    /// All that `chunks` bring, part by part, and how long each part is.
+    async fn all_parts(
+        chunks: impl futures::Stream<Item = Chunk>,
+        cap: u64,
+        pace: Pace,
+    ) -> Result<(Vec<u8>, Vec<usize>), StatusCode> {
+        let chunks = std::pin::pin!(chunks);
+        let mut parts = UploadParts::of(chunks);
+        let mut arriving = Arriving::up_to(cap, pace);
+        let (mut all, mut lengths) = (Vec::new(), Vec::new());
+        loop {
+            let (part, last) = parts
+                .next_part(&mut arriving)
+                .await
+                .map_err(|(status, _)| status)?;
+            all.extend_from_slice(&part);
+            lengths.push(part.len());
+            if last {
+                return Ok((all, lengths));
+            }
+        }
+    }
+
+    fn chunks_of(data: &[u8], size: usize) -> Vec<Chunk> {
+        data.chunks(size)
+            .map(|chunk| Ok(axum::body::Bytes::copy_from_slice(chunk)))
+            .collect()
+    }
+
+    /// Regression for §4.20: the refusal comes with the chunk that crosses
+    /// the cap, and the rest of the body is not taken. It names the limit and
+    /// the actual value (Zaru ADR-0025 D3), which is a minimum.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_refused_where_it_crosses_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pulled = AtomicUsize::new(0);
+        let chunks = futures::stream::iter(chunks_of(&[0u8; 1024 * 1024], 1024)).inspect(|_| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut parts = UploadParts::of(chunks);
+        let mut arriving = Arriving::up_to(4 * 1024, UPLOAD_PACE);
+        let (status, Json(body)) = parts
+            .next_part(&mut arriving)
+            .await
+            .expect_err("a body past the cap is refused");
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        // Zaru ADR-0025 D3: a refusal names the limit and the actual value.
-        // The rest of the body is never read, so what arrived is a minimum.
         assert_eq!(
             body["error"],
-            "upload exceeds tier cap of 1024 bytes: at least 1280 bytes were received"
+            "upload exceeds tier cap of 4096 bytes: at least 5120 bytes were received"
         );
+        assert_eq!(pulled.load(Ordering::SeqCst), 5);
     }
 
-    /// The cap-exceeded error must be raised *before* the entire body is
-    /// drained: we bound the chunk producer with a counter and assert it
-    /// stops being polled once the cap is crossed. This is the load-bearing
-    /// guarantee — buffering the whole body would defeat the fix.
     #[tokio::test]
-    async fn read_body_capped_does_not_drain_full_body_after_cap_exceeded() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let yielded = Arc::new(AtomicUsize::new(0));
-        let yielded_inner = yielded.clone();
-
-        // Up to 1024 chunks of 1 KiB each (1 MiB max). Cap is 4 KiB. The
-        // stream MUST stop being polled shortly after the 4th chunk.
-        let stream = futures::stream::unfold(0usize, move |i| {
-            let yielded = yielded_inner.clone();
-            async move {
-                if i >= 1024 {
-                    None
-                } else {
-                    yielded.fetch_add(1, Ordering::SeqCst);
-                    Some((
-                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; 1024])),
-                        i + 1,
-                    ))
-                }
-            }
-        });
-        let body = axum::body::Body::from_stream(stream);
-
-        let cap: u64 = 4 * 1024;
-        let result = read_body_capped(body, cap).await;
-        let (status, _) = result.expect_err("must reject");
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        // The fix's load-bearing claim: fewer than the full 1024 chunks
-        // are pulled. In practice we expect ~5 (cap / chunk_size + 1).
-        let pulled = yielded.load(Ordering::SeqCst);
-        assert!(
-            pulled < 1024,
-            "streaming check must abort early; pulled {pulled} of 1024 chunks"
-        );
-        assert!(
-            pulled <= 16,
-            "memory footprint bound: pulled {pulled} chunks (~{} KiB) — far under 1 MiB body",
-            pulled
-        );
+    async fn a_body_arrives_in_parts_of_one_size_and_a_last_one() {
+        let part = UPLOAD_PART_BYTES;
+        for (size, expected) in [
+            (0, vec![0]),
+            (5, vec![5]),
+            (part, vec![part]),
+            (2 * part + 5, vec![part, part, 5]),
+        ] {
+            let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            let chunks = futures::stream::iter(chunks_of(&data, 700 * 1000));
+            let (all, lengths) = all_parts(chunks, size as u64, UPLOAD_PACE).await.unwrap();
+            assert_eq!(lengths, expected);
+            assert!(all == data, "{size} bytes came out changed");
+        }
     }
 
-    /// Sanity: a body strictly under the cap streams through to completion.
     #[tokio::test]
-    async fn read_body_capped_returns_body_under_cap() {
-        let payload = vec![0xCDu8; 512];
-        let body = axum::body::Body::from(payload.clone());
-        let got = read_body_capped(body, 1024)
-            .await
-            .expect("body under cap must succeed");
-        assert_eq!(got, payload);
+    async fn a_body_that_pauses_too_long_is_ended() {
+        let pace = Pace {
+            longest_pause: std::time::Duration::from_millis(50),
+            ..UPLOAD_PACE
+        };
+        let chunks = futures::stream::iter(chunks_of(b"abc", 3)).chain(futures::stream::pending());
+        let ended = all_parts(chunks, 1024, pace).await;
+        assert_eq!(ended, Err(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    /// Ten bytes, one every 20 milliseconds: too slow for a pace that earns
+    /// nothing by them, and fast enough for one that earns a second by each.
+    #[tokio::test]
+    async fn a_body_that_drips_is_ended_and_a_slow_one_is_not() {
+        for (bytes_per_second, expected) in [
+            (1024, Err(StatusCode::REQUEST_TIMEOUT)),
+            (1, Ok((b"0123456789".to_vec(), vec![10]))),
+        ] {
+            let pace = Pace {
+                longest_pause: std::time::Duration::from_secs(10),
+                head_start: std::time::Duration::from_millis(100),
+                bytes_per_second,
+            };
+            let chunks = futures::stream::iter(chunks_of(b"0123456789", 1)).then(|c| async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                c
+            });
+            assert_eq!(all_parts(chunks, 1024, pace).await, expected);
+        }
     }
 
     /// Demonstrates the cap-vs-size comparison the handler performs for
@@ -2106,7 +2289,10 @@ mod tests {
         };
         use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
 
-        use super::super::file_ops_error_response;
+        use super::super::{
+            file_ops_error_response, store_until_the_last, Arriving, Stored, UploadParts,
+            UPLOAD_PACE,
+        };
 
         const OWNER: &str = "u-q87-route";
         const ROUTE: &str = "POST /v1/volumes/{id}/files/upload";
@@ -2321,18 +2507,27 @@ mod tests {
             let pdf: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n\x00\xff";
             let dir = tempfile::tempdir().unwrap();
             let (id, _, service) = volume_in(&dir, 1024 * 1024, false).await;
+            let service = Arc::new(service);
             for (path, bytes) in [
                 ("a.png", png),
                 ("Übersicht März.png", png),
                 ("Müller 1/Bericht März.pdf", pdf),
             ] {
                 assert!(super::super::validate_dest_path(path).is_ok(), "{path}");
-                let body = axum::body::Body::from(bytes);
-                let data = super::super::read_body_capped(body, 1024).await.unwrap();
-                service
-                    .write_file(&id, &tenant(), OWNER, path, &data, 1024)
+                let mut upload = service
+                    .begin_file(&id, &tenant(), OWNER, path, bytes.len() as u64, 1024)
                     .await
                     .unwrap();
+                let body = axum::body::Body::from(bytes);
+                let mut parts = UploadParts::of(body.into_data_stream());
+                let mut arriving = Arriving::up_to(1024, UPLOAD_PACE);
+                let mut stored = Stored::default();
+                let last =
+                    store_until_the_last(&mut upload, &mut parts, &mut arriving, &mut stored, &id)
+                        .await
+                        .unwrap();
+                upload.take(&last, true).await.unwrap();
+                assert_eq!(stored.size, bytes.len() as u64);
 
                 // The page asks for a file by its path from the volume's root.
                 let asked = format!("/{path}");
