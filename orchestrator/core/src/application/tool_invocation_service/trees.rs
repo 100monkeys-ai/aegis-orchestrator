@@ -53,14 +53,17 @@ use crate::domain::execution_token::{
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
-    blob_mismatch, checkout_blobs, file_mode_of, lane_in_conflict, lane_moved, lane_not_open,
-    parse_run_trees, sha256_hex, unified_diff, CheckoutFile, FileChange, RunTree, RunTreeError,
-    RunTreeFiles, RunTrees, TreeBlob, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
+    blob_mismatch, checkout_blobs, file_mode_of, git_mode_of, lane_in_conflict, lane_moved,
+    lane_not_open, mode_diff, parse_run_trees, sha256_hex, unified_diff, CheckoutFile, FileChange,
+    RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob, CHECKOUT_TREE_MAX_BYTES,
+    RUN_HOLDS_NO_TREE, TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
 use crate::domain::shared_kernel::VolumeId;
-use crate::domain::storage::{FileType, OpenMode, StorageProvider};
+use crate::domain::storage::{
+    volume_file_mode, FileType, OpenMode, StorageProvider, REGULAR_FILE_MODE,
+};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::{AccessMode, StorageClass, Volume, VolumeBackend, VolumeMount};
 use crate::infrastructure::tool_router::{ARCHIVE_PUSH_TOOL, TREE_LAND_TOOL};
@@ -971,6 +974,26 @@ fn link_copies(
         }
     }
     copies
+}
+
+/// The git mode of a file the run leaves in its volume with the mode `held`:
+/// its tree's `entry`'s own while `held` is still the mode the run's start
+/// wrote it with, as `started` records, else the one a step gave it. A run
+/// recorded before modes were kept wrote every file 0644.
+fn git_mode_left(entry: Option<&ManifestEntry>, started: Option<&TreeBlob>, held: u32) -> String {
+    let started = started.map_or(REGULAR_FILE_MODE, TreeBlob::file_mode);
+    match entry {
+        Some(entry) if volume_file_mode(held) == started => entry.mode.clone(),
+        _ => git_mode_of(held).to_string(),
+    }
+}
+
+/// The files of `tree` as the run's start recorded them, by path.
+fn started_files(tree: &RunTree) -> BTreeMap<&str, &TreeBlob> {
+    tree.blobs
+        .iter()
+        .map(|blob| (blob.path.as_str(), blob))
+        .collect()
 }
 
 /// The sentence a run's write is refused with when it changed a link's
@@ -2174,11 +2197,43 @@ impl ToolInvocationService {
             .ok_or_else(|| RepositoryActionError::Failed(RUN_HOLDS_NO_TREE.to_string()))
     }
 
-    /// The run's tree volume's files, and the root they were read under.
+    /// The run's tree volume's files.
     async fn files_of(
         &self,
         volume_id: VolumeId,
     ) -> Result<BTreeMap<String, Vec<u8>>, RepositoryActionError> {
+        let root = self.root_of(volume_id).await?;
+        read_volume(self.fsal.storage_provider().as_ref(), &root)
+            .await
+            .map_err(RepositoryActionError::Failed)
+    }
+
+    /// The mode each of `files` has in the run's tree volume.
+    async fn modes_of(
+        &self,
+        volume_id: VolumeId,
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<BTreeMap<String, u32>, RepositoryActionError> {
+        let root = self.root_of(volume_id).await?;
+        let root = &root;
+        let storage = self.fsal.storage_provider().as_ref();
+        let paths: Vec<String> = files.keys().cloned().collect();
+        let reads = paths.into_iter().map(|path| async move {
+            match storage.stat(&format!("{root}/{path}")).await {
+                Ok(held) => Ok((path, held.mode)),
+                Err(e) => Err(RepositoryActionError::Failed(format!(
+                    "the mode of '{path}' could not be read: {e}"
+                ))),
+            }
+        });
+        futures::stream::iter(reads)
+            .buffer_unordered(TREE_READERS)
+            .try_collect()
+            .await
+    }
+
+    /// The root of the run's tree volume, as its storage provider names it.
+    async fn root_of(&self, volume_id: VolumeId) -> Result<String, RepositoryActionError> {
         let volume = self
             .fsal
             .volume_repository()
@@ -2191,10 +2246,7 @@ impl ToolInvocationService {
                     volume_id
                 ))
             })?;
-        let root = volume_root(&volume).map_err(RepositoryActionError::Failed)?;
-        read_volume(self.fsal.storage_provider().as_ref(), &root)
-            .await
-            .map_err(RepositoryActionError::Failed)
+        volume_root(&volume).map_err(RepositoryActionError::Failed)
     }
 
     /// The file `path` of the run `run`'s tree as its start materialized and
@@ -2648,7 +2700,8 @@ impl ToolInvocationService {
     }
 
     /// The run's change against its revision, as unified diffs of each file
-    /// added, changed or removed, in path order.
+    /// added, changed or removed, in path order, a changed mode named before
+    /// its file's lines.
     async fn tree_diff(
         &self,
         tenant_id: &TenantId,
@@ -2666,6 +2719,8 @@ impl ToolInvocationService {
         // A link's copy holding what the start wrote is the link's (L2).
         let copies = link_copies(&manifest, &tree.tree, &files);
         files.retain(|path, _| !copies.contains(path));
+        let modes = self.modes_of(Self::volume_of(tree)?, &files).await?;
+        let started = started_files(&tree.tree);
         let before: BTreeMap<&str, &ManifestEntry> = manifest
             .iter()
             .filter(|e| e.is_file())
@@ -2678,7 +2733,16 @@ impl ToolInvocationService {
         let mut diff = String::new();
         for path in paths {
             let after = files.get(path);
-            let old = before.get(path).and_then(|e| e.sha256.as_deref());
+            let entry = before.get(path).copied();
+            let mode = modes
+                .get(path)
+                .map(|held| git_mode_left(entry, started.get(path).copied(), *held));
+            diff.push_str(&mode_diff(
+                path,
+                entry.map(|e| e.mode.as_str()),
+                mode.as_deref(),
+            ));
+            let old = entry.and_then(|e| e.sha256.as_deref());
             if let (Some(after), Some(old)) = (after, old) {
                 if sha256_hex(after) == old {
                     continue;
@@ -2715,7 +2779,8 @@ impl ToolInvocationService {
 
     /// The run's tree written to its own lane (AEGIS ADR-147 C5): each file
     /// added or changed stored as a blob, the lane made, and the tree's full
-    /// list of entries put on it with `message` as the intent; the trunk is
+    /// list of entries put on it, each file with the mode the run left it
+    /// ([`git_mode_left`]), with `message` as the intent; the trunk is
     /// not written. `Some` of a refusal's sentence when nothing changed.
     async fn tree_write(
         &self,
@@ -2743,14 +2808,18 @@ impl ToolInvocationService {
         if let Some(path) = files.keys().find(|path| at_a_symlink(&manifest, path)) {
             return Ok(Ok(Some(link_changed(path))));
         }
+        let modes = self.modes_of(Self::volume_of(tree)?, &files).await?;
+        let started = started_files(&tree.tree);
         let by_path: BTreeMap<&str, &ManifestEntry> =
             manifest.iter().map(|e| (e.path.as_str(), e)).collect();
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
         let mut changed = false;
         for (path, bytes) in &files {
             let sha = sha256_hex(bytes);
-            let entry = by_path.get(path.as_str()).filter(|e| e.is_file());
-            let mode = entry.map(|e| e.mode.clone()).unwrap_or_else(regular_mode);
+            let entry = by_path.get(path.as_str()).copied().filter(|e| e.is_file());
+            let held = modes.get(path).copied().unwrap_or(REGULAR_FILE_MODE);
+            let mode = git_mode_left(entry, started.get(path.as_str()).copied(), held);
+            changed |= entry.is_some_and(|e| e.mode != mode);
             if entry.and_then(|e| e.sha256.as_deref()) != Some(sha.as_str()) {
                 changed = true;
                 if let Err(e) = self

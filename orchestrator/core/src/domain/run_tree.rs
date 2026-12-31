@@ -260,6 +260,18 @@ pub fn file_mode_of(git_mode: &str) -> u32 {
     }
 }
 
+/// The git mode of a volume file of mode `mode`, as [`file_mode_of`] reads
+/// it back.
+pub fn git_mode_of(mode: u32) -> &'static str {
+    if crate::domain::storage::volume_file_mode(mode)
+        == crate::domain::storage::EXECUTABLE_FILE_MODE
+    {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
 /// A file of a run's tree as its start verified it: its bytes, and the mode
 /// the run's record holds for it (AEGIS ADR-147 Update
 /// `tree-modes-and-links-2026-12-22`, L4).
@@ -911,6 +923,21 @@ pub fn unified_diff(change: &FileChange<'_>) -> String {
         out.push_str(&hunk);
     }
     out
+}
+
+/// The lines `git diff` writes before a file's change when its mode changed
+/// too, or when the file is new and executable; empty otherwise. `before` is
+/// `None` for a file added, `after` for one removed.
+pub fn mode_diff(path: &str, before: Option<&str>, after: Option<&str>) -> String {
+    match (before, after) {
+        (Some(before), Some(after)) if before != after => {
+            format!("diff --git a/{path} b/{path}\nold mode {before}\nnew mode {after}\n")
+        }
+        (None, Some(after)) if after == "100755" => {
+            format!("diff --git a/{path} b/{path}\nnew file mode {after}\n")
+        }
+        _ => String::new(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

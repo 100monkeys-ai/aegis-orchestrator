@@ -521,6 +521,91 @@ async fn tree_write_puts_the_runs_change_on_a_lane_of_its_own_and_lands_nothing(
     fx.assert_each_call_is_the_persons_in_the_workspace();
 }
 
+/// The mode of the volume file `path`, set as a step's `chmod` sets it.
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The entries the run `fx` put on its lane.
+async fn entries_written(fx: &Fixture) -> Value {
+    let answer = fx
+        .service
+        .run_repository_action(
+            &fx.tenant,
+            fx.run,
+            None,
+            "tree_write",
+            Some("carbon-forge: the task"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tree_write never reached Carbon Forge: {e}"));
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    fx.calls()
+        .into_iter()
+        .find(|(t, _)| t == "trees.put")
+        .map(|(_, a)| a["entries"].clone())
+        .unwrap_or_else(|| panic!("no tree was put: {:?}", fx.calls()))
+}
+
+/// A step's `chmod +x` is a change of the run like any other: the diff names
+/// it and the lane holds it, for a file of the tree whose bytes are as they
+/// were and for a new file.
+#[tokio::test]
+async fn a_file_a_step_made_executable_is_executable_on_the_runs_lane() {
+    let fx = fixture().await;
+    std::fs::write(fx.tree.join("README.md"), README_BEFORE).unwrap();
+    chmod(&fx.tree.join("README.md"), 0o755);
+    let script = "#!/bin/sh\n";
+    std::fs::write(fx.tree.join("run.sh"), script).unwrap();
+    chmod(&fx.tree.join("run.sh"), 0o755);
+
+    let diff = fx
+        .service
+        .run_repository_action(&fx.tenant, fx.run, None, "tree_diff", None)
+        .await
+        .unwrap_or_else(|e| panic!("tree_diff never reached Carbon Forge: {e}"))
+        .diff
+        .unwrap_or_default();
+    assert!(
+        diff.contains("diff --git a/README.md b/README.md\nold mode 100644\nnew mode 100755\n"),
+        "the diff does not name the changed mode: {diff}"
+    );
+    assert!(
+        diff.contains("diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n"),
+        "the diff does not name the new file's mode: {diff}"
+    );
+
+    assert_eq!(
+        entries_written(&fx).await,
+        json!([
+            { "path": "README.md", "mode": "100755", "sha256": sha256_hex(README_BEFORE.as_bytes()) },
+            { "path": "run.sh", "mode": "100755", "sha256": sha256_hex(script.as_bytes()) }
+        ]),
+        "the lane does not hold the modes the run left"
+    );
+}
+
+/// A run recorded before modes were kept wrote every file 0644. Its write
+/// takes no executable bit from a file of the tree that no step touched.
+#[tokio::test]
+async fn a_file_whose_mode_no_step_changed_keeps_its_trees_mode() {
+    let fx = fixture_answering(|_, answers| {
+        let mut tree = materialized();
+        tree["entries"][0]["mode"] = json!("100755");
+        answers.insert("trees.materialize".to_string(), Answer::Result(tree));
+    })
+    .await;
+    chmod(&fx.tree.join("README.md"), 0o644);
+    assert_eq!(
+        entries_written(&fx).await,
+        json!([
+            { "path": "README.md", "mode": "100755", "sha256": sha256_hex(README_AFTER.as_bytes()) }
+        ]),
+        "a mode no step changed was written as changed"
+    );
+}
+
 /// The run's volume holds a submodule link's files under the link's path, as
 /// its materialization put them there (ITEM-1112). They are the referenced
 /// tree's, pinned by the link's commit and reference (Carbon SCM R3.12):
