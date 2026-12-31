@@ -19,7 +19,7 @@
 //! | `DELETE` | `/v1/colony/teams/:team_id` | Bearer JWT (Owner) |
 //! | `GET` | `/v1/colony/members` | Bearer JWT (team member; former members to Owner/Admin only) |
 //! | `POST` | `/v1/colony/invitations` | Bearer JWT (Owner/Admin) |
-//! | `GET` | `/v1/colony/invitations` | Bearer JWT (team member) |
+//! | `GET` | `/v1/colony/invitations` | Bearer JWT (Owner/Admin) |
 //! | `DELETE` | `/v1/colony/invitations/:id` | Bearer JWT (Owner/Admin) |
 //! | `POST` | `/v1/colony/invitations/:id/resend` | Bearer JWT (Owner/Admin) |
 //! | `POST` | `/v1/colony/invitations/:token/accept` | Bearer JWT |
@@ -859,7 +859,8 @@ fn view_of_issued(issued: InvitationIssued) -> InvitationIssuedView {
     }
 }
 
-/// `GET /v1/colony/invitations` — list pending invitations for the active team.
+/// `GET /v1/colony/invitations` — owner/admin lists the active team's pending
+/// invitations.
 pub(crate) async fn list_invitations(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<UserIdentity>>,
@@ -882,24 +883,11 @@ pub(crate) async fn list_invitations(
         Err(r) => return *r,
     };
 
-    // Gate: must be a member.
-    match caller_role(&state, team.id, &identity.sub).await {
-        Ok(Some((_, MembershipStatus::Active))) => {}
-        Ok(_) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "not_a_member"})),
-            )
-                .into_response()
-        }
-        Err(r) => return *r,
-    }
-
     let svc = match team_service(&state) {
         Ok(s) => s,
         Err(r) => return *r,
     };
-    let pending = match svc.list_pending_invitations(team.id).await {
+    let pending = match svc.list_pending_invitations(team.id, &identity.sub).await {
         Ok(v) => v,
         Err(e) => return map_service_error(e),
     };

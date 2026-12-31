@@ -263,12 +263,11 @@ pub trait TeamService: Send + Sync {
     ) -> Result<Vec<Membership>, TeamServiceError>;
 
     /// List pending invitations for a team. Caller must be an Owner or Admin
-    /// (enforced by callers via `ensure_manager`-equivalent checks — this
-    /// method is currently a thin read-through, with authorization handled at
-    /// the HTTP handler layer that already resolved the active team).
+    /// of the team.
     async fn list_pending_invitations(
         &self,
         team_id: TeamId,
+        actor_user_id: &str,
     ) -> Result<Vec<TeamInvitation>, TeamServiceError>;
 }
 
@@ -1041,7 +1040,9 @@ impl TeamService for StandardTeamService {
     async fn list_pending_invitations(
         &self,
         team_id: TeamId,
+        actor_user_id: &str,
     ) -> Result<Vec<TeamInvitation>, TeamServiceError> {
+        let _actor = self.ensure_manager(team_id, actor_user_id).await?;
         Ok(self.invitation_repo.find_pending_by_team(&team_id).await?)
     }
 }
@@ -2594,6 +2595,60 @@ mod tests {
             "{unknown:?}"
         );
         assert_eq!(mailer.mails.lock().unwrap().len(), 1);
+    }
+
+    /// A team's pending invitations are listed for its Owner and its Admins,
+    /// who manage them. A Member, a former Admin and a stranger are refused.
+    #[tokio::test]
+    async fn the_pending_invitations_are_listed_for_a_manager_only() {
+        let (svc, team, _mailer, _invitations) = team_that_mails().await;
+        for (email, user) in [
+            ("admin@example.com", "user-2"),
+            ("member@example.com", "user-3"),
+            ("former@example.com", "user-4"),
+        ] {
+            let issued = svc
+                .invite_member(invite(&team, email, "user-1"))
+                .await
+                .expect("invite must succeed");
+            svc.accept_invitation(accept_as(token_of(&svc, &issued), email, user))
+                .await
+                .expect("accept must succeed");
+        }
+        for admin in ["user-2", "user-4"] {
+            svc.update_role(
+                team.id,
+                admin.to_string(),
+                MembershipRole::Admin,
+                "user-1".to_string(),
+            )
+            .await
+            .expect("the owner makes a member an admin");
+        }
+        svc.revoke_membership(team.id, "user-4".to_string(), "user-1".to_string())
+            .await
+            .expect("the owner removes an admin");
+        svc.invite_member(invite(&team, "newbie@example.com", "user-1"))
+            .await
+            .expect("invite must succeed");
+
+        for manager in ["user-1", "user-2"] {
+            let listed: Vec<String> = svc
+                .list_pending_invitations(team.id, manager)
+                .await
+                .expect("a manager lists the invitations")
+                .into_iter()
+                .map(|invitation| invitation.invitee_email)
+                .collect();
+            assert_eq!(listed, ["newbie@example.com"], "listed for {manager}");
+        }
+        for other in ["user-3", "user-4", "stranger"] {
+            let refused = svc.list_pending_invitations(team.id, other).await;
+            assert!(
+                matches!(refused, Err(TeamServiceError::Unauthorized)),
+                "{other} was answered {refused:?}"
+            );
+        }
     }
 
     /// DEC-111 clause 7: an invitation is accepted only by the person it was
