@@ -28,6 +28,9 @@ use crate::domain::edge::EdgeTarget;
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
+mod tree_files;
+pub use tree_files::{files_named, named_text, with_named_texts, CONTENT_FROM_MAX_BYTES};
+
 /// The security context a host state is applied under on its edges, unless
 /// the manifest names another.
 pub const DEFAULT_HOST_CONTEXT: &str = "host-admin";
@@ -152,6 +155,22 @@ fn check_starts_a_program(r: &Value) -> bool {
         .filter_map(|k| str_field(r, k));
     !CHECKED_BY_THE_HOST.contains(&kind)
         || names.any(|v| v.starts_with('-') || v.starts_with("((facts."))
+}
+
+/// Whether a check of the rendered resource `r` would compare a secret that is
+/// still named in it: its value was not read, because nobody approved the
+/// state (AEGIS ADR-157). A field only an apply uses is not compared.
+fn waits_for_a_secret(r: &Value) -> bool {
+    let of_an_apply = used_by_an_apply_only(r);
+    let mut waits = false;
+    let fields = r.as_object().into_iter().flatten();
+    for (_, value) in fields.filter(|(field, _)| !of_an_apply.contains(&field.as_str())) {
+        each_string(value, &mut |s| {
+            let named = placeholders(s);
+            waits |= named.iter().any(|(_, scope, _)| *scope == "secret");
+        });
+    }
+    waits
 }
 
 /// The rendered `state` as a plan sends it to a host its version is not
@@ -482,7 +501,7 @@ impl HostStateSpec {
             }
             let why = if let Some(path) = path_not_read(&r) {
                 format!("not checked: a plan does not read {path}")
-            } else if !secrets_approved && r != *bare {
+            } else if !secrets_approved && (r != *bare || waits_for_a_secret(&r)) {
                 "not checked: it holds a secret, and this version is not approved yet for \
                  every host of its target"
                     .to_string()
@@ -687,6 +706,11 @@ impl HostStateManifest {
                     }
                 }
             };
+            if r.get("content_from").is_some() {
+                p.push(format!(
+                    "{at}: content_from names a file of a deploy's tree, which only a host_state_apply with `path` reads; give the text itself as content"
+                ));
+            }
             let absent = str_field(r, "state") == Some("absent");
             match kind {
                 "file" => {

@@ -41,6 +41,8 @@ use crate::infrastructure::cluster::call_attestation::{
 use crate::infrastructure::edge::EdgeConnectionRegistry;
 use serde_json::json;
 
+mod compare;
+
 const ALICE: &str = "5e6f0000-alice";
 const BOB: &str = "7a8b0000-bob";
 const KEY_MARKER: &str =

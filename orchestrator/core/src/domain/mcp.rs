@@ -512,8 +512,9 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
     },
     // What an apply runs is the saved state, so its card shows the version
     // and the manifest it stands on, read before the gate (AEGIS ADR-151). A
-    // run's step that names its tree's file or sets `vars` shows those: its
-    // apply makes the version.
+    // run's step that sets `vars` shows those: its apply makes the version.
+    // One that names its tree's file shows that file's full text, the files
+    // named in it and what differs on the hosts (AEGIS ADR-157).
     ApprovalDeclaration {
         tool: "aegis.host_state.apply",
         binding_argument: None,
@@ -524,6 +525,8 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "vars",
             "hosts",
             "secrets",
+            "plan",
+            "files",
             "manifest_yaml",
         ]),
     },

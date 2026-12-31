@@ -40,6 +40,8 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 
 mod apply_card;
 pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
+mod compare;
+pub use compare::Comparison;
 mod errors_told;
 mod facts_reads;
 mod taken_up;
@@ -698,12 +700,29 @@ impl HostStateService {
                 .apply_split_pinned(tenant, name, principal, ApplyAs::Call(None), pin, card)
                 .await;
         }
-        let mut state = self.active(tenant, name, pin).await?;
+        let state = self.active(tenant, name, pin).await?;
+        self.run_state(tenant, state, check, principal, card, None)
+            .await
+    }
+
+    /// Plan or apply `state` over its target. `proposed` is given for the plan
+    /// of a text nobody approved: no host is sent a secret or a command of it,
+    /// and `proposed` holds the values to scrub from their reports.
+    async fn run_state(
+        &self,
+        tenant: &TenantId,
+        mut state: HostState,
+        check: bool,
+        principal: &HostStatePrincipal,
+        card: Option<&[ApprovedHost]>,
+        proposed: Option<BTreeMap<String, String>>,
+    ) -> Result<HostStateRun, HostStateError> {
         let secret_checks = if check {
             state.manifest.spec.take_secret_checks()
         } else {
             Vec::new()
         };
+        let name = &state.name;
         // A plan on a node that splits its applies reaches each host as an
         // apply may: attested, as a member the host is handed to reaches it.
         // A daemon that cannot take that is reported, and every host is
@@ -722,7 +741,11 @@ impl HostStateService {
             (principal, FailurePolicy::FailFast)
         };
         let spec = &state.manifest.spec;
-        let mut secrets = self.read_secrets(tenant, spec).await?;
+        let unapproved = proposed.is_some();
+        let mut secrets = match proposed {
+            Some(known) => known,
+            None => self.read_secrets(tenant, spec).await?,
+        };
         let targets = self.targets_of(tenant, &spec.target).await?;
         let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
@@ -732,15 +755,19 @@ impl HostStateService {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
         }
         self.check_platform_values(spec)?;
-        let (state_arg, left_out) = if check {
+        let (state_arg, left_out) = if unapproved {
+            spec.plan_state(&BTreeMap::new(), &self.platform, false)
+        } else if check {
             let approved =
                 spec.secrets.is_empty() || self.approved_on_each(tenant, &state, &targets).await?;
             spec.plan_state(&secrets, &self.platform, approved)
         } else {
             (spec.apply_state(&secrets, &self.platform), Vec::new())
         };
+        // A text nobody approved is approved for no host.
+        let approvable: &[ResolvedHost] = if unapproved { &[] } else { &targets };
         let sent = self
-            .sent_state(tenant, &state, state_arg, check, &targets)
+            .sent_state(tenant, &state, state_arg, check, approvable)
             .await?;
         let daemons: Vec<NodeId> = targets
             .iter()

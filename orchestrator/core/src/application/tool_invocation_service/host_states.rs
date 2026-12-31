@@ -6,12 +6,13 @@
 
 use super::app_connections::{named_in, NAMED_CONNECTION};
 use super::gateway::GatewayActing;
+use super::host_state_compare::Compared;
 use super::*;
 use crate::application::host_state_service::{
     ApplyCard, ApprovedHost, HostStatePrincipal, HostStateService,
 };
 use crate::domain::app_connection::AppConnection;
-use crate::domain::host_state::{manifest_from_tree, with_vars, HostStateManifest, HostStatePin};
+use crate::domain::host_state::{with_vars, HostStateManifest, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::provider_registration::{calls_sha256, ProviderCall, ToolConverge, ToolStep};
 use serde_json::json;
@@ -398,14 +399,14 @@ impl ToolInvocationService {
         let (Some(service), Some(name)) = (self.host_state_service.as_ref(), name) else {
             return Ok(());
         };
-        let vars = match arg_json(args, "vars") {
-            Some(vars) => string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?,
-            None => Default::default(),
-        };
         let (yaml, from) = if let Some(path) = args.get("path").and_then(Value::as_str) {
-            let (_, bytes) = self.verified_run_tree_file(tenant, run, path).await?;
-            (manifest_from_tree(name, path, &bytes, &vars)?, None)
+            let given = self.host_state_of_tree(tenant, run, name, path, args).await?;
+            (given.yaml, None)
         } else {
+            let vars = match arg_json(args, "vars") {
+                Some(vars) => string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?,
+                None => Default::default(),
+            };
             let active = service.get(tenant, name).await.map_err(|e| e.to_string())?;
             let from = HostStatePin::of(&active);
             let yaml = with_vars(&active.manifest_yaml, &vars)?.unwrap_or(active.manifest_yaml);
@@ -646,7 +647,7 @@ pub struct HostActionAnswer {
 }
 
 impl HostActionAnswer {
-    fn refused(sentence: impl Into<String>) -> Self {
+    pub(super) fn refused(sentence: impl Into<String>) -> Self {
         Self {
             result: Value::Null,
             ok: false,
@@ -1167,6 +1168,15 @@ impl ToolInvocationService {
                 .host_action_now(tenant, run, action, &args, &principal, None)
                 .await;
         };
+        // A deploy's apply of its tree's file is compared with its hosts
+        // first (AEGIS ADR-157): a person is asked only about a difference.
+        let args = match self
+            .compare_before_asking(tenant, &execution, action, args, &principal)
+            .await
+        {
+            Compared::Answer(answer) => return answer,
+            Compared::Ask(args) => args,
+        };
         self.host_action_at_gate(tenant, &execution, &person, tool, action, &args, &principal)
             .await
     }
@@ -1319,9 +1329,10 @@ impl ToolInvocationService {
                 if managers {
                     arguments["security_context"] = json!(fleet_step_context(args));
                 }
-                // A step that names its tree's file or sets `vars` makes the
-                // version it applies, so its card shows those instead of the
-                // version and the manifest.
+                // A step that sets `vars` makes the version it applies, so its
+                // card shows those instead of the version and the manifest;
+                // one that names its tree's file carries that file's text and
+                // the plan already.
                 if action == "host_state_apply" {
                     let shown = if args.contains_key("path") || args.contains_key("vars") {
                         self.show_state_it_makes(tenant, execution.0, args, &mut arguments)
@@ -1778,15 +1789,9 @@ impl ToolInvocationService {
         if state.version != version {
             return None;
         }
-        let (tree, bytes) = self.verified_run_tree_file(tenant, run, path).await.ok()?;
-        let mut source = tree_source(
-            &tree,
-            self.cut_of_run(tenant, run).await,
-            path,
-            &crate::domain::run_tree::sha256_hex(&bytes),
-            &HostStatePin::of(&state),
-            false,
-        );
+        let given = self.host_state_of_tree(tenant, run, name, path, args).await;
+        let cut = self.cut_of_run(tenant, run).await;
+        let mut source = given.ok()?.source(cut, &HostStatePin::of(&state), false);
         source["registered"] = Value::Null;
         Some(source)
     }
@@ -2080,44 +2085,29 @@ impl ToolInvocationService {
         let Some(service) = self.host_state_service.as_ref() else {
             return HostActionAnswer::refused(NO_HOST_STATES);
         };
-        let vars = match arg_json(args, "vars").map(|vars| string_vars(&vars)) {
-            None => std::collections::BTreeMap::new(),
-            Some(Some(vars)) => vars,
-            Some(None) => {
-                return HostActionAnswer::refused("`vars` must be a JSON object of strings")
-            }
-        };
         let card = match approved_hosts(args.get(APPROVED_HOSTS)) {
             Ok(card) => card,
             Err(sentence) => return HostActionAnswer::refused(sentence),
         };
-        let (tree, bytes) = match self.verified_run_tree_file(tenant, run, path).await {
-            Ok(file) => file,
+        let given = match self.host_state_of_tree(tenant, run, name, path, args).await {
+            Ok(given) => given,
             Err(sentence) => return HostActionAnswer::refused(sentence),
         };
-        let yaml = match manifest_from_tree(name, path, &bytes, &vars) {
-            Ok(yaml) => yaml,
-            Err(sentence) => return HostActionAnswer::refused(sentence),
-        };
+        if let Err(sentence) = given.check_approved(args) {
+            return HostActionAnswer::refused(sentence);
+        }
         let HostStatePrincipal::Attested {
             principal: actor, ..
         } = principal;
         let (state, registered) = match service
-            .register_unless_active(tenant, name, &yaml, actor)
+            .register_unless_active(tenant, name, &given.yaml, actor)
             .await
         {
             Ok(saved) => saved,
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
         let pin = HostStatePin::of(&state);
-        let source = tree_source(
-            &tree,
-            self.cut_of_run(tenant, run).await,
-            path,
-            &crate::domain::run_tree::sha256_hex(&bytes),
-            &pin,
-            registered,
-        );
+        let source = given.source(self.cut_of_run(tenant, run).await, &pin, registered);
         let (pin, card) = (Some(&pin), card.as_deref());
         let ran = match approval {
             Some(approval) => {
@@ -2150,7 +2140,7 @@ impl ToolInvocationService {
 
     /// The cut a Carbon pipeline's run was started on, as Carbon Forge signed
     /// it in the run's token; none for any other run, whatever its input says.
-    async fn cut_of_run(
+    pub(super) async fn cut_of_run(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         run: uuid::Uuid,
@@ -2166,7 +2156,7 @@ impl ToolInvocationService {
 }
 
 /// `vars` as a step gives them: a JSON object of strings, else none.
-fn string_vars(vars: &Value) -> Option<std::collections::BTreeMap<String, String>> {
+pub(super) fn string_vars(vars: &Value) -> Option<std::collections::BTreeMap<String, String>> {
     vars.as_object()?
         .iter()
         .map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
@@ -2177,7 +2167,7 @@ fn string_vars(vars: &Value) -> Option<std::collections::BTreeMap<String, String
 /// Update `host-state-from-the-cut-2026-12-22`, H5): the run's cut, its tree,
 /// the file's path and SHA-256, and the version applied, by its digest.
 /// `cut_known` is false when the run's token signed no cut.
-fn tree_source(
+pub(super) fn tree_source(
     tree: &crate::domain::run_tree::RunTree,
     cut: Option<String>,
     path: &str,
