@@ -1,5 +1,5 @@
 //! The repositories in-process (libgit2) git calls work on: a tree's own,
-//! made by [`clone_tree`] and opened by [`open_tree`] alone, and the one a
+//! made in a [`CloneFolder`] and opened by [`open_tree`] alone, and the one a
 //! call to a remote runs from.
 //!
 //! A fetch or a push of a working tree needs that tree's objects and refs,
@@ -9,7 +9,9 @@
 //! steps do the same in their script (`git_clone_executor`).
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -103,10 +105,100 @@ fn load_objects(repo: &Repository, git: &Path) -> Result<(), git2::Error> {
     names_no_other_objects(git).map_err(|e| git2::Error::from_str(&e.to_string()))
 }
 
+/// The refusal to make a tree in a folder that holds anything.
+const HOLDS_FILES: &str = "the repository's folder already holds files (a hidden .git counts), so nothing in it was changed and no tree was made; move or delete them, then refresh the repository";
+
+/// The folder a tree is made in before it is the tree's: beside the tree's
+/// own folder, where no path of the volume leads. [`Self::become_tree`] moves
+/// it into place whole, so what a process that ended in the middle left is in
+/// such a folder alone, never among a person's files, and the next one for
+/// the same tree removes it. Removed when dropped before that.
+pub(crate) struct CloneFolder {
+    path: PathBuf,
+}
+
+impl CloneFolder {
+    /// The folder for a tree at `tree`, not made yet. Refused when `tree`
+    /// holds anything.
+    pub(crate) fn beside(tree: &Path) -> io::Result<Self> {
+        clear_cut_off_clones(tree)?;
+        if !holds_nothing(tree)? {
+            return Err(io::Error::other(HOLDS_FILES));
+        }
+        let (parent, mut name) = clone_folders_of(tree)?;
+        name.push(uuid::Uuid::new_v4().simple().to_string());
+        Ok(Self {
+            path: parent.join(name),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Move the folder to `tree`, in one step of the host's, which refuses a
+    /// `tree` that holds anything by then.
+    pub(crate) fn become_tree(self, tree: &Path) -> io::Result<()> {
+        std::fs::rename(&self.path, tree).map_err(|e| match e.raw_os_error() {
+            // POSIX lets `rename` answer either.
+            Some(libc::ENOTEMPTY | libc::EEXIST) => io::Error::other(HOLDS_FILES),
+            _ => e,
+        })
+    }
+}
+
+impl Drop for CloneFolder {
+    fn drop(&mut self) {
+        // Not there once it is the tree's.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Where the [`CloneFolder`]s of `tree` are, and how the name of each begins.
+fn clone_folders_of(tree: &Path) -> io::Result<(&Path, OsString)> {
+    let (Some(parent), Some(tree)) = (tree.parent(), tree.file_name()) else {
+        return Err(io::Error::other("the tree has no folder above it"));
+    };
+    let mut name = OsString::from(".");
+    name.push(tree);
+    name.push(".clone-");
+    Ok((parent, name))
+}
+
+/// Remove each [`CloneFolder`] of `tree` that a process left behind. To be
+/// called only by who makes the tree now: a live one's folder goes too.
+pub(crate) fn clear_cut_off_clones(tree: &Path) -> io::Result<()> {
+    let (parent, name) = clone_folders_of(tree)?;
+    let entries = match std::fs::read_dir(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().as_bytes().starts_with(name.as_bytes()) {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the folder at `path` is empty or not there.
+fn holds_nothing(path: &Path) -> io::Result<bool> {
+    match std::fs::read_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        entries => Ok(entries?.next().is_none()),
+    }
+}
+
+/// Whether `tree` is a folder with nothing in it, as a clone that failed or
+/// was cut off leaves it.
+pub(crate) fn is_not_made_yet(tree: &Path) -> io::Result<bool> {
+    Ok(tree.is_dir() && holds_nothing(tree)?)
+}
+
 /// Clone `url` into a new working tree at `tree`. Refused, with nothing
 /// fetched, when the repository libgit2 made there is not all the tree's own,
-/// as [`open_tree`] refuses one: the tree's volume can be written to while the
-/// clone runs.
+/// as [`open_tree`] refuses one.
 pub(crate) fn clone_tree(
     url: &str,
     tree: &Path,
@@ -437,6 +529,50 @@ mod tests {
             Repository::open(&other).unwrap().is_empty().unwrap(),
             "a clone wrote to the other repository"
         );
+    }
+
+    /// ITEM-685: a tree made beside its folder takes the folder's place only
+    /// while that is empty, and is removed when it cannot. What an earlier one
+    /// left is cleared, and another tree's is not.
+    #[test]
+    fn a_tree_made_beside_its_folder_replaces_only_an_empty_one() {
+        let dirs = tempfile::tempdir().unwrap();
+        let tree = dirs.path().join("v");
+        std::fs::create_dir(&tree).unwrap();
+        for left in [".v.clone-1/.git/objects", ".w.clone-1/.git"] {
+            std::fs::create_dir_all(dirs.path().join(left)).unwrap();
+        }
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dirs.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let made = CloneFolder::beside(&tree).unwrap();
+        assert_eq!(names(), [".w.clone-1", "v"]);
+        Repository::init(made.path()).unwrap();
+        std::fs::write(tree.join("notes.txt"), "a person's own\n").unwrap();
+        let refused = made.become_tree(&tree).unwrap_err();
+        assert!(
+            refused.to_string().contains("already holds files"),
+            "{refused}"
+        );
+        assert_eq!(names(), [".w.clone-1", "v"]);
+        assert_eq!(
+            std::fs::read_to_string(tree.join("notes.txt")).unwrap(),
+            "a person's own\n"
+        );
+        assert!(CloneFolder::beside(&tree).is_err());
+
+        std::fs::remove_file(tree.join("notes.txt")).unwrap();
+        let made = CloneFolder::beside(&tree).unwrap();
+        Repository::init(made.path()).unwrap();
+        made.become_tree(&tree).unwrap();
+        assert_eq!(names(), [".w.clone-1", "v"]);
+        assert!(open_tree(&tree).is_ok());
     }
 
     /// ITEM-671: a tree that is open stays whole while its volume is in use:

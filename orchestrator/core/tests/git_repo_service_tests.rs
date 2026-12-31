@@ -988,12 +988,11 @@ async fn delete_binding_emits_deleted_event() {
 }
 
 #[tokio::test]
-async fn refresh_repo_fails_without_cloned_volume() {
-    // In A3 refresh_repo is implemented, but a freshly-created binding
-    // has no cloned working tree yet — fetch_and_checkout against an
-    // empty directory returns CloneError::Git, which the service maps to
-    // CloneFailed. (The full happy-path is covered by
-    // git_clone_executor_tests::fetch_and_checkout_branch_fast_forwards.)
+async fn refresh_repo_fails_when_an_uncloned_bindings_remote_is_not_there() {
+    // A freshly-created binding has no working tree yet, so its refresh
+    // makes one from the remote; no host has this one's name. (A refresh of
+    // an empty folder that succeeds is covered by
+    // git_clone_executor_tests::a_clone_leaves_a_folder_that_holds_a_file_as_it_is.)
     let fx = build_fixture();
     let t = TenantId::consumer();
     let binding = fx
@@ -1002,7 +1001,7 @@ async fn refresh_repo_fails_without_cloned_volume() {
             t.clone(),
             "alice",
             ZaruTier::Pro,
-            "https://github.com/a/one.git",
+            "https://git.example.invalid/a/one.git",
             "alice-one",
         ))
         .await
@@ -1011,7 +1010,7 @@ async fn refresh_repo_fails_without_cloned_volume() {
     let res = fx.service.refresh_repo(&binding.id, &t, "alice").await;
     assert!(
         matches!(res, Err(GitRepoError::CloneFailed(_))),
-        "refresh against an uncloned binding should surface CloneFailed; got {res:?}"
+        "a refresh whose remote is not there should surface CloneFailed; got {res:?}"
     );
 }
 

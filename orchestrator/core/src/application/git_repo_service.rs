@@ -1177,6 +1177,12 @@ impl GitRepoService {
                      refresh the repository to try again",
                     if refreshing { "refresh" } else { "clone" }
                 );
+                // No further try comes by itself to clear what this one left,
+                // and a removal of the binding would not find it.
+                let volumes = &self.volume_service.volume_repo;
+                if let Ok(Some(volume)) = volumes.find_by_id(binding.volume_id).await {
+                    self.clone_executor.clear_cut_off(&volume).await;
+                }
                 if refreshing {
                     self.fail_refresh(&mut binding, reason).await;
                 } else {

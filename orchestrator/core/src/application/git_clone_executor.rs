@@ -48,7 +48,10 @@ use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 
-use crate::application::git_own_repository::{clone_tree, only_for, open_tree, OwnRepository};
+use crate::application::git_own_repository::{
+    clear_cut_off_clones, clone_tree, is_not_made_yet, only_for, open_tree, CloneFolder,
+    OwnRepository,
+};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key, SshKeyTempFile};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::domain::execution::ExecutionId;
@@ -2310,8 +2313,28 @@ impl GitCloneExecutor {
             })
     }
 
+    /// Remove what clones into `volume`'s folder on this host left beside it
+    /// when their process ended. Another backend has no such folder. A failure
+    /// is logged: the next clone removes it too.
+    pub(crate) async fn clear_cut_off(&self, volume: &Volume) {
+        if !matches!(volume.backend, VolumeBackend::HostPath { .. }) {
+            return;
+        }
+        let Ok(folder) = self.host_folder(volume).await else {
+            return;
+        };
+        let cleared = tokio::task::spawn_blocking(move || clear_cut_off_clones(&folder))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(error) = cleared {
+            warn!(volume_id = %volume.id, %error, "what a clone left behind was not removed");
+        }
+    }
+
     /// Clone the `binding` into `target_dir` and return the HEAD commit
-    /// SHA on success.
+    /// SHA on success. The tree is made beside `target_dir` and moved there
+    /// whole ([`CloneFolder`]); a `target_dir` that holds anything is refused
+    /// and left as it is.
     ///
     /// - `credential` is `None` for public repos. When `Some`, it is
     ///   passed into libgit2's credentials callback for the duration of
@@ -2867,8 +2890,9 @@ fn blocking_clone(
         fetch_opts.depth(1);
     }
 
+    let made = CloneFolder::beside(target_dir)?;
     // The caller logs a failure, once its text is fit to show.
-    let repo = clone_tree(repo_url, target_dir, fetch_opts)?;
+    let repo = clone_tree(repo_url, made.path(), fetch_opts)?;
     let remote_used = address_used(&repo.find_remote("origin")?);
 
     sparse.record(&repo)?;
@@ -2879,6 +2903,7 @@ fn blocking_clone(
         .target()
         .ok_or_else(|| CloneError::Git("HEAD has no direct target".to_string()))?
         .to_string();
+    made.become_tree(target_dir)?;
     Ok(Reached {
         answer: commit_sha,
         remote_used,
@@ -2922,8 +2947,36 @@ pub(crate) fn strip_remote_user_info(repo: &Repository, name: &str) -> Result<()
     Ok(())
 }
 
-/// Run libgit2 fetch + checkout on the calling (blocking) thread.
+/// Run libgit2 fetch + checkout on the calling (blocking) thread. A folder
+/// with nothing in it, as a clone that failed or was cut off leaves it, gets
+/// its tree made anew, as the git step makes it (`sync_step`).
 fn blocking_fetch_and_checkout(
+    repo_url: &str,
+    target_dir: &Path,
+    git_ref: &GitRef,
+    sparse: &SparseCone,
+    credential: Option<ResolvedCredential>,
+    host_keys: Option<Vec<SshHostKey>>,
+) -> Result<Reached<String>, CloneError> {
+    if !is_not_made_yet(target_dir)? {
+        return fetch_into_tree(repo_url, target_dir, git_ref, sparse, credential, host_keys);
+    }
+    let made = CloneFolder::beside(target_dir)?;
+    sparse.record(&Repository::init(made.path())?)?;
+    let fetched = fetch_into_tree(
+        repo_url,
+        made.path(),
+        git_ref,
+        sparse,
+        credential,
+        host_keys,
+    )?;
+    made.become_tree(target_dir)?;
+    Ok(fetched)
+}
+
+/// Fetch `git_ref` into the tree at `target_dir` and check it out.
+fn fetch_into_tree(
     repo_url: &str,
     target_dir: &Path,
     git_ref: &GitRef,

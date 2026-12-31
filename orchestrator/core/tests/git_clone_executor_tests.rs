@@ -644,3 +644,93 @@ async fn fetch_and_checkout_creates_origin_when_absent() {
         "the recreated origin must point at the binding's repo_url"
     );
 }
+
+/// The names in `folder`, in order.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// ITEM-685: what a clone leaves when its process ends in the middle of it
+/// does not stand in the way of the next one, which clears it away.
+#[tokio::test]
+async fn a_clone_after_one_that_was_cut_off_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let (volumes, left) = (tmp.path().join("volumes"), tmp.path().join("left"));
+    std::fs::create_dir_all(volumes.join("v")).unwrap();
+    let executor = test_executor();
+
+    // A remote that takes the call and never answers. What stands on the disk
+    // then is what the end of the process would leave there.
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = test_binding(&format!("http://{}/r.git", remote.local_addr().unwrap()));
+    let volume = volumes.join("v");
+    let mut clone = Box::pin(executor.clone_libgit2(&silent, &volume, None, false));
+    let call = tokio::select! {
+        ended = &mut clone => panic!("the clone ended before it called its remote: {ended:?}"),
+        call = remote.accept() => call.unwrap(),
+    };
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&volumes, &left])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    drop((call, remote));
+    clone.await.expect_err("a clone whose remote went away");
+    assert_eq!(names_in(&volumes), ["v"], "a failed clone left something");
+
+    executor
+        .clone_libgit2(&test_binding(&url), &left.join("v"), None, false)
+        .await
+        .expect("the clone after the one that was cut off");
+    assert_eq!(
+        std::fs::read_to_string(left.join("v/README.md")).unwrap(),
+        "hello from A2\n"
+    );
+    assert_eq!(names_in(&left), ["v"], "what was cut off is still there");
+}
+
+/// ITEM-685: a clone touches nothing in a folder that holds a file, and says
+/// what can be done; once that is done, a refresh makes the tree.
+#[tokio::test]
+async fn a_clone_leaves_a_folder_that_holds_a_file_as_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let volumes = tmp.path().join("volumes");
+    let volume = volumes.join("v");
+    std::fs::create_dir_all(&volume).unwrap();
+    std::fs::write(volume.join("README.md"), "a person's own\n").unwrap();
+    let executor = test_executor();
+    let binding = test_binding(&url);
+
+    let refused = executor
+        .clone_libgit2(&binding, &volume, None, false)
+        .await
+        .expect_err("a folder that holds a file")
+        .to_string();
+    assert!(refused.contains("already holds files"), "{refused}");
+    assert!(refused.contains("refresh the repository"), "{refused}");
+    assert_eq!(names_in(&volume), ["README.md"]);
+    assert_eq!(
+        std::fs::read_to_string(volume.join("README.md")).unwrap(),
+        "a person's own\n"
+    );
+
+    std::fs::remove_file(volume.join("README.md")).unwrap();
+    let refreshed = executor
+        .fetch_and_checkout(&binding, &volume, None)
+        .await
+        .expect("a refresh of an empty folder");
+    assert_eq!(refreshed.answer.len(), 40);
+    assert_eq!(
+        std::fs::read_to_string(volume.join("README.md")).unwrap(),
+        "hello from A2\n"
+    );
+    assert_eq!(names_in(&volumes), ["v"]);
+}
