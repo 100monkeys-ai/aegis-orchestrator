@@ -808,35 +808,13 @@ fn resolve_security_context<'a>(
     })
 }
 
+/// A command's arguments as JSON. It carries every number as a decimal; a
+/// whole one is a whole number again here.
 fn struct_to_json(args: Option<&prost_types::Struct>) -> serde_json::Value {
-    match args {
-        Some(s) => prost_struct_to_json(s),
-        None => serde_json::Value::Null,
-    }
-}
-
-fn prost_struct_to_json(s: &prost_types::Struct) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (k, v) in &s.fields {
-        map.insert(k.clone(), prost_value_to_json(v));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn prost_value_to_json(v: &prost_types::Value) -> serde_json::Value {
-    use prost_types::value::Kind;
-    match &v.kind {
-        Some(Kind::NullValue(_)) | None => serde_json::Value::Null,
-        Some(Kind::NumberValue(n)) => serde_json::Number::from_f64(*n)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Some(Kind::StringValue(s)) => serde_json::Value::String(s.clone()),
-        Some(Kind::BoolValue(b)) => serde_json::Value::Bool(*b),
-        Some(Kind::StructValue(s)) => prost_struct_to_json(s),
-        Some(Kind::ListValue(l)) => {
-            serde_json::Value::Array(l.values.iter().map(prost_value_to_json).collect())
-        }
-    }
+    args.map_or(
+        serde_json::Value::Null,
+        aegis_orchestrator_core::application::edge::prost_struct_to_json,
+    )
 }
 
 async fn handle_invoke_tool(
@@ -1703,6 +1681,30 @@ mod tests {
         };
         let (tx, _rx) = mpsc::channel::<EdgeEvent>(8);
         handle_invoke_tool(&session, &tx, SEAL_NODE, "stream-1480", inv, false).await
+    }
+
+    /// A command carries every number as a decimal. What a host state wrote as
+    /// a whole number is one again here: `10`, never `10.0`.
+    #[test]
+    fn a_commands_whole_numbers_arrive_as_whole_numbers() {
+        let args = serde_json::json!({
+            "timeout_secs": 900,
+            "state": { "apply": { "version": 3 }, "resources": [
+                { "id": "u", "kind": "user", "name": "app", "uid": 1500 },
+                { "id": "g", "kind": "group", "name": "app", "gid": 0 },
+                { "id": "k", "kind": "sysctl", "key": "vm.swappiness", "value": 10 },
+                { "id": "n", "kind": "sysctl", "key": "kernel.sched_rt_runtime_us", "value": -1 },
+                { "id": "c", "kind": "certificate", "container_uid": 4_294_967_295_u32,
+                  "renew_before_hours": 480 },
+                { "id": "p", "kind": "pod", "healthy_within": 60,
+                  "wait_for": { "containers": "step-", "seconds": 30 } },
+            ]},
+            "not_whole": 0.5,
+        });
+        let sent =
+            aegis_orchestrator_core::application::edge::json_value_to_prost_struct(args.clone())
+                .unwrap();
+        assert_eq!(struct_to_json(Some(&sent)), args);
     }
 
     /// AEGIS ADR-162 D10 (zaru ITEM-818): a sealed cmd.run's secret reaches

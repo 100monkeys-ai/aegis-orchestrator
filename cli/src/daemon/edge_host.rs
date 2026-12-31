@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use super::bounded_output::{each_piece, LastLines, Whole};
+use super::edge_apply_lock::whole;
 use super::edge_host_report;
 
 /// Where the daemon keeps what it needs between applies (pod fingerprints).
@@ -181,6 +182,18 @@ fn argv(v: &Value) -> Option<Vec<String>> {
 
 pub(super) fn s<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     r.get(k).and_then(Value::as_str)
+}
+
+/// The whole number `r` names as `k`, none when it names none. Any other value
+/// is an error, never passed over.
+fn number(r: &Value, k: &str) -> Result<Option<u32>, String> {
+    match r.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => whole(v)
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{k} must be a whole number from 0 to {}", u32::MAX)),
+    }
 }
 
 pub(super) fn want_present(r: &Value) -> bool {
@@ -518,6 +531,10 @@ async fn group(r: &Value, check: bool) -> Report {
     let Some(name) = s(r, "name") else {
         return failed("group needs name");
     };
+    let gid = match number(r, "gid") {
+        Ok(gid) => gid,
+        Err(e) => return failed(e),
+    };
     match gid_of(name).await {
         Ok(Some(_)) => return ok("exists"),
         Ok(None) => {}
@@ -527,7 +544,7 @@ async fn group(r: &Value, check: bool) -> Report {
         return changed("would create");
     }
     let mut cmd: Vec<String> = vec!["groupadd".into()];
-    if let Some(gid) = r.get("gid").and_then(Value::as_u64) {
+    if let Some(gid) = gid {
         cmd.extend(["--gid".into(), gid.to_string()]);
     }
     cmd.push(name.into());
@@ -543,6 +560,10 @@ async fn user(r: &Value, check: bool) -> Report {
     let Some(name) = s(r, "name") else {
         return failed("user needs name");
     };
+    let new_uid = match number(r, "uid") {
+        Ok(uid) => uid,
+        Err(e) => return failed(e),
+    };
     let mut diffs = Vec::new();
     let uid = match uid_of(name).await {
         Ok(uid) => uid,
@@ -552,7 +573,7 @@ async fn user(r: &Value, check: bool) -> Report {
         diffs.push("created".to_string());
         if !check {
             let mut cmd: Vec<String> = vec!["useradd".into(), "--create-home".into()];
-            if let Some(uid) = r.get("uid").and_then(Value::as_u64) {
+            if let Some(uid) = new_uid {
                 cmd.extend(["--uid".into(), uid.to_string()]);
             }
             if let Some(shell) = s(r, "shell") {
@@ -967,12 +988,9 @@ async fn private_ids(r: &Value) -> Result<(Option<u32>, Option<u32>), String> {
         Some(o) => Some(uid_of(o).await?.ok_or_else(|| format!("no user {o}"))?),
         None => None,
     };
-    let uid = match (r.get("container_uid"), owner, owner_uid) {
-        (None | Some(Value::Null), _, uid) => uid,
-        (Some(v), Some(o), Some(owner_uid)) => {
-            let Some(cuid) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
-                return Err(format!("container_uid {v} is not a uid"));
-            };
+    let uid = match (number(r, "container_uid")?, owner, owner_uid) {
+        (None, _, uid) => uid,
+        (Some(cuid), Some(o), Some(owner_uid)) => {
             let subuid = std::fs::read_to_string("/etc/subuid")
                 .map_err(|e| format!("read /etc/subuid: {e}"))?;
             Some(subuid_host_uid(&subuid, o, owner_uid, cuid).ok_or_else(|| {
@@ -1165,10 +1183,10 @@ async fn certificate(r: &Value, check: bool) -> Report {
     }
     let names = strings(r, "alt_names");
     let ips = strings(r, "ip_sans");
-    let renew_hours = r
-        .get("renew_before_hours")
-        .and_then(Value::as_u64)
-        .unwrap_or(RENEW_BEFORE_HOURS);
+    let renew_hours = match number(r, "renew_before_hours") {
+        Ok(hours) => hours.map_or(RENEW_BEFORE_HOURS, u64::from),
+        Err(e) => return failed(e),
+    };
     let (cert_path, key_path) = (PathBuf::from(cert_path), PathBuf::from(key_path));
     let ca_path = s(r, "ca_path").map(PathBuf::from);
     let (uid, gid) = match private_ids(r).await {
@@ -2508,5 +2526,81 @@ mod tests {
         assert_eq!(r["failed"], 1, "{r}");
         assert!(r.to_string().contains("container_uid needs owner"), "{r}");
         assert!(!dir.path().join("tls").exists());
+    }
+
+    /// No subordinate range holds this uid, so the answer names the uid that
+    /// was read, on a host with an `/etc/subuid` or without one.
+    #[tokio::test]
+    async fn a_container_uid_that_is_a_decimal_is_read_when_it_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = certificate_state(dir.path(), "http://127.0.0.1:9");
+        state["resources"][0]["owner"] = json!("root");
+        for uid in [json!(4_294_967_295.0), json!(4_294_967_295_u32)] {
+            state["resources"][0]["container_uid"] = uid;
+            let r = apply(&state, true).await;
+            let diff = r["resources"][0]["diff"].as_str().unwrap();
+            assert!(
+                diff.contains("holds container uid 4294967295")
+                    || diff.contains("read /etc/subuid"),
+                "{diff}"
+            );
+        }
+    }
+
+    /// The certificate is good for 30 days: more than the 240 hours that hold
+    /// when none are named, and less than the 1000 named here.
+    #[tokio::test]
+    async fn the_hours_a_certificate_is_renewed_before_its_end_are_the_ones_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = openssl_pair(dir.path(), "aegis-seal-gateway");
+        let tls = dir.path().join("tls");
+        std::fs::create_dir_all(&tls).unwrap();
+        for (name, text) in [
+            ("seal-gateway.crt", &cert),
+            ("seal-gateway.key", &key),
+            ("ca.crt", &cert),
+        ] {
+            write_with_mode(&tls.join(name), text, 0o600);
+        }
+        let mut state = certificate_state(dir.path(), "http://127.0.0.1:9");
+        for (hours, says) in [
+            (json!(1000.0), "would issue"),
+            (json!(1000), "would issue"),
+            (json!(100.0), "certificate current"),
+            (Value::Null, "certificate current"),
+        ] {
+            state["resources"][0]["renew_before_hours"] = hours;
+            let r = apply(&state, true).await;
+            let diff = r["resources"][0]["diff"].as_str().unwrap();
+            assert!(diff.contains(says), "{says}: {diff}");
+        }
+    }
+
+    /// Never passed over: the host would then do something else in silence.
+    #[tokio::test]
+    async fn a_number_that_is_not_whole_is_refused_with_a_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificate = certificate_state(dir.path(), "http://127.0.0.1:9");
+        let certificate = &certificate["resources"][0];
+        for (resource, field) in [
+            (json!({ "kind": "user", "name": "no-such" }), "uid"),
+            (json!({ "kind": "group", "name": "no-such" }), "gid"),
+            (certificate.clone(), "renew_before_hours"),
+            (certificate.clone(), "container_uid"),
+        ] {
+            for number in [json!(10.5), json!(-1), json!("10"), json!(1_u64 << 32)] {
+                let mut resource = resource.clone();
+                resource["id"] = json!("r");
+                resource["owner"] = json!("root");
+                resource[field] = number.clone();
+                let r = apply(&json!({ "resources": [resource] }), true).await;
+                let told = &r["resources"][0];
+                assert_eq!(told["status"], "failed", "{field} {number}: {r}");
+                assert_eq!(
+                    told["diff"],
+                    format!("{field} must be a whole number from 0 to 4294967295")
+                );
+            }
+        }
     }
 }
