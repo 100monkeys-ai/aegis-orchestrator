@@ -345,6 +345,8 @@ fn a_zone_setting_says_from_what_to_what_it_changes() {
     let apply = run(&code_of(ORIGIN_PULLS, false), setting_rules("off", patched));
     assert_eq!(apply.status(), "changed", "{}", apply.out);
     assert_eq!(apply.diff(), r#"set tls_client_auth from "off" to "on""#);
+    let differs = json!([{ "name": "tls_client_auth", "from": "off", "to": "on" }]);
+    assert_eq!(apply.out["differs"], differs);
     let writes: Vec<_> = apply
         .sent
         .iter()

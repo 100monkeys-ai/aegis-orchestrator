@@ -87,6 +87,7 @@ pub mod global_scope;
 pub mod goal;
 pub mod harness;
 pub mod host_state;
+pub mod host_state_compared;
 pub mod iam;
 pub mod image_build;
 pub mod left_behind_repository;

@@ -279,6 +279,31 @@ fn one_secret_placeholder(s: &str) -> bool {
     found.len() == 1 && found[0].0 == (0..s.len()) && found[0].1 == "secret"
 }
 
+/// A file's `diff` with `differs` for the sizes of its content and, when given,
+/// `created` for the size of a new one.
+fn without_sizes(diff: &str, differs: &str, created: Option<&str>) -> String {
+    let parts = diff.split("; ").map(|part| {
+        if part.starts_with("content ") && part.ends_with(" bytes") {
+            differs
+        } else if part.starts_with("created (") {
+            created.unwrap_or(part)
+        } else {
+            part
+        }
+    });
+    parts.collect::<Vec<_>>().join("; ")
+}
+
+/// `v` holds a `((secret.NAME))`.
+fn names_a_secret(v: &Value) -> bool {
+    let mut found = false;
+    each_string(v, &mut |s| {
+        let named = placeholders(s);
+        found |= named.iter().any(|(_, scope, _)| *scope == "secret");
+    });
+    found
+}
+
 fn each_string(v: &Value, f: &mut dyn FnMut(&str)) {
     match v {
         Value::String(s) => f(s),
@@ -459,19 +484,192 @@ impl HostStateSpec {
         })
     }
 
+    /// What the state wrote of the resource `id`. The wait that an apply adds
+    /// after a pod ([`crate::domain::pod_health::with_waits`]) runs with that
+    /// pod's name, user and address.
+    fn written(&self, id: &Value) -> Option<std::borrow::Cow<'_, serde_json::Map<String, Value>>> {
+        use std::borrow::Cow;
+        let by_id = |id: &str| {
+            let mut all = self.resources.iter();
+            all.find(|w| str_field(w, "id") == Some(id))
+                .and_then(Value::as_object)
+        };
+        let id = id.as_str()?;
+        if let Some(own) = by_id(id) {
+            return Some(Cow::Borrowed(own));
+        }
+        let pod = by_id(crate::domain::pod_health::waits_for(id)?)?;
+        if pod.get("kind").and_then(Value::as_str) != Some("pod") {
+            return None;
+        }
+        let given = ["name", "user", "health_url"].iter();
+        let given: Vec<&Value> = given.filter_map(|field| pod.get(*field)).collect();
+        let wait = serde_json::json!({ "kind": "command", "run": given, "unless": given });
+        wait.as_object().cloned().map(Cow::Owned)
+    }
+
+    /// Take from a host's `report` what only a version that a person approved
+    /// may tell: how long its files are, and what its pods have now, but for
+    /// their images, their network and whether a container is there and runs.
+    /// Anybody may plan a state that names any path and any pod.
+    pub fn without_what_a_host_holds(&self, report: &mut Value) {
+        let told = report.get_mut("resources").and_then(Value::as_array_mut);
+        for told in told.into_iter().flatten().filter(|t| t.is_object()) {
+            if let Some(diff) = told["diff"].as_str() {
+                told["diff"] = without_sizes(diff, "content differs", None).into();
+            }
+            let is_pod = self
+                .written(&told["id"])
+                .is_some_and(|w| w.get("kind").and_then(Value::as_str) == Some("pod"));
+            let changes = told.get_mut("changes").filter(|_| is_pod);
+            let changes = changes.and_then(Value::as_array_mut).into_iter().flatten();
+            for change in changes.filter_map(Value::as_object_mut) {
+                let what = change.get("what").and_then(Value::as_str);
+                if !matches!(what, Some("image" | "network" | "container")) {
+                    change.remove("from");
+                }
+            }
+        }
+    }
+
+    /// Say beside each resource of `state`, as this spec was rendered with
+    /// `secrets`, what a host may tell of it: `private`, the fields that hold a
+    /// secret, and for a file's content `secret_lines`, the lines that do. Only
+    /// the place is told. A host held other values before, which cannot be
+    /// taken out of an answer here, so it sends neither side of such a line.
+    /// `lines` is there only when it `may_name_lines`: which lines match tells
+    /// whoever wrote the state what a file on the host holds.
+    pub fn mark_for_report(
+        &self,
+        state: &mut Value,
+        secrets: &BTreeMap<String, String>,
+        may_name_lines: bool,
+    ) {
+        state["detailed"] = Value::Bool(true);
+        let resources = state["resources"].as_array_mut();
+        for r in resources.into_iter().flatten().filter(|r| r.is_object()) {
+            let Some(written) = self.written(&r["id"]) else {
+                // Not one the state wrote: marks that say "unsure".
+                r["report"] = serde_json::json!({});
+                continue;
+            };
+            let private: Vec<&String> = written
+                .iter()
+                .filter(|(_, field)| names_a_secret(field))
+                .map(|(name, _)| name)
+                .collect();
+            let mut report = serde_json::json!({ "private": private });
+            let content = written.get("content").and_then(Value::as_str);
+            if let (Some(content), Some(sent)) = (content, str_field(r, "content")) {
+                let (lines, held) = self.secret_lines(content, secrets);
+                report["secret_lines"] = serde_json::json!(held);
+                // A platform value of several lines would move the numbers.
+                if may_name_lines && sent.lines().count() == lines {
+                    report["lines"] = lines.into();
+                }
+            }
+            r["report"] = report;
+        }
+    }
+
+    /// Take out of a host's `report` the words that may tell a secret: a
+    /// content's sizes, what a command runs, what a program said as it failed.
+    /// An updated edge has done so itself; one that is not still sends them,
+    /// and [`redact_secrets`] knows only today's values, whole.
+    pub fn keep_back(&self, report: &mut Value) {
+        let told = report.get_mut("resources").and_then(Value::as_array_mut);
+        for told in told.into_iter().flatten().filter(|t| t.is_object()) {
+            let Some(written) = self.written(&told["id"]) else {
+                if self.secrets.is_empty() {
+                    continue;
+                }
+                let status = told["status"].as_str().unwrap_or("failed").to_string();
+                *told = if told["id"] == "facts" && told.get("kind").is_none() {
+                    let missing = "a fact that the state names is missing on this host";
+                    serde_json::json!({ "id": "facts", "status": status, "diff": missing })
+                } else {
+                    serde_json::json!({ "id": "unknown", "status": status, "diff": status })
+                };
+                continue;
+            };
+            let kind = written.get("kind").and_then(Value::as_str).unwrap_or("");
+            // Never in its kind's words when it changes.
+            let quiet: &[&str] = match kind {
+                "file" => &["content"],
+                "pod" => &["spec"],
+                "certificate" => &["role_id", "secret_id"],
+                _ => &[],
+            };
+            let held: Vec<&str> = written
+                .iter()
+                .filter(|(_, field)| names_a_secret(field))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            let whole = held.iter().any(|field| !quiet.contains(field));
+            let words = told["diff"].as_str().unwrap_or_default();
+            let kept = match told["status"].as_str() {
+                // The edge took the words out itself and named the step.
+                Some("failed") if told.get("failed_at").is_some() => continue,
+                Some("failed") if whole || kind != "file" => {
+                    "failed; its words are not shown, because it holds a secret".to_string()
+                }
+                Some("changed") if whole && kind == "command" => {
+                    if words.starts_with("would run") {
+                        "would run a command that holds a secret".to_string()
+                    } else {
+                        "ran".to_string()
+                    }
+                }
+                Some("changed") if whole => "differs, holds a secret".to_string(),
+                Some("ok") if whole => "in place".to_string(),
+                _ if kind == "file" => without_sizes(
+                    words,
+                    "content differs, holds a secret",
+                    Some("created, holds a secret"),
+                ),
+                _ => continue,
+            };
+            told["diff"] = Value::String(kept);
+        }
+    }
+
+    /// How many lines `content` has once rendered, and the numbers of those
+    /// that a secret's value stands on.
+    fn secret_lines(
+        &self,
+        content: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> (usize, Vec<usize>) {
+        let mut out = String::with_capacity(content.len());
+        let mut held = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for (range, scope, name) in placeholders(content) {
+            out.push_str(&content[last..range.start]);
+            let secret = scope == "secret";
+            let value = if secret {
+                secrets.get(name)
+            } else {
+                self.vars.get(name)
+            };
+            let first = out.matches('\n').count() + 1;
+            out.push_str(value.map(String::as_str).unwrap_or(&content[range.clone()]));
+            if secret {
+                held.extend(first..=out.matches('\n').count() + 1);
+            }
+            last = range.end;
+        }
+        out.push_str(&content[last..]);
+        (out.lines().count(), held.into_iter().collect())
+    }
+
     /// Take out each resource whose check would use a secret's value. A
     /// secret changes without a new version of the state, so what such a
     /// check does is not fixed by the version. Each comes back with its place
     /// in the state's order, as a plan's answer reports it.
     pub fn take_secret_checks(&mut self) -> Vec<(usize, Value)> {
-        let names_a_secret = |v: &Value| {
-            let mut found = false;
-            each_string(v, &mut |s| {
-                let named = placeholders(s);
-                found |= named.iter().any(|(_, scope, _)| *scope == "secret");
-            });
-            found
-        };
         let mut kept = Vec::new();
         let mut taken = Vec::new();
         for (i, r) in std::mem::take(&mut self.resources).into_iter().enumerate() {
@@ -540,6 +738,30 @@ impl HostStateSpec {
         }
         state["resources"] = Value::Array(sent);
         (state, left_out)
+    }
+
+    /// The resources as a person may read them: variables filled in, and each
+    /// secret as its `path#field`, never its value.
+    pub fn told_resources(&self) -> Vec<serde_json::Map<String, Value>> {
+        let named = |s: &str| {
+            let mut out = String::with_capacity(s.len());
+            let mut last = 0;
+            for (range, scope, name) in placeholders(s) {
+                out.push_str(&s[last..range.start]);
+                match (scope, self.secrets.get(name), self.vars.get(name)) {
+                    ("secret", Some(place), _) => {
+                        out.push_str(&format!("[secret {}]", fill_vars(place, &self.vars)))
+                    }
+                    ("vars", _, Some(value)) => out.push_str(value),
+                    _ => out.push_str(&s[range.clone()]),
+                }
+                last = range.end;
+            }
+            out.push_str(&s[last..]);
+            out
+        };
+        let resources = self.resources.iter().map(|r| map_strings(r, &named));
+        resources.filter_map(|r| r.as_object().cloned()).collect()
     }
 
     /// The secrets the state declares: each one's name, its `path#field`, and
@@ -772,6 +994,11 @@ impl HostStateManifest {
                     if !seen.insert(id.to_string()) {
                         p.push(format!("{at}: duplicate id {id:?}"));
                     }
+                    if id.contains("((") {
+                        p.push(format!(
+                            "{at}: id {id:?} holds a placeholder; an id is written out"
+                        ));
+                    }
                 }
                 _ => p.push(format!("{at} needs an id")),
             }
@@ -949,6 +1176,13 @@ pub trait HostStateRepository: Send + Sync {
         tenant: &TenantId,
         name: &str,
     ) -> Result<Option<HostState>, RepositoryError>;
+    /// One version of a name, active or not.
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<HostState>, RepositoryError>;
     /// A tenant's active host states, by name.
     async fn list_active(&self, tenant: &TenantId) -> Result<Vec<HostState>, RepositoryError>;
     /// Archive the active version of a name; `false` when there is none.
@@ -1017,6 +1251,20 @@ spec:
             .is_none());
         let shared = HostStateManifest::parse(OK).unwrap().spec;
         assert_eq!(shared.for_host("any").as_ref(), Some(&shared));
+    }
+
+    /// A secret is told by the place it is read from for that host.
+    #[test]
+    fn a_hosts_own_secret_is_told_by_that_hosts_place() {
+        let yaml = PER_HOST.replace("((vars.port))", "((secret.role))");
+        let spec = HostStateManifest::parse(&yaml).expect("valid").spec;
+        let own = spec
+            .for_host("00000000-0000-0000-0000-000000000001")
+            .expect("it has an entry");
+        assert_eq!(
+            own.told_resources()[0]["content"],
+            "one:[secret one/core#role_id]"
+        );
     }
 
     #[test]
@@ -1140,6 +1388,125 @@ spec:
                 field: "password".into()
             }
         );
+    }
+
+    /// A host is told which fields and which lines of a file hold a secret, by
+    /// place alone, and that lines may be named only when they may.
+    #[test]
+    fn a_host_is_told_where_a_secret_is_and_whether_lines_may_be_named() {
+        let m = HostStateManifest::parse(WITH_SECRETS).expect("valid");
+        for (value, held) in [("s3cr3t", vec![2]), ("two\nlines", vec![2, 3])] {
+            let values = BTreeMap::from([("db".to_string(), value.to_string())]);
+            let mut state = m.spec.apply_state(&values, &Default::default());
+            m.spec.mark_for_report(&mut state, &values, true);
+            assert_eq!(state["detailed"], true);
+            let report = &state["resources"][0]["report"];
+            assert_eq!(report["private"], serde_json::json!(["content"]));
+            assert_eq!(report["secret_lines"], serde_json::json!(held));
+            assert_eq!(report["lines"], held.len() + 1);
+            m.spec.mark_for_report(&mut state, &values, false);
+            assert!(state["resources"][0]["report"].get("lines").is_none());
+        }
+    }
+
+    /// An edge that is not updated sends sizes, a command's words and a
+    /// program's last line. None of them is kept for a resource with a secret.
+    #[test]
+    fn the_words_of_a_resource_with_a_secret_are_not_kept() {
+        let mut m = HostStateManifest::parse(WITH_SECRETS).expect("valid");
+        m.spec.resources.extend([
+            serde_json::json!({ "id": "run", "kind": "command", "run": ["x", "((secret.db))"], "creates": "/a" }),
+            serde_json::json!({ "id": "plain", "kind": "command", "run": ["x"], "creates": "/a" }),
+            serde_json::json!({ "id": "key", "kind": "sysctl", "key": "a.b", "value": "((secret.db))" }),
+        ]);
+        let failure = "failed; its words are not shown, because it holds a secret";
+        for (id, status, sent, kept) in [
+            ("env", "changed", "content 9 -> 12 bytes; mode 644 -> 600", "content differs, holds a secret; mode 644 -> 600"),
+            ("env", "changed", "created (12 bytes)", "created, holds a secret"),
+            ("env", "failed", "no user app", "no user app"),
+            ("run", "changed", "would run x 'old value'", "would run a command that holds a secret"),
+            ("run", "changed", "ran", "ran"),
+            ("run", "failed", "bad old value", failure),
+            ("plain", "failed", "no x", "no x"),
+            ("key", "changed", "a.b old -> new", "differs, holds a secret"),
+            ("key", "failed", "cannot set old", failure),
+            ("key", "ok", "in place", "in place"),
+        ] {
+            let mut report = serde_json::json!({ "resources": [{ "id": id, "status": status, "diff": sent }] });
+            m.spec.keep_back(&mut report);
+            assert_eq!(report["resources"][0]["diff"], kept, "{id} {status}: {sent}");
+        }
+        // An updated edge answers `failed_at` once it took the words out.
+        let told = "failed at its command, exit code 1; its words are not shown, because it holds a secret";
+        let mut report = serde_json::json!({ "resources": [{
+            "id": "run", "status": "failed", "diff": told,
+            "failed_at": { "step": "its command", "exit_code": 1 },
+        }]});
+        m.spec.keep_back(&mut report);
+        assert_eq!(report["resources"][0]["diff"], told);
+    }
+
+    /// A rendered id is not found again, so nothing could be kept back for it.
+    #[test]
+    fn an_id_with_a_placeholder_is_refused_and_an_unknown_one_tells_its_status_only() {
+        for name in ["secret.db", "vars.port", "facts.host"] {
+            let bad = WITH_SECRETS.replace("- id: env", &format!("- id: \"env-(({name}))\""));
+            let problems = HostStateManifest::parse(&bad).unwrap_err();
+            assert!(problems.iter().any(|p| p.contains("placeholder")), "{problems:?}");
+        }
+        let mut m = HostStateManifest::parse(WITH_SECRETS).expect("valid");
+        m.spec.resources[0]["id"] = serde_json::json!("env-((secret.db))");
+        let values = BTreeMap::from([("db".to_string(), "s3cr3t".to_string())]);
+        let mut state = m.spec.apply_state(&values, &Default::default());
+        m.spec.mark_for_report(&mut state, &values, true);
+        // Marks nobody can read: the edge tells only that it changed.
+        assert_eq!(state["resources"][0]["report"], serde_json::json!({}));
+        let mut report = serde_json::json!({ "resources": [
+            { "id": "env-old", "kind": "file", "status": "changed", "diff": "content 1 -> 2 bytes",
+              "changes": [{ "what": "line", "to": "old" }] },
+            { "id": "facts", "status": "failed", "diff": "facts.a" },
+        ]});
+        m.spec.keep_back(&mut report);
+        assert_eq!(
+            report["resources"],
+            serde_json::json!([
+                { "id": "unknown", "status": "changed", "diff": "changed" },
+                { "id": "facts", "status": "failed", "diff": "a fact that the state names is missing on this host" },
+            ])
+        );
+    }
+
+    /// The wait an apply adds after a pod is told in its own words, unless what
+    /// it runs holds a secret.
+    #[test]
+    fn a_pods_wait_says_why_although_the_state_holds_a_secret() {
+        let why = "pod core is not healthy after 300 s: it has no container";
+        for (user, held) in [("aegis", false), ("((secret.db))", true)] {
+            let mut m = HostStateManifest::parse(WITH_SECRETS).expect("valid");
+            m.spec.resources.push(serde_json::json!({
+                "id": "core", "kind": "pod", "name": "core", "user": user, "spec": "kind: Pod",
+            }));
+            let values = BTreeMap::from([("db".to_string(), "s3cr3t".to_string())]);
+            let rendered = m.spec.apply_state(&values, &Default::default());
+            let mut state = crate::domain::pod_health::with_waits(rendered);
+            m.spec.mark_for_report(&mut state, &values, true);
+            let wait = &state["resources"][2];
+            assert_eq!(wait["id"], "core:healthy");
+            let private = if held {
+                serde_json::json!(["run", "unless"])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(wait["report"], serde_json::json!({ "private": private }));
+
+            let mut report = serde_json::json!({ "resources": [
+                { "id": "core:healthy", "kind": "command", "status": "failed", "diff": why },
+            ]});
+            m.spec.keep_back(&mut report);
+            let told = &report["resources"][0];
+            assert_eq!(told["id"], "core:healthy");
+            assert_eq!(told["diff"] == why, !held, "{told}");
+        }
     }
 
     /// A report that echoes a secret's value carries its name instead.

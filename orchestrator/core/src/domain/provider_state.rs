@@ -630,10 +630,10 @@ impl ApiObject {
     readError = failure("reading " + what, res, right);
     return null;
   }};
-  const write = async (request, done) => {{
+  const write = async (request, done, more) => {{
     const res = await ask(request);
     if (res && res.success === false) return {{ status: "failed", diff: failure(request.method + " of " + want.name, res, want.right) }};
-    return {{ status: "changed", diff: done }};
+    return {{ status: "changed", diff: done, ...more }};
   }};
   let base;
   if (want.scope === "zone") {{
@@ -656,8 +656,8 @@ impl ApiObject {
   const have = found[0];
   if (!want.present) {{
     if (!have) return {{ status: "ok", diff: "absent" }};
-    if (want.check) return {{ status: "changed", diff: "would delete " + want.name }};
-    return write({{ method: "DELETE", path: base + "/" + have.id }}, "deleted " + want.name);
+    if (want.check) return {{ status: "changed", diff: "would delete " + want.name, object: "removed" }};
+    return write({{ method: "DELETE", path: base + "/" + have.id }}, "deleted " + want.name, {{ object: "removed" }});
   }}
   const missing = [];
   const resolve = async (v) => {{
@@ -696,16 +696,18 @@ impl ApiObject {
   if (!have) {{
     const alike = want.alike ? held.filter((o) => o[want.alike] === body[want.alike]).map((o) => o.name) : [];
     const beside = alike.length ? "; already there with the same " + want.alike + ": " + alike.join(", ") : "";
-    if (want.check) return {{ status: "changed", diff: "would create " + want.name + beside }};
-    return write({{ method: "POST", path: base, body }}, "created " + want.name + beside);
+    if (want.check) return {{ status: "changed", diff: "would create " + want.name + beside, object: "added" }};
+    return write({{ method: "POST", path: base, body }}, "created " + want.name + beside, {{ object: "added" }});
   }}
   const text = (v) => JSON.stringify(v, (_, x) => want.unordered && Array.isArray(x)
     ? [...x].sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))
     : x);
   const diffs = Object.keys(body).filter((k) => text(project(have[k], body[k])) !== text(body[k]));
-  if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
-  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", ") }};
-  return write({{ method: "PUT", path: base + "/" + have.id, body }}, "set " + diffs.join(", "));
+  const equal = Object.keys(body).filter((k) => !diffs.includes(k));
+  if (diffs.length === 0) return {{ status: "ok", diff: "in place", equal }};
+  const differs = diffs.map((k) => ({{ name: k }}));
+  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join(", "), differs, equal }};
+  return write({{ method: "PUT", path: base + "/" + have.id, body }}, "set " + diffs.join(", "), {{ differs, equal }});
 }}"#
         )
     }
@@ -1230,10 +1232,10 @@ impl CfObject {
   if (!want.present) {{
     if (!have) return {{ status: "ok", diff: "absent" }};
     if (!want.delete) return {{ status: "failed", diff: label + " cannot be deleted here" }};
-    if (want.check) return {{ status: "changed", diff: "would delete " + label }};
+    if (want.check) return {{ status: "changed", diff: "would delete " + label, object: "removed" }};
     const gone = await cloudflare.request({{ method: "DELETE", path: at(want.delete) }});
     if (gone && gone.success === false) return {{ status: "failed", diff: ("deleting " + label + " failed: " + JSON.stringify(gone.errors)).slice(0, 600) }};
-    return {{ status: "changed", diff: "deleted " + label }};
+    return {{ status: "changed", diff: "deleted " + label, object: "removed" }};
   }}
   const idOf = (o) => (want.show_id && o && o[want.id_field] ? ", id " + o[want.id_field] : "");
   for (const [k, v] of Object.entries(want.body)) {{
@@ -1246,19 +1248,22 @@ impl CfObject {
   }}
   if (!have) {{
     if (!want.create) return {{ status: "failed", diff: label + " does not exist and cannot be created here" }};
-    if (want.check) return {{ status: "changed", diff: "would create " + label }};
+    if (want.check) return {{ status: "changed", diff: "would create " + label, object: "added" }};
     const made = await cloudflare.request({{ method: want.create.method, path: at(want.create.path), body: {{ ...want.body, ...want.create_only }} }});
     if (made && made.success === false) return {{ status: "failed", diff: ("creating " + label + " failed: " + JSON.stringify(made.errors)).slice(0, 600) }};
-    return {{ status: "changed", diff: "created " + label + idOf(made && made.result) }};
+    return {{ status: "changed", diff: "created " + label + idOf(made && made.result), object: "added" }};
   }}
   const diffs = Object.keys(want.body).filter((k) => !same(have[k], want.body[k]));
-  if (diffs.length === 0) return {{ status: "ok", diff: "in place" + idOf(have) }};
+  const equal = Object.keys(want.body).filter((k) => !diffs.includes(k));
+  if (diffs.length === 0) return {{ status: "ok", diff: "in place" + idOf(have), equal }};
+  // Only a zone's setting has values that are safe to show.
+  const differs = want.setting ? [{{ name: want.setting, from: have.value, to: want.body.value }}] : diffs.map((k) => ({{ name: k }}));
   if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
   const change = want.setting ? want.setting + " from " + JSON.stringify(have.value) + " to " + JSON.stringify(want.body.value) : diffs.join(", ");
-  if (want.check) return {{ status: "changed", diff: "would set " + change }};
+  if (want.check) return {{ status: "changed", diff: "would set " + change, differs, equal }};
   const written = await cloudflare.request({{ method: want.update.method, path: at(want.update.path), body: want.body }});
   if (written && written.success === false) return {{ status: "failed", diff: ("setting " + change + " failed: " + JSON.stringify(written.errors)).slice(0, 600) }};
-  return {{ status: "changed", diff: "set " + change }};
+  return {{ status: "changed", diff: "set " + change, differs, equal }};
 }}"#
         )
     }
@@ -1366,26 +1371,29 @@ impl DnsRecord {
   const have = records[0];
   if (!want.present) {{
     if (!have) return {{ status: "ok", diff: "absent" }};
-    if (want.check) return {{ status: "changed", diff: "would delete " + have.content }};
+    if (want.check) return {{ status: "changed", diff: "would delete " + have.content, object: "removed" }};
     await cloudflare.request({{ method: "DELETE", path: base + "/" + have.id }});
-    return {{ status: "changed", diff: "deleted " + have.content }};
+    return {{ status: "changed", diff: "deleted " + have.content, object: "removed" }};
   }}
   const body = {{ type: want.type, name: want.name, content: want.content }};
   if (want.proxied !== null) body.proxied = want.proxied;
   if (want.ttl !== null) body.ttl = want.ttl;
   if (!have) {{
-    if (want.check) return {{ status: "changed", diff: "would create " + want.content }};
+    if (want.check) return {{ status: "changed", diff: "would create " + want.content, object: "added" }};
     await cloudflare.request({{ method: "POST", path: base, body }});
-    return {{ status: "changed", diff: "created " + want.content }};
+    return {{ status: "changed", diff: "created " + want.content, object: "added" }};
   }}
   const diffs = [];
   if (have.content !== want.content) diffs.push("content " + have.content + " -> " + want.content);
   if (want.proxied !== null && have.proxied !== want.proxied) diffs.push("proxied " + have.proxied + " -> " + want.proxied);
   if (want.ttl !== null && have.ttl !== want.ttl) diffs.push("ttl " + have.ttl + " -> " + want.ttl);
-  if (diffs.length === 0) return {{ status: "ok", diff: "in place" }};
-  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join("; ") }};
+  const declared = ["content", "proxied", "ttl"].filter((k) => want[k] !== null);
+  const equal = declared.filter((k) => have[k] === want[k]);
+  if (diffs.length === 0) return {{ status: "ok", diff: "in place", equal }};
+  const differs = declared.filter((k) => have[k] !== want[k]).map((k) => ({{ name: k, from: have[k], to: want[k] }}));
+  if (want.check) return {{ status: "changed", diff: "would set " + diffs.join("; "), differs, equal }};
   await cloudflare.request({{ method: "PATCH", path: base + "/" + have.id, body }});
-  return {{ status: "changed", diff: "set " + diffs.join("; ") }};
+  return {{ status: "changed", diff: "set " + diffs.join("; "), differs, equal }};
 }}"#
         )
     }

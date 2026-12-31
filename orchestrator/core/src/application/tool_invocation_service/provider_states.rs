@@ -479,6 +479,7 @@ impl ToolInvocationService {
             }
             "aegis.provider_state.plan" | "aegis.provider_state.apply" => {
                 let check = tool_name == "aegis.provider_state.plan";
+                let detailed = super::host_states::wants_detail(args.get("verbosity"))?;
                 let state = service
                     .get(tenant, text_arg(args, "name")?)
                     .await
@@ -541,6 +542,9 @@ impl ToolInvocationService {
                     report["reads"] = self
                         .ask_for_reads(tenant, &acting, registration, execution_id)
                         .await;
+                }
+                if !detailed {
+                    crate::application::host_state_service::without_detail(&mut report);
                 }
                 Ok(report)
             }

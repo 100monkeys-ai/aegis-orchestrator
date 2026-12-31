@@ -249,6 +249,19 @@ impl HostStateRepository for States {
             .find(|s| &s.tenant_id == tenant && s.name == name)
             .cloned())
     }
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<HostState>, RepositoryError> {
+        Ok(self
+            .0
+            .lock()
+            .iter()
+            .find(|s| &s.tenant_id == tenant && s.name == name && s.version == version)
+            .cloned())
+    }
     async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         Ok(vec![])
     }

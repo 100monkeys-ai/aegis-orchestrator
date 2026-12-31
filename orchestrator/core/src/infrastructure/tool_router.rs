@@ -581,10 +581,15 @@ impl ToolRouter {
                 },
                 "required": ["name", "manifest_yaml"]
             }),
-            "aegis.host_state.get"
-            | "aegis.host_state.plan"
-            | "aegis.host_state.apply"
-            | "aegis.host_state.archive" => json!({
+            "aegis.host_state.plan" | "aegis.host_state.apply" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The HostState's name." },
+                    "verbosity": { "type": "string", "enum": ["normal", "detailed"], "description": "`normal`, the default, names what differs in each resource; `detailed` also says what was found equal and how long each took. A secret's value is never shown." }
+                },
+                "required": ["name"]
+            }),
+            "aegis.host_state.get" | "aegis.host_state.archive" => json!({
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The HostState's name." } },
                 "required": ["name"]
@@ -611,7 +616,8 @@ impl ToolRouter {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The ProviderState's name." },
-                    "connection": { "type": "string", "description": "The id of your App connection, only for a provider whose registration names the connection github-app; a call without it answers which of yours would fit. Leave it out for every other provider." }
+                    "connection": { "type": "string", "description": "The id of your App connection, only for a provider whose registration names the connection github-app; a call without it answers which of yours would fit. Leave it out for every other provider." },
+                    "verbosity": { "type": "string", "enum": ["normal", "detailed"], "description": "`normal`, the default, names what differs in each resource; `detailed` also says what was found equal and how long each took. A secret's value is never shown." }
                 },
                 "required": ["name"]
             }),

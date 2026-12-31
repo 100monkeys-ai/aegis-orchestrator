@@ -123,6 +123,14 @@ impl HostStateRepository for NoStates {
     ) -> Result<Option<HostState>, RepositoryError> {
         Ok(None)
     }
+    async fn get_version(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: i32,
+    ) -> Result<Option<HostState>, RepositoryError> {
+        Ok(None)
+    }
     async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         Ok(vec![])
     }

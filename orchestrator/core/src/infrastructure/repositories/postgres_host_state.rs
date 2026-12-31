@@ -126,6 +126,24 @@ impl HostStateRepository for PgHostStateRepository {
         row.as_ref().map(row_to_state).transpose()
     }
 
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<HostState>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM host_states WHERE tenant_id = $1 AND name = $2 AND version = $3"
+        ))
+        .bind(tenant.as_str())
+        .bind(name)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref().map(row_to_state).transpose()
+    }
+
     async fn list_active(&self, tenant: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         let rows = sqlx::query(&format!(
             "SELECT {SELECT_COLUMNS} FROM host_states WHERE tenant_id = $1 AND status = 'active' ORDER BY name"

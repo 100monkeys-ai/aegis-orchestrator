@@ -166,6 +166,38 @@ async fn a_comparison_gives_each_host_its_own_values_and_no_secret() {
     }
 }
 
+/// A plan says how the new version differs from the last one as each host was
+/// given it, and says it once for hosts where the same differs.
+#[tokio::test]
+async fn a_plan_compares_each_host_with_what_it_was_given_last() {
+    let (w, tenant, [a, b], _sent, _guards) = two(false).await;
+    store_role(&w, &tenant, "one").await;
+    store_role(&w, &tenant, "two").await;
+    let yaml = state(&[(a, "one"), (b, "two")]);
+    w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+    let service = &both(&w)[1];
+    service.run(&tenant, "core", false, &principal()).await.unwrap();
+
+    let same = service.run(&tenant, "core", true, &principal()).await.unwrap();
+    assert_eq!(same.compared.len(), 1, "{:?}", same.compared);
+    assert_eq!(same.compared[0].version, Some(1));
+    assert_eq!(same.compared[0].hosts.len(), 2);
+    assert!(same.compared[0].resources.is_empty(), "{:?}", same.compared);
+
+    let motd = "    - { id: motd, kind: file, path: /etc/motd, content: \"((vars.member_name))\" }\n";
+    let changed = format!("{yaml}{motd}");
+    w.service.register(&tenant, &changed, "user-1").await.unwrap();
+    let plan = service.run(&tenant, "core", true, &principal()).await.unwrap();
+    assert_eq!(plan.compared.len(), 2, "{:?}", plan.compared);
+    for (host, member) in [(a, "one"), (b, "two")] {
+        let told = plan.compared.iter().find(|c| c.hosts == [host.to_string()]);
+        let told = told.expect("each host is compared");
+        assert_eq!(told.version, Some(1));
+        assert_eq!(told.resources.len(), 1, "{told:?}");
+        assert_eq!(told.resources[0]["changes"][0]["to"], member, "{told:?}");
+    }
+}
+
 /// Its person reads every value of every host, or is not asked.
 #[tokio::test]
 async fn the_card_shows_each_host_with_its_values() {

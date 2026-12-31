@@ -66,6 +66,14 @@ fn limit(resource: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+/// What the id of a pod's wait has after the pod's own.
+const WAIT: &str = ":healthy";
+
+/// The id of the pod whose wait `id` is.
+pub fn waits_for(id: &str) -> Option<&str> {
+    id.strip_suffix(WAIT)
+}
+
 /// What is wrong with how `resources` name their pods' health.
 pub fn problems(resources: &[Value]) -> Vec<String> {
     let mut p = Vec::new();
@@ -141,7 +149,7 @@ pub fn with_waits(mut state: Value) -> Value {
                 ])
             };
             json!({
-                "id": format!("{}:healthy", text("id")),
+                "id": format!("{}{WAIT}", text("id")),
                 "kind": "command",
                 "unless": look(0),
                 "run": look(within),

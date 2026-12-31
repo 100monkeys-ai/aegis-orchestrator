@@ -256,6 +256,36 @@ async fn a_deploy_that_changes_something_shows_the_plan_and_a_yes_applies_that_t
     assert_eq!(applies(&sent).len(), 1);
 }
 
+/// [`answers`] of a host that also tells what only a detailed report does.
+fn in_detail(tool: &str, args: &Value) -> Value {
+    let mut report = answers(tool, args);
+    let resources = report["resources"].as_array_mut();
+    for told in resources.into_iter().flatten() {
+        told["equal"] = json!(["mode"]);
+        told["took_ms"] = json!(3);
+    }
+    report
+}
+
+#[tokio::test]
+async fn a_deploys_answer_leaves_out_the_detail_nobody_asked_for() {
+    let d = deploy().await;
+    let (guard, _sent) = hub(&d.w, d.host, in_detail);
+    let same = d.state("hi");
+    d.register(&same).await;
+    let unchanged = d.apply(d.run(On::Trunk, &[(STATE_FILE, same.as_str())]).await).await;
+    let file = d.state("NEW");
+    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let done = d.yes(&card).await;
+    drop(guard);
+    for told in [&unchanged.result["compared"], &done["result"]] {
+        let resource = &told["hosts"][0]["report"]["resources"][0];
+        assert_eq!(resource["id"], "motd", "{told}");
+        assert!(resource.get("equal").is_none(), "{told}");
+        assert!(resource.get("took_ms").is_none(), "{told}");
+    }
+}
+
 /// The active version's own text, on a server somebody changed by hand.
 #[tokio::test]
 async fn a_server_that_drifted_is_asked_about() {

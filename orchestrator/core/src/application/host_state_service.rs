@@ -30,7 +30,7 @@ use crate::domain::shared_kernel::NodeId;
 use std::collections::BTreeMap;
 
 use crate::domain::host_state::{
-    redact_secrets, HostState, HostStateManifest, HostStatePin, HostStateRepository,
+    redact_secrets, HostState, HostStateManifest, HostStatePin, HostStateRepository, HostStateSpec,
 };
 use crate::domain::repository::RepositoryError;
 use crate::domain::secrets::{AccessContext, SecretPath};
@@ -191,6 +191,48 @@ pub struct HostStateRun {
     /// did not apply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apply_id: Option<String>,
+    /// In a plan, how this version differs from the one each host last
+    /// applied, from the manifests alone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compared: Vec<ComparedVersion>,
+}
+
+/// A planned version beside the one `hosts` last applied.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ComparedVersion {
+    /// The version last applied; none for hosts that never applied the state.
+    pub version: Option<i32>,
+    pub hosts: Vec<String>,
+    /// Each resource that differs, line by line; a secret by its name.
+    pub resources: Vec<Value>,
+    /// Why the versions could not be compared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_compared: Option<String>,
+    /// The paths of the files that version had.
+    #[serde(skip)]
+    paths: Vec<String>,
+}
+
+impl HostStateRun {
+    /// The run without what only a detailed report tells: what was found equal
+    /// and how long each resource took. Hosts are always asked for both, so an
+    /// apply's record keeps them.
+    pub fn without_detail(mut self) -> Self {
+        let reports = self.hosts.iter_mut().filter_map(|h| h.report.as_mut());
+        reports.for_each(without_detail);
+        self
+    }
+}
+
+/// Take from `report`, a host's or a provider state's, what only a detailed
+/// one tells.
+pub fn without_detail(report: &mut Value) {
+    let resources = report.get_mut("resources").and_then(Value::as_array_mut);
+    let resources = resources.into_iter().flatten();
+    for told in resources.filter_map(Value::as_object_mut) {
+        told.remove("equal");
+        told.remove("took_ms");
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -802,6 +844,8 @@ impl HostStateService {
         principal: &HostStatePrincipal,
         proposed: Option<BTreeMap<String, String>>,
     ) -> Result<HostStateRun, HostStateError> {
+        // As it is written, before a plan leaves out what it does not send.
+        let written = check.then(|| state.manifest.spec.clone());
         let secret_checks = if check {
             state.manifest.spec.take_secret_checks()
         } else {
@@ -836,14 +880,26 @@ impl HostStateService {
             self.refuse_own_host(&format!("host state {name}"), &targets)?;
         }
         self.check_platform_values(spec)?;
-        let (state_arg, left_out) = if unapproved {
-            spec.plan_state(&BTreeMap::new(), &self.platform, false)
-        } else if check {
-            let approved =
-                spec.secrets.is_empty() || self.approved_on_each(tenant, &state, &targets).await?;
-            spec.plan_state(&secrets, &self.platform, approved)
+        let approved =
+            !check || (!unapproved && self.approved_on_each(tenant, &state, &targets).await?);
+        let (state_arg, left_out) = if check || unapproved {
+            let (mut planned, left_out) = if unapproved {
+                spec.plan_state(&BTreeMap::new(), &self.platform, false)
+            } else {
+                let secrets_approved = spec.secrets.is_empty() || approved;
+                spec.plan_state(&secrets, &self.platform, secrets_approved)
+            };
+            spec.mark_for_report(&mut planned, &secrets, approved);
+            (planned, left_out)
         } else {
             (self.sent_by_an_apply(spec, &secrets), Vec::new())
+        };
+        let compared = match &written {
+            Some(now) => {
+                self.compared_with_applied(tenant, name, now, &targets)
+                    .await?
+            }
+            None => Vec::new(),
         };
         // A text nobody approved is approved for no host.
         let approvable: &[ResolvedHost] = if unapproved { &[] } else { &targets };
@@ -963,21 +1019,120 @@ impl HostStateService {
             .into_iter()
             .map(|h| HostRun {
                 route: routes.get(&h.node_id).cloned(),
-                report: h
-                    .report
-                    .map(|r| redact_secrets(&with_unsent(r, &left_out), &secrets)),
+                report: h.report.map(|mut r| {
+                    spec.keep_back(&mut r);
+                    if !approved {
+                        spec.without_what_a_host_holds(&mut r);
+                    }
+                    if !check {
+                        without_file_words(&mut r);
+                    }
+                    redact_secrets(&with_unsent(r, &left_out), &secrets)
+                }),
                 error: h.error.map(|e| errors_told::without(e, &secrets)),
                 ..h
             })
             .collect();
-        let hosts = with_left_out(hosts, &secret_checks);
-        Ok(summarise(
+        let mut hosts = with_left_out(hosts, &secret_checks);
+        if check {
+            let resources = spec.told_resources();
+            for host in &mut hosts {
+                name_files(host, &resources, &compared);
+            }
+        }
+        let mut run = summarise(
             &state,
             check,
             fleet_command_id.unwrap_or_default(),
             hosts,
             skipped,
-        ))
+        );
+        run.compared = compared;
+        Ok(run)
+    }
+
+    /// The state `name` as `now` writes it for `targets`, beside the version
+    /// each of them last applied, as that one was written for it. A node that
+    /// keeps no applies knows of none and says nothing.
+    async fn compared_with_applied(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        now: &HostStateSpec,
+        targets: &[ResolvedHost],
+    ) -> Result<Vec<ComparedVersion>, HostStateError> {
+        /// A version, what it gave some hosts or why that is not known, and
+        /// those hosts.
+        type Given = (Option<i32>, Result<Option<HostStateSpec>, String>, Vec<String>);
+        let Some(h) = &self.handoff else {
+            return Ok(Vec::new());
+        };
+        let applied = h
+            .store
+            .applied_versions(tenant, name)
+            .await
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
+        let version_of = |host: &str| {
+            let last = applied.iter().find(|(id, _)| id.as_str() == host);
+            last.map(|(_, version)| *version)
+        };
+        let versions: std::collections::BTreeSet<i32> = targets
+            .iter()
+            .filter_map(|target| version_of(&target.id().to_string()))
+            .collect();
+        let mut specs: BTreeMap<i32, HostStateSpec> = BTreeMap::new();
+        for version in versions {
+            if let Ok(Some(found)) = self.repo.get_version(tenant, name, version).await {
+                specs.insert(version, found.manifest.spec);
+            }
+        }
+        // The hosts that were given the same are compared once.
+        let mut given: Vec<Given> = Vec::new();
+        for target in targets {
+            let host = target.id().to_string();
+            let version = version_of(&host);
+            let earlier = match version.map(|v| (v, specs.get(&v))) {
+                None => Ok(None),
+                Some((v, None)) => Err(format!("version {v} could not be read")),
+                Some((v, Some(spec))) => spec
+                    .for_host(&per_host::vars_key(target))
+                    .map(Some)
+                    .ok_or_else(|| format!("version {v} has no values for this host")),
+            };
+            let same = given
+                .iter_mut()
+                .find(|(v, spec, _)| *v == version && *spec == earlier);
+            match same {
+                Some((_, _, hosts)) => hosts.push(host),
+                None => given.push((version, earlier, vec![host])),
+            }
+        }
+        let mut told = Vec::new();
+        for (version, earlier, hosts) in given {
+            let earlier = match earlier {
+                Ok(earlier) => earlier,
+                Err(why) => {
+                    told.push(ComparedVersion {
+                        version,
+                        hosts,
+                        not_compared: Some(why),
+                        ..ComparedVersion::default()
+                    });
+                    continue;
+                }
+            };
+            let resources = crate::domain::host_state_compared::compared(earlier.as_ref(), now);
+            let files = earlier.iter().flat_map(|spec| spec.told_resources());
+            let paths = files.filter_map(|r| r.get("path")?.as_str().map(str::to_string));
+            told.push(ComparedVersion {
+                version,
+                hosts,
+                resources,
+                not_compared: None,
+                paths: paths.collect(),
+            });
+        }
+        Ok(told)
     }
 
     /// What a plan (`check`) or an apply of `state`, rendered as `whole`,
@@ -1463,7 +1618,11 @@ impl HostStateService {
         Ok((
             Some(fleet.fleet_command_id),
             HostRun {
-                report: run.report.map(|r| redact_secrets(&r, secrets)),
+                report: run.report.map(|mut r| {
+                    spec.keep_back(&mut r);
+                    without_file_words(&mut r);
+                    redact_secrets(&r, secrets)
+                }),
                 error: run.error.map(|e| errors_told::without(e, secrets)),
                 ..run
             },
@@ -2428,6 +2587,49 @@ fn with_left_out(mut hosts: Vec<HostRun>, left_out: &[(usize, Value)]) -> Vec<Ho
     hosts
 }
 
+/// Say of each file a plan found how it stands to this state. A daemon keeps
+/// its records by path, so its own word is right only for a file that the
+/// version last applied had. A file that version did not have is
+/// `there_already`: an apply would write over something this state did not
+/// make. Where no versions were compared, or the daemon kept no record of
+/// writing the file, it is `not_known`.
+fn name_files(
+    host: &mut HostRun,
+    resources: &[serde_json::Map<String, Value>],
+    compared: &[ComparedVersion],
+) {
+    let applied = compared
+        .iter()
+        .find(|c| c.hosts.contains(&host.node_id) && c.not_compared.is_none());
+    let report = host.report.as_mut();
+    let told = report.and_then(|r| r.get_mut("resources")?.as_array_mut());
+    for told in told.into_iter().flatten() {
+        let Some(word) = told.get("on_server").filter(|word| *word != "missing") else {
+            continue;
+        };
+        let known = word == "as_last_applied" || word == "changed_since";
+        let written = resources.iter().find(|r| r.get("id") == told.get("id"));
+        let path = written.and_then(|r| r.get("path")?.as_str());
+        let had = applied
+            .zip(path)
+            .map(|(applied, path)| applied.paths.iter().any(|p| p == path));
+        match had {
+            Some(true) if known => {}
+            Some(false) => told["on_server"] = "there_already".into(),
+            _ => told["on_server"] = "not_known".into(),
+        }
+    }
+}
+
+/// Take the word for each file from an apply's `report`: it compares no
+/// versions, so nothing says whose record the word is about.
+fn without_file_words(report: &mut Value) {
+    let told = report.get_mut("resources").and_then(Value::as_array_mut);
+    for told in told.into_iter().flatten().filter_map(Value::as_object_mut) {
+        told.remove("on_server");
+    }
+}
+
 fn summarise(
     state: &HostState,
     check: bool,
@@ -2471,6 +2673,7 @@ fn summarise_as(
         hosts,
         skipped,
         summary: None,
+        compared: Vec::new(),
         changed_hosts,
         failed_hosts,
         not_checked_hosts,
@@ -2663,6 +2866,19 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|s| &s.tenant_id == tenant && s.name == name)
+                .cloned())
+        }
+        async fn get_version(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+            version: i32,
+        ) -> Result<Option<HostState>, RepositoryError> {
+            Ok(self
+                .0
+                .lock()
+                .iter()
+                .find(|s| &s.tenant_id == tenant && s.name == name && s.version == version)
                 .cloned())
         }
         async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
@@ -4205,6 +4421,233 @@ spec:
         };
         assert_eq!(ids(&sent[0]), ["unless", "motd", "onlyif", "unit", "run"]);
         assert_eq!(ids(&sent[1]), ["motd", "run"]);
+        // Applied, so approved: the plan of this version may name lines.
+        let report = &sent[1].1["state"]["resources"][0]["report"];
+        assert_eq!(report["private"], serde_json::json!(["content"]));
+        assert_eq!(report["lines"].as_f64(), Some(1.0), "{report}");
+        assert_eq!(report["secret_lines"][0].as_f64(), Some(1.0), "{report}");
+    }
+
+    /// Before anybody approved a version, its plan says how it differs from
+    /// the one each host last applied, and in one word how the host's file is.
+    #[tokio::test]
+    async fn a_plan_says_what_is_new_since_the_version_last_applied() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, _sent) = fake_hub(&w, host.node_id, |_, args| {
+            let look = |r: &Value| {
+                serde_json::json!({
+                    "id": r["id"], "status": "ok", "diff": "", "on_server": "not_recorded",
+                })
+            };
+            let resources = args["state"]["resources"].as_array().into_iter().flatten();
+            let resources: Vec<Value> = resources.map(look).collect();
+            serde_json::json!({ "changed": 0, "failed": 0, "resources": resources })
+        });
+        let yaml = |more: &str| {
+            format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+                 target: {{ Node: {} }}\n  resources:\n    \
+                 - {{ id: motd, kind: file, path: /etc/motd, content: \"a\\n{more}\" }}\n    \
+                 - {{ id: other{}, kind: file, path: /etc/other{}, content: x }}\n",
+                host.node_id,
+                more.len(),
+                more.len(),
+            )
+        };
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        let words = |run: &HostStateRun| -> Vec<Value> {
+            let report = run.hosts[0].report.as_ref().unwrap();
+            let resources = report["resources"].as_array().unwrap();
+            resources.iter().map(|r| r["on_server"].clone()).collect()
+        };
+
+        w.service.register(&tenant, &yaml(""), "user-1").await.unwrap();
+        let first = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        assert_eq!(first.compared.len(), 1);
+        assert_eq!(first.compared[0].version, None);
+        assert_eq!(first.compared[0].resources[0]["change"], "added");
+        assert_eq!(words(&first), ["there_already", "there_already"]);
+
+        me.run(&tenant, "motd", false, &principal()).await.unwrap();
+        w.service.register(&tenant, &yaml("b"), "user-1").await.unwrap();
+        let run = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        drop(guard);
+        let compared = &run.compared[0];
+        assert_eq!(compared.version, Some(1));
+        assert_eq!(compared.hosts, [host.node_id.to_string()]);
+        assert_eq!(compared.resources[0]["changes"][0]["to"], "b");
+        // The first file was applied before; the second is new in this state.
+        assert_eq!(words(&run), ["not_known", "there_already"]);
+    }
+
+    /// A daemon keeps its records by path, whichever state wrote the file: the
+    /// word is this state's only for a file the version last applied had.
+    #[tokio::test]
+    async fn a_plan_calls_a_file_its_own_only_when_the_state_applied_it() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, _sent) = fake_hub(&w, host.node_id, |_, args| {
+            let look = |r: &Value| {
+                let word = match r["id"].as_str().unwrap() {
+                    "kept" | "taken" => "as_last_applied",
+                    "edited" | "moved" => "changed_since",
+                    "gone" => "missing",
+                    _ => "not_recorded",
+                };
+                serde_json::json!({ "id": r["id"], "status": "ok", "diff": "", "on_server": word })
+            };
+            let resources = args["state"]["resources"].as_array().into_iter().flatten();
+            let resources: Vec<Value> = resources.map(look).collect();
+            serde_json::json!({ "changed": 0, "failed": 0, "resources": resources })
+        });
+        let yaml = |ids: &[&str]| {
+            let file = |id: &&str| {
+                format!("    - {{ id: {id}, kind: file, path: \"/etc/((vars.dir))/{id}\", content: x }}\n")
+            };
+            format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: HostState\nmetadata: {{ name: motd }}\nspec:\n  \
+                 target: {{ Node: {} }}\n  vars: {{ dir: app }}\n  resources:\n{}",
+                host.node_id,
+                ids.iter().map(file).collect::<String>(),
+            )
+        };
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        let words = |run: &HostStateRun| -> Vec<Value> {
+            let report = run.hosts[0].report.as_ref().unwrap();
+            let resources = report["resources"].as_array().unwrap();
+            resources.iter().map(|r| r["on_server"].clone()).collect()
+        };
+
+        let first = yaml(&["kept", "edited", "old"]);
+        w.service.register(&tenant, &first, "user-1").await.unwrap();
+        let applied = me.run(&tenant, "motd", false, &principal()).await.unwrap();
+        // The words are a plan's: an apply compares no versions.
+        assert_eq!(words(&applied), [Value::Null, Value::Null, Value::Null]);
+
+        let second = yaml(&["kept", "edited", "old", "taken", "moved", "new", "gone"]);
+        w.service.register(&tenant, &second, "user-1").await.unwrap();
+        let run = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        assert_eq!(
+            words(&run),
+            [
+                "as_last_applied",
+                "changed_since",
+                "not_known",
+                "there_already",
+                "there_already",
+                "there_already",
+                "missing",
+            ]
+        );
+
+        // A node that keeps no applies compares nothing and claims nothing.
+        let run = w.service.run(&tenant, "motd", true, &principal()).await.unwrap();
+        drop(guard);
+        assert!(run.compared.is_empty());
+        let mut unknown = ["not_known"; 7];
+        unknown[6] = "missing";
+        assert_eq!(words(&run), unknown);
+    }
+
+    /// Anybody may plan a version nobody approved, so its hosts are not asked
+    /// which lines of a file match it.
+    #[tokio::test]
+    async fn a_plan_of_a_version_not_approved_names_no_lines() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, sent) = fake_hub(&w, host.node_id, |_, args| {
+            let id = &args["state"]["resources"][0]["id"];
+            serde_json::json!({ "changed": 1, "failed": 0, "resources": [{
+                "id": id, "status": "changed", "diff": "content 3 -> 4 bytes; mode 644 -> 600",
+                "changes": [{ "what": "content", "change": "changed" }],
+                "equal": ["mode"], "took_ms": 3,
+            }]})
+        });
+        let yaml = format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: HostState
+metadata: {{ name: motd }}
+spec:
+  target: {{ Node: {} }}
+  resources:
+    - {{ id: motd, kind: file, path: /etc/motd, content: "hey\n" }}
+"#,
+            host.node_id
+        );
+        w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        let run = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        let told = |run: &HostStateRun| {
+            let report = run.hosts[0].report.as_ref().unwrap();
+            report["resources"][0].clone()
+        };
+        assert_eq!(told(&run)["equal"][0], "mode");
+        // Nor how long the host's file is, until the version is approved.
+        assert_eq!(told(&run)["diff"], "content differs; mode 644 -> 600");
+        me.run(&tenant, "motd", false, &principal()).await.unwrap();
+        let approved = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        assert_eq!(told(&approved)["diff"], "content 3 -> 4 bytes; mode 644 -> 600");
+        let normal = told(&run.without_detail());
+        assert!(normal.get("equal").is_none(), "{normal}");
+        assert!(normal.get("took_ms").is_none(), "{normal}");
+        assert_eq!(normal["changes"][0]["what"], "content");
+
+        drop(guard);
+        let sent = sent.await.unwrap();
+        let report = &sent[0].1["state"]["resources"][0]["report"];
+        assert!(report.is_object(), "{report}");
+        assert!(report.get("lines").is_none(), "{report}");
+    }
+
+    /// Nor what a pod has on the host now, but for its images, its network and
+    /// whether its containers are there and run.
+    #[tokio::test]
+    async fn a_plan_of_a_version_not_approved_tells_no_label_a_pod_has_now() {
+        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let w = world();
+        let host = hub_edge(&tenant, &[]);
+        w.edges.upsert(&host).await.unwrap();
+        let (guard, _sent) = fake_hub(&w, host.node_id, |_, _| {
+            serde_json::json!({ "changed": 1, "failed": 0, "resources": [{
+                "id": "app", "kind": "pod", "status": "changed", "diff": "label tier of the pod",
+                "changes": [
+                    { "what": "image", "name": "app", "change": "changed", "from": "app:1", "to": "app:2" },
+                    { "what": "label", "name": "tier", "change": "changed", "from": "held-now", "to": "web" },
+                ],
+            }]})
+        });
+        let target = format!("{{ Node: {} }}", host.node_id);
+        let pod = "\n    - { id: app, kind: pod, name: app, user: aegis, spec: \"kind: Pod\" }\n";
+        let yaml = state_with(&target, pod);
+        w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+        let store = Arc::new(InMemoryHostApplyStore::default());
+        let me = member(&w, node(9), node(900), &store);
+        let changes = |run: &HostStateRun| {
+            let report = run.hosts[0].report.as_ref().unwrap();
+            report["resources"][0]["changes"].clone()
+        };
+
+        let plan = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        let told = changes(&plan);
+        assert_eq!(told[0]["from"], "app:1");
+        assert!(told[1].get("from").is_none(), "{told}");
+        assert_eq!(told[1]["to"], "web", "what the state declares is told");
+
+        me.run(&tenant, "motd", false, &principal()).await.unwrap();
+        let approved = me.run(&tenant, "motd", true, &principal()).await.unwrap();
+        drop(guard);
+        assert_eq!(changes(&approved)[1]["from"], "held-now");
     }
 
     fn node(n: u128) -> NodeId {

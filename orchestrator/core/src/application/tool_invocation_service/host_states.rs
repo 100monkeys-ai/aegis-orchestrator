@@ -14,7 +14,9 @@ use crate::application::host_state_service::{
 use crate::domain::app_connection::AppConnection;
 use crate::domain::host_state::{with_vars, HostStateManifest, HostStatePin};
 use crate::domain::iam::{TenantScope, UserIdentity};
-use crate::domain::provider_registration::{calls_sha256, ProviderCall, ToolConverge, ToolStep};
+use crate::domain::provider_registration::{
+    calls_sha256, Found, ProviderCall, ToolConverge, ToolStep,
+};
 use serde_json::json;
 
 /// Why a change to a team's host states is refused for this caller
@@ -165,6 +167,15 @@ pub(super) const SHOWN_APP: &str = "app";
 /// one made before cards had it.
 const NO_HOSTS_KEPT: &str = "nothing was applied: this approval does not say which hosts it is \
      for, because its card was made before cards named them; ask for the apply again";
+
+/// Whether a plan or an apply asks for the detailed report.
+pub(super) fn wants_detail(verbosity: Option<&Value>) -> Result<bool, String> {
+    match verbosity.map(|v| v.as_str().unwrap_or_default()) {
+        None | Some("normal") => Ok(false),
+        Some("detailed") => Ok(true),
+        Some(_) => Err("`verbosity` is `normal` or `detailed`".to_string()),
+    }
+}
 
 /// The hosts an apply's card named; none for a call that had no card.
 fn approved_hosts(stored: Option<&Value>) -> Result<Option<Vec<ApprovedHost>>, String> {
@@ -605,6 +616,7 @@ impl ToolInvocationService {
                     reference: execution_id.to_string(),
                 };
                 let plan = tool_name == "aegis.host_state.plan";
+                let detailed = wants_detail(args.get("verbosity"))?;
                 let (pin, card) = if plan {
                     (None, None)
                 } else {
@@ -627,7 +639,10 @@ impl ToolInvocationService {
                     )
                     .await
                     .map_err(apply_refusal)?;
-                let run = service.told(tenant, run).await;
+                let mut run = service.told(tenant, run).await;
+                if !detailed {
+                    run = run.without_detail();
+                }
                 serde_json::to_value(run).map_err(|e| e.to_string())
             }
             other => Err(format!("unknown tool {other}")),
@@ -1883,7 +1898,10 @@ impl ToolInvocationService {
             .await;
         let answer = match taken {
             Ok(TakenUp::Run { run: told, stopped }) => {
-                let told = service.told(tenant, told).await;
+                let mut told = service.told(tenant, told).await;
+                if !matches!(wants_detail(step.args.get("verbosity")), Ok(true)) {
+                    told = told.without_detail();
+                }
                 let mut result = serde_json::to_value(&told).unwrap_or(Value::Null);
                 result["taken_up"] = json!(true);
                 let source = self
@@ -2103,6 +2121,10 @@ impl ToolInvocationService {
                     }
                 }
                 let plan = action == "host_state_plan";
+                let detailed = match wants_detail(args.get("verbosity")) {
+                    Ok(detailed) => detailed,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
                 let pin = if plan {
                     None
                 } else {
@@ -2127,7 +2149,10 @@ impl ToolInvocationService {
                 };
                 match ran {
                     Ok(r) => {
-                        let r = service.told(tenant, r).await;
+                        let mut r = service.told(tenant, r).await;
+                        if !detailed {
+                            r = r.without_detail();
+                        }
                         host_state_answer(&r, serde_json::to_value(&r).unwrap_or(Value::Null))
                     }
                     Err(e) => HostActionAnswer::refused(apply_refusal(e)),
@@ -2245,6 +2270,10 @@ impl ToolInvocationService {
             Ok(card) => card,
             Err(sentence) => return HostActionAnswer::refused(sentence),
         };
+        let detailed = match wants_detail(args.get("verbosity")) {
+            Ok(detailed) => detailed,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
         let given = match self.host_state_of_tree(tenant, run, name, path, args).await {
             Ok(given) => given,
             Err(sentence) => return HostActionAnswer::refused(sentence),
@@ -2279,7 +2308,10 @@ impl ToolInvocationService {
         };
         match ran {
             Ok(r) => {
-                let r = service.told(tenant, r).await;
+                let mut r = service.told(tenant, r).await;
+                if !detailed {
+                    r = r.without_detail();
+                }
                 let mut result = serde_json::to_value(&r).unwrap_or(Value::Null);
                 if let Value::Object(fields) = &mut result {
                     fields.insert("source".to_string(), source);
@@ -2519,16 +2551,7 @@ pub(super) fn write_of(
 /// generated code returns `{status, diff}`, which the gateway hands back as
 /// the value itself or as MCP text content holding it.
 fn provider_report(answer: &Value) -> (String, String) {
-    let parsed = if answer.get("status").is_some() {
-        Some(answer.clone())
-    } else {
-        answer
-            .get("content")
-            .and_then(Value::as_array)
-            .and_then(|c| c.iter().find_map(|x| x.get("text").and_then(Value::as_str)))
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-    };
-    match parsed {
+    match provider_answer(answer) {
         Some(v) => (
             v.get("status")
                 .and_then(Value::as_str)
@@ -2540,6 +2563,19 @@ fn provider_report(answer: &Value) -> (String, String) {
                 .to_string(),
         ),
         None => ("failed".into(), format!("the provider answered {answer}")),
+    }
+}
+
+/// The value the generated code returned, wherever `answer` holds it.
+fn provider_answer(answer: &Value) -> Option<Value> {
+    if answer.get("status").is_some() {
+        Some(answer.clone())
+    } else {
+        answer
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|c| c.iter().find_map(|x| x.get("text").and_then(Value::as_str)))
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
     }
 }
 
@@ -2686,7 +2722,8 @@ impl ToolInvocationService {
         }
         let app = this.acting.app.as_ref();
         let approved = approved_objects(args, &this.server, &this.calls, app)?;
-        Ok(self
+        let detailed = wants_detail(args.get("verbosity"))?;
+        let mut result = self
             .provider_state_in_turn(
                 run,
                 tenant,
@@ -2699,7 +2736,11 @@ impl ToolInvocationService {
                 false,
                 approved,
             )
-            .await)
+            .await;
+        if !detailed {
+            crate::application::host_state_service::without_detail(&mut result);
+        }
+        Ok(result)
     }
 
     /// Plan or apply a registered provider state (AEGIS ADR-157 D11): each
@@ -2726,6 +2767,10 @@ impl ToolInvocationService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|named| !named.is_empty());
+        let detailed = match wants_detail(args.get("verbosity")) {
+            Ok(detailed) => detailed,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
         let RunsProviderState {
             state,
             execution,
@@ -2745,6 +2790,9 @@ impl ToolInvocationService {
         let mut card =
             json!({ "name": name, "version": version, "manifest_yaml": state.manifest_yaml });
         super::unlanded_runs::say_lane_on_step_card(&execution, &mut card);
+        if detailed {
+            card["verbosity"] = json!("detailed");
+        }
         if !check && calls.iter().any(|(_, call)| call.on_api()) {
             card[APPROVED_CALLS] = json!(calls_sha256(&server, &calls));
             if let Some(named) = named {
@@ -2789,11 +2837,16 @@ impl ToolInvocationService {
             .map_err(|e| SealSessionError::InternalError(e.to_string()))
         };
         match outcome {
-            Ok(super::storage::GatedLanding::Landed(result)) => HostActionAnswer {
-                ok: result.get("failed").and_then(Value::as_u64) == Some(0),
-                sentence: None,
-                result,
-            },
+            Ok(super::storage::GatedLanding::Landed(mut result)) => {
+                if !detailed {
+                    crate::application::host_state_service::without_detail(&mut result);
+                }
+                HostActionAnswer {
+                    ok: result.get("failed").and_then(Value::as_u64) == Some(0),
+                    sentence: None,
+                    result,
+                }
+            }
             Ok(super::storage::GatedLanding::NotApproved(sentence)) => HostActionAnswer::refused(
                 sentence.replace("nothing was landed", "nothing was changed"),
             ),
@@ -2842,6 +2895,8 @@ impl ToolInvocationService {
         let mut results = Vec::new();
         let (mut changed, mut failed, mut not_checked) = (0usize, 0usize, 0usize);
         for (id, call) in calls {
+            let started = std::time::Instant::now();
+            let mut seen = Found::default();
             let mut found = None;
             let mut leaves_out = None;
             let (status, diff) = match call {
@@ -2849,7 +2904,10 @@ impl ToolInvocationService {
                     .call_provider_tool(execution, tenant, acting, server, &tool, args, None)
                     .await
                 {
-                    Ok(answer) => provider_report(&answer),
+                    Ok(answer) => {
+                        seen = self.found_by_code(tenant, &answer);
+                        provider_report(&answer)
+                    }
                     Err(e) => ("failed".to_string(), e.to_string()),
                 },
                 ProviderCall::Converge(mut converge) if converge.api.is_some() => {
@@ -2900,6 +2958,7 @@ impl ToolInvocationService {
                                 &converge,
                                 confirmed.as_ref(),
                                 check,
+                                &mut seen,
                             )
                             .await
                         }
@@ -2923,7 +2982,14 @@ impl ToolInvocationService {
                 Some(service) => service.hide(tenant, diff),
                 None => diff,
             };
-            let mut result = json!({ "id": id, "status": status, "diff": cut_diff(diff) });
+            let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let mut result = json!({
+                "id": id, "status": status, "diff": cut_diff(diff),
+                "equal": seen.equal, "took_ms": took_ms,
+            });
+            if status != "ok" && !seen.changes.is_empty() {
+                result["changes"] = json!(seen.changes);
+            }
             if let Some(found) = found {
                 result["found"] = found;
             }
@@ -2950,10 +3016,31 @@ impl ToolInvocationService {
 }
 
 impl ToolInvocationService {
+    /// What a `code` kind's `answer` found, as a report of `tenant`'s run may
+    /// hold it. Each value is hidden while it is whole: one that is cut is not
+    /// known again.
+    fn found_by_code(&self, tenant: &TenantId, answer: &Value) -> Found {
+        let Some(mut answer) = provider_answer(answer) else {
+            return Found::default();
+        };
+        if let Some(service) = self.provider_state_service.as_ref() {
+            let fields = answer.get_mut("differs").and_then(Value::as_array_mut);
+            for field in fields.into_iter().flatten() {
+                for side in ["from", "to"] {
+                    if let Some(Value::String(text)) = field.get_mut(side) {
+                        *text = service.hide(tenant, std::mem::take(text));
+                    }
+                }
+            }
+        }
+        Found::answered(&answer)
+    }
+
     /// One `tools` resource of a provider state: read it by its identity,
     /// then (applying) create, update or delete only its difference. A read
     /// that fails is a failure, never "absent". `confirmed` is the own server
-    /// the read's yes was compared with; a change goes to the same one.
+    /// the read's yes was compared with; a change goes to the same one. `seen`
+    /// takes what the read said of each declared field.
     #[allow(clippy::too_many_arguments)]
     async fn provider_converge(
         &self,
@@ -2964,6 +3051,7 @@ impl ToolInvocationService {
         converge: &ToolConverge,
         confirmed: Option<&crate::domain::provider_read_confirmation::OwnServer>,
         check: bool,
+        seen: &mut Found,
     ) -> (String, String) {
         let read = match self
             .call_provider_tool(
@@ -2984,6 +3072,7 @@ impl ToolInvocationService {
             Ok(have) => have,
             Err(e) => return ("failed".into(), e),
         };
+        *seen = converge.found(have.as_ref());
         let ProviderWrite {
             tool,
             args,

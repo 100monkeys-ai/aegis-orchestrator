@@ -5,7 +5,7 @@
 //! it with the hosts, and answers at once when nothing differs. Otherwise its
 //! card shows that text and the plan, and a yes applies that text alone.
 
-use super::host_states::{arg_json, string_vars, tree_source, HostActionAnswer};
+use super::host_states::{arg_json, string_vars, tree_source, wants_detail, HostActionAnswer};
 use super::unlanded_runs::Unlanded;
 use super::*;
 use crate::application::host_state_service::{Comparison, HostStateError, HostStatePrincipal};
@@ -202,6 +202,10 @@ impl ToolInvocationService {
             args.remove(key);
         }
         let refused = |sentence: String| Compared::Answer(HostActionAnswer::refused(sentence));
+        let detailed = match wants_detail(args.get("verbosity")) {
+            Ok(detailed) => detailed,
+            Err(sentence) => return refused(sentence),
+        };
         let state = match self
             .host_state_of_tree(tenant, run.id.0, &name, &path, &args)
             .await
@@ -221,6 +225,10 @@ impl ToolInvocationService {
                 Ok(comparison) => match comparison.active.as_ref() {
                     Some(pin) if comparison.is_same() => {
                         let cut = self.cut_of_run(tenant, run.id.0).await;
+                        let mut compared = comparison.run.clone();
+                        if !detailed {
+                            compared = compared.without_detail();
+                        }
                         return Compared::Answer(HostActionAnswer {
                             ok: true,
                             result: json!({
@@ -230,7 +238,7 @@ impl ToolInvocationService {
                                     comparison.run.hosts.len(),
                                     pin.version
                                 ),
-                                "compared": comparison.run,
+                                "compared": compared,
                                 "source": state.source(cut, pin, false),
                             }),
                             sentence: None,

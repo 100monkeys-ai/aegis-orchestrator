@@ -793,7 +793,8 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderCall {
     /// One call of the server's code tool; the code answers
-    /// `{status, diff}`.
+    /// `{status, diff}`, with `object` or `differs` and `equal` beside them
+    /// (`Found::answered`).
     Execute { tool: String, args: Value },
     /// Read by identity, then write the difference with the kind's tools.
     Converge(ToolConverge),
@@ -926,7 +927,150 @@ pub(super) fn project(have: Option<&Value>, want: &Value) -> Value {
     }
 }
 
+/// The most fields a report names, and the most characters of a value.
+const TOLD_MAX: usize = 100;
+const VALUE_MAX: usize = 200;
+
+/// What a look at a provider's object found: the entries of a report's
+/// `changes`, as a host's report has them, and the declared fields that are
+/// equal. Only declared fields are told.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub changes: Vec<Value>,
+    pub equal: Vec<String>,
+}
+
+impl Found {
+    fn whole(change: &str) -> Self {
+        Self {
+            changes: vec![json!({ "what": "object", "change": change })],
+            equal: Vec::new(),
+        }
+    }
+
+    /// What a `code` kind's answer says of it: `object`, added or removed, or
+    /// `differs`, each field by name, and `equal`. Only a DNS record's and a
+    /// zone setting's code answers values too: both are public anyway.
+    pub fn answered(answer: &Value) -> Self {
+        if let Some(change @ ("added" | "removed")) = answer.get("object").and_then(Value::as_str) {
+            return Self::whole(change);
+        }
+        let list = |key: &str| answer.get(key).and_then(Value::as_array).into_iter().flatten();
+        let mut found = Self::default();
+        for field in list("differs") {
+            let Some(name) = field.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if field.get("from").is_none() && field.get("to").is_none() {
+                found.tell(json!({ "what": "field", "name": name, "change": "changed" }));
+            } else {
+                found.values(name, &field["from"], &field["to"]);
+            }
+        }
+        found.equal = list("equal")
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        found
+    }
+
+    fn tell(&mut self, change: Value) {
+        if self.changes.len() < TOLD_MAX {
+            self.changes.push(change);
+        }
+    }
+
+    /// Tell both values of `name`, or neither where one may be a secret.
+    fn values(&mut self, name: &str, from: &Value, to: &Value) {
+        let mut change = json!({ "what": "field", "name": name, "change": "changed" });
+        if names_a_secret(name) || holds_a_secret(from) || holds_a_secret(to) {
+            change["secret"] = json!(true);
+        } else {
+            for (side, value) in [("from", from), ("to", to)] {
+                if !value.is_null() {
+                    change[side] = json!(shown(value));
+                }
+            }
+        }
+        self.tell(change);
+    }
+
+    /// Name what differs in `name`, inside an object field by field.
+    fn names(&mut self, name: &str, from: &Value, to: &Value) {
+        if from == to {
+            return;
+        }
+        let (Value::Object(have), Value::Object(want)) = (from, to) else {
+            return self.tell(json!({ "what": "field", "name": name, "change": "changed" }));
+        };
+        for (key, to) in want {
+            let from = have.get(key).unwrap_or(&Value::Null);
+            self.names(&format!("{name}.{key}"), from, to);
+        }
+    }
+}
+
+fn shown(value: &Value) -> String {
+    let text = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string);
+    if text.chars().nth(VALUE_MAX).is_none() {
+        return text;
+    }
+    text.chars().take(VALUE_MAX).chain(['…']).collect()
+}
+
+/// A field whose name says that its value may be a secret.
+fn names_a_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let words = [
+        "secret",
+        "token",
+        "passw",
+        "credential",
+        "key",
+        "auth",
+        "cookie",
+        "header",
+        "binding",
+    ];
+    words.iter().any(|word| name.contains(word))
+}
+
+fn holds_a_secret(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("PRIVATE KEY"),
+        Value::Array(items) => items.iter().any(holds_a_secret),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, field)| names_a_secret(name) || holds_a_secret(field)),
+        _ => false,
+    }
+}
+
 impl ToolConverge {
+    /// The fields in which the object read, `have`, and the declared one
+    /// differ, by name: nobody approves a plan, and a value may be private.
+    pub fn found(&self, have: Option<&Value>) -> Found {
+        let have = match (have, self.present) {
+            (None, false) => return Found::default(),
+            (Some(_), false) => return Found::whole("removed"),
+            (None, true) => return Found::whole("added"),
+            (Some(have), true) => have,
+        };
+        let mut found = Found::default();
+        let declared = self.declared.as_object().into_iter().flatten();
+        for (name, want) in declared.filter(|(name, want)| !self.is_its_address(name, want)) {
+            let from = project(have.get(name.as_str()), want);
+            if from == *want {
+                found.equal.push(name.clone());
+            } else {
+                found.names(name, &from, want);
+            }
+        }
+        found
+    }
+
     /// The read tool's answer, as `read_object`, but none for a failure that
     /// is the registration's own sign of an absent object.
     pub fn read_answer(&self, answer: &Value) -> Result<Option<Value>, String> {

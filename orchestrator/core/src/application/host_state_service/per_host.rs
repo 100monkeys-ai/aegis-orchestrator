@@ -4,7 +4,6 @@
 //! Update `values-per-server-2026-12-23`).
 
 use super::*;
-use crate::domain::host_state::HostStateSpec;
 
 /// The hosts a run is for, and those it leaves out, each with the reason.
 pub(super) type Reached = (Vec<ResolvedHost>, Vec<(String, String)>);
@@ -27,6 +26,22 @@ pub(super) fn no_values(host: &str) -> HostStateError {
     )])
 }
 
+/// Add what the plan of one host compared to `all`, once for the hosts where
+/// the same differs from the same version.
+fn add_compared(all: &mut Vec<ComparedVersion>, of_one: Vec<ComparedVersion>) {
+    for one in of_one {
+        let same = all.iter_mut().find(|c| {
+            c.version == one.version
+                && c.not_compared == one.not_compared
+                && c.resources == one.resources
+        });
+        match same {
+            Some(same) => same.hosts.extend(one.hosts),
+            None => all.push(one),
+        }
+    }
+}
+
 impl HostStateService {
     /// `spec` as `host` is given it.
     pub(super) fn spec_for(
@@ -38,13 +53,17 @@ impl HostStateService {
     }
 
     /// The `state` argument of an apply's `host.apply`, which waits for each
-    /// pod.
+    /// pod and says what a host may tell of each resource. A person approved
+    /// it, so its lines may be named.
     pub(super) fn sent_by_an_apply(
         &self,
         spec: &HostStateSpec,
         secrets: &BTreeMap<String, String>,
     ) -> Value {
-        crate::domain::pod_health::with_waits(spec.apply_state(secrets, &self.platform))
+        let rendered = spec.apply_state(secrets, &self.platform);
+        let mut state = crate::domain::pod_health::with_waits(rendered);
+        spec.mark_for_report(&mut state, secrets, true);
+        state
     }
 
     /// What an apply of `spec` sends each of `targets`, by [`vars_key`]: all
@@ -122,6 +141,7 @@ impl HostStateService {
         }
         let mut hosts: Vec<HostRun> = Vec::new();
         let mut last = None;
+        let mut compared = Vec::new();
         for target in targets {
             let host = target.id().to_string();
             if !check && hosts.iter().any(|h| !h.ok) {
@@ -137,6 +157,7 @@ impl HostStateService {
             {
                 Ok(mut run) => {
                     hosts.append(&mut run.hosts);
+                    add_compared(&mut compared, std::mem::take(&mut run.compared));
                     if check {
                         skipped.append(&mut run.skipped);
                     }
@@ -161,6 +182,7 @@ impl HostStateService {
         Ok(match last {
             Some(run) => HostStateRun {
                 fleet_command_id: run.fleet_command_id,
+                compared,
                 ..all
             },
             None => all,

@@ -265,6 +265,75 @@ fn a_converge_writes_only_the_difference() {
     }
 }
 
+/// A report names each declared field that differs, down to the field inside
+/// an object, and no value: a plan is approved by nobody, and what an object
+/// has now may be private.
+#[test]
+fn what_differs_in_an_object_is_named_and_no_value_told() {
+    let m = ProviderStateManifest::parse(LABELS_STATE, Some(&labels())).unwrap();
+    let calls = m.calls(&labels(), true);
+    let ProviderCall::Converge(bug) = &calls[0].1 else {
+        panic!("expected a converge call")
+    };
+    let converge = ToolConverge {
+        identity: json!({}),
+        declared: json!({
+            "color": "red",
+            "same": 1,
+            "data": { "port": "81", "db_password": "new-one", "ca": "-----BEGIN PRIVATE KEY-----" },
+            "header": { "Host": ["a.example"] },
+        }),
+        ..bug.clone()
+    };
+    let have = json!({
+        "color": "blue", "same": 1, "added_by_the_provider": "kept back",
+        "data": { "port": "80", "db_password": "old-one", "ca": "none", "extra": "kept back" },
+        "header": { "Host": ["old-host"] },
+    });
+    let found = converge.found(Some(&have));
+    let mut names: Vec<&str> = found.changes.iter().filter_map(|c| c["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["color", "data.ca", "data.db_password", "data.port", "header.Host"]
+    );
+    assert_eq!(
+        found.changes[0],
+        json!({ "what": "field", "name": "color", "change": "changed" })
+    );
+    assert_eq!(found.equal, ["same"]);
+    let told = json!(found.changes).to_string();
+    for kept in ["kept back", "old-", "new-one", "PRIVATE", "blue", "red", "80"] {
+        assert!(!told.contains(kept), "{told}");
+    }
+    let added = converge.found(None);
+    assert_eq!(added.changes, [json!({ "what": "object", "change": "added" })]);
+}
+
+/// The provider's generated code answers the fields that differ; what is told
+/// of them is decided here.
+#[test]
+fn a_code_kinds_answer_is_told_the_same_way() {
+    let found = Found::answered(&json!({
+        "status": "changed", "diff": "would set content",
+        "differs": [
+            { "name": "content", "from": "a", "to": "b" },
+            { "name": "api_token", "from": "old", "to": "new" },
+            { "name": "bindings" },
+        ],
+        "equal": ["ttl"],
+    }));
+    assert_eq!(
+        found.changes,
+        [
+            json!({ "what": "field", "name": "content", "change": "changed", "from": "a", "to": "b" }),
+            json!({ "what": "field", "name": "api_token", "change": "changed", "secret": true }),
+            json!({ "what": "field", "name": "bindings", "change": "changed" }),
+        ]
+    );
+    assert_eq!(found.equal, ["ttl"]);
+}
+
 /// A workspace's Kubernetes registration (zaru ITEM-935) on the maintained
 /// server containers/kubernetes-mcp-server v0.2.0, whose `resources_*` tools
 /// take any kind: each kind fixes its apiVersion and kind, and lays its
