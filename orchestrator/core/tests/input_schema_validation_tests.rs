@@ -5,7 +5,7 @@
 //! These tests prove that:
 //!
 //! 1. A workflow with `input_schema` rejects dispatches where the input does not satisfy
-//!    the schema, returning an error whose message contains "InvalidExecutionInput".
+//!    the schema, returning an error whose message contains "Input validation failed".
 //! 2. The same workflow accepts dispatches when the input satisfies the schema.
 //! 3. An agent with `input_schema` follows the same rules when its spec declares a schema.
 //!

@@ -4196,7 +4196,7 @@ mod tests {
     }
 
     /// ADR-092 D7 regression: dispatching a workflow with a required field missing must
-    /// return an error containing "InvalidExecutionInput" — never proceed to Temporal.
+    /// return a typed `ExecutionError::InvalidExecutionInput` — never proceed to Temporal.
     #[tokio::test]
     async fn input_schema_validation_rejects_missing_required_field() {
         let schema = json!({
