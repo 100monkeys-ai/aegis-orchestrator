@@ -52,11 +52,14 @@ impl StepTry {
     }
 
     /// The try ended with `result`. A container stopped at its time limit or
-    /// at a resource limit ran, as one that exited did.
+    /// at a resource limit ran, as one that exited did, its files stored or
+    /// not.
     pub(crate) fn ended(&mut self, result: &Result<RunContainerStepOutput, RunContainerStepError>) {
         self.ran = matches!(
             result,
             Ok(_)
+                | Err(RunContainerStepError::NotStored(_))
+                | Err(RunContainerStepError::FilesMayBeMissing(_))
                 | Err(RunContainerStepError::Step(
                     ContainerStepError::TimeoutExpired { .. }
                         | ContainerStepError::ResourceExhausted { .. }

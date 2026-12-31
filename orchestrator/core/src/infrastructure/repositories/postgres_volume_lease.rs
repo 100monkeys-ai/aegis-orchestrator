@@ -30,7 +30,8 @@ INSERT INTO volume_leases (volume_id) VALUES ($1) ON CONFLICT (volume_id) DO NOT
 
 /// Acquire or renew: granted when the volume is unheld, when its lease has
 /// run out by the database clock, or when this node holds it at this or an
-/// older incarnation. `SET` expressions read the row as it was.
+/// older incarnation. A process that gave the lease up does not get it again.
+/// `SET` expressions read the row as it was.
 pub const ACQUIRE_LEASE_SQL: &str = r#"
 UPDATE volume_leases SET
     epoch = CASE
@@ -53,6 +54,10 @@ WHERE volume_id = $1
      OR lease_expires_at IS NULL
      OR lease_expires_at < now()
      OR (holder_node_id = $2 AND holder_incarnation <= $3)
+  )
+  AND NOT COALESCE(
+        holder_node_id = $2 AND holder_incarnation = $3 AND lease_expires_at IS NULL,
+        false
   )
 RETURNING epoch, COALESCE(wanted_until > now(), false) AS wanted
 "#;
@@ -88,6 +93,34 @@ UPDATE volume_leases SET
     holder_incarnation = NULL,
     lease_expires_at   = NULL
 WHERE volume_id = $1 AND holder_node_id = $2 AND holder_incarnation = $3 AND epoch = $4
+"#;
+
+/// A stopping process gives its lease up with everything stored: the row
+/// keeps its name, and a lease that never runs out by itself says so.
+pub const GIVE_UP_LEASE_SQL: &str = r#"
+UPDATE volume_leases SET
+    lease_expires_at = NULL
+WHERE volume_id = $1 AND holder_node_id = $2 AND holder_incarnation = $3
+"#;
+
+/// What earlier incarnations of a node were the last to hold, and whether
+/// each was given up.
+pub const LEFT_BY_EARLIER_STARTS_SQL: &str = r#"
+SELECT volume_id, lease_expires_at IS NULL AS given_up
+FROM volume_leases
+WHERE holder_node_id = $1 AND holder_incarnation < $2
+"#;
+
+/// Whether anybody but this holder has ever held the volume: the epoch moves
+/// with every change of holder, from 0.
+pub const HELD_BEFORE_SQL: &str = r#"
+SELECT COALESCE((
+    SELECT epoch > CASE
+        WHEN holder_node_id = $2 AND holder_incarnation = $3 THEN 1
+        ELSE 0
+    END
+    FROM volume_leases WHERE volume_id = $1
+), false)
 "#;
 
 /// The fence: the lease is still this holder's, at this epoch, unexpired.
@@ -147,6 +180,40 @@ impl VolumeLeaseRepository for PgVolumeLeaseRepository {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn give_up(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool> {
+        let done = sqlx::query(GIVE_UP_LEASE_SQL)
+            .bind(volume.0)
+            .bind(holder.node_id)
+            .bind(holder.incarnation)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn left_by_earlier_starts(
+        &self,
+        holder: LeaseHolder,
+    ) -> anyhow::Result<Vec<(VolumeId, bool)>> {
+        let left: Vec<(uuid::Uuid, bool)> = sqlx::query_as(LEFT_BY_EARLIER_STARTS_SQL)
+            .bind(holder.node_id)
+            .bind(holder.incarnation)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(left
+            .into_iter()
+            .map(|(volume, given_up)| (VolumeId(volume), given_up))
+            .collect())
+    }
+
+    async fn held_before(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(HELD_BEFORE_SQL)
+            .bind(volume.0)
+            .bind(holder.node_id)
+            .bind(holder.incarnation)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     async fn holds(
@@ -234,7 +301,9 @@ impl VolumeLeaseRepository for InMemoryVolumeLeaseRepository {
         let mut rows = self.rows.lock();
         let row = rows.entry(volume).or_default();
         let grantable = match (row.holder, row.expires_at) {
-            (None, _) | (_, None) => true,
+            (None, _) => true,
+            // Given up, for good by the one that did.
+            (Some(held), None) => held != holder,
             (Some(_), Some(expires)) if expires < now => true,
             (Some(held), _) => {
                 held.node_id == holder.node_id && held.incarnation <= holder.incarnation
@@ -273,6 +342,37 @@ impl VolumeLeaseRepository for InMemoryVolumeLeaseRepository {
             }
             _ => Ok(false),
         }
+    }
+
+    async fn give_up(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool> {
+        let mut rows = self.rows.lock();
+        match rows.get_mut(&volume) {
+            Some(row) if row.holder == Some(holder) => {
+                row.expires_at = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn left_by_earlier_starts(
+        &self,
+        holder: LeaseHolder,
+    ) -> anyhow::Result<Vec<(VolumeId, bool)>> {
+        let rows = self.rows.lock();
+        let left = rows.iter().filter_map(|(volume, row)| {
+            let held = row.holder?;
+            let earlier = held.node_id == holder.node_id && held.incarnation < holder.incarnation;
+            earlier.then_some((*volume, row.expires_at.is_none()))
+        });
+        Ok(left.collect())
+    }
+
+    async fn held_before(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool> {
+        Ok(self.rows.lock().get(&volume).is_some_and(|row| {
+            let own = i64::from(row.holder == Some(holder));
+            row.epoch > own
+        }))
     }
 
     async fn holds(

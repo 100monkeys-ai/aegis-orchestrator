@@ -27,7 +27,18 @@
 //! ([`WriteBackLease::fence`]); every request of the batch ends by the
 //! local deadline; every entry is stamped with the epoch and refused by the
 //! filer if it carries a newer one. A lease held elsewhere drops the queue
-//! with EIO, counted (ruling (a)).
+//! with EIO, counted (ruling (a)). A lease that could not be confirmed keeps
+//! it for the next try.
+//!
+//! **What is lost is told.** Changes dropped, or refused by the filer, are
+//! remembered: every later fsync, and the end of every step that has the
+//! volume, answers with them until the volume is let go of here. The answer
+//! names the volume and their number; the log says why.
+//!
+//! **At a stop** ([`WriteBack::sync_all`]) nothing more is queued: each later
+//! change goes to storage before it is answered. A volume with all of its
+//! changes in storage, and none lost, has its lease given up, which tells the
+//! next start of this node so.
 //!
 //! # Architecture
 //!
@@ -36,8 +47,8 @@
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -65,6 +76,10 @@ pub const MAX_HOST_BYTES: u64 = 256 * 1024 * 1024;
 pub const HARD_VOLUME_BYTES: u64 = 2 * MAX_VOLUME_BYTES;
 /// How often the queues are looked at.
 const TICK: Duration = Duration::from_millis(250);
+/// How long a drain waits to have the lease confirmed.
+const FENCE_WITHIN: Duration = Duration::from_secs(5);
+/// How long after a drain that failed a step's end tries the next.
+const SEND_AGAIN_AFTER: Duration = Duration::from_millis(500);
 
 /// The epoch stamp every entry the queue writes carries.
 pub const EPOCH_KEY: &str = "aegis-lease-epoch";
@@ -152,6 +167,13 @@ struct PendingFile {
     mtime: i64,
 }
 
+/// Changes that will never be in storage.
+struct Lost {
+    changes: usize,
+    /// Somebody was told of all of them.
+    told: bool,
+}
+
 /// One volume's queue and what it knows.
 #[derive(Default)]
 struct VolumeQueue {
@@ -164,6 +186,7 @@ struct VolumeQueue {
     first_at: Option<Instant>,
     bytes: u64,
     urgent: bool,
+    lost: Option<Lost>,
 }
 
 impl VolumeQueue {
@@ -185,6 +208,30 @@ impl VolumeQueue {
 
     fn forget_knowledge(&mut self) {
         self.known.clear();
+    }
+
+    /// How many changes are lost.
+    fn lost_changes(&self) -> usize {
+        self.lost.as_ref().map_or(0, |lost| lost.changes)
+    }
+
+    /// Remember that `changes` more are lost. `told`: a step's end was told
+    /// already that these, and those lost before, are not in storage.
+    fn lose(&mut self, changes: usize, told: bool) {
+        let changes = self.lost_changes() + changes;
+        self.lost = Some(Lost { changes, told });
+    }
+
+    /// The error that tells what `volume` lost, if it lost anything.
+    fn tell_loss(&mut self, volume: VolumeId) -> Result<(), StorageError> {
+        let Some(lost) = &mut self.lost else {
+            return Ok(());
+        };
+        lost.told = true;
+        Err(StorageError::IoError(format!(
+            "volume {volume}: {} changes did not reach storage",
+            lost.changes
+        )))
     }
 
     fn name_in<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str)> {
@@ -240,6 +287,27 @@ struct Shared {
     lease: Arc<dyn WriteBackLease>,
     port: Arc<dyn FilerBatchPort>,
     host_bytes: AtomicU64,
+    /// The process is stopping: nothing more is queued.
+    stopping: AtomicBool,
+    /// Volumes of which a step's end was told that what is queued now is not
+    /// in storage. A volume leaves with the next change queued for it.
+    told: parking_lot::Mutex<HashSet<VolumeId>>,
+}
+
+impl Shared {
+    /// How `volume`'s new writes go now.
+    fn mode(&self, volume: VolumeId) -> WriteMode {
+        if self.stopping.load(Ordering::SeqCst) {
+            return WriteMode::WriteThrough;
+        }
+        self.lease.mode(volume)
+    }
+
+    /// Whether a step's end was told of what is queued for `volume`. Asked
+    /// once, when the queue is emptied.
+    fn take_told(&self, volume: VolumeId) -> bool {
+        self.told.lock().remove(&volume)
+    }
 }
 
 /// Every write-back queue of this host.
@@ -256,6 +324,8 @@ impl WriteBack {
                 lease,
                 port,
                 host_bytes: AtomicU64::new(0),
+                stopping: AtomicBool::new(false),
+                told: parking_lot::Mutex::new(HashSet::new()),
             }),
             volumes: parking_lot::Mutex::new(HashMap::new()),
             wake: Notify::new(),
@@ -274,7 +344,7 @@ impl WriteBack {
     pub async fn gate(&self, volume: VolumeId) -> Result<Gate<'_>, StorageError> {
         let queue = self.queue(volume);
         let mut guard = queue.lock_owned().await;
-        let mode = self.shared.lease.mode(volume);
+        let mode = self.shared.mode(volume);
         let covered = matches!(mode, WriteMode::WriteBack(epoch) if guard.epoch == Some(epoch));
         let mut drained = Ok(());
         if !guard.is_empty() && !covered {
@@ -319,20 +389,75 @@ impl WriteBack {
             .map_err(|e| StorageError::Unavailable(format!("{e:#}")))
     }
 
-    /// Send what `volume`'s queue holds, and wait for it.
+    /// Send what `volume`'s queue holds, and wait for it. Changes lost before
+    /// are answered as an error too.
     pub async fn sync(&self, volume: VolumeId) -> Result<(), StorageError> {
         let queue = self.queue(volume);
         let mut guard = queue.lock().await;
-        drain(&self.shared, volume, &mut guard).await
+        let drained = drain(&self.shared, volume, &mut guard).await;
+        let told = guard.tell_loss(volume);
+        drained.and(told)
     }
 
-    /// Send what every queue holds, all of them at once: shutdown.
+    /// [`Self::sync`] for a step's end: what storage did not take is sent
+    /// again, for at most `within`. The queue is free between two tries.
+    /// The error is for the step's own tenant: why is in the log alone.
+    pub async fn stored(&self, volume: VolumeId, within: Duration) -> Result<(), StorageError> {
+        let queue = self.volumes.lock().get(&volume).cloned();
+        let Some(queue) = queue else {
+            return Ok(());
+        };
+        let until = tokio::time::Instant::now() + within;
+        let mut missing = None;
+        loop {
+            let tried = tokio::time::timeout_at(until, async {
+                let mut guard = queue.lock().await;
+                missing = Some(guard.len() + guard.lost_changes());
+                let drained = drain(&self.shared, volume, &mut guard).await;
+                if guard.is_empty() {
+                    Ok(guard.tell_loss(volume))
+                } else {
+                    Err(drained.err().unwrap_or(StorageError::Timeout))
+                }
+            })
+            .await;
+            let error = match tried {
+                Ok(Ok(all)) => return all,
+                Ok(Err(error)) => error,
+                Err(_) => StorageError::Timeout,
+            };
+            if tokio::time::Instant::now() + SEND_AGAIN_AFTER >= until {
+                self.shared.told.lock().insert(volume);
+                tracing::error!(%volume, ?missing, %error, "a step's changes did not reach storage in time");
+                let missing = missing.map_or_else(|| "its".to_string(), |n| n.to_string());
+                return Err(StorageError::IoError(format!(
+                    "volume {volume}: {missing} changes did not reach storage within {} seconds",
+                    within.as_secs()
+                )));
+            }
+            tokio::time::sleep(SEND_AGAIN_AFTER).await;
+        }
+    }
+
+    /// Send what every queue holds, all of them at once: shutdown. From now
+    /// on nothing more is queued, for nobody would send it: a change made
+    /// later goes to storage, after what its volume's queue still holds,
+    /// before it is answered. The lease of each volume mounted here is given
+    /// up once all of it is stored.
     pub async fn sync_all(&self) -> Result<(), StorageError> {
-        let volumes: Vec<VolumeId> = self.volumes.lock().keys().copied().collect();
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        let mounted: HashSet<VolumeId> = self.shared.lease.mounted().into_iter().collect();
+        let mounted = &mounted;
+        let mut volumes: HashSet<VolumeId> = self.volumes.lock().keys().copied().collect();
+        volumes.extend(mounted);
         let drained = futures::future::join_all(volumes.into_iter().map(|volume| async move {
             let drained = self.sync(volume).await;
-            if let Err(error) = &drained {
-                tracing::error!(%volume, %error, "write-back queue not drained at shutdown");
+            match &drained {
+                Err(error) => {
+                    tracing::error!(%volume, %error, "write-back queue not drained at shutdown");
+                }
+                Ok(()) if mounted.contains(&volume) => self.shared.lease.give_up(volume).await,
+                Ok(()) => {}
             }
             drained
         }))
@@ -377,7 +502,7 @@ impl WriteBack {
             let Ok(mut guard) = queue.try_lock() else {
                 continue;
             };
-            let mode = self.shared.lease.mode(*volume);
+            let mode = self.shared.mode(*volume);
             let covered = matches!(mode, WriteMode::WriteBack(epoch) if guard.epoch == Some(epoch));
             if guard.due(now) || (!guard.is_empty() && !covered) {
                 if let Err(error) = drain(&self.shared, *volume, &mut guard).await {
@@ -426,16 +551,40 @@ impl LeaseListener for WriteBack {
         self.wake.notify_one();
     }
 
-    async fn releasing(&self, volume: VolumeId) {
+    fn releasing(&self, volume: VolumeId, by: Instant) -> bool {
         let queue = self.volumes.lock().get(&volume).cloned();
-        if let Some(queue) = queue {
-            let mut guard = queue.lock().await;
-            if let Err(error) = drain(&self.shared, volume, &mut guard).await {
-                tracing::error!(%volume, %error, "write-back queue not drained before its lease was released");
-            }
-            guard.forget_knowledge();
-            guard.epoch = None;
+        let Some(queue) = queue else {
+            return true;
+        };
+        // In use, by a drain among others: the next time it is asked, it is
+        // looked at again.
+        let Ok(mut guard) = queue.try_lock_owned() else {
+            return false;
+        };
+        if !guard.is_empty() && Instant::now() < by {
+            let shared = self.shared.clone();
+            tokio::spawn(async move {
+                if let Err(error) = drain(&shared, volume, &mut guard).await {
+                    tracing::warn!(%volume, %error, "write-back queue not drained before its lease is released");
+                }
+            });
+            return false;
         }
+        if !guard.is_empty() {
+            let why = "storage did not take them while the volume's lease lasted";
+            drop_queue(&self.shared, volume, &mut guard, why);
+        }
+        self.shared.take_told(volume);
+        guard.forget_knowledge();
+        guard.epoch = None;
+        if guard.lost.as_ref().is_some_and(|lost| lost.told) {
+            guard.lost = None;
+        }
+        true
+    }
+
+    async fn stored(&self, volume: VolumeId, within: Duration) -> Result<(), StorageError> {
+        WriteBack::stored(self, volume, within).await
     }
 }
 
@@ -454,8 +603,15 @@ async fn drain(
     let Some(epoch) = queue.epoch else {
         return Err(drop_queue(shared, volume, queue, "it holds no epoch"));
     };
-    let until = match shared.lease.fence(volume, epoch).await {
+    let fence = tokio::time::timeout(FENCE_WITHIN, shared.lease.fence(volume, epoch)).await;
+    let until = match fence.unwrap_or(Fence::Unanswered) {
         Fence::Held { until } => until,
+        Fence::Unanswered => {
+            metrics::counter!("aegis_write_back_drain_failures_total").increment(1);
+            return Err(StorageError::Unavailable(
+                "write-back: the volume's lease could not be confirmed".to_string(),
+            ));
+        }
         Fence::Lost => {
             return Err(drop_queue(
                 shared,
@@ -587,6 +743,7 @@ async fn drain(
     queue.files.clear();
     queue.bytes = 0;
     queue.first_at = None;
+    let told = shared.take_told(volume);
     shared.host_bytes.fetch_sub(bytes, Ordering::Relaxed);
     shared.lease.set_drained(volume, true);
     metrics::counter!("aegis_write_back_drains_total").increment(1);
@@ -597,6 +754,7 @@ async fn drain(
     } else {
         metrics::counter!("aegis_write_back_failed_total").increment(failed.len() as u64);
         tracing::error!(%volume, failed = failed.len(), first = %failed[0], "write-back changes refused by the filer");
+        queue.lose(failed.len(), told);
         Err(StorageError::IoError(format!(
             "write-back: {} of {sent} changes refused: {}",
             failed.len(),
@@ -615,7 +773,12 @@ fn drop_queue(
 ) -> StorageError {
     let dropped = queue.len();
     shared.host_bytes.fetch_sub(queue.bytes, Ordering::Relaxed);
-    *queue = VolumeQueue::default();
+    let lost = queue.lost.take();
+    *queue = VolumeQueue {
+        lost,
+        ..VolumeQueue::default()
+    };
+    queue.lose(dropped, shared.take_told(volume));
     shared.lease.set_drained(volume, true);
     metrics::counter!("aegis_write_back_dropped_total").increment(dropped as u64);
     tracing::error!(%volume, dropped, why, "write-back queue dropped");
@@ -650,6 +813,8 @@ impl Gate<'_> {
     fn queued(&mut self, bytes_before: u64) {
         let volume = self.volume;
         let shared = self.write_back.shared.clone();
+        // Nobody was told of this change yet.
+        shared.take_told(volume);
         let q = self.q();
         let bytes_after = q.bytes;
         if q.first_at.is_none() && !q.is_empty() {
@@ -958,4 +1123,4 @@ fn attributes(file_type: FileType, size: u64, mode: u32, mtime: i64) -> FileAttr
 
 #[cfg(test)]
 #[path = "write_back_tests.rs"]
-mod tests;
+pub(crate) mod tests;

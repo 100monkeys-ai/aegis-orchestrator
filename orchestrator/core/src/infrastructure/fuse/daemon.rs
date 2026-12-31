@@ -962,6 +962,25 @@ impl FuseFsal {
         }
     }
 
+    /// `fsync` of the inode `ino`. One that fails is answered again by the
+    /// file's next close (ADR-036 Updates, storage step 4).
+    fn fsync_file(&self, ino: u64) -> Result<(), Errno> {
+        let synced = self.flush_file(ino).and_then(|()| self.sync_volume());
+        self.buffers.fsynced(ino, synced.is_err());
+        synced
+    }
+
+    /// A close of the inode `ino`: its gathered bytes are passed on, and an
+    /// `fsync` that failed since the last close is answered again.
+    fn close_file(&self, ino: u64) -> Result<(), Errno> {
+        let fsync_failed = self.buffers.take_fsync_failed(ino);
+        self.flush_file(ino)?;
+        if fsync_failed {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    }
+
     /// Pass every file's gathered bytes on: before a rename, and at unmount.
     fn flush_all_files(&self) -> Result<(), Errno> {
         self.buffers
@@ -1578,7 +1597,7 @@ impl Filesystem for FuseFsal {
         let ino: u64 = ino.into();
         debug!(ino = ino, "FUSE FLUSH");
         let _guard = OpGuard::enter(self);
-        match self.flush_file(ino) {
+        match self.close_file(ino) {
             Ok(()) => {
                 metrics::counter!("aegis_fuse_operations_total", "operation" => "flush", "result" => "success").increment(1);
                 reply.ok();
@@ -1601,7 +1620,7 @@ impl Filesystem for FuseFsal {
         let ino: u64 = ino.into();
         debug!(ino = ino, "FUSE FSYNC");
         let _guard = OpGuard::enter(self);
-        match self.flush_file(ino).and_then(|()| self.sync_volume()) {
+        match self.fsync_file(ino) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
         }
@@ -3291,6 +3310,8 @@ mod inode_tests {
             writes: StdMutex<Vec<(String, u64, usize)>>,
             /// Refuse every write, as storage over its quota does.
             refuse: AtomicBool,
+            /// Refuse every sync, as storage that does not answer does.
+            away: AtomicBool,
         }
 
         impl Files {
@@ -3331,6 +3352,9 @@ mod inode_tests {
                 _: VolumeId,
                 _: Option<uuid::Uuid>,
             ) -> Result<(), FsalError> {
+                if self.0.away.load(Ordering::SeqCst) {
+                    return Err(FsalError::Storage(crate::domain::storage::StorageError::Timeout));
+                }
                 Ok(())
             }
 
@@ -3704,6 +3728,32 @@ mod inode_tests {
                 mount.flush_file(ino).err().map(i32::from),
                 Some(i32::from(Errno::ENOSPC))
             );
+        }
+
+        /// ADR-036: an fsync that failed is answered once more, by the
+        /// file's next close, unless a later fsync went well.
+        #[test]
+        fn a_failed_fsync_is_answered_again_by_the_files_next_close() {
+            let rt = runtime();
+            let files = Arc::new(Files::default());
+            let mount = mount_over(&files, &rt, WRITE_BUFFER_FLUSH_AT);
+            let ino = new_file(&mount, "f");
+            let other = new_file(&mount, "other");
+            mount.write_data(ino, 0, b"bytes").unwrap();
+
+            files.away.store(true, Ordering::SeqCst);
+            assert!(mount.fsync_file(ino).is_err());
+            mount.close_file(other).unwrap();
+            assert_eq!(
+                mount.close_file(ino).err().map(i32::from),
+                Some(i32::from(Errno::EIO))
+            );
+            mount.close_file(ino).unwrap();
+
+            assert!(mount.fsync_file(ino).is_err());
+            files.away.store(false, Ordering::SeqCst);
+            mount.fsync_file(ino).unwrap();
+            mount.close_file(ino).unwrap();
         }
 
         /// A file's length and reads through the mount include its bytes not

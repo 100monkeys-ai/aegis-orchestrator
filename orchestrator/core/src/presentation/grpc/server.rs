@@ -112,6 +112,41 @@ fn service_from_wire(
     })
 }
 
+/// The status a container step's failure is answered with. The worker sends
+/// the step again for every one but `FAILED_PRECONDITION` and
+/// `INVALID_ARGUMENT`.
+fn container_step_status(error: RunContainerStepError) -> Status {
+    use crate::domain::runtime::ContainerStepError;
+    match error {
+        // A step refused before any container (AEGIS ADR-141 F6, F7) answers
+        // its sentence alone.
+        RunContainerStepError::Refused(sentence) => Status::failed_precondition(sentence),
+        // Its program ran. Whether it runs again is its state's `retry` to
+        // say (Q-47), and core has done so already.
+        RunContainerStepError::NotStored(sentence)
+        | RunContainerStepError::FilesMayBeMissing(sentence) => {
+            Status::failed_precondition(sentence)
+        }
+        RunContainerStepError::Step(e) => match e {
+            ContainerStepError::ImagePullFailed { image, error } => {
+                Status::unavailable(format!("Image pull failed for '{image}': {error}"))
+            }
+            ContainerStepError::TimeoutExpired { timeout_secs } => {
+                Status::deadline_exceeded(format!("Container step timed out after {timeout_secs}s"))
+            }
+            ContainerStepError::VolumeMountFailed { volume, error } => {
+                Status::internal(format!("Volume mount failed for '{volume}': {error}"))
+            }
+            ContainerStepError::ResourceExhausted { detail } => {
+                Status::resource_exhausted(format!("Resource exhausted: {detail}"))
+            }
+            ContainerStepError::DockerError(msg) => {
+                Status::internal(format!("Docker error: {msg}"))
+            }
+        },
+    }
+}
+
 /// Normalizes the maximum number of attempts for running a container step.
 /// Treats `0` (the proto3 default for unset fields) as `1`, since at least
 /// one attempt must always be made to run the container step.
@@ -1292,34 +1327,7 @@ impl AegisRuntime for AegisRuntimeService {
                 cache_saved: output.files.cache_saved,
                 artifacts_kept: output.files.artifacts_kept,
             })),
-            // A step refused before any container (AEGIS ADR-141 F6, F7)
-            // answers its sentence alone.
-            Err(RunContainerStepError::Refused(sentence)) => {
-                Err(Status::failed_precondition(sentence))
-            }
-            Err(RunContainerStepError::Step(e)) => {
-                use crate::domain::runtime::ContainerStepError;
-                let status = match &e {
-                    ContainerStepError::ImagePullFailed { image, error } => {
-                        Status::unavailable(format!("Image pull failed for '{image}': {error}"))
-                    }
-                    ContainerStepError::TimeoutExpired { timeout_secs } => {
-                        Status::deadline_exceeded(format!(
-                            "Container step timed out after {timeout_secs}s"
-                        ))
-                    }
-                    ContainerStepError::VolumeMountFailed { volume, error } => {
-                        Status::internal(format!("Volume mount failed for '{volume}': {error}"))
-                    }
-                    ContainerStepError::ResourceExhausted { detail } => {
-                        Status::resource_exhausted(format!("Resource exhausted: {detail}"))
-                    }
-                    ContainerStepError::DockerError(msg) => {
-                        Status::internal(format!("Docker error: {msg}"))
-                    }
-                };
-                Err(status)
-            }
+            Err(error) => Err(container_step_status(error)),
         }
     }
 
@@ -5049,6 +5057,21 @@ mod tests {
             volume_id: volume_id.to_string(),
             workflow_execution_id: workflow_execution_id.to_string(),
             request_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    /// The worker sends a step again unless the answer is
+    /// `FAILED_PRECONDITION`: a step whose files are not stored, or may be
+    /// missing, is not.
+    #[test]
+    fn a_step_whose_files_may_be_missing_is_not_sent_again() {
+        for error in [
+            RunContainerStepError::FilesMayBeMissing("its files".to_string()),
+            RunContainerStepError::NotStored("its files".to_string()),
+        ] {
+            let status = container_step_status(error);
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(status.message(), "its files");
         }
     }
 

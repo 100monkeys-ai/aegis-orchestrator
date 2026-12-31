@@ -17,7 +17,8 @@ use aegis_orchestrator_core::domain::volume_lease::{
 };
 use aegis_orchestrator_core::infrastructure::repositories::postgres_volume_lease::{
     PgVolumeLeaseRepository, ACQUIRE_LEASE_SQL, DRAINED_SINCE_SQL, ENSURE_LEASE_SQL,
-    HOLDS_LEASE_SQL, RELEASE_LEASE_SQL, WANT_LEASE_SQL,
+    GIVE_UP_LEASE_SQL, HELD_BEFORE_SQL, HOLDS_LEASE_SQL, LEFT_BY_EARLIER_STARTS_SQL,
+    RELEASE_LEASE_SQL, WANT_LEASE_SQL,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::time::Duration;
@@ -53,6 +54,9 @@ fn every_lease_statement_and_migrations_087_and_102_pass_pg_strict() {
         ENSURE_LEASE_SQL,
         ACQUIRE_LEASE_SQL,
         RELEASE_LEASE_SQL,
+        GIVE_UP_LEASE_SQL,
+        LEFT_BY_EARLIER_STARTS_SQL,
+        HELD_BEFORE_SQL,
         HOLDS_LEASE_SQL,
         WANT_LEASE_SQL,
         DRAINED_SINCE_SQL,
@@ -375,6 +379,48 @@ async fn a_drain_is_asked_for_seen_by_the_holder_and_waited_on() {
     assert!(leases.release(volume, a, held.epoch).await.unwrap());
     let unheld = leases.want(volume, TTL).await.unwrap();
     assert!(leases.drained_since(volume, unheld).await.unwrap());
+    db.drop().await;
+}
+
+/// A stopping process gives a lease up: it cannot take it again, anybody
+/// else can at once, and a later start of its node can tell this from a
+/// process that died.
+#[tokio::test]
+async fn a_lease_given_up_is_told_from_one_a_dead_process_left() {
+    let Some(db) = Db::new().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let leases = PgVolumeLeaseRepository::new(pool.clone());
+    let (given_up, left) = (a_volume(&pool).await, a_volume(&pool).await);
+    let (first, second) = (holder(1, 1), holder(1, 2));
+
+    assert!(!leases.held_before(given_up, second).await.unwrap());
+    for volume in [given_up, left] {
+        let held = leases.acquire(volume, first, TTL, false).await.unwrap();
+        assert!(held.is_some());
+        assert!(!leases.held_before(volume, first).await.unwrap());
+        assert!(leases.held_before(volume, second).await.unwrap());
+    }
+    assert!(!leases.give_up(given_up, second).await.unwrap());
+    assert!(leases.give_up(given_up, first).await.unwrap());
+
+    let again = leases.acquire(given_up, first, TTL, false).await.unwrap();
+    assert_eq!(again, None, "it was given up for good");
+    let asked = leases.want(given_up, TTL).await.unwrap();
+    assert!(leases.drained_since(given_up, asked).await.unwrap());
+
+    let mut found = leases.left_by_earlier_starts(second).await.unwrap();
+    found.sort_by_key(|(_, given_up)| *given_up);
+    assert_eq!(found, [(left, false), (given_up, true)]);
+    assert!(leases
+        .left_by_earlier_starts(first)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let other = leases.acquire(given_up, holder(2, 1), TTL, false).await;
+    assert!(other.unwrap().is_some(), "another node takes it at once");
     db.drop().await;
 }
 

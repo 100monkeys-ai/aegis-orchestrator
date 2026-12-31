@@ -38,6 +38,8 @@ pub const WRITE_BUFFER_FLUSH_AT: usize = 2 * 1024 * 1024;
 struct Pending {
     offset: u64,
     data: Vec<u8>,
+    /// The file's last `fsync` failed, and no close has answered so yet.
+    fsync_failed: bool,
 }
 
 impl Pending {
@@ -155,6 +157,27 @@ impl WriteBuffers {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// An `fsync` of the file `ino` has ended: whether it failed is kept for
+    /// the file's next close.
+    pub(crate) fn fsynced(&self, ino: u64, failed: bool) {
+        let file = if failed {
+            Some(self.file(ino))
+        } else {
+            self.existing(ino)
+        };
+        if let Some(file) = file {
+            file.lock().unwrap_or_else(|p| p.into_inner()).fsync_failed = failed;
+        }
+    }
+
+    /// Whether the file `ino`'s last `fsync` failed. It is answered once.
+    pub(crate) fn take_fsync_failed(&self, ino: u64) -> bool {
+        self.existing(ino).is_some_and(|file| {
+            let mut pending = file.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut pending.fsync_failed)
+        })
     }
 
     /// Drop the file `ino`'s gathered bytes: the file is gone.

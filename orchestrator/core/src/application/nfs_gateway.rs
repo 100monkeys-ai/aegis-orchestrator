@@ -25,7 +25,7 @@ use crate::domain::{
         AegisFSAL, BorrowedVolumeAccess, EventPublisher, FsalAccessPolicy, VolumeContextLookup,
     },
     repository::VolumeRepository,
-    storage::StorageProvider,
+    storage::{StorageError, StorageProvider},
     volume::{Volume, VolumeId},
 };
 use crate::infrastructure::nfs::server::{
@@ -184,6 +184,59 @@ impl NfsVolumeRegistry {
             for _ in 0..times {
                 leases.leave(volume_id);
             }
+        }
+    }
+
+    /// Wait until all that the volumes `execution_id` holds a registration of
+    /// gained on this host is in storage, for at most `within`. Asked before
+    /// the registrations are taken away, while the volumes' leases are held.
+    pub async fn stored(
+        &self,
+        execution_id: ExecutionId,
+        within: std::time::Duration,
+    ) -> Result<(), StorageError> {
+        let Some(leases) = self.leases.get() else {
+            return Ok(());
+        };
+        let stored = self
+            .volumes_of(execution_id)
+            .into_iter()
+            .map(|volume| leases.stored(volume, within));
+        futures::future::join_all(stored)
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    /// The volumes `execution_id` holds a registration of.
+    pub fn volumes_of(&self, execution_id: ExecutionId) -> Vec<VolumeId> {
+        self.registrations
+            .read()
+            .keys()
+            .filter(|(_, execution)| *execution == execution_id)
+            .map(|(volume, _)| *volume)
+            .collect()
+    }
+
+    /// Wait until each of `volumes`, whose registration was taken away, is
+    /// let go of on this host ([`VolumeLeases::let_go_of`]).
+    pub async fn let_go_of(&self, volumes: &[VolumeId], within: std::time::Duration) {
+        if let Some(leases) = self.leases.get() {
+            let let_go = volumes
+                .iter()
+                .map(|volume| leases.let_go_of(*volume, within));
+            futures::future::join_all(let_go).await;
+        }
+    }
+
+    /// Whether all that `volume` gained on this host before this process
+    /// started is known to be in storage
+    /// ([`VolumeLeases::stored_before_this_start`]). A node that holds no
+    /// leases queues nothing, so there it is.
+    pub async fn stored_before_this_start(&self, volume: VolumeId) -> anyhow::Result<bool> {
+        match self.leases.get() {
+            Some(leases) => leases.stored_before_this_start(volume).await,
+            None => Ok(true),
         }
     }
 

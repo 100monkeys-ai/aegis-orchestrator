@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::domain::storage::StorageError;
 use crate::domain::volume::VolumeId;
 
 /// The process that holds, or asks for, a lease: a cluster node and the
@@ -79,6 +80,24 @@ pub trait VolumeLeaseRepository: Send + Sync {
         epoch: LeaseEpoch,
     ) -> anyhow::Result<bool>;
 
+    /// The stopping process `holder` holds `volume` no more, and all that
+    /// `volume` gained under it is in storage. The row keeps naming it, with
+    /// no time at which the lease runs out: that is how a later start of its
+    /// node tells this from a process that died. Anybody else may take the
+    /// lease at once. Answers whether `holder` was still the last to hold it.
+    async fn give_up(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool>;
+
+    /// The volumes whose last holder is an earlier incarnation of `holder`'s
+    /// node, each with whether it gave the lease up ([`Self::give_up`]).
+    async fn left_by_earlier_starts(
+        &self,
+        holder: LeaseHolder,
+    ) -> anyhow::Result<Vec<(VolumeId, bool)>>;
+
+    /// Whether anybody but `holder` has ever held `volume`'s lease: when
+    /// nobody has, nobody has queued a change of it.
+    async fn held_before(&self, volume: VolumeId, holder: LeaseHolder) -> anyhow::Result<bool>;
+
     /// The fence: whether `holder` still holds `volume`'s lease at `epoch`,
     /// unexpired. A flush is made only while this holds.
     async fn holds(
@@ -115,10 +134,13 @@ pub enum Fence {
     /// This host holds the lease at the epoch, by the store's clock and its
     /// own: flush, with requests that end by `until`.
     Held { until: std::time::Instant },
-    /// Another host holds it, or it could not be confirmed: nothing may be
-    /// flushed under the epoch. The queue is dropped and the loss answered
-    /// as EIO; it is never written late over another holder's work.
+    /// Another host holds it: nothing may be flushed under the epoch. The
+    /// queue is dropped and the loss answered as EIO; it is never written
+    /// late over another holder's work.
     Lost,
+    /// The store did not say who holds it: nothing is flushed now, and the
+    /// queue is kept for the next try.
+    Unanswered,
 }
 
 /// What the write-back queue needs of this host's volume leases.
@@ -134,6 +156,14 @@ pub trait WriteBackLease: Send + Sync {
     /// holds the lease, or the holder has drained its queue since this host
     /// asked, or no live holder remains.
     async fn clear_to_read(&self, volume: VolumeId) -> anyhow::Result<()>;
+    /// The volumes mounted on this host. By default, none.
+    fn mounted(&self) -> Vec<VolumeId> {
+        Vec::new()
+    }
+    /// This process is stopping, and all `volume` gained here is in storage:
+    /// its lease is given up for good, so that the next start of this node
+    /// knows it ([`VolumeLeaseRepository::give_up`]). By default, nothing.
+    async fn give_up(&self, _volume: VolumeId) {}
 }
 
 /// What the volume leases tell the write-back queue.
@@ -141,6 +171,12 @@ pub trait WriteBackLease: Send + Sync {
 pub trait LeaseListener: Send + Sync {
     /// Another host asked for `volume` to be drained.
     fn wanted(&self, volume: VolumeId);
-    /// `volume`'s lease is about to be released: drain it first.
-    async fn releasing(&self, volume: VolumeId);
+    /// `volume` is mounted here no more: whether its lease may be released,
+    /// with nothing left to send under it. Answers at once. What is left is
+    /// sent meanwhile, for each time this is asked, and is dropped from `by`
+    /// on.
+    fn releasing(&self, volume: VolumeId, by: std::time::Instant) -> bool;
+    /// Wait until all `volume` gained here is in storage, for at most
+    /// `within`.
+    async fn stored(&self, volume: VolumeId, within: Duration) -> Result<(), StorageError>;
 }

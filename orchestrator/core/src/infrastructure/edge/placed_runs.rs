@@ -25,7 +25,7 @@ use crate::domain::network_policy::NetworkPolicy;
 use crate::domain::repository::{RepositoryError, WorkflowExecutionRepository};
 use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner, LeftStep,
-    RunEndpoint,
+    RunEndpoint, StepCall,
 };
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{ContainerService, StateName};
@@ -343,7 +343,7 @@ impl ContainerStepRunner for PlacedRunner {
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
-        call: Option<&str>,
+        call: Option<StepCall<'_>>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         match self.edge_runs_of(&config).await? {
             Some(runs) => runs.run_step(config).await,

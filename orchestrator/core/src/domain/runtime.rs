@@ -793,6 +793,14 @@ pub enum ContainerStepError {
     DockerError(String),
 }
 
+/// What a run step's container is started for: the worker's call, and which
+/// of the attempts the step's state allows it is, from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepCall<'a> {
+    pub call: &'a str,
+    pub attempt: u32,
+}
+
 /// A run step's container that a process that has since died started, as the
 /// engine still holds it (zaru ITEM-1946).
 #[derive(Debug, Clone, PartialEq)]
@@ -804,6 +812,8 @@ pub struct LeftStep {
     /// The worker's call the step was started for: a step sent again names
     /// the same one. None when the worker named none.
     pub call: Option<String>,
+    /// Which attempt of the step it is. None when its process did not say.
+    pub attempt: Option<u32>,
     /// The id its volumes were registered and mounted under.
     pub mounts: ExecutionId,
     /// Its volumes, by the names they were mounted under.
@@ -877,7 +887,7 @@ pub trait ContainerStepRunner: Send + Sync {
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
-        _call: Option<&str>,
+        _call: Option<StepCall<'_>>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         self.run_step_mounted_as(config, mounts).await
     }

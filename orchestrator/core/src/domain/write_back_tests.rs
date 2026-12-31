@@ -46,13 +46,15 @@ impl WriteBackLease for FakeLease {
 }
 
 #[derive(Default)]
-struct FakeFiler {
+pub(crate) struct FakeFiler {
     uploads: Mutex<Vec<(String, u64, usize)>>,
-    batches: Mutex<Vec<(LeaseEpoch, Vec<Mutation>)>>,
+    pub(crate) batches: Mutex<Vec<(LeaseEpoch, Vec<Mutation>)>>,
     /// The answer to every mutation of the next batch, else Done.
-    answer: Mutex<Option<Applied>>,
+    pub(crate) answer: Mutex<Option<Applied>>,
     /// The next apply fails whole.
-    fail_next: Mutex<bool>,
+    pub(crate) fail_next: Mutex<bool>,
+    /// Every apply fails whole while this is set.
+    pub(crate) away: Mutex<bool>,
 }
 
 #[async_trait]
@@ -79,7 +81,7 @@ impl FilerBatchPort for FakeFiler {
         batch: Vec<Mutation>,
         _deadline: Instant,
     ) -> Result<Vec<Applied>, StorageError> {
-        if std::mem::take(&mut *self.fail_next.lock()) {
+        if std::mem::take(&mut *self.fail_next.lock()) || *self.away.lock() {
             return Err(StorageError::Unavailable("filer away".into()));
         }
         let answer = self.answer.lock().clone().unwrap_or(Applied::Done);
@@ -362,7 +364,7 @@ async fn a_lease_lost_mid_flush_is_refused_by_the_epoch_and_dropped() {
     let err = wb.sync(volume).await.unwrap_err();
     assert!(matches!(err, StorageError::IoError(ref m) if m.contains("newer epoch")));
     *filer.answer.lock() = None;
-    wb.sync(volume).await.unwrap();
+    says_what_was_lost(&wb, volume).await;
     assert_eq!(filer.batches.lock().len(), 1, "not sent again");
 }
 
@@ -392,8 +394,36 @@ async fn a_refused_entry_is_counted_and_answered_as_eio_and_the_rest_land() {
     let err = wb.sync(volume).await.unwrap_err();
     assert!(matches!(err, StorageError::IoError(ref m) if m.contains("1 of 1 changes refused")));
     *filer.answer.lock() = None;
-    wb.sync(volume).await.unwrap();
+    says_what_was_lost(&wb, volume).await;
     assert_eq!(filer.batches.lock().len(), 1, "not sent again");
+}
+
+/// Changes lost in the background are told by the next fsync, and by each
+/// after it.
+#[tokio::test]
+async fn an_fsync_tells_what_was_lost_before_it() {
+    let (_lease, filer, wb, volume) = setup(1);
+    listed_root(&wb, volume).await;
+    wb.gate(volume)
+        .await
+        .unwrap()
+        .try_create_file(&at("a"), 0o644);
+    *filer.answer.lock() = Some(Applied::Failed("existing is a directory".into()));
+    wb.wanted(volume);
+    wb.tick().await;
+    assert_eq!(filer.batches.lock().len(), 1, "sent by the background");
+    *filer.answer.lock() = None;
+    for _ in 0..2 {
+        says_what_was_lost(&wb, volume).await;
+    }
+}
+
+/// An fsync of `volume` answers that one change did not reach storage, and
+/// names the volume.
+async fn says_what_was_lost(wb: &WriteBack, volume: VolumeId) {
+    let said = wb.sync(volume).await.unwrap_err().to_string();
+    assert!(said.contains(&volume.to_string()), "{said}");
+    assert!(said.contains("1 changes did not reach storage"), "{said}");
 }
 
 /// Another host asked for a drain: the lease turns to write-through, and
@@ -433,18 +463,6 @@ async fn a_drain_asked_for_is_answered_by_the_background_at_once() {
 }
 
 #[tokio::test]
-async fn the_queue_drains_before_its_lease_is_released() {
-    let (_lease, filer, wb, volume) = setup(1);
-    listed_root(&wb, volume).await;
-    wb.gate(volume)
-        .await
-        .unwrap()
-        .try_create_file(&at("a"), 0o644);
-    wb.releasing(volume).await;
-    assert_eq!(filer.batches.lock().len(), 1);
-}
-
-#[tokio::test]
 async fn shutdown_drains_every_queue() {
     let (_lease, filer, wb, volume) = setup(1);
     let other = VolumeId::new();
@@ -454,6 +472,61 @@ async fn shutdown_drains_every_queue() {
     }
     wb.sync_all().await.unwrap();
     assert_eq!(filer.batches.lock().len(), 2);
+}
+
+/// Once the stop has begun a change goes to storage before it is answered.
+#[tokio::test]
+async fn a_change_after_the_stop_began_is_not_queued() {
+    let (_lease, _filer, wb, volume) = setup(1);
+    listed_root(&wb, volume).await;
+    wb.sync_all().await.unwrap();
+    let mut gate = wb.gate(volume).await.unwrap();
+    assert!(!gate.writes_back());
+    assert!(!gate.try_create_file(&at("a"), 0o644));
+}
+
+/// What the stop could not send is sent before the next change is made, and
+/// that change is refused while it cannot be.
+#[tokio::test]
+async fn a_change_after_the_stop_began_waits_for_what_is_still_queued() {
+    let (_lease, filer, wb, volume) = setup(1);
+    listed_root(&wb, volume).await;
+    wb.gate(volume)
+        .await
+        .unwrap()
+        .try_create_file(&at("a"), 0o644);
+    *filer.away.lock() = true;
+    assert!(wb.sync_all().await.is_err());
+    assert!(wb.gate(volume).await.is_err());
+    *filer.away.lock() = false;
+    assert!(!wb.gate(volume).await.unwrap().writes_back());
+    assert_eq!(only_batch(&filer)[0].path(), at("a"));
+}
+
+/// A step's end is told which volume and how many changes, not where in
+/// storage they belong nor what storage answered.
+#[tokio::test(start_paused = true)]
+async fn a_steps_end_is_told_the_volume_and_the_number_alone() {
+    for refused in [true, false] {
+        let (_lease, filer, wb, volume) = setup(1);
+        listed_root(&wb, volume).await;
+        wb.gate(volume)
+            .await
+            .unwrap()
+            .try_create_file(&at("a"), 0o644);
+        if refused {
+            *filer.answer.lock() = Some(Applied::Failed("existing is a directory".into()));
+        } else {
+            *filer.away.lock() = true;
+        }
+        let ended = wb.stored(volume, Duration::from_secs(60)).await;
+        let said = ended.unwrap_err().to_string();
+        let told = format!("volume {volume}: 1 changes did not reach storage");
+        assert!(said.contains(&told), "{said}");
+        for inner in [ROOT, "existing is a directory", "filer away"] {
+            assert!(!said.contains(inner), "{said}");
+        }
+    }
 }
 
 /// A lease whose fence never answers for one volume.

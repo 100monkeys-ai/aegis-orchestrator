@@ -23,7 +23,7 @@ use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason};
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
-use crate::domain::runtime::LeftStep;
+use crate::domain::runtime::{LeftStep, StepCall};
 use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     ContainerVolumeMount, InstanceId,
@@ -502,6 +502,7 @@ const STEP_RUN_LABEL: &str = "aegis.ai/step-run";
 const STEP_STATE_LABEL: &str = "aegis.ai/step-state";
 const STEP_NAME_LABEL: &str = "aegis.ai/step-name";
 const STEP_CALL_LABEL: &str = "aegis.ai/step-call";
+const STEP_ATTEMPT_LABEL: &str = "aegis.ai/step-attempt";
 const STEP_PROCESS_LABEL: &str = "aegis.ai/step-process";
 const STEP_MOUNTS_LABEL: &str = "aegis.ai/step-mounts";
 const STEP_VOLUMES_LABEL: &str = "aegis.ai/step-volumes";
@@ -518,7 +519,7 @@ fn step_labels(
     process: &str,
     config: &ContainerStepConfig,
     mounts: ExecutionId,
-    call: Option<&str>,
+    call: Option<StepCall<'_>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<HashMap<String, String>> {
     let run = config.workflow_execution_id?;
@@ -540,8 +541,9 @@ fn step_labels(
             (now.timestamp() + limit.as_secs() as i64).to_string(),
         ),
     ]);
-    if let Some(call) = call {
+    if let Some(StepCall { call, attempt }) = call {
         labels.insert(STEP_CALL_LABEL.to_string(), call.to_string());
+        labels.insert(STEP_ATTEMPT_LABEL.to_string(), attempt.to_string());
     }
     if let Some(place) = config
         .run_endpoint
@@ -575,6 +577,9 @@ fn left_step_of(
         state_name: labels.get(STEP_STATE_LABEL)?.clone(),
         step_name: labels.get(STEP_NAME_LABEL)?.clone(),
         call: labels.get(STEP_CALL_LABEL).cloned(),
+        attempt: labels
+            .get(STEP_ATTEMPT_LABEL)
+            .and_then(|attempt| attempt.parse().ok()),
         mounts: ExecutionId(labels.get(STEP_MOUNTS_LABEL)?.parse().ok()?),
         volumes: labels
             .get(STEP_VOLUMES_LABEL)
@@ -766,7 +771,7 @@ impl ContainerStepRunnerImpl {
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
-        call: Option<&str>,
+        call: Option<StepCall<'_>>,
         held: &mut StepHoldings,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         let start = Instant::now();
@@ -1466,7 +1471,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         &self,
         config: ContainerStepConfig,
         mounts: ExecutionId,
-        call: Option<&str>,
+        call: Option<StepCall<'_>>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         let mut guard = self.step_guard();
         let result = self
@@ -2909,13 +2914,18 @@ mod tests {
             output: KeptOutput::both_ends(),
         };
         let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let labels = step_labels("dead", &config, mounts, Some("call-7"), now).unwrap();
+        let call = StepCall {
+            call: "call-7",
+            attempt: 2,
+        };
+        let mut labels = step_labels("dead", &config, mounts, Some(call), now).unwrap();
 
         let left = left_step_of("c1", "running", &labels, "living").expect("a left step");
         assert_eq!(left.container, "c1");
         assert_eq!(left.state_name, "LINT");
         assert_eq!(left.step_name, "lint");
         assert_eq!(left.call.as_deref(), Some("call-7"));
+        assert_eq!(left.attempt, Some(2));
         assert_eq!(left.mounts, mounts);
         assert_eq!(left.endpoint, Some(endpoint));
         assert_eq!(left.volumes, vec![config.volumes[0].name.clone()]);
@@ -2924,6 +2934,9 @@ mod tests {
         let never_ran = left_step_of("c1", "created", &labels, "living").unwrap();
         assert!(!never_ran.started);
         assert!(left_step_of("c1", "running", &labels, "dead").is_none());
+        labels.remove(STEP_ATTEMPT_LABEL);
+        let unsaid = left_step_of("c1", "running", &labels, "living").unwrap();
+        assert_eq!(unsaid.attempt, None);
 
         config.workflow_execution_id = None;
         assert!(step_labels("dead", &config, mounts, None, now).is_none());

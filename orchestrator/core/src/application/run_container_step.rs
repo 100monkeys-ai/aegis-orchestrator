@@ -16,7 +16,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::repository::WorkflowExecutionRepository;
 use crate::domain::runtime::{
-    ContainerStepConfig, ContainerStepError, ContainerStepRunner, LeftStep, RunEndpoint,
+    ContainerStepConfig, ContainerStepError, ContainerStepRunner, LeftStep, RunEndpoint, StepCall,
 };
 use crate::domain::shared_kernel::VolumeId;
 use crate::domain::step_log::{NewTry, Server, StepLogs};
@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 // ─── RunContainerStepUseCase ──────────────────────────────────────────────────
 
 /// Input for a single container step execution.
+#[derive(Clone)]
 pub struct RunContainerStepInput {
     pub execution_id: ExecutionId,
     pub state_name: StateName,
@@ -261,14 +262,29 @@ pub trait StepNetworks: Send + Sync {
 }
 
 /// How a step starts: the id its volumes are mounted under, the worker's call
-/// it is for, the container it takes over, if its last try left one, the
-/// secrets its environment holds, and its log.
+/// it is for, which attempt it is, from 1, the container it takes over, if its
+/// last try left one, whether all that container wrote before is known to be
+/// stored, the secrets its environment holds, and its log.
 struct StepStart {
     mounts: ExecutionId,
     call: Option<String>,
+    attempt: u32,
     taken: Option<LeftStep>,
+    files_stored: bool,
     secrets: std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
     log: Arc<StepLog>,
+}
+
+/// What a dead core left for a step that is sent again.
+enum Left {
+    /// No container the step may take over.
+    Nothing,
+    /// Its container, bound to its place again, with whether all it wrote
+    /// before is known to be stored.
+    Taken(Box<(RunEndpoint, LeftStep, bool)>),
+    /// Its container could not be bound again and is removed, and files it
+    /// wrote may be missing. The attempt it was, where that is known.
+    Lost(Option<u32>),
 }
 
 /// The CA a step with a `tls: terminate` rule verifies that host by (AEGIS
@@ -430,7 +446,82 @@ pub enum RunContainerStepError {
     Refused(String),
     #[error(transparent)]
     Step(#[from] ContainerStepError),
+    /// The step's program ended well, but not all it wrote is in storage
+    /// (AEGIS ADR-036: a failed drain fails the step).
+    #[error("{0}")]
+    NotStored(String),
+    /// The step outlived a restart, and files it wrote before may be missing
+    /// from storage.
+    #[error("{0}")]
+    FilesMayBeMissing(String),
 }
+
+/// The failure of the step `name`, taken over after a restart, when files it
+/// wrote before may be missing from storage. It is not done (AEGIS ADR-036: a
+/// step is complete only once its volumes are drained).
+fn files_may_be_missing(name: &str, ended: &str) -> RunContainerStepError {
+    RunContainerStepError::FilesMayBeMissing(format!(
+        "The step '{name}' outlived a restart of AEGIS, and files it wrote before may be missing: it is not known that all were stored. {ended}"
+    ))
+}
+
+/// Whether a step runs again by itself after its attempt `tried` of `allowed`
+/// ended as `failed`, its files not all stored or perhaps missing. Its program
+/// ran, and running it again may repeat what it did elsewhere, a deploy or a
+/// publish: so only where the workflow's author has set a `retry` for it, and
+/// no more often than that says (Q-47, answered by Jeshua). Answers what to
+/// say of the attempt, or the failure to end with. Any other failure is
+/// answered as it is.
+fn run_again_after(
+    failed: RunContainerStepError,
+    tried: u32,
+    allowed: u32,
+) -> Result<String, RunContainerStepError> {
+    let (missing, said) = match failed {
+        RunContainerStepError::NotStored(said) => (false, said),
+        RunContainerStepError::FilesMayBeMissing(said) => (true, said),
+        other => return Err(other),
+    };
+    if tried < allowed {
+        return Ok(format!(
+            "Attempt {tried} of {allowed}: {said} The step was run again, as its state's `retry` allows."
+        ));
+    }
+    let why = if allowed > 1 {
+        format!("its state's `retry` allows {allowed} attempts, and none is known to be left")
+    } else {
+        "its state sets no `retry`, and running it again could repeat what it did elsewhere"
+            .to_string()
+    };
+    let said = format!("{said} The step was not repeated: {why}.");
+    Err(if missing {
+        RunContainerStepError::FilesMayBeMissing(said)
+    } else {
+        RunContainerStepError::NotStored(said)
+    })
+}
+
+/// How long a step that runs again waits until the volumes of its last attempt
+/// are let go of: a lease's length and a little more.
+const LET_GO_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long a step waits after its attempt `attempt` before the next: a second
+/// for each made, 30 at most.
+fn backoff_after(attempt: u32) -> Duration {
+    Duration::from_secs(u64::from(attempt).min(30))
+}
+
+/// Add `line` to `text`, on a line of its own.
+fn add_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+    text.push('\n');
+}
+
+/// How long a step's end waits for what the step wrote to be in storage.
+const STORED_WITHIN: Duration = Duration::from_secs(60);
 
 /// The repositories a workflow run holds, as a ContainerRun step of it
 /// mounts them (AEGIS ADR-141 F6).
@@ -458,6 +549,12 @@ pub trait StepVolumes: Send + Sync {
         run: uuid::Uuid,
         volume: VolumeId,
     ) -> anyhow::Result<Option<String>>;
+
+    /// Whether new files of `volume` may wait in memory before they are in
+    /// storage (AEGIS ADR-036 Updates, storage step 4). By default, yes.
+    async fn queues_writes(&self, _volume: VolumeId) -> anyhow::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Whether `volume` is one of the run `run`'s own: owned by that workflow
@@ -502,6 +599,15 @@ impl StepVolumes for WorkflowRunVolumes {
             crate::domain::volume::AccessMode::ReadOnly,
         );
         Ok(Some(mount.remote_path))
+    }
+
+    /// Only a SeaweedFS volume's.
+    async fn queues_writes(&self, volume: VolumeId) -> anyhow::Result<bool> {
+        let volume = self.volumes.get_volume(volume).await?;
+        Ok(matches!(
+            volume.backend,
+            crate::domain::volume::VolumeBackend::SeaweedFS { .. }
+        ))
     }
 }
 
@@ -1516,20 +1622,50 @@ impl RunContainerStepUseCase {
                 .map_err(RunContainerStepError::Refused)?,
             None => None,
         };
-        let taken = self
+        // An error leaves the container as it is: it goes on, and so does its
+        // log.
+        let left = self
             .take_or_remove_left(networks.as_ref(), run, &input, call.as_deref())
-            .await;
-        let log = self
-            .begin_log(run, &input, call.as_deref(), taken.is_some())
-            .await;
+            .await?;
+        let goes_on = !matches!(left, Left::Nothing);
+        let log = self.begin_log(run, &input, call.as_deref(), goes_on).await;
         let log = Arc::new(log);
-        let (endpoint, taken) = match taken {
-            Some((endpoint, left)) => (endpoint, Some(left)),
+        // An attempt a dead core did not number may have been the last.
+        let allowed = input.max_attempts.max(1);
+        let numbered = |attempt: Option<u32>| attempt.unwrap_or(allowed).clamp(1, allowed);
+        let mut earlier = Vec::new();
+        let mut attempt = 1;
+        let mut taken = None;
+        match left {
+            Left::Nothing => {}
+            Left::Taken(left) => {
+                attempt = numbered(left.1.attempt);
+                taken = Some(*left);
+            }
+            Left::Lost(tried) => {
+                let ended = "Its container could not be taken over and was removed.";
+                let failed = files_may_be_missing(&input.name, ended);
+                match run_again_after(failed, numbered(tried), allowed) {
+                    Ok(said) => {
+                        log.will_retry(&said).await;
+                        log.next_try().await;
+                        earlier.push(said);
+                    }
+                    Err(failed) => {
+                        log.end(None, Some(&failed.to_string())).await;
+                        return Err(failed);
+                    }
+                }
+                attempt = numbered(tried) + 1;
+            }
+        }
+        let (endpoint, taken, files_stored) = match taken {
+            Some((endpoint, left, files_stored)) => (endpoint, Some(left), files_stored),
             None => match networks
                 .place_step(run, &input.tenant_id, &input.state_name, &input.network)
                 .await
             {
-                Ok(endpoint) => (endpoint, None),
+                Ok(endpoint) => (endpoint, None, true),
                 Err(refusal) => {
                     log.end(None, Some(&refusal)).await;
                     return Err(RunContainerStepError::Refused(refusal));
@@ -1541,20 +1677,17 @@ impl RunContainerStepUseCase {
                 .as_ref()
                 .map_or_else(|| mount_id_of(&input), |left| left.mounts),
             call,
+            attempt,
             taken,
+            files_stored,
             secrets: Default::default(),
             log: log.clone(),
         };
         let result = match step_run_ca(networks.as_ref(), run, &input, &endpoint).await {
             Ok(run_ca) => {
-                self.run_placed(
-                    input,
-                    start,
-                    endpoint.clone(),
-                    run_ca,
-                    environment.as_deref(),
-                )
-                .await
+                let placed = (&endpoint, run_ca);
+                self.run_attempts(input, start, placed, environment.as_deref(), earlier)
+                    .await
             }
             Err(refusal) => Err(RunContainerStepError::Refused(refusal)),
         };
@@ -1567,16 +1700,131 @@ impl RunContainerStepUseCase {
         result
     }
 
+    /// Run the step on its place, and again after an attempt whose files are
+    /// not all stored or may be missing, where [`run_again_after`] says so.
+    /// Each attempt's container is gone and its volumes are let go of before
+    /// the next one starts anew. `earlier` says what became of the attempts
+    /// before; the step's error output, or its failure, says it too. Each
+    /// attempt has a log of its own.
+    async fn run_attempts(
+        &self,
+        input: RunContainerStepInput,
+        mut start: StepStart,
+        (endpoint, run_ca): (&RunEndpoint, Option<String>),
+        environment: Option<&str>,
+        mut earlier: Vec<String>,
+    ) -> Result<RunContainerStepOutput, RunContainerStepError> {
+        let allowed = input.max_attempts.max(1);
+        loop {
+            let call = start.call.clone();
+            let log = start.log.clone();
+            let mut tried = start.attempt;
+            let place = (endpoint.clone(), run_ca.clone());
+            let ended = self
+                .run_placed(input.clone(), start, place, environment, &mut tried)
+                .await;
+            let with_earlier = |said: String| {
+                let mut all = earlier.clone();
+                all.push(said);
+                all.join(" ")
+            };
+            let failed = match ended {
+                Ok(mut output) => {
+                    for said in &earlier {
+                        add_line(&mut output.stderr, said);
+                    }
+                    return Ok(output);
+                }
+                // Its program ran before. The worker would send the step
+                // again after this error, its attempts counted from 1.
+                Err(RunContainerStepError::Step(e)) if !earlier.is_empty() => {
+                    let said = with_earlier(format!("The step then failed: {e}."));
+                    return Err(RunContainerStepError::NotStored(said));
+                }
+                Err(failed) => failed,
+            };
+            let said = run_again_after(failed, tried, allowed).map_err(|failed| match failed {
+                RunContainerStepError::NotStored(said) => {
+                    RunContainerStepError::NotStored(with_earlier(said))
+                }
+                RunContainerStepError::FilesMayBeMissing(said) => {
+                    RunContainerStepError::FilesMayBeMissing(with_earlier(said))
+                }
+                other => other,
+            })?;
+            warn!(step_name = %input.name, attempt = tried, allowed, said = %said, "a step is run again");
+            log.will_retry(&said).await;
+            earlier.push(said);
+            tokio::time::sleep(backoff_after(tried)).await;
+            log.next_try().await;
+            start = StepStart {
+                mounts: mount_id_of(&input),
+                call,
+                attempt: tried + 1,
+                taken: None,
+                files_stored: true,
+                secrets: Default::default(),
+                log,
+            };
+        }
+    }
+
+    /// Whether all that the step of `left` wrote before this core started is
+    /// known to be in storage, volume by volume. One it only reads, or whose
+    /// files never wait in memory, lost nothing. An error when that cannot be
+    /// read now: the container is left as it is, for the step sent again.
+    async fn files_stored_before(
+        &self,
+        input: &RunContainerStepInput,
+        left: &LeftStep,
+    ) -> Result<bool, RunContainerStepError> {
+        let Some((volumes, registry)) = self.volumes.get() else {
+            return Ok(true);
+        };
+        // `left` names the volumes in the order the step does.
+        for (index, name) in left.volumes.iter().enumerate() {
+            let reads_only = input.volumes.get(index).is_some_and(|v| v.read_only);
+            let Ok(id) = uuid::Uuid::parse_str(name) else {
+                continue;
+            };
+            if reads_only {
+                continue;
+            }
+            let volume = VolumeId(id);
+            let stored = async {
+                Ok::<_, anyhow::Error>(
+                    !volumes.queues_writes(volume).await?
+                        || registry.stored_before_this_start(volume).await?,
+                )
+            };
+            match stored.await {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) => {
+                    warn!(step_name = %input.name, volume_id = %volume, error = %format!("{e:#}"), "whether a left step's files are stored could not be read; its container is left as it is");
+                    return Err(RunContainerStepError::Step(
+                        ContainerStepError::VolumeMountFailed {
+                            volume: volume.to_string(),
+                            error: "after a restart it could not be read whether all of its files are stored".to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The container a dead core left for this very step, bound to its place
-    /// again; any other it left for the same step is removed, and those of
-    /// the run's other steps keep their addresses.
+    /// again, with whether all it wrote before is known to be stored; any
+    /// other it left for the same step is removed, and those of the run's
+    /// other steps keep their addresses.
     async fn take_or_remove_left(
         &self,
         networks: &dyn StepNetworks,
         run: uuid::Uuid,
         input: &RunContainerStepInput,
         call: Option<&str>,
-    ) -> Option<(RunEndpoint, LeftStep)> {
+    ) -> Result<Left, RunContainerStepError> {
         let _one_at_a_time = self.left.lock().await;
         let (mine, others): (Vec<_>, Vec<_>) = self
             .runner
@@ -1596,6 +1844,7 @@ impl RunContainerStepUseCase {
             }
         }
         let mut taken = None;
+        let mut lost = None;
         for left in mine {
             // The run's CA went with the core that made it (ADR-169 D3), and
             // the copy of its attachments with the step that asked for it.
@@ -1609,6 +1858,7 @@ impl RunContainerStepUseCase {
                     .iter()
                     .any(|volume| volume.name == RUN_ATTACHMENTS_VOLUME);
             if let (true, Some(endpoint)) = (same && taken.is_none(), left.endpoint.clone()) {
+                let files_stored = self.files_stored_before(input, &left).await?;
                 match networks
                     .adopt_step(
                         run,
@@ -1621,18 +1871,25 @@ impl RunContainerStepUseCase {
                 {
                     Ok(()) => {
                         info!(run = %run, state_name = %input.state_name, step_name = %input.name, container_id = %left.container, "a step sent again after a restart takes over its container");
-                        taken = Some((endpoint, left));
+                        taken = Some((endpoint, left, files_stored));
                         continue;
                     }
                     Err(e) => {
-                        warn!(run = %run, step_name = %input.name, error = %e, "a step's left container could not be bound again; the step starts anew")
+                        warn!(run = %run, step_name = %input.name, error = %e, "a step's left container could not be bound again");
+                        if !files_stored {
+                            lost = Some(left.attempt);
+                        }
                     }
                 }
             }
             info!(run = %run, state_name = %input.state_name, step_name = %input.name, container_id = %left.container, "a container left for this step is removed");
             self.runner.remove_left(&left).await;
         }
-        taken
+        Ok(match (taken, lost) {
+            (Some(taken), _) => Left::Taken(Box::new(taken)),
+            (None, Some(attempt)) => Left::Lost(attempt),
+            (None, None) => Left::Nothing,
+        })
     }
 
     /// Remove what a dead core left for the run `run`: its steps' containers.
@@ -1667,15 +1924,18 @@ impl RunContainerStepUseCase {
         }
     }
 
+    /// Run the step from the attempt `start` names. `tried` is the last one
+    /// made when its program ended.
     async fn run_placed(
         &self,
         mut input: RunContainerStepInput,
         mut start: StepStart,
-        endpoint: crate::domain::runtime::RunEndpoint,
-        run_ca: Option<String>,
+        (endpoint, run_ca): (RunEndpoint, Option<String>),
         environment: Option<&str>,
+        tried: &mut u32,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = start.mounts;
+        let allowed = input.max_attempts;
         let on_edge = match (input.workflow_execution_id, self.networks.get()) {
             (Some(run), Some(networks)) => networks.edge_host(run).is_some(),
             _ => false,
@@ -1739,6 +1999,8 @@ impl RunContainerStepUseCase {
         let result = self
             .execute_with(input, start, endpoint, restore, collect, run_ca)
             .await;
+        let stored = self.stored(step).await;
+        let mounted = self.registry().map(|registry| registry.volumes_of(step));
         self.put_back(step);
         self.remove_attachments(staged).await;
         // The run's record and the workflow never see a secret's value. The
@@ -1746,6 +2008,21 @@ impl RunContainerStepUseCase {
         // secret is found by nobody; what it answers is looked at again here,
         // whichever runner it is.
         let mut output = result?;
+        *tried = output.attempts;
+        if let Err(not_stored) = stored {
+            if output.exit_code == 0 {
+                // The next attempt is not told what this one lost.
+                if let (true, Some(registry), Some(volumes)) =
+                    (*tried < allowed, self.registry(), mounted)
+                {
+                    registry.let_go_of(&volumes, LET_GO_WITHIN).await;
+                }
+                return Err(not_stored);
+            }
+            // A program that failed is told as that, with what it printed and
+            // that not all it wrote is stored.
+            add_line(&mut output.stderr, &not_stored.to_string());
+        }
         if let (Some(plan), Some(files), Some(run)) = (plan, self.files.get(), identity.1) {
             let collected = std::mem::take(&mut output.collected);
             output.files = files
@@ -1803,6 +2080,28 @@ impl RunContainerStepUseCase {
             .await
             .map(Some)
             .map_err(RunContainerStepError::Refused)
+    }
+
+    /// The gateway's one registry, which holds all of a step's
+    /// registrations.
+    fn registry(&self) -> Option<&NfsVolumeRegistry> {
+        match (self.volumes.get(), self.repositories.get()) {
+            (Some((_, registry)), _) | (None, Some((_, registry))) => Some(registry),
+            (None, None) => None,
+        }
+    }
+
+    /// Wait until what the step wrote to its volumes is in storage.
+    async fn stored(&self, step: ExecutionId) -> Result<(), RunContainerStepError> {
+        let Some(registry) = self.registry() else {
+            return Ok(());
+        };
+        registry.stored(step, STORED_WITHIN).await.map_err(|e| {
+            tracing::error!(step = %step, error = %e, "what a step wrote is not all in storage");
+            RunContainerStepError::NotStored(format!(
+                "The step ended, but not all it wrote is stored: {e}."
+            ))
+        })
     }
 
     /// The step's end: its own registrations of the run's repositories are
@@ -2154,15 +2453,12 @@ impl RunContainerStepUseCase {
         Ok(())
     }
 
-    /// How the step that takes over `left` ended, or None when it must be run
-    /// anew. While no core served its network and its volumes the container
-    /// had neither, so a failure may be the restart's and is not answered as
-    /// the step's; a success, and its own time limit, are.
-    async fn take_over(
+    /// Wait for the end of `left`, for the time it has left.
+    async fn follow(
         &self,
         left: &LeftStep,
         config: &ContainerStepConfig,
-    ) -> Option<Result<crate::domain::runtime::ContainerStepResult, ContainerStepError>> {
+    ) -> Result<crate::domain::runtime::ContainerStepResult, ContainerStepError> {
         let mut config = config.clone();
         let time_left = (left.ends_at - Utc::now())
             .to_std()
@@ -2179,8 +2475,20 @@ impl RunContainerStepUseCase {
                 });
         resources.timeout = Some(time_left);
         config.resources = Some(resources);
-        let step_name = config.name.clone();
-        match self.runner.take_over_step(left, config).await {
+        self.runner.take_over_step(left, config).await
+    }
+
+    /// How the step that takes over `left` ended, or None when it must be run
+    /// anew. While no core served its network and its volumes the container
+    /// had neither, so a failure may be the restart's and is not answered as
+    /// the step's; a success, and its own time limit, are.
+    async fn take_over(
+        &self,
+        left: &LeftStep,
+        config: &ContainerStepConfig,
+    ) -> Option<Result<crate::domain::runtime::ContainerStepResult, ContainerStepError>> {
+        let step_name = &config.name;
+        match self.follow(left, config).await {
             Ok(result) if result.exit_code == 0 => Some(Ok(result)),
             Err(e @ ContainerStepError::TimeoutExpired { .. }) => Some(Err(e)),
             Ok(result) => {
@@ -2206,12 +2514,18 @@ impl RunContainerStepUseCase {
         let start = StepStart {
             mounts: input.execution_id,
             call: None,
+            attempt: 1,
             taken: None,
+            files_stored: true,
             secrets: Default::default(),
             log: Arc::new(self.begin_log(run, &input, None, false).await),
         };
         self.execute_with(input, start, endpoint, Vec::new(), Vec::new(), None)
             .await
+            .map_err(|e| match e {
+                RunContainerStepError::Step(e) => e,
+                other => panic!("not the step's own failure: {other}"),
+            })
     }
 
     async fn execute_with(
@@ -2222,17 +2536,16 @@ impl RunContainerStepUseCase {
         restore: Vec<crate::domain::runtime::RestoreArchive>,
         collect: Vec<crate::domain::runtime::CollectRequest>,
         run_ca: Option<String>,
-    ) -> Result<RunContainerStepOutput, ContainerStepError> {
+    ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
         // A reference reaches here only on a path that did not resolve it
         // (a parallel step): it is refused, never run with its text.
         if input.env.values().any(|v| v.contains("((secret.")) {
-            return Err(ContainerStepError::DockerError(
-                "a step's ((secret.…)) is read only in a single ContainerRun state".into(),
-            ));
+            let refusal = "a step's ((secret.…)) is read only in a single ContainerRun state";
+            return Err(ContainerStepError::DockerError(refusal.into()).into());
         }
 
-        for attempt in 1..=max_attempts {
+        for attempt in start.attempt..=max_attempts {
             debug!(
                 execution_id = %input.execution_id,
                 state_name = %input.state_name,
@@ -2298,7 +2611,7 @@ impl RunContainerStepUseCase {
             };
 
             let taken_over = match start.taken.take() {
-                Some(left) => {
+                Some(left) if start.files_stored => {
                     let ended = self.take_over(&left, &config).await;
                     if ended.is_none() {
                         start
@@ -2310,13 +2623,24 @@ impl RunContainerStepUseCase {
                     }
                     ended
                 }
+                // Its program is not cut off in the middle of what it does.
+                Some(left) => {
+                    let ended = match self.follow(&left, &config).await {
+                        Ok(result) => format!("Its program ended with {}.", result.exit_code),
+                        Err(e) => format!("It ended with an error: {e}."),
+                    };
+                    warn!(step_name = %input.name, ended = %ended, "files of a step taken over after a restart may be missing");
+                    return Err(files_may_be_missing(&input.name, &ended));
+                }
                 None => None,
             };
             let outcome = match taken_over {
                 Some(outcome) => outcome,
                 None => {
+                    let call = start.call.as_deref();
+                    let call = call.map(|call| StepCall { call, attempt });
                     self.runner
-                        .run_step_called(config, start.mounts, start.call.as_deref())
+                        .run_step_called(config, start.mounts, call)
                         .await
                 }
             };
@@ -2349,9 +2673,7 @@ impl RunContainerStepUseCase {
                         "Container step attempt failed; will retry"
                     );
                     start.log.will_retry(&e.to_string()).await;
-                    // Simple linear backoff: 1s * attempt number (capped at 30s)
-                    let backoff_secs = (attempt as u64).min(30);
-                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    tokio::time::sleep(backoff_after(attempt)).await;
                     start.log.next_try().await;
                 }
                 Err(e) => {
@@ -2362,14 +2684,15 @@ impl RunContainerStepUseCase {
                         error = %e,
                         "Container step failed after all attempts"
                     );
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
 
         Err(ContainerStepError::DockerError(format!(
             "retry loop exhausted without returning (max_attempts={max_attempts})"
-        )))
+        ))
+        .into())
     }
 }
 
@@ -2482,7 +2805,9 @@ impl RunParallelContainerStepsUseCase {
                         artifacts: step.artifacts,
                     };
                     let outcome = uc.run(input).await.map_err(|e| match e {
-                        RunContainerStepError::Refused(sentence) => {
+                        RunContainerStepError::Refused(sentence)
+                        | RunContainerStepError::NotStored(sentence)
+                        | RunContainerStepError::FilesMayBeMissing(sentence) => {
                             ContainerStepError::DockerError(sentence)
                         }
                         RunContainerStepError::Step(e) => e,
@@ -2585,14 +2910,18 @@ impl RunParallelContainerStepsUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::volume_leases::{tests::Unsteady, VolumeLeases};
     use crate::domain::agent::ImagePullPolicy;
     use crate::domain::events::ContainerRunEvent;
     use crate::domain::execution::ExecutionId;
     use crate::domain::runtime::{
         ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     };
+    use crate::domain::volume_lease::LeaseHolder;
     use crate::domain::workflow::{ContainerRunConfig, ParallelCompletionStrategy, StateName};
+    use crate::domain::write_back::{tests::FakeFiler, WriteBack};
     use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
+    use crate::infrastructure::repositories::postgres_volume_lease::InMemoryVolumeLeaseRepository;
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -3773,6 +4102,7 @@ spec:
             state_name: "BUILD".to_string(),
             step_name: step_name.to_string(),
             call: Some(call.to_string()),
+            attempt: Some(1),
             mounts: ExecutionId::new(),
             volumes: Vec::new(),
             endpoint: Some(endpoint()),
@@ -5712,6 +6042,548 @@ spec:
         let ran = use_case.run(step(owned.0.to_string())).await;
         ran.unwrap_or_else(|e| panic!("the step was not run: {e}"));
         assert_eq!(*runner.seen.lock().unwrap(), vec![(owned, false, None)]);
+    }
+
+    /// A runner whose step makes one new file on its volume and ends with
+    /// `exit_code`, the file still on its way to storage.
+    struct MakesAFile {
+        leases: Arc<VolumeLeases>,
+        write_back: Arc<WriteBack>,
+        volume: VolumeId,
+        exit_code: i32,
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for MakesAFile {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.leases.reconcile().await;
+            let mut gate = self.write_back.gate(self.volume).await.unwrap();
+            gate.listed("/v", &[]);
+            assert!(gate.try_create_file("/v/a", 0o644));
+            Ok(ok_result(self.exit_code))
+        }
+    }
+
+    /// How such a step ends when it writes to `filer`, and its volume.
+    async fn end_of_a_step_that_makes_a_file(
+        filer: &Arc<FakeFiler>,
+        exit_code: i32,
+    ) -> (Result<RunContainerStepOutput, RunContainerStepError>, VolumeId) {
+        let leases = Arc::new(VolumeLeases::new(
+            Arc::new(InMemoryVolumeLeaseRepository::new()),
+            LeaseHolder {
+                node_id: uuid::Uuid::new_v4(),
+                incarnation: 1,
+            },
+        ));
+        let write_back = Arc::new(WriteBack::new(leases.clone(), filer.clone()));
+        leases.listen(write_back.clone());
+        let registry = NfsVolumeRegistry::new();
+        registry.hold_leases(leases.clone());
+        let run = uuid::Uuid::new_v4();
+        let owned = VolumeId(uuid::Uuid::new_v4());
+        let use_case = RunContainerStepUseCase::new(Arc::new(MakesAFile {
+            leases,
+            write_back,
+            volume: owned,
+            exit_code,
+        }));
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        use_case.set_run_volumes(Arc::new(RunVolumes { run, owned }), registry);
+        let mut input = make_input("build");
+        input.workflow_execution_id = Some(run);
+        input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
+            name: owned.0.to_string(),
+            mount_path: "/out".to_string(),
+            read_only: false,
+        }];
+        (use_case.run(input).await, owned)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_ends_once_its_files_are_stored() {
+        let filer = Arc::new(FakeFiler::default());
+        *filer.fail_next.lock() = true;
+        let (ended, _) = end_of_a_step_that_makes_a_file(&filer, 0).await;
+        assert!(ended.is_ok());
+        assert_eq!(filer.batches.lock().len(), 1, "taken at the second try");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_files_are_not_stored_fails_and_names_the_volume() {
+        let filer = Arc::new(FakeFiler::default());
+        *filer.away.lock() = true;
+        let (ended, volume) = end_of_a_step_that_makes_a_file(&filer, 0).await;
+        let Err(error) = ended else {
+            panic!("the step is reported as done");
+        };
+        assert!(error.to_string().contains(&volume.to_string()), "{error}");
+    }
+
+    /// A step whose program failed is told as that, and its output says that
+    /// not all it wrote is stored.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_programs_output_names_the_volume_not_stored() {
+        let filer = Arc::new(FakeFiler::default());
+        *filer.away.lock() = true;
+        let (ended, volume) = end_of_a_step_that_makes_a_file(&filer, 3).await;
+        let output = ended.unwrap_or_else(|e| panic!("the program's end is not told: {e}"));
+        assert_eq!(output.exit_code, 3);
+        let said = output.stderr;
+        assert!(said.contains(&volume.to_string()), "{said}");
+    }
+
+    /// The start `incarnation` of core on the server `server`.
+    fn start_of(server: u128, incarnation: i64) -> LeaseHolder {
+        LeaseHolder {
+            node_id: uuid::Uuid::from_u128(server),
+            incarnation,
+        }
+    }
+
+    /// A core with `volume` mounted, its lease asked for, and a new file on
+    /// it on its way to `filer`.
+    async fn core_with_a_new_file(
+        store: &Arc<Unsteady>,
+        start: LeaseHolder,
+        volume: VolumeId,
+        filer: &Arc<FakeFiler>,
+    ) -> (Arc<VolumeLeases>, Arc<WriteBack>) {
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start));
+        let write_back = Arc::new(WriteBack::new(leases.clone(), filer.clone()));
+        leases.listen(write_back.clone());
+        leases.enter(volume);
+        leases.reconcile().await;
+        let mut gate = write_back.gate(volume).await.unwrap();
+        gate.listed("/v", &[]);
+        assert!(gate.try_create_file("/v/a", 0o644));
+        drop(gate);
+        (leases, write_back)
+    }
+
+    /// A volume of the run whose files never wait in memory.
+    struct OnHostPath(RunVolumes);
+
+    #[async_trait]
+    impl StepVolumes for OnHostPath {
+        async fn remote_path_of_run_volume(
+            &self,
+            tenant_id: &crate::domain::tenant::TenantId,
+            run: uuid::Uuid,
+            volume: VolumeId,
+        ) -> anyhow::Result<Option<String>> {
+            self.0
+                .remote_path_of_run_volume(tenant_id, run, volume)
+                .await
+        }
+        async fn queues_writes(&self, _volume: VolumeId) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// How a step ended, and what was done to its container.
+    type Ended = (Result<RunContainerStepOutput, RunContainerStepError>, Vec<String>);
+
+    /// How the step `lint`, whose container the last core left with `volume`
+    /// mounted, ends when it is sent again to a core with `leases`, and what
+    /// was done to its container. Its state sets no `retry`.
+    async fn sent_again(
+        leases: &Arc<VolumeLeases>,
+        volume: VolumeId,
+        volume_is: (bool, bool),
+        exit_code: i32,
+    ) -> Ended {
+        sent_again_of(leases, volume, volume_is, exit_code, (1, Some(1))).await
+    }
+
+    /// [`sent_again`], where the state allows `allowed` attempts and the
+    /// container left is the attempt `left_is`.
+    async fn sent_again_of(
+        leases: &Arc<VolumeLeases>,
+        volume: VolumeId,
+        (on_host_path, read_only): (bool, bool),
+        exit_code: i32,
+        (allowed, left_is): (u32, Option<u32>),
+    ) -> Ended {
+        let mut left = left_step("mine", "lint", "call-7");
+        left.attempt = left_is;
+        left.volumes = vec![volume.0.to_string()];
+        let (uc, done) = after_a_restart(vec![left], exit_code);
+        let registry = NfsVolumeRegistry::new();
+        registry.hold_leases(leases.clone());
+        let volumes = RunVolumes {
+            run: uuid::Uuid::nil(),
+            owned: volume,
+        };
+        if on_host_path {
+            uc.set_run_volumes(Arc::new(OnHostPath(volumes)), registry);
+        } else {
+            uc.set_run_volumes(Arc::new(volumes), registry);
+        }
+        let mut input = make_input("lint");
+        input.max_attempts = allowed;
+        input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
+            name: volume.0.to_string(),
+            mount_path: "/out".to_string(),
+            read_only,
+        }];
+        let ended = uc.run_called(input, Some("call-7".to_string())).await;
+        let done = done.lock().unwrap().clone();
+        (ended, done)
+    }
+
+    const QUEUED: (bool, bool) = (false, false);
+
+    /// The step failed because files may be missing, and ran once.
+    fn failed_and_not_repeated((ended, done): Ended) {
+        let Err(RunContainerStepError::FilesMayBeMissing(said)) = ended else {
+            panic!("the step did not fail for its files: {done:?}");
+        };
+        assert!(said.contains("may be missing"), "{said}");
+        assert!(said.contains("not repeated"), "{said}");
+        assert!(said.contains("`retry`"), "{said}");
+        assert_eq!(done, ["adopt 10.89.0.3", "take mine"]);
+    }
+
+    /// The step was taken over and is done.
+    fn taken_over_and_done((ended, done): Ended) {
+        let output = ended.unwrap_or_else(|e| panic!("the step failed: {e}"));
+        assert_eq!(output.stdout, "taken over");
+        assert_eq!(done, ["adopt 10.89.0.3", "take mine"]);
+    }
+
+    /// AEGIS ADR-036: a step is done only once all it wrote is stored. The
+    /// core that died still stands as the volume's holder, so that is not
+    /// known, and the step fails however its program ended.
+    #[tokio::test]
+    async fn a_step_whose_core_died_fails_and_is_not_repeated() {
+        for exit_code in [0, 1] {
+            let store = Arc::new(Unsteady::default());
+            let volume = VolumeId(uuid::Uuid::new_v4());
+            core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+            let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+            failed_and_not_repeated(sent_again(&leases, volume, QUEUED, exit_code).await);
+        }
+    }
+
+    /// How the step ends when its core died, by what its state allows and
+    /// which attempt the container left is.
+    async fn after_a_death(exit_code: i32, retry: (u32, Option<u32>)) -> Ended {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+        sent_again_of(&leases, volume, QUEUED, exit_code, retry).await
+    }
+
+    /// Q-47 (Jeshua, 2026-12-29): such a step runs again by itself only where
+    /// the workflow's author has set a `retry` for it. Its old container has
+    /// ended first, and its output says that it was run again.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_core_died_runs_again_where_its_state_sets_a_retry() {
+        for exit_code in [0, 1] {
+            let (ended, done) = after_a_death(exit_code, (3, Some(2))).await;
+            let output = ended.unwrap_or_else(|e| panic!("it did not run again: {e}"));
+            assert_eq!(output.stdout, "anew");
+            assert_eq!(output.attempts, 3);
+            assert!(output.stderr.contains("run again"), "{}", output.stderr);
+            assert_eq!(done, ["adopt 10.89.0.3", "take mine", "run lint"]);
+        }
+    }
+
+    /// The attempts made before the restart count. Where the last core did
+    /// not say how many there were, none is known to be left.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_core_died_runs_no_more_often_than_its_retry_says() {
+        for left_is in [Some(3), None] {
+            failed_and_not_repeated(after_a_death(0, (3, left_is)).await);
+        }
+    }
+
+    /// A step that, at its `n`th attempt, makes a new file which storage does
+    /// not take before the attempt `stored_at`: it refuses the file, or does
+    /// not answer. The attempt `breaks_at` ends with an error of the engine.
+    struct StoresAt {
+        leases: Arc<VolumeLeases>,
+        write_back: Arc<WriteBack>,
+        filer: Arc<FakeFiler>,
+        volume: VolumeId,
+        refuses: bool,
+        stored_at: u32,
+        breaks_at: u32,
+        attempts: Mutex<Vec<u32>>,
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for StoresAt {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            unreachable!("a step of a run is run for its call")
+        }
+
+        async fn run_step_called(
+            &self,
+            _config: ContainerStepConfig,
+            _mounts: ExecutionId,
+            call: Option<StepCall<'_>>,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            let attempt = call.expect("the worker's call").attempt;
+            self.attempts.lock().unwrap().push(attempt);
+            if attempt == self.breaks_at {
+                return Err(ContainerStepError::DockerError("no engine".to_string()));
+            }
+            let taken = attempt >= self.stored_at;
+            *self.filer.away.lock() = !taken && !self.refuses;
+            let refusal = crate::domain::write_back::Applied::Failed("refused".to_string());
+            *self.filer.answer.lock() = (!taken && self.refuses).then_some(refusal);
+            self.leases.reconcile().await;
+            let mut gate = self.write_back.gate(self.volume).await.unwrap();
+            gate.listed("/v", &[]);
+            assert!(gate.try_create_file("/v/a", 0o644));
+            Ok(ok_result(0))
+        }
+    }
+
+    /// How such a step ends when its state allows `allowed` attempts, and the
+    /// attempts made.
+    async fn attempts_of(
+        refuses: bool,
+        (stored_at, breaks_at): (u32, u32),
+        allowed: u32,
+    ) -> (Result<RunContainerStepOutput, RunContainerStepError>, Vec<u32>) {
+        let store = Arc::new(Unsteady::default());
+        let filer = Arc::new(FakeFiler::default());
+        let leases = Arc::new(VolumeLeases::new(store, start_of(1, 1)));
+        let write_back = Arc::new(WriteBack::new(leases.clone(), filer.clone()));
+        leases.listen(write_back.clone());
+        let passes = leases.clone().spawn();
+        let registry = NfsVolumeRegistry::new();
+        registry.hold_leases(leases.clone());
+        let run = uuid::Uuid::new_v4();
+        let owned = VolumeId(uuid::Uuid::new_v4());
+        let runner = Arc::new(StoresAt {
+            leases,
+            write_back,
+            filer,
+            volume: owned,
+            refuses,
+            stored_at,
+            breaks_at,
+            attempts: Mutex::new(Vec::new()),
+        });
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        use_case.set_run_volumes(Arc::new(RunVolumes { run, owned }), registry);
+        let mut input = make_input("build");
+        input.max_attempts = allowed;
+        input.workflow_execution_id = Some(run);
+        input.volumes = vec![crate::domain::runtime::ContainerVolumeMount {
+            name: owned.0.to_string(),
+            mount_path: "/out".to_string(),
+            read_only: false,
+        }];
+        let ended = use_case.run_called(input, Some("call-7".to_string())).await;
+        passes.abort();
+        let attempts = runner.attempts.lock().unwrap().clone();
+        (ended, attempts)
+    }
+
+    const NEVER: u32 = u32::MAX;
+
+    /// The rule of Q-47, for a step whose program ended well and whose files
+    /// are not all stored: it runs again where its state sets a `retry`. What
+    /// was lost before is not held against the new attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_files_are_not_stored_runs_again_where_its_state_sets_a_retry() {
+        for refuses in [true, false] {
+            let (ended, attempts) = attempts_of(refuses, (2, NEVER), 3).await;
+            let output = ended.unwrap_or_else(|e| panic!("{attempts:?}: {e}"));
+            assert_eq!(attempts, [1, 2]);
+            assert_eq!(output.attempts, 2);
+            assert!(output.stderr.contains("run again"), "{}", output.stderr);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_whose_files_are_not_stored_runs_no_more_often_than_its_retry_says() {
+        for (allowed, made) in [(1, vec![1]), (2, vec![1, 2])] {
+            for refuses in [true, false] {
+                let (ended, attempts) = attempts_of(refuses, (NEVER, NEVER), allowed).await;
+                let Err(RunContainerStepError::NotStored(said)) = ended else {
+                    panic!("the step did not fail for its files: {attempts:?}");
+                };
+                assert_eq!(attempts, made);
+                assert!(said.contains("not repeated"), "{said}");
+                assert!(said.contains("`retry`"), "{said}");
+                assert_eq!(said.contains("run again"), allowed > 1, "{said}");
+            }
+        }
+    }
+
+    /// The worker sends a step again after an error of the engine, and its
+    /// attempts would be counted from 1 once more: not after one that ran.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_error_after_a_repeat_is_final() {
+        let (ended, attempts) = attempts_of(true, (NEVER, 2), 2).await;
+        assert_eq!(attempts, [1, 2]);
+        let Err(RunContainerStepError::NotStored(said)) = ended else {
+            panic!("the step may be sent again");
+        };
+        assert!(said.contains("no engine"), "{said}");
+    }
+
+    /// A core stops cleanly after it learned that an earlier one's files may
+    /// be missing, which the row did not say: the next core is not told that
+    /// all is stored.
+    #[tokio::test]
+    async fn a_core_that_learned_of_missing_files_does_not_vouch_for_them() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+        store.store.advance(Duration::from_secs(31));
+        let other = VolumeLeases::new(store.clone(), start_of(2, 1));
+        other.enter(volume);
+        other.reconcile().await;
+        other.leave(volume);
+        other.reconcile().await;
+
+        let (second, write_back) =
+            core_with_a_new_file(&store, start_of(1, 2), volume, &Default::default()).await;
+        failed_and_not_repeated(sent_again(&second, volume, QUEUED, 0).await);
+        write_back.sync_all().await.unwrap();
+
+        let third = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 3)));
+        failed_and_not_repeated(sent_again(&third, volume, QUEUED, 0).await);
+    }
+
+    /// A core that stored everything as it stopped gave the lease up, and
+    /// does not take it again in its last moments.
+    #[tokio::test]
+    async fn a_step_whose_core_stopped_with_all_stored_is_taken_over() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        let (old, write_back) =
+            core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+        write_back.sync_all().await.unwrap();
+        old.reconcile().await;
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+        taken_over_and_done(sent_again(&leases, volume, QUEUED, 0).await);
+    }
+
+    #[tokio::test]
+    async fn a_step_whose_core_could_not_store_all_as_it_stopped_fails() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        let filer = Arc::new(FakeFiler::default());
+        *filer.away.lock() = true;
+        let (_old, write_back) = core_with_a_new_file(&store, start_of(1, 1), volume, &filer).await;
+        assert!(write_back.sync_all().await.is_err());
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+        failed_and_not_repeated(sent_again(&leases, volume, QUEUED, 0).await);
+    }
+
+    /// Another step of the run may mount the volume before this one is sent
+    /// again: what the last core left is still known.
+    #[tokio::test]
+    async fn what_the_last_core_left_is_known_after_the_lease_is_taken_again() {
+        for stopped in [true, false] {
+            let store = Arc::new(Unsteady::default());
+            let volume = VolumeId(uuid::Uuid::new_v4());
+            let (_old, write_back) =
+                core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+            if stopped {
+                write_back.sync_all().await.unwrap();
+            }
+            let (leases, _) =
+                core_with_a_new_file(&store, start_of(1, 2), volume, &Default::default()).await;
+            let ended = sent_again(&leases, volume, QUEUED, 0).await;
+            if stopped {
+                taken_over_and_done(ended);
+            } else {
+                failed_and_not_repeated(ended);
+            }
+        }
+    }
+
+    /// The first core died, the second stored all of its own: that says
+    /// nothing of the first one's files.
+    #[tokio::test]
+    async fn a_later_cores_clean_stop_does_not_speak_for_one_that_died() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+        let (_second, write_back) =
+            core_with_a_new_file(&store, start_of(1, 2), volume, &Default::default()).await;
+        write_back.sync_all().await.unwrap();
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 3)));
+        failed_and_not_repeated(sent_again(&leases, volume, QUEUED, 0).await);
+    }
+
+    /// Another server took the volume since, and may have let go of it: the
+    /// row no longer says how the last core here ended.
+    #[tokio::test]
+    async fn a_step_whose_volume_another_server_took_fails() {
+        for let_go in [false, true] {
+            let store = Arc::new(Unsteady::default());
+            let volume = VolumeId(uuid::Uuid::new_v4());
+            core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+            store.store.advance(Duration::from_secs(31));
+            let other = VolumeLeases::new(store.clone(), start_of(2, 1));
+            other.enter(volume);
+            other.reconcile().await;
+            assert!(other.holds(volume));
+            if let_go {
+                other.leave(volume);
+                other.reconcile().await;
+            }
+            let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+            failed_and_not_repeated(sent_again(&leases, volume, QUEUED, 0).await);
+        }
+    }
+
+    /// Nobody ever held the volume's lease, so nothing was ever queued.
+    #[tokio::test]
+    async fn a_step_whose_volume_was_never_leased_is_taken_over() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+        taken_over_and_done(sent_again(&leases, volume, QUEUED, 0).await);
+    }
+
+    /// A volume whose files never wait in memory, and one the step only
+    /// reads, lose nothing with a core.
+    #[tokio::test]
+    async fn a_step_that_queued_no_files_is_taken_over() {
+        for volume_is in [(true, false), (false, true)] {
+            let store = Arc::new(Unsteady::default());
+            let volume = VolumeId(uuid::Uuid::new_v4());
+            core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+            let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+            taken_over_and_done(sent_again(&leases, volume, volume_is, 0).await);
+        }
+    }
+
+    /// A database that does not answer settles nothing: the step's container
+    /// is left as it is, and the step may be sent again.
+    #[tokio::test]
+    async fn a_step_is_left_alone_while_the_database_does_not_answer() {
+        let store = Arc::new(Unsteady::default());
+        let volume = VolumeId(uuid::Uuid::new_v4());
+        let (_old, write_back) =
+            core_with_a_new_file(&store, start_of(1, 1), volume, &Default::default()).await;
+        write_back.sync_all().await.unwrap();
+        let leases = Arc::new(VolumeLeases::new(store.clone(), start_of(1, 2)));
+        *store.away.lock() = true;
+        let (ended, done) = sent_again(&leases, volume, QUEUED, 0).await;
+        assert!(matches!(ended, Err(RunContainerStepError::Step(_))));
+        assert!(done.is_empty(), "{done:?}");
+        *store.away.lock() = false;
+        taken_over_and_done(sent_again(&leases, volume, QUEUED, 0).await);
     }
 
     /// What a mounting step saw of its registration: whether one was there
