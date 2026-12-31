@@ -5,7 +5,8 @@
 //! Implements [`NodeRegistryRepository`] — the bounded-context-separated
 //! repository for node configuration assignment and registry queries.
 //! Operates against the dedicated `registered_nodes` table (separated from
-//! transient `cluster_nodes` peer state).
+//! transient `cluster_nodes` peer state), the node-scoped `config_layers`
+//! rows, and `node_runtime_registry_assignments`.
 
 use crate::domain::cluster::{
     ConfigScope, ConfigType, NodeConfigAssignment, NodeId, NodeRegistryRepository, RegisteredNode,
@@ -107,7 +108,7 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
     async fn assign_config(&self, assignment: &NodeConfigAssignment) -> anyhow::Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO config_layers (scope, scope_key, config_type, payload, version, updated_at)
+            INSERT INTO config_layers (scope, scope_key, config_type, config_payload, config_version, updated_at)
             VALUES ($1, $2, $3, '{}'::jsonb, '', $4)
             ON CONFLICT (scope, scope_key, config_type) DO UPDATE SET
                 updated_at = EXCLUDED.updated_at
@@ -169,20 +170,19 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
         &self,
         assignment: &RuntimeRegistryAssignment,
     ) -> anyhow::Result<()> {
-        // Store as a config_layers entry with config_type='runtime-registry'
-        // and scope='node', scope_key=node_id, payload containing registry_name.
-        let payload = serde_json::json!({ "registry_name": assignment.registry_name });
+        // Never in `config_layers`: the node's runtime-registry row there is
+        // its runtime catalogue (ADR-060), which a name must not replace.
         sqlx::query(
             r#"
-            INSERT INTO config_layers (scope, scope_key, config_type, payload, version, updated_at)
-            VALUES ('node', $1, 'runtime-registry', $2, '', $3)
-            ON CONFLICT (scope, scope_key, config_type) DO UPDATE SET
-                payload = EXCLUDED.payload,
-                updated_at = EXCLUDED.updated_at
+            INSERT INTO node_runtime_registry_assignments (node_id, registry_name, assigned_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (node_id) DO UPDATE SET
+                registry_name = EXCLUDED.registry_name,
+                assigned_at = EXCLUDED.assigned_at
             "#,
         )
-        .bind(assignment.node_id.0.to_string())
-        .bind(payload)
+        .bind(assignment.node_id.0)
+        .bind(&assignment.registry_name)
         .bind(assignment.assigned_at)
         .execute(&self.pool)
         .await?;
@@ -195,27 +195,23 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
     ) -> anyhow::Result<Vec<RuntimeRegistryAssignment>> {
         let rows = sqlx::query(
             r#"
-            SELECT payload, updated_at
-            FROM config_layers
-            WHERE scope = 'node' AND scope_key = $1 AND config_type = 'runtime-registry'
+            SELECT registry_name, assigned_at
+            FROM node_runtime_registry_assignments
+            WHERE node_id = $1
             "#,
         )
-        .bind(node_id.0.to_string())
+        .bind(node_id.0)
         .fetch_all(&self.pool)
         .await?;
 
-        let mut assignments = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let payload: serde_json::Value = row.get("payload");
-            let updated_at: DateTime<Utc> = row.get("updated_at");
-            let registry_name = payload["registry_name"].as_str().unwrap_or("").to_string();
-            assignments.push(RuntimeRegistryAssignment {
+        Ok(rows
+            .iter()
+            .map(|row| RuntimeRegistryAssignment {
                 node_id: *node_id,
-                registry_name,
-                assigned_at: updated_at,
-            });
-        }
-        Ok(assignments)
+                registry_name: row.get("registry_name"),
+                assigned_at: row.get("assigned_at"),
+            })
+            .collect())
     }
 }
 
