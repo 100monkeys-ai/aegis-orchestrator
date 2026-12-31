@@ -212,7 +212,7 @@ async fn the_nine_mail_tools_list_with_contracts_declaring_mailbox_and_five_are_
             {
                 wrong.push(format!("mail.archive's description: {}", tool.description));
             }
-            for offered in ["folder", "subject", "from"] {
+            for offered in ["folder", "subject", "from", "message_uids"] {
                 if tool.input_schema["properties"].get(offered).is_some() {
                     wrong.push(format!("mail.archive offers {offered}"));
                 }
@@ -1968,6 +1968,154 @@ async fn an_archive_its_admission_would_refuse_is_refused_before_the_gate_with_n
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Clause 47: the admission writes the uids it read over the model's, and
+/// the approved run moves exactly those, for `mail.archive` and
+/// `mail.delete` and by either move path: a message that joined the thread
+/// after the gate stays in the inbox, and one that left it is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_move_takes_only_the_messages_read_before_the_gate() {
+    let mut wrong = Vec::new();
+    for (tool, folder) in [("mail.archive", "Archive"), ("mail.delete", "Trash")] {
+        for capabilities in ["IMAP4rev1 MOVE", "IMAP4rev1 UIDPLUS"] {
+            let at = format!("{tool} with {capabilities}");
+            let (mailbox, owned) = archive_mailbox(
+                vec![
+                    StandInFolder::new("Archive", "\\Archive"),
+                    StandInFolder::new("Trash", "\\Trash"),
+                ],
+                capabilities,
+                delete_inbox(),
+            )
+            .await;
+            let id = owned.id.0.to_string();
+            let h = harness(vec![owned], &[Some(json!({ "imap": [id.clone()] }))]).await;
+            let args = json!({
+                "mailbox": id,
+                "thread_id": "<a1@x>",
+                "message_uids": [3],
+                "uidvalidity": 1,
+            });
+            let result = h.call(0, tool, args).await;
+            let approval_id = direct(&result)
+                .and_then(|value| value["approval_id"].as_str().map(str::to_string))
+                .unwrap_or_else(|| panic!("{at} did not wait for approval: {}", told(&result)));
+            let rows = h.rows().await;
+            if rows.len() != 1
+                || rows[0].arguments["message_uids"] != json!([1, 2])
+                || rows[0].arguments["uidvalidity"] != mail_standins::UIDVALIDITY
+            {
+                wrong.push(format!("{at}: the stored call does not name uids 1 and 2"));
+            }
+
+            // Between the question and the answer Bea writes again, and the
+            // person files her first answer elsewhere.
+            {
+                let mut inbox = mailbox.messages.lock().unwrap();
+                inbox.retain(|m| m.uid != 2);
+                inbox.push(StoredMessage::new(
+                    4,
+                    &[],
+                    "05-Oct-2026 12:00:00 +0000",
+                    &[
+                        "Message-ID: <a4@x>",
+                        "References: <a1@x>",
+                        "From: Bea <bea@example.test>",
+                        "Subject: Re: Invoice",
+                    ],
+                    "One more thing.",
+                ));
+            }
+            let decided = h
+                .approvals
+                .decide(
+                    aegis_orchestrator_core::domain::tool_approval::ToolApprovalId::from_string(
+                        &approval_id,
+                    )
+                    .unwrap(),
+                    &TenantId::default(),
+                    USER,
+                    ToolApprovalDecision::Once,
+                    h.service.as_ref(),
+                )
+                .await
+                .unwrap();
+            let result = decided.result.clone().unwrap_or(Value::Null);
+            if result["moved"] != 1
+                || result["message_uids"] != json!([1])
+                || result["gone_uids"] != json!([2])
+            {
+                wrong.push(format!("{at}: answered {result} {:?}", decided.error));
+            }
+            if uids_in(&mailbox, "INBOX") != vec![3, 4] || uids_in(&mailbox, folder).len() != 1 {
+                wrong.push(format!(
+                    "{at}: INBOX holds {:?} and {folder} {:?}",
+                    uids_in(&mailbox, "INBOX"),
+                    uids_in(&mailbox, folder)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Clause 47: when none of the messages read before the gate is in the
+/// inbox any more, nothing moves, whatever joined the thread since; a value
+/// that is no list of uids names none.
+#[tokio::test]
+async fn a_move_whose_messages_are_gone_moves_nothing() {
+    for (uids, gone) in [(json!([9]), json!([9])), (json!("all"), Value::Null)] {
+        let (mailbox, owned) = archive_mailbox(
+            vec![StandInFolder::new("Archive", "\\Archive")],
+            "IMAP4rev1 MOVE",
+            delete_inbox(),
+        )
+        .await;
+        let args = json!({"thread_id": "<a1@x>", "message_uids": uids});
+        let result = archive_directly(&owned, args).await.unwrap();
+        assert_eq!(result["moved"], 0, "{result}");
+        assert_eq!(result["message_uids"], json!([]), "{result}");
+        assert_eq!(result["gone_uids"], gone, "{result}");
+        assert_eq!(changes(&mailbox), Vec::<String>::new());
+        assert_eq!(uids_in(&mailbox, "INBOX"), vec![1, 2, 3]);
+    }
+}
+
+/// Clause 47: a uid names a message only under the `UIDVALIDITY` it was read
+/// with. Under another one the move is refused with nothing changed; where
+/// the server gave none, the uids stand alone.
+#[tokio::test]
+async fn a_move_in_a_renumbered_inbox_is_refused_and_changes_nothing() {
+    const RENUMBERED: &str = "The mail server renumbered this inbox after the approval was asked for; nothing was moved. Call the tool again, so that the person is asked again.";
+    let current = mail_standins::UIDVALIDITY;
+    for (uidvalidity, moves) in [
+        (json!(current), true),
+        (Value::Null, true),
+        (json!(current + 1), false),
+        (json!("7"), false),
+    ] {
+        let (mailbox, owned) = archive_mailbox(
+            vec![StandInFolder::new("Archive", "\\Archive")],
+            "IMAP4rev1 MOVE",
+            delete_inbox(),
+        )
+        .await;
+        let args = json!({
+            "thread_id": "<a1@x>",
+            "message_uids": [1, 2],
+            "uidvalidity": uidvalidity,
+        });
+        let result = archive_directly(&owned, args).await;
+        if moves {
+            assert_eq!(result.unwrap()["moved"], 2);
+            assert_eq!(uids_in(&mailbox, "INBOX"), vec![3]);
+        } else {
+            assert_eq!(refused_with(&result), RENUMBERED);
+            assert_eq!(changes(&mailbox), Vec::<String>::new());
+            assert_eq!(uids_in(&mailbox, "INBOX"), vec![1, 2, 3]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

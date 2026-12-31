@@ -1695,7 +1695,7 @@ impl ToolRouter {
                 },
                 "thread_id": {
                     "type": "string",
-                    "description": "A thread id mail.list answered; every message of it in the inbox moves to Trash."
+                    "description": "A thread id mail.list answered; every message of it in the inbox when you ask moves to Trash."
                 }
             },
             "required": ["thread_id"]

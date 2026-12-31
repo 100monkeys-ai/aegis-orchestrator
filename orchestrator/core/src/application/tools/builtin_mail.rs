@@ -59,7 +59,10 @@
 //! never expunges Trash and never sends a plain `EXPUNGE`. It is gated;
 //! before the gate its admission reads the thread's subject and senders
 //! into the call's `subject` and `from`, so the person reads what is
-//! deleted.
+//! deleted, and the messages' uids into `message_uids` with the inbox's
+//! `uidvalidity` (clause 47). The run moves exactly those: a message that
+//! joined the thread since stays in `INBOX`, one no longer there is skipped
+//! and named in `gone_uids`, and an inbox renumbered since is refused.
 //!
 //! **Archiving.** `mail.archive` moves a thread's `INBOX` messages to the
 //! Archive folder (the folder `LIST` marks `\Archive`, else one named
@@ -68,7 +71,8 @@
 //! move as `mail.delete` and with the same refusals, its own sentences
 //! saying nothing was archived. It is matched by the RFC 6154 attribute,
 //! never by a provider's folder name or extension. It is gated, and its
-//! admission reads the thread's subject and senders as `mail.delete`'s does.
+//! admission reads the thread's subject, senders and uids as
+//! `mail.delete`'s does.
 //!
 //! **Attachments** (its Update of 2026-10-08 (5), clauses 30 and 31).
 //! `mail.read` answers each attachment's `part`, its section number as RFC
@@ -201,6 +205,9 @@ pub const NO_ARCHIVE: &str = "This mailbox has no Archive folder; nothing was ar
 /// `MOVE` nor `UIDPLUS` (nor `IMAP4rev2`) (its clause 27).
 pub const NO_SAFE_ARCHIVE: &str =
     "This mailbox's server can neither move messages nor expunge only chosen ones; nothing was archived.";
+/// The refusal at the run of `mail.delete` or `mail.archive` when the
+/// inbox's `UIDVALIDITY` is not the one its uids were read under.
+const RENUMBERED: &str = "The mail server renumbered this inbox after the approval was asked for; nothing was moved. Call the tool again, so that the person is asked again.";
 /// What a send's result says when the mailbox has no Sent folder.
 pub const NO_SENT: &str = "This mailbox has no Sent folder.";
 /// The refusal of a `folder` that is not one of the six (the Update of
@@ -292,8 +299,8 @@ pub fn is_mail_tool(tool_name: &str) -> bool {
 }
 
 /// What [`MailTools::admit_mailbox`] admitted: the binding the call names,
-/// and the arguments the admission read for the person (`subject` and
-/// `from` for `mail.delete` and `mail.archive`; `attachment_names` and
+/// and the arguments the admission read for the person (`subject`, `from`,
+/// `message_uids` and `uidvalidity` for `mail.delete` and `mail.archive`; `attachment_names` and
 /// `attachment_sha256` for `mail.send` and `mail.reply`; `subject`,
 /// `forwarded` and `message_uids` beside those two for `mail.forward`;
 /// none for another tool), which the caller writes into the call before the
@@ -460,8 +467,10 @@ impl MailTools {
     ///
     /// For `mail.delete` (the Update of 2026-10-08 (4) clause 20) it also
     /// reads the thread, read-only, and answers the arguments the person
-    /// reads before answering: `subject` and `from`, which the caller
-    /// writes into the call over any value the model gave. A thread not in
+    /// reads before answering, `subject` and `from`, and the `message_uids`
+    /// the run then moves, with the inbox's `uidvalidity` (clause 47), which
+    /// the caller writes into the call
+    /// over any value the model gave. A thread not in
     /// `INBOX`, a mailbox with no Trash folder, or a server that cannot move
     /// safely is refused here, so no person is asked about it. `mail.archive`
     /// is admitted the same way, its Archive folder in place of Trash (the
@@ -489,7 +498,7 @@ impl MailTools {
         let mailbox = self.mailbox_for(args, acting).await?;
         let request = Request::parse(tool_name, args)?;
         let shown = match &request {
-            Request::Move { thread_id, to } => {
+            Request::Move { thread_id, to, .. } => {
                 let read = shown_for_move(self.connector.as_ref(), &mailbox, thread_id, *to);
                 match tokio::time::timeout(CALL_TIMEOUT, read).await {
                     Ok(shown) => shown?,
@@ -782,9 +791,13 @@ enum Request {
         thread_id: String,
     },
     /// `mail.delete` (to Trash) and `mail.archive` (to Archive).
+    /// `bound` is what the admission read, the only messages the run moves;
+    /// a call approved before it was stored has none, and its run moves the
+    /// thread's messages then in `INBOX`.
     Move {
         thread_id: String,
         to: MoveTo,
+        bound: Option<MoveBound>,
     },
     /// `mail.attachment`: one part of one message, saved to the person's
     /// files.
@@ -1330,10 +1343,12 @@ impl Request {
             "mail.delete" => Ok(Request::Move {
                 thread_id: thread_id(args)?,
                 to: MoveTo::Trash,
+                bound: MoveBound::parse(args),
             }),
             "mail.archive" => Ok(Request::Move {
                 thread_id: thread_id(args)?,
                 to: MoveTo::Archive,
+                bound: MoveBound::parse(args),
             }),
             "mail.attachment" => Ok(Request::Attachment {
                 folder: FolderKind::parse(args)?,
@@ -1402,18 +1417,7 @@ impl Request {
         // Written by the admission over anything the model gave; a value
         // that is not a list of uids is as good as none, and the run then
         // refuses.
-        let message_uids = args
-            .get("message_uids")
-            .and_then(Value::as_array)
-            .and_then(|uids| {
-                uids.iter()
-                    .map(|uid| {
-                        uid.as_u64()
-                            .filter(|uid| (1..=u64::from(u32::MAX)).contains(uid))
-                            .map(|uid| uid as u32)
-                    })
-                    .collect::<Option<Vec<u32>>>()
-            });
+        let message_uids = args.get("message_uids").and_then(uid_list);
         Ok(Request::Forward {
             folder,
             thread_id,
@@ -1460,8 +1464,12 @@ async fn run(
             )
             .await
         }
-        Request::Move { thread_id, to } => {
-            return move_thread(connector, mailbox, thread_id, *to).await
+        Request::Move {
+            thread_id,
+            to,
+            bound,
+        } => {
+            return move_thread(connector, mailbox, thread_id, *to, bound.as_ref()).await
         }
         Request::Attachment { .. } => {
             unreachable!("an attachment is saved by MailTools::invoke, with its file services")
@@ -2152,10 +2160,53 @@ fn shown_text(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// A list of message uids; `None` for any other value.
+fn uid_list(value: &Value) -> Option<Vec<u32>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|uid| {
+            uid.as_u64()
+                .and_then(|uid| u32::try_from(uid).ok())
+                .filter(|uid| *uid > 0)
+        })
+        .collect()
+}
+
+/// The messages a move is bound to, as its admission wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MoveBound {
+    uids: Vec<u32>,
+    /// The inbox's `UIDVALIDITY` the uids were read under, as stored; null
+    /// where the server gave none.
+    uidvalidity: Value,
+}
+
+impl MoveBound {
+    /// `None` for a call stored without `message_uids`. A value that is no
+    /// list of uids names none, so that it never widens the move to the
+    /// whole thread.
+    fn parse(args: &Value) -> Option<Self> {
+        match args.get("message_uids") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Self {
+                uids: uid_list(value).unwrap_or_default(),
+                uidvalidity: args.get("uidvalidity").cloned().unwrap_or(Value::Null),
+            }),
+        }
+    }
+
+    /// Whether the uids still name the messages they were read as.
+    fn holds_in(&self, status: &FolderStatus) -> bool {
+        self.uidvalidity.is_null() || self.uidvalidity == json!(status.uidvalidity)
+    }
+}
+
 /// The admission's read for `mail.delete` and `mail.archive` before the
-/// gate: the plan's refusals, the thread's presence in `INBOX`, and what the
+/// gate: the plan's refusals, the thread's presence in `INBOX`, what the
 /// person reads: `subject`, the oldest message's subject, and `from`, the
-/// distinct senders, oldest first. Read-only: `EXAMINE`, headers by
+/// distinct senders, oldest first; and `message_uids`, the messages the run
+/// moves, with the inbox's `uidvalidity`. Read-only: `EXAMINE`, headers by
 /// `BODY.PEEK`.
 async fn shown_for_move(
     connector: &dyn MailConnector,
@@ -2190,23 +2241,31 @@ async fn shown_for_move(
                 }
             }
         }
-        Ok(vec![("subject", json!(subject)), ("from", json!(from))])
+        let uids: Vec<u32> = messages.iter().map(|f| f.uid).collect();
+        Ok(vec![
+            ("subject", json!(subject)),
+            ("from", json!(from)),
+            ("message_uids", json!(uids)),
+            ("uidvalidity", json!(status.uidvalidity)),
+        ])
     }
     .await;
     session.logout().await;
     shown
 }
 
-/// `mail.delete` and `mail.archive`: the thread's `INBOX` messages at the
-/// run moved to Trash or the Archive folder, by `UID MOVE`, else by `UID
-/// COPY`, `UID STORE +FLAGS (\Deleted)` and `UID EXPUNGE` of exactly those
-/// UIDs. The folder moved to is never selected and a plain `EXPUNGE` is
-/// never sent.
+/// `mail.delete` and `mail.archive`: the thread's `INBOX` messages among
+/// `bound`, those the admission read, moved to Trash or the Archive
+/// folder, by `UID MOVE`, else by `UID COPY`, `UID STORE +FLAGS (\Deleted)`
+/// and `UID EXPUNGE` of exactly those UIDs. With no `bound` (a call stored
+/// without uids) every message of the thread at the run moves. The folder
+/// moved to is never selected and a plain `EXPUNGE` is never sent.
 async fn move_thread(
     connector: &dyn MailConnector,
     mailbox: &ToolMailbox,
     thread_id: &str,
     to: MoveTo,
+    bound: Option<&MoveBound>,
 ) -> Result<Value, SealSessionError> {
     let mut session = ImapSession::open(connector, &mailbox.settings, &mailbox.auth)
         .await
@@ -2214,6 +2273,9 @@ async fn move_thread(
     let answer = async {
         let (folder, how) = move_plan(&mut session, to).await?;
         let status = session.select(FOLDER).await.map_err(session_error)?;
+        if bound.is_some_and(|bound| !bound.holds_in(&status)) {
+            return Err(invalid(RENUMBERED));
+        }
         let messages = thread_messages(
             &mut session,
             &status,
@@ -2222,8 +2284,19 @@ async fn move_thread(
             FolderKind::Inbox,
         )
         .await?;
-        let uids: Vec<u32> = messages.iter().map(|f| f.uid).collect();
+        let uids: Vec<u32> = messages
+            .iter()
+            .map(|f| f.uid)
+            .filter(|uid| bound.is_none_or(|bound| bound.uids.contains(uid)))
+            .collect();
+        let gone: Vec<u32> = bound
+            .iter()
+            .flat_map(|bound| bound.uids.iter().copied())
+            .filter(|uid| !uids.contains(uid))
+            .collect();
         match how {
+            // An empty set is no sequence set: nothing is sent.
+            _ if uids.is_empty() => {}
             MoveHow::Move => session
                 .uid_move(&uids, &folder)
                 .await
@@ -2249,6 +2322,9 @@ async fn move_thread(
             "message_uids": uids,
         });
         answer[to.result_key()] = json!(folder);
+        if !gone.is_empty() {
+            answer["gone_uids"] = json!(gone);
+        }
         Ok(answer)
     }
     .await;
