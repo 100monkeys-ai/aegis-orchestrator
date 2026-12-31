@@ -27,7 +27,7 @@ use crate::infrastructure::repositories::{
 };
 use crate::infrastructure::workflow_parser::WorkflowParser;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -149,6 +149,8 @@ struct Records {
     /// A run with no other above it is recorded with this status once the gate
     /// is open.
     held_record: Mutex<Option<(ExecutionStatus, Arc<Semaphore>)>>,
+    /// How often the agents of a workflow run were asked for.
+    agents_read: AtomicUsize,
     /// This run cannot be read once a run below another is being recorded.
     unreadable: Mutex<Option<ExecutionId>>,
     recording_below: AtomicBool,
@@ -260,6 +262,7 @@ impl ExecutionRepository for Records {
         tenant_id: &TenantId,
         run: uuid::Uuid,
     ) -> Result<Vec<Execution>, RepositoryError> {
+        self.agents_read.fetch_add(1, Ordering::SeqCst);
         self.inner
             .find_by_workflow_execution_for_tenant(tenant_id, run)
             .await
@@ -432,6 +435,19 @@ impl Node {
         run.id
     }
 
+    /// A running run on record below `above`, which no supervisor runs.
+    async fn on_record_below(&self, above: ExecutionId) -> ExecutionId {
+        let above = self.records.find_by_id_unscoped(above).await.unwrap();
+        let above = above.expect("on record");
+        let mut run = Execution::new_child(AgentId::new(), self.work(), 1, &above).unwrap();
+        run.start();
+        self.records
+            .save_for_tenant(&self.tenant, &run)
+            .await
+            .unwrap();
+        run.id
+    }
+
     /// The input of work a state of `workflow_run` starts.
     fn work_in(&self, workflow_run: Option<ExecutionId>) -> ExecutionInput {
         ExecutionInput {
@@ -486,20 +502,46 @@ impl Node {
             .await
     }
 
-    /// The one run on record below `parent`.
+    /// Waits until a run below another is being recorded.
+    async fn recording_below(&self) {
+        timeout(SOON, async {
+            while !self.records.recording_below.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a run below is being recorded");
+    }
+
+    /// The run below `parent`, once it is on record.
     async fn recorded_below(&self, parent: ExecutionId) -> ExecutionId {
-        let recent = self
-            .records
-            .find_recent_for_tenant(&self.tenant, 10, 0)
-            .await
-            .unwrap();
-        let below: Vec<_> = recent
-            .iter()
-            .filter(|e| e.hierarchy.parent_execution_id == Some(parent))
-            .map(|e| e.id)
-            .collect();
-        assert_eq!(below.len(), 1, "one run below is on record");
-        below[0]
+        timeout(SOON, async {
+            loop {
+                let recent = self
+                    .records
+                    .find_recent_for_tenant(&self.tenant, 10, 0)
+                    .await
+                    .unwrap();
+                let below = |e: &&Execution| e.hierarchy.parent_execution_id == Some(parent);
+                if let Some(found) = recent.iter().find(below) {
+                    return found.id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a run below is on record")
+    }
+
+    /// Waits until the container of `id` is at work.
+    async fn at_work(&self, id: ExecutionId) {
+        timeout(SOON, async {
+            while !self.containers.at_work.lock().unwrap().contains(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run is at work");
     }
 
     async fn cancel(&self, id: ExecutionId) {
@@ -748,6 +790,80 @@ async fn a_run_whose_end_cannot_be_written_still_has_the_runs_below_it_cancelled
     assert_eq!(node.status(run).await, ExecutionStatus::Cancelled);
 }
 
+/// When neither the run's own end nor that of one below it can be written, the
+/// error names both.
+#[tokio::test]
+async fn a_run_whose_end_cannot_be_written_names_the_runs_left_below_it() {
+    let slow = make_agent("slow", None, None);
+    let node = node(&[&slow], &[&slow]).await;
+    let run = node.on_record(ExecutionStatus::Running).await;
+    let stuck = node.start_below(run, &slow).await.unwrap();
+    let other = node.start_below(run, &slow).await.unwrap();
+    node.records.unendable.lock().unwrap().extend([run, stuck]);
+
+    let error = node
+        .service
+        .cancel_execution_for_tenant(&node.tenant, run)
+        .await
+        .expect_err("the run's end was not written")
+        .to_string();
+
+    assert!(error.contains(&run.to_string()), "{error}");
+    assert!(error.contains(&stuck.to_string()), "{error}");
+    assert!(!error.contains(&other.to_string()), "{error}");
+}
+
+/// A run that was told to stop starts nothing more below it, also while its
+/// record does not read "cancelled" because its end could not be written.
+#[tokio::test]
+async fn nothing_starts_below_a_stopped_run_whose_end_is_not_on_record() {
+    let slow = make_agent("slow", None, None);
+    let node = node(&[&slow], &[&slow]).await;
+    let run = node.start(&slow).await;
+    node.at_work(run).await;
+    node.records.unendable.lock().unwrap().push(run);
+    node.service
+        .cancel_execution_for_tenant(&node.tenant, run)
+        .await
+        .expect_err("the run's end was not written");
+    assert_eq!(node.status(run).await, ExecutionStatus::Running);
+
+    let refused = node
+        .start_below(run, &slow)
+        .await
+        .expect_err("the start is refused");
+
+    assert!(refused.to_string().contains("was cancelled"), "{refused}");
+    assert_eq!(*node.containers.at_work.lock().unwrap(), [run]);
+}
+
+/// The same for a run that was already being recorded when the one above it
+/// was told to stop: it is cancelled and does not go to work.
+#[tokio::test]
+async fn a_run_recorded_while_the_one_above_is_stopped_does_not_go_to_work() {
+    let slow = make_agent("slow", None, None);
+    let node = node(&[&slow], &[&slow]).await;
+    let run = node.start(&slow).await;
+    node.at_work(run).await;
+    node.records.unendable.lock().unwrap().push(run);
+    let gate = Arc::new(Semaphore::new(0));
+    *node.records.held_start.lock().unwrap() = Some(gate.clone());
+    let (service, agent, input) = (node.service.clone(), slow.id, node.work());
+    let starting =
+        tokio::spawn(async move { service.start_child_execution(agent, input, run).await });
+    node.recording_below().await;
+    node.service
+        .cancel_execution_for_tenant(&node.tenant, run)
+        .await
+        .expect_err("the run's end was not written");
+
+    gate.add_permits(1);
+
+    let below = starting.await.unwrap().unwrap();
+    assert_eq!(node.ended(below).await, ExecutionStatus::Cancelled);
+    assert_eq!(*node.containers.at_work.lock().unwrap(), [run]);
+}
+
 /// A run below whose cancel takes long keeps no other waiting.
 #[tokio::test]
 async fn a_slow_cancel_below_keeps_no_other_waiting() {
@@ -781,9 +897,11 @@ async fn a_start_given_up_leaves_no_run_nobody_runs() {
     let gate = Arc::new(Semaphore::new(0));
     *node.records.held_read.lock().unwrap() = Some((run, gate.clone()));
 
-    let start = node.start_below(run, &quick);
-    let gave_up = timeout(Duration::from_millis(300), start).await;
-    assert!(gave_up.is_err(), "the read of the parent is held");
+    // The start is dropped as soon as the run below is being recorded.
+    tokio::select! {
+        _ = node.start_below(run, &quick) => panic!("the read of the parent is held"),
+        () = node.recording_below() => {}
+    }
     gate.add_permits(1);
 
     let below = node.recorded_below(run).await;
@@ -819,7 +937,8 @@ async fn a_run_started_while_the_cancel_works_is_cancelled_too() {
     let slow = make_agent("slow", None, None);
     let node = node(&[&slow], &[&slow]).await;
     let run = node.on_record(ExecutionStatus::Running).await;
-    let child = node.start_below(run, &slow).await.unwrap();
+    // With no supervisor here, nothing but its record says that it is stopped.
+    let child = node.on_record_below(run).await;
     let gate = node.hold_end(child);
     let (service, tenant) = (node.service.clone(), node.tenant.clone());
     let cancel =
@@ -852,32 +971,11 @@ async fn a_cancel_during_the_start_of_the_handlers_agent_leaves_no_run_nobody_ru
     *node.records.held_start.lock().unwrap() = Some(gate.clone());
 
     let run = node.start(&worker).await;
-    timeout(SOON, async {
-        while !node.records.recording_below.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the handler's agent is being started");
+    node.recording_below().await;
     node.cancel(run).await;
     gate.add_permits(1);
 
-    let below = timeout(SOON, async {
-        loop {
-            let recent = node
-                .records
-                .find_recent_for_tenant(&node.tenant, 10, 0)
-                .await
-                .unwrap();
-            let below = |e: &&Execution| e.hierarchy.parent_execution_id == Some(run);
-            if let Some(found) = recent.iter().find(below) {
-                return found.id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the handler's agent is on record");
+    let below = node.recorded_below(run).await;
     assert_eq!(node.ended(below).await, ExecutionStatus::Cancelled);
     assert_eq!(node.status(run).await, ExecutionStatus::Cancelled);
     assert_eq!(*node.containers.at_work.lock().unwrap(), [run]);
@@ -982,6 +1080,38 @@ async fn an_agent_left_by_a_cancelled_workflow_run_is_tried_again() {
     assert_eq!(node.status(agent).await, ExecutionStatus::Running);
     assert_eq!(agents.cancel_agents_of(cancelled).await, 1);
     assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
+}
+
+/// Two cancels of a workflow run at the same time are one pass over its
+/// agents, on which both wait; a later one is a pass of its own.
+#[tokio::test]
+async fn two_cancels_of_a_workflow_run_at_once_ask_for_its_agents_once() {
+    let node = node(&[], &[]).await;
+    let cancelled = node.workflow_run(ExecutionStatus::Cancelled).await;
+    let agent = node
+        .on_record_in(Some(cancelled), ExecutionStatus::Running)
+        .await;
+    let gate = node.hold_end(agent);
+    let agents = Arc::new(CancelledRunAgents::new(
+        node.service.clone(),
+        node.records.clone(),
+        node.workflow_runs.clone(),
+    ));
+    let ask = || {
+        let agents = agents.clone();
+        tokio::spawn(async move { agents.cancel_agents_of(cancelled).await })
+    };
+
+    let (first, second) = (ask(), ask());
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(node.records.agents_read.load(Ordering::SeqCst), 1);
+    assert!(!first.is_finished() && !second.is_finished());
+    gate.add_permits(1);
+
+    assert_eq!((first.await.unwrap(), second.await.unwrap()), (1, 1));
+    assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
+    assert_eq!(agents.cancel_agents_of(cancelled).await, 0);
+    assert_eq!(node.records.agents_read.load(Ordering::SeqCst), 2);
 }
 
 /// Nothing starts in a workflow run that was cancelled, below an agent of it

@@ -22,7 +22,7 @@ use tonic::transport::Channel;
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
 use crate::application::cluster::peer_prober::{FenceAnswer, PeerTransport, ProbeAnswer};
 use crate::application::cluster::refusal::told;
-use crate::application::cluster::LeftBelow;
+use crate::application::cluster::{LeftBelow, OwnerCouldNotEnd};
 use crate::domain::cluster::{NodeId, NodeRole, NodeTokenClaims};
 use crate::domain::cluster_membership::{MemberState, NodeIncarnation, NodeProcess};
 use crate::infrastructure::aegis_cluster_proto::{
@@ -265,6 +265,12 @@ pub(crate) fn cancel_failure(
         if let Ok(left) = serde_json::from_slice(status.details()) {
             return LeftBelow { execution_id, left }.into();
         }
+    }
+    // `INTERNAL` is what an owner answers when it could not end the run. A
+    // connection that broke may read the same here, but carries its cause.
+    let answered = std::error::Error::source(&status).is_none();
+    if status.code() == tonic::Code::Internal && answered {
+        return anyhow::Error::new(status).context(OwnerCouldNotEnd { execution_id });
     }
     anyhow::Error::new(status).context(format!("CancelExecution {address}"))
 }
@@ -629,5 +635,28 @@ mod cancel_answer_tests {
         let other = cancel_refusal(&anyhow::anyhow!("Execution not found"));
         let error = cancel_failure(other, "b:50056", execution_id);
         assert!(error.downcast_ref::<LeftBelow>().is_none());
+    }
+
+    /// The owner's word that it could not end a run is told apart from an
+    /// owner that was not reached, or that did not take the cancel.
+    #[test]
+    fn an_owner_that_could_not_end_a_run_is_told_apart_from_one_not_reached() {
+        use crate::application::cluster::OwnerCouldNotEnd;
+        let execution_id = ExecutionId::new();
+        let answered = cancel_refusal(&anyhow::anyhow!("no answer from the records"));
+        let error = cancel_failure(answered, "b:50056", execution_id);
+        let told = error.downcast_ref::<OwnerCouldNotEnd>();
+        assert_eq!(told, Some(&OwnerCouldNotEnd { execution_id }), "{error}");
+
+        let mut cut = tonic::Status::internal("the connection was cut");
+        cut.set_source(std::sync::Arc::new(std::io::Error::other("reset")));
+        for status in [
+            cut,
+            tonic::Status::unavailable("not reached"),
+            tonic::Status::failed_precondition("this node runs no executions"),
+        ] {
+            let error = cancel_failure(status, "b:50056", execution_id);
+            assert!(!error.is::<OwnerCouldNotEnd>(), "{error}");
+        }
     }
 }

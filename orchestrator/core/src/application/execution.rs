@@ -753,8 +753,8 @@ enum CancelledOne {
     ByOwner,
     /// It has ended; the runs below it are left to this node.
     Here,
-    /// It was told to stop, but its end could not be written, for this
-    /// reason; the runs below it are left to this node.
+    /// It was told to stop, but its end could not be written, here or by its
+    /// owner, for this reason; the runs below it are left to this node.
     EndNotWritten(anyhow::Error),
 }
 
@@ -1535,9 +1535,17 @@ impl StandardExecutionService {
         Ok(run.is_some_and(|run| run.status == ExecutionStatus::Cancelled))
     }
 
+    /// Whether the run `id`, supervised here, was told to stop. Its record
+    /// says so only once its end is written.
+    fn was_told_to_stop(&self, id: ExecutionId) -> bool {
+        self.cancellation_tokens
+            .get(&id)
+            .is_some_and(|token| token.is_cancelled())
+    }
+
     /// Whether the run `id` may not go to work although it was just
-    /// recorded: it has ended already, or `parent` or its workflow run was
-    /// cancelled.
+    /// recorded: it has ended already, `parent` was told to stop, or `parent`
+    /// or its workflow run was cancelled.
     async fn was_stopped_while_starting(
         &self,
         tenant_id: &TenantId,
@@ -1550,6 +1558,9 @@ impl StandardExecutionService {
             return Ok(true);
         }
         if let Some(parent) = parent {
+            if self.was_told_to_stop(parent) {
+                return Ok(true);
+            }
             let parent = self
                 .repository
                 .find_by_id_for_tenant(tenant_id, parent)
@@ -1563,9 +1574,10 @@ impl StandardExecutionService {
     }
 
     /// The last step of a start, once the run is recorded and its `token` can
-    /// be found. A cancel writes its end first and reads the runs below it
-    /// after, so one that came while this run was being started either found
-    /// this run, or is found here. What cannot be read stops the start.
+    /// be found. A cancel stops its run and writes its end first, and reads
+    /// the runs below it after, so one that came while this run was being
+    /// started either found this run, or is found here. What cannot be read
+    /// stops the start.
     async fn stop_if_cancelled_while_starting(
         &self,
         tenant_id: &TenantId,
@@ -1625,10 +1637,16 @@ impl StandardExecutionService {
         // whatever became of its own record.
         tracing::warn!(execution_id = %id, error = %error, "The end of a cancelled run could not be recorded");
         let below = match self.cancel_below(tenant_id, id).await {
-            Ok(()) => "the runs below it were cancelled",
+            Ok(()) => "the runs below it were cancelled".to_string(),
             Err(e) => {
                 tracing::warn!(execution_id = %id, error = %e, "Not every run below a cancelled one was cancelled");
-                "not every run below it could be cancelled"
+                match e.downcast_ref::<crate::application::cluster::LeftBelow>() {
+                    Some(below) if !below.left.is_empty() => format!(
+                        "these runs below it could not be cancelled: {}",
+                        below.named()
+                    ),
+                    _ => "the runs below it could not be read, so some may go on".to_string(),
+                }
             }
         };
         Err(error.context(format!(
@@ -1661,6 +1679,9 @@ impl StandardExecutionService {
                             }
                             Err(e) if e.is::<crate::application::cluster::LeftBelow>() => {
                                 return Err(e);
+                            }
+                            Err(e) if e.is::<crate::application::cluster::OwnerCouldNotEnd>() => {
+                                return Ok(CancelledOne::EndNotWritten(e));
                             }
                             Err(e) => {
                                 tracing::warn!(execution_id = %id, owner = %owner, error = %e, "Cancel not forwarded; the owner stops it at its next check of the record")
@@ -11880,6 +11901,30 @@ mod tests {
         assert_eq!(error.downcast_ref::<LeftBelow>(), Some(&told), "{error}");
     }
 
+    /// An owner that answers that it could not end the run is no success: the
+    /// caller is told, and the runs below are cancelled from here.
+    #[tokio::test]
+    async fn a_run_its_owner_could_not_end_is_told_and_the_runs_below_are_cancelled() {
+        use crate::application::cluster::{LeftBelow, OwnerCouldNotEnd};
+        let execution_id = ExecutionId::new();
+        let answers = vec![Err(OwnerCouldNotEnd { execution_id }.into()), Ok(true)];
+        let (run, below, asked, answer) = cancel_owned_elsewhere(answers).await;
+        let error = answer.expect_err("the run's end is not on record");
+        assert!(error.to_string().contains(&run.id.to_string()), "{error}");
+        assert!(!error.is::<LeftBelow>(), "the run's end is not on record");
+        assert_eq!(asked, vec![run.id, below.id]);
+    }
+
+    /// An owner that is not reached finds the cancel on the record, so that
+    /// stays no error.
+    #[tokio::test]
+    async fn a_cancel_that_does_not_reach_the_owner_is_left_to_the_record() {
+        let answers = vec![Err(anyhow!("the owner did not answer"))];
+        let (run, _, asked, answer) = cancel_owned_elsewhere(answers).await;
+        answer.unwrap();
+        assert_eq!(asked, vec![run.id]);
+    }
+
     fn drain_service(repo: Arc<InMemoryExecutionRepository>) -> StandardExecutionService {
         StandardExecutionService::new(
             Arc::new(InMemoryAgentRepository::new()),
@@ -15951,7 +15996,8 @@ impl ExecutionService for StandardExecutionService {
             self.refuse_unrecorded_run(&tenant_id, run).await?;
         }
 
-        if parent.status == ExecutionStatus::Cancelled {
+        let told_to_stop = self.was_told_to_stop(parent_execution_id);
+        if told_to_stop || parent.status == ExecutionStatus::Cancelled {
             return Err(anyhow!(
                 "Execution {parent_execution_id} was cancelled; nothing more is started below it"
             ));

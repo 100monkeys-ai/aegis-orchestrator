@@ -28,6 +28,19 @@ pub struct LeftBelow {
 /// The most runs a [`LeftBelow`] names in its sentence.
 const MOST_NAMED: usize = 10;
 
+impl LeftBelow {
+    /// The runs in `left`, for a sentence: the first few by name, and how
+    /// many more there are.
+    pub fn named(&self) -> String {
+        let named = self.left.iter().take(MOST_NAMED);
+        let mut left: Vec<String> = named.map(ToString::to_string).collect();
+        if self.left.len() > MOST_NAMED {
+            left.push(format!("and {} more", self.left.len() - MOST_NAMED));
+        }
+        left.join(", ")
+    }
+}
+
 impl std::fmt::Display for LeftBelow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let id = self.execution_id;
@@ -37,20 +50,34 @@ impl std::fmt::Display for LeftBelow {
                 "Execution {id} has stopped, but the runs below it could not be read, so some may go on. Cancel it again to try them again."
             );
         }
-        let named = self.left.iter().take(MOST_NAMED);
-        let mut left: Vec<String> = named.map(ToString::to_string).collect();
-        if self.left.len() > MOST_NAMED {
-            left.push(format!("and {} more", self.left.len() - MOST_NAMED));
-        }
         write!(
             f,
             "Execution {id} has stopped, but these runs below it could not be cancelled: {}. Cancel it again to try them again.",
-            left.join(", ")
+            self.named()
         )
     }
 }
 
 impl std::error::Error for LeftBelow {}
+
+/// The node that owns the run `execution_id` answered that it could not end
+/// it: the cancel arrived, and the run's end may not be on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerCouldNotEnd {
+    pub execution_id: ExecutionId,
+}
+
+impl std::fmt::Display for OwnerCouldNotEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The node that runs execution {} could not end it",
+            self.execution_id
+        )
+    }
+}
+
+impl std::error::Error for OwnerCouldNotEnd {}
 
 /// Sends a recorded cancel to the node that owns the execution.
 #[async_trait]
@@ -58,7 +85,9 @@ pub trait CancelForwarder: Send + Sync {
     /// `Ok(true)` when the owner accepted it (it owns the run and told its
     /// supervisor to stop, or the run had ended). An error that is a
     /// [`LeftBelow`] is the owner's word that the run has stopped and what is
-    /// left below it.
+    /// left below it; one that is an [`OwnerCouldNotEnd`] is its word that it
+    /// could not end the run. After any other the owner may not have been
+    /// reached.
     async fn forward(
         &self,
         owner: NodeId,
