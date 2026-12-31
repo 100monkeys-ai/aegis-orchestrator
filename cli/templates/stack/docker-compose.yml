@@ -21,7 +21,7 @@ services:
       POSTGRES_PASSWORD: aegis
       POSTGRES_DB: aegis
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh
@@ -53,11 +53,11 @@ services:
       - ES_SEEDS=
       - ES_VERSION=v7
     ports:
-      - "7233:7233"   # gRPC endpoint for clients and workers
-      - "6933:6933"   # gRPC endpoint for history service
-      - "6934:6934"   # gRPC endpoint for matching service
-      - "6935:6935"   # gRPC endpoint for worker service
-      - "6939:6939"   # gRPC endpoint for frontend service
+      - "127.0.0.1:7233:7233"   # gRPC endpoint for clients and workers
+      - "127.0.0.1:6933:6933"   # gRPC endpoint for history service
+      - "127.0.0.1:6934:6934"   # gRPC endpoint for matching service
+      - "127.0.0.1:6935:6935"   # gRPC endpoint for worker service
+      - "127.0.0.1:6939:6939"   # gRPC endpoint for frontend service
     networks:
       - aegis-network
     volumes:
@@ -80,7 +80,7 @@ services:
       - TEMPORAL_ADDRESS=temporal:7233
       - TEMPORAL_CORS_ORIGINS=http://localhost:3000
     ports:
-      - "8233:8080"   # Access UI at http://localhost:8233
+      - "127.0.0.1:8233:8080"   # Access UI at http://localhost:8233
     networks:
       - aegis-network
     restart: unless-stopped
@@ -117,7 +117,7 @@ services:
       - NODE_ENV=development
       - LOG_LEVEL=info
     ports:
-      - "3000:3000"   # HTTP API for workflow registration
+      - "127.0.0.1:3000:3000"   # HTTP API for workflow registration
     networks:
       - aegis-network
     volumes:
@@ -174,9 +174,9 @@ services:
       # Cluster gRPC Port (ADR-059)
       - AEGIS_CLUSTER_PORT=${AEGIS_CLUSTER_PORT:-50056}
     ports:
-      - "8088:8088"   # AEGIS HTTP API
-      - "50051:50051" # gRPC for worker activities
-      - "2049:2049"   # NFS Server Gateway
+      - "127.0.0.1:8088:8088"   # AEGIS HTTP API
+      - "127.0.0.1:50051:50051" # gRPC for worker activities
+      - "127.0.0.1:2049:2049"   # NFS Server Gateway
       # {{AEGIS_METRICS_PORT_EXPOSE}}
       # {{AEGIS_CLUSTER_PORT_EXPOSE}}
     networks:
@@ -217,8 +217,8 @@ services:
       # Linux native / WSL2 → 127.0.0.1  |  Docker Desktop → host.docker.internal
       - SEAL_GATEWAY_NFS_HOST=${AEGIS_NFS_HOST:-127.0.0.1}
     ports:
-      - "8089:8089"   # HTTP REST API + Management UI (http://localhost:8089/)
-      - "50055:50055" # gRPC API
+      - "127.0.0.1:8089:8089"   # HTTP REST API + Management UI (http://localhost:8089/)
+      - "127.0.0.1:50055:50055" # gRPC API
     networks:
       - aegis-network
     volumes:
@@ -240,9 +240,9 @@ services:
     environment:
       - COLLECTOR_OTLP_ENABLED=true
     ports:
-      - "16686:16686" # UI
-      - "4317:4317"   # OTLP gRPC
-      - "4318:4318"   # OTLP HTTP
+      - "127.0.0.1:16686:16686" # UI
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
+      - "127.0.0.1:4318:4318"   # OTLP HTTP
     networks:
       - aegis-network
     restart: unless-stopped
@@ -267,7 +267,7 @@ services:
     #           count: all
     #           capabilities: [gpu]
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama-models:/root/.ollama/models
     networks:
@@ -295,9 +295,9 @@ services:
     profiles: [storage]
     command: 'master -ip=seaweedfs-master -ip.bind=0.0.0.0 -metricsPort=9324'
     ports:
-      - "9333:9333"  # HTTP API + Admin Web UI
-      - "19333:19333" # gRPC
-      - "9324:9324"  # Metrics
+      - "127.0.0.1:9333:9333"  # HTTP API + Admin Web UI
+      - "127.0.0.1:19333:19333" # gRPC
+      - "127.0.0.1:9324:9324"  # Metrics
     volumes:
       - seaweedfs-master-data:/data
     networks:
@@ -313,9 +313,9 @@ services:
     depends_on:
       - seaweedfs-master
     ports:
-      - "8080:8080"   # HTTP API
-      - "18080:18080" # gRPC
-      - "9325:9325"   # Metrics
+      - "127.0.0.1:8080:8080"   # HTTP API
+      - "127.0.0.1:18080:18080" # gRPC
+      - "127.0.0.1:9325:9325"   # Metrics
     volumes:
       - seaweedfs-volume-data:/data
     networks:
@@ -334,9 +334,9 @@ services:
       - seaweedfs-master
       - seaweedfs-volume
     ports:
-      - "8888:8888"   # HTTP API (main interface for AEGIS)
-      - "18888:18888" # gRPC
-      - "9326:9326"   # Metrics
+      - "127.0.0.1:8888:8888"   # HTTP API (main interface for AEGIS)
+      - "127.0.0.1:18888:18888" # gRPC
+      - "127.0.0.1:9326:9326"   # Metrics
     volumes:
       - seaweedfs-filer-data:/data
     networks:
@@ -352,7 +352,7 @@ services:
     depends_on:
       - seaweedfs-filer
     ports:
-      - "7333:7333"   # WebDAV + Web UI
+      - "127.0.0.1:7333:7333"   # WebDAV + Web UI
     networks:
       - aegis-network
     restart: unless-stopped

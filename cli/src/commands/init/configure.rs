@@ -289,8 +289,9 @@ impl ConfigWizard {
         let env_content = self.render_env(&node_config, components)?;
 
         let metrics_port_expose = if node_config.advanced.enable_metrics {
+            // On the loopback, as every port in the template (ITEM-232).
             format!(
-                "- \"{port}:{port}\"",
+                "- \"127.0.0.1:{port}:{port}\"",
                 port = node_config.advanced.metrics_port
             )
         } else {
@@ -299,6 +300,8 @@ impl ConfigWizard {
         let compose_content =
             compose_content.replace("# {{AEGIS_METRICS_PORT_EXPOSE}}", &metrics_port_expose);
 
+        // The cluster port (ADR-059) stays on every interface: other nodes
+        // dial it, and only when the operator enables clustering.
         let cluster_port_expose = if node_config.advanced.enable_cluster {
             format!(
                 "- \"{port}:{port}\"",
@@ -2175,6 +2178,37 @@ mod tests {
         assert!(!format!("{:?}", config.advanced.gemini_api_key).contains(SENTINEL));
         assert!(!format!("{:?}", config.advanced.cluster_token).contains(SENTINEL));
         assert!(!format!("{:?}", config.advanced.database_url).contains(SENTINEL));
+    }
+
+    /// aegis-architecture ITEM-232: the stack `aegis init` writes (and
+    /// `aegis update` rewrites) publishes every port on the loopback, as the
+    /// daemon's own config binds it (`bind_address` 127.0.0.1).
+    #[test]
+    fn the_stack_template_publishes_every_port_on_the_loopback_only() {
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../templates/stack/docker-compose.yml"))
+                .expect("the compose template parses");
+        let mut published = 0;
+        for (name, service) in compose["services"]
+            .as_mapping()
+            .expect("the template has services")
+        {
+            let name = name.as_str().unwrap_or("?");
+            let Some(ports) = service["ports"].as_sequence() else {
+                continue;
+            };
+            for port in ports {
+                let port = port
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name}: a ports entry is a quoted string"));
+                published += 1;
+                assert!(
+                    port.starts_with("127.0.0.1:"),
+                    "{name}: {port} is not published on the loopback"
+                );
+            }
+        }
+        assert!(published > 0, "the template publishes no port at all");
     }
 
     /// Run the wizard with its defaults, for a stack in `dir`.
