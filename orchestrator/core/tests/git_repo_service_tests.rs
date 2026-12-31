@@ -2885,3 +2885,177 @@ async fn a_bindings_note_is_kept_and_its_owner_edits_or_clears_it() {
         .await;
     assert!(matches!(res, Err(GitRepoError::BindingNotFound)), "{res:?}");
 }
+
+// ===========================================================================
+// A node that keeps its volumes in a folder of the host
+// ===========================================================================
+
+/// Commit `text` as the file `name` on the branch HEAD of `repo` is on.
+fn commit_file(repo: &git2::Repository, name: &str, text: &str) {
+    std::fs::write(repo.workdir().unwrap().join(name), text).unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new(name)).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = git2::Signature::now("Upstream", "upstream@example.invalid").unwrap();
+    let parent = repo.head().ok().map(|head| head.peel_to_commit().unwrap());
+    let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, name, &tree, &parents)
+        .unwrap();
+}
+
+/// With `local_host` storage a repository's tree is in the folder its
+/// volume's files are read from, under the storage's mount point: a clone, a
+/// commit, a diff and a refresh work there, and a delete removes it
+/// (aegis-architecture ITEM-670).
+#[tokio::test]
+async fn on_local_host_storage_a_repository_is_where_its_volumes_files_are_read() {
+    use aegis_orchestrator_core::application::file_operations_service::FileOperationsService;
+    use aegis_orchestrator_core::application::storage_router::StorageRouter;
+    use aegis_orchestrator_core::application::volume_manager::StandardVolumeService;
+    use aegis_orchestrator_core::domain::secrets::SensitiveUrl;
+    use aegis_orchestrator_core::domain::storage::StorageProvider;
+    use aegis_orchestrator_core::infrastructure::repositories::{
+        InMemoryAgentRepository, InMemoryExecutionRepository,
+    };
+    use aegis_orchestrator_core::infrastructure::storage::{
+        LocalHostStorageProvider, SealStorageProvider,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut init = git2::RepositoryInitOptions::new();
+    init.initial_head("main");
+    let upstream = git2::Repository::init_opts(tmp.path().join("upstream"), &init).unwrap();
+    commit_file(&upstream, "README.md", "first\n");
+
+    // The storage as the daemon builds it: the node's own behind the router.
+    let mount_point = tmp.path().join("storage");
+    let storage: Arc<dyn StorageProvider> = Arc::new(StorageRouter::new(
+        Arc::new(LocalHostStorageProvider::new(&mount_point).unwrap()),
+        Arc::new(LocalHostStorageProvider::new(tmp.path().join("other")).unwrap()),
+        Arc::new(SealStorageProvider::new()),
+    ));
+    let event_bus = Arc::new(EventBus::new(64));
+    let volume_repo = Arc::new(InMemoryVolumeRepository::new());
+    let volumes = StandardVolumeService::new(
+        volume_repo.clone(),
+        storage.clone(),
+        event_bus.clone(),
+        "http://localhost:8888".to_string(),
+        "local_host",
+    )
+    .unwrap();
+    let user_volumes = Arc::new(UserVolumeService::new(
+        volume_repo.clone() as Arc<dyn VolumeRepository>,
+        Arc::new(volumes) as Arc<dyn VolumeService>,
+        event_bus.clone(),
+        aegis_orchestrator_core::domain::volume::StorageTierLimits::default(),
+    ));
+    let secrets = Arc::new(SecretsManager::from_store(
+        Arc::new(TestSecretStore::new()),
+        event_bus.clone(),
+    ));
+    let fsal = Arc::new(AegisFSAL::new(
+        storage.clone(),
+        volume_repo as Arc<dyn VolumeRepository>,
+        Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        Arc::new(NoopPublisher),
+    ));
+    let files = FileOperationsService::new(
+        fsal.clone(),
+        Arc::new(InMemoryExecutionRepository::new()),
+        Arc::new(InMemoryAgentRepository::new()),
+    );
+    let bindings = Arc::new(InMemoryGitRepoBindingRepository::default());
+    let service = GitRepoService::new(
+        bindings.clone() as Arc<dyn GitRepoBindingRepository>,
+        user_volumes,
+        Arc::new(GitCloneExecutor::new(
+            secrets.clone(),
+            fsal,
+            None::<Arc<EphemeralCliEngine>>,
+        )),
+        secrets,
+        event_bus,
+    )
+    .shared();
+
+    let tenant = TenantId::consumer();
+    let mut binding = service
+        .create_binding(CreateGitRepoCommand::new(
+            tenant.clone(),
+            OWNER,
+            ZaruTier::Pro,
+            "https://git.example.invalid/o/r.git",
+            "app",
+        ))
+        .await
+        .expect("a binding");
+    // The create path admits no local remote, so the stored binding is
+    // pointed at it directly.
+    binding.repo_url = SensitiveUrl::new(format!(
+        "file://{}",
+        tmp.path().join("upstream").display()
+    ));
+    bindings.save(&binding).await.unwrap();
+    let volume_path = format!("/aegis/volumes/{}/{}", tenant, binding.volume_id);
+    let folder = mount_point.join(volume_path.trim_start_matches('/'));
+
+    service.clone_repo(&binding.id).await.expect("a clone");
+    let listed = files
+        .list_directory(&binding.volume_id, &tenant, OWNER, "/")
+        .await
+        .expect("the volume is listed");
+    assert!(
+        listed.iter().any(|entry| entry.name == "README.md"),
+        "the file service does not list the repository's file: {listed:?}"
+    );
+    let read = files
+        .read_file(&binding.volume_id, &tenant, OWNER, "/README.md")
+        .await
+        .expect("the repository's file is read");
+    assert_eq!(read.data, b"first\n");
+
+    storage
+        .write_new_file(
+            &format!("{volume_path}/README.md"),
+            0o644,
+            bytes::Bytes::from_static(b"first, and changed\n"),
+        )
+        .await
+        .expect("a change through the storage");
+    let diff = service
+        .diff(&binding.id, &tenant, OWNER, false)
+        .await
+        .expect("a diff");
+    assert!(diff.contains("first, and changed"), "{diff}");
+    let made = service
+        .commit(&binding.id, &tenant, OWNER, "m", "A", "a@example.invalid")
+        .await
+        .expect("a commit");
+    let head = git2::Repository::open(&folder)
+        .unwrap()
+        .head()
+        .unwrap()
+        .target()
+        .unwrap();
+    assert_eq!(head.to_string(), made);
+
+    commit_file(&upstream, "second.txt", "second\n");
+    service
+        .refresh_repo(&binding.id, &tenant, OWNER)
+        .await
+        .expect("a refresh");
+    let read = files
+        .read_file(&binding.volume_id, &tenant, OWNER, "/second.txt")
+        .await
+        .expect("the file a refresh brought is read");
+    assert_eq!(read.data, b"second\n");
+
+    let deleted = service
+        .delete_binding(&binding.id, &tenant, OWNER)
+        .await
+        .expect("a delete");
+    assert_eq!(deleted, VolumeDeletion::Deleted);
+    assert!(!folder.exists(), "the repository's folder is left behind");
+}

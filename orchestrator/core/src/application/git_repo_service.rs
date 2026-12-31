@@ -945,7 +945,7 @@ impl GitRepoService {
 
         let clone_result = match strategy {
             CloneStrategy::Libgit2 => {
-                let target_dir = match host_path_for_volume(&volume) {
+                let target_dir = match self.clone_executor.host_folder(&volume).await {
                     Ok(p) => p,
                     Err(e) => {
                         self.fail(&mut binding, e.clone()).await;
@@ -1075,10 +1075,15 @@ impl GitRepoService {
         // A HostPath tree is fetched in process; any other volume's by a git
         // step (AEGIS ADR-136 G11).
         let fetched = match &volume.backend {
-            VolumeBackend::HostPath { path } => {
-                self.clone_executor
-                    .fetch_and_checkout(binding, path, credential)
-                    .await
+            VolumeBackend::HostPath { .. } => {
+                match self.clone_executor.host_folder(&volume).await {
+                    Ok(target_dir) => {
+                        self.clone_executor
+                            .fetch_and_checkout(binding, &target_dir, credential)
+                            .await
+                    }
+                    Err(e) => Err(CloneError::Io(e)),
+                }
             }
             _ => {
                 self.clone_executor
@@ -2119,7 +2124,12 @@ impl GitRepoService {
                 ))
             })?;
         Ok(match &volume.backend {
-            VolumeBackend::HostPath { path } => Tree::Host(path.clone()),
+            VolumeBackend::HostPath { .. } => Tree::Host(
+                self.clone_executor
+                    .host_folder(&volume)
+                    .await
+                    .map_err(GitRepoError::VolumeProvisioningFailed)?,
+            ),
             _ => Tree::Volume(Box::new(volume)),
         })
     }
@@ -4220,24 +4230,11 @@ fn in_deletion(volume: &Volume) -> bool {
     )
 }
 
-/// Resolve the on-disk clone target for a HostPath-backed volume.
 /// The person a binding's volume belongs to, when it is a persistent one.
 fn volume_owner(volume: &Volume) -> Option<&str> {
     match &volume.ownership {
         VolumeOwnership::Persistent { owner } => Some(owner.as_str()),
         _ => None,
-    }
-}
-
-fn host_path_for_volume(volume: &Volume) -> Result<PathBuf, String> {
-    match &volume.backend {
-        VolumeBackend::HostPath { path } => Ok(path.clone()),
-        VolumeBackend::SeaweedFS { .. }
-        | VolumeBackend::OpenDal { .. }
-        | VolumeBackend::Seal { .. } => Err(format!(
-            "libgit2 clone only supports HostPath volumes; volume {} has backend {:?}",
-            volume.id, volume.backend
-        )),
     }
 }
 

@@ -153,6 +153,10 @@ impl StorageProvider for StorageRouter {
         self.provider_for_path(path)?.set_mode(path, mode).await
     }
 
+    async fn host_folder(&self, path: &str) -> Result<std::path::PathBuf, StorageError> {
+        self.provider_for_path(path)?.host_folder(path).await
+    }
+
     fn takes_pieces(&self, path: &str) -> bool {
         self.provider_for_path(path)
             .is_ok_and(|provider| provider.takes_pieces(path))

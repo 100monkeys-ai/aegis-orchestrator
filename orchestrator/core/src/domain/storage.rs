@@ -415,6 +415,23 @@ pub trait StorageProvider: Send + Sync {
         ))
     }
 
+    /// The folder on this host that holds the directory at `path`, for work
+    /// that needs the files themselves (git in process)
+    ///
+    /// # Arguments
+    /// * `path` - Remote directory path
+    ///
+    /// # Returns
+    /// * `Ok(PathBuf)` if the directory is there
+    /// * `Err(StorageError)` if it is not, or the backend keeps no directory
+    ///   as a folder on this host
+    async fn host_folder(&self, path: &str) -> Result<std::path::PathBuf, StorageError> {
+        let _ = path;
+        Err(StorageError::Unknown(
+            "this storage backend keeps no folder on the host".to_string(),
+        ))
+    }
+
     /// Whether a new file at `path` can be stored in pieces, side by side,
     /// and made of them with one write ([`Self::store_piece`],
     /// [`Self::make_of_pieces`]).

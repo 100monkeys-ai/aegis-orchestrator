@@ -2230,12 +2230,12 @@ impl ResolvedCredential {
 /// - `secret_manager` — retained for caller-symmetry with ADR-034; the
 ///   executor itself never resolves secrets directly.
 /// - `fsal` — path & policy boundary owned by the application layer; the
-///   executor writes to the resolved path but does not authorize.
+///   executor asks its storage for a volume's folder on this host and writes
+///   there, but does not authorize.
 /// - `cli_engine` — containerised fallback for non-HostPath backends.
 pub struct GitCloneExecutor {
     #[allow(dead_code)]
     secret_manager: Arc<SecretsManager>,
-    #[allow(dead_code)]
     fsal: Arc<AegisFSAL>,
     cli_engine: Option<Arc<EphemeralCliEngine>>,
 }
@@ -2278,6 +2278,36 @@ impl GitCloneExecutor {
                 reason: "SEAL remote-node volume requires FUSE-mounted container".to_string(),
             },
         }
+    }
+
+    /// The folder on this host that git in process works in for the HostPath
+    /// `volume`.
+    ///
+    /// A volume the node's storage made is recorded by its path in that
+    /// storage ([`Volume::node_files_root`]), so the storage says which folder
+    /// it is: the one the volume's files are read from. Any other host path
+    /// is one of the volume's own and is taken as it is recorded.
+    ///
+    /// The error is fit to show; its cause is logged.
+    pub async fn host_folder(&self, volume: &Volume) -> Result<PathBuf, String> {
+        let VolumeBackend::HostPath { path } = &volume.backend else {
+            return Err(format!(
+                "libgit2 only works on HostPath volumes; volume {} has backend {:?}",
+                volume.id, volume.backend
+            ));
+        };
+        let in_storage = volume.node_files_root();
+        if path.as_path() != Path::new(&in_storage) {
+            return Ok(path.clone());
+        }
+        self.fsal
+            .storage_provider()
+            .host_folder(&in_storage)
+            .await
+            .map_err(|error| {
+                warn!(volume_id = %volume.id, %error, "a volume's folder on this host was not found");
+                format!("the folder of volume {} is not on this node", volume.id)
+            })
     }
 
     /// Clone the `binding` into `target_dir` and return the HEAD commit

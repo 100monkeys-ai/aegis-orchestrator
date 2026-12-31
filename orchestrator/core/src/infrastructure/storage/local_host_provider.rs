@@ -507,6 +507,16 @@ impl StorageProvider for LocalHostStorageProvider {
         file.set_permissions(Permissions::from_mode(volume_file_mode(mode)))
             .map_err(|e| StorageError::IoError(e.to_string()))
     }
+
+    /// Refused, as every other call is, when a link is on the way.
+    async fn host_folder(&self, path: &str) -> Result<PathBuf, StorageError> {
+        self.folder(&self.names(path)?, false)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => StorageError::NotFound(path.to_string()),
+                _ => failed(path, e, StorageError::IoError),
+            })?;
+        self.resolve_path(path)
+    }
 }
 
 /// The kind of the entry `metadata` was read of, a link's own when it is one.
@@ -742,6 +752,30 @@ mod tests {
             refused(what, answer);
         }
         assert_beside_is_as_it_was(&scratch);
+    }
+
+    /// A directory's folder on the host is the one its files are read from,
+    /// and there is none for a directory that is not there or behind a link.
+    #[tokio::test]
+    async fn a_directorys_folder_on_the_host_is_under_the_mount_point() {
+        let (scratch, provider) = a_volume_with_links();
+        let volume = "/aegis/volumes/t/v";
+        assert_eq!(
+            provider.host_folder(volume).await.expect("the folder"),
+            scratch.path().join("root/aegis/volumes/t/v")
+        );
+        let missing = provider.host_folder("/aegis/volumes/t/w").await;
+        assert!(
+            matches!(missing, Err(StorageError::NotFound(_))),
+            "{missing:?}"
+        );
+        for path in ["/aegis/volumes/t/v/folder", "/aegis/volumes/t/../t/v"] {
+            let refused = provider.host_folder(path).await;
+            assert!(
+                matches!(refused, Err(StorageError::InvalidPath(_))),
+                "{path}: {refused:?}"
+            );
+        }
     }
 
     /// A link is removed, moved and replaced itself, and a directory that
