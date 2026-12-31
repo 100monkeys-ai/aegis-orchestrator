@@ -13,7 +13,7 @@ use super::run::RunNetworkLayer;
 use crate::application::run_container_step::StepNetworks;
 use crate::application::state_services::{ServiceNetworks, StatePeers};
 use crate::domain::network_decision::{AnyPublicHostGrant, NetworkCeiling};
-use crate::domain::network_event::NetworkEventContext;
+use crate::domain::network_event::{NetworkEventContext, NetworkSummary};
 use crate::domain::network_layer::RunNetworkKind;
 use crate::domain::network_policy::{NetworkPolicy, PresetCatalog};
 use crate::domain::runtime::RunEndpoint;
@@ -247,6 +247,10 @@ impl StepNetworks for RunStepNetworks {
 
     async fn run_ca(&self, run: uuid::Uuid, endpoint: &RunEndpoint) -> Option<String> {
         self.layer.run_ca(run, endpoint.address).await
+    }
+
+    async fn step_summary(&self, run: uuid::Uuid, endpoint: &RunEndpoint) -> NetworkSummary {
+        self.layer.summary(run, endpoint.address).await
     }
 
     async fn place_build(

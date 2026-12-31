@@ -9,8 +9,10 @@
 
 use crate::domain::network_decision::DenyReason;
 use crate::domain::network_policy::{Protocol, TlsMode};
+use crate::domain::workspace_secrets::SecretRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 /// Whose connection an event records.
@@ -95,4 +97,141 @@ impl NetworkEvent {
 /// Where the network layer's events go: the event bus and `network_events`.
 pub trait NetworkEventSink: Send + Sync {
     fn record(&self, event: NetworkEvent);
+}
+
+/// What the network layer carried and refused for one container since it
+/// was bound (ADR-169 D11). A failing step's own output says it, so its
+/// author reads what was refused where the step failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSummary {
+    /// The connections carried.
+    pub allowed: u64,
+    /// What was refused, each once, in the order met: `host:port`, or the
+    /// name alone where the run's DNS refused it.
+    pub denied: Vec<String>,
+    /// The refusals past [`Self::MOST_DENIED`], which are not named.
+    pub denied_further: u64,
+}
+
+impl NetworkSummary {
+    /// The most refusals a summary names; the rest are counted.
+    pub const MOST_DENIED: usize = 20;
+
+    /// One more connection was carried.
+    pub fn allow(&mut self) {
+        self.allowed += 1;
+    }
+
+    /// A connection to `host` on `port` was refused, or the name `host` by
+    /// the run's DNS. The container chose the name: one that is no host
+    /// name is not kept, so it writes no line of its own into an output.
+    pub fn deny(&mut self, host: Option<&str>, port: Option<u16>) {
+        let host = match host {
+            None => "(no host named)",
+            Some(host) if is_host_name(host) => host,
+            Some(_) => "(not a host name)",
+        };
+        let entry = match port {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if self.denied.contains(&entry) {
+            return;
+        }
+        if self.denied.len() < Self::MOST_DENIED {
+            self.denied.push(entry);
+        } else {
+            self.denied_further += 1;
+        }
+    }
+
+    /// The line a container's output ends with when it was refused
+    /// anything; `None` when it was refused nothing. A refused name that
+    /// holds the value of one of `secrets` is not shown: a container can
+    /// put a secret it was given into a name it asks for.
+    pub fn said(&self, secrets: &HashMap<SecretRef, String>) -> Option<String> {
+        if self.denied.is_empty() {
+            return None;
+        }
+        let holds_a_secret = |entry: &str| {
+            let entry = entry.to_ascii_lowercase();
+            secrets
+                .values()
+                .any(|value| !value.is_empty() && entry.contains(&value.to_ascii_lowercase()))
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for entry in &self.denied {
+            let name = if holds_a_secret(entry) {
+                "(a name that holds a secret)"
+            } else {
+                entry.as_str()
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let more = match self.denied_further {
+            0 => String::new(),
+            further => format!(" and {further} more"),
+        };
+        Some(format!(
+            "[aegis] The network layer refused this container: {}{more}.\n",
+            names.join(", ")
+        ))
+    }
+}
+
+/// Whether `host` reads as a host name or an address: letters, digits,
+/// `.`, `-`, `_` and `:`, and no longer than a name may be.
+fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkSummary;
+    use crate::domain::workspace_secrets::SecretRef;
+    use std::collections::HashMap;
+
+    #[test]
+    fn each_refused_host_is_named_once_and_the_rest_are_counted() {
+        let mut summary = NetworkSummary::default();
+        assert_eq!(summary.said(&HashMap::new()), None);
+        summary.allow();
+        summary.deny(Some("example.org"), Some(443));
+        summary.deny(Some("example.org"), Some(443));
+        summary.deny(Some("db.example.org"), None);
+        summary.deny(None, Some(25));
+        summary.deny(Some("a\nforged line"), Some(80));
+        assert_eq!(
+            summary.said(&HashMap::new()).unwrap(),
+            "[aegis] The network layer refused this container: example.org:443, db.example.org, \
+             (no host named):25, (not a host name):80.\n"
+        );
+        for n in 0..NetworkSummary::MOST_DENIED {
+            summary.deny(Some(&format!("h{n}.example.org")), None);
+        }
+        assert_eq!(summary.denied.len(), NetworkSummary::MOST_DENIED);
+        assert_eq!(summary.denied_further, 4);
+        let said = summary.said(&HashMap::new()).unwrap();
+        assert!(said.ends_with(" and 4 more.\n"), "{said}");
+    }
+
+    #[test]
+    fn a_refused_name_that_holds_a_secret_is_not_shown() {
+        let secret = SecretRef::parse("deploy/key#token").unwrap();
+        let secrets = HashMap::from([(secret, "T0kenValue".to_string())]);
+        let mut summary = NetworkSummary::default();
+        summary.deny(Some("t0kenvalue.example.org"), None);
+        summary.deny(Some("example.org"), Some(443));
+        assert_eq!(
+            summary.said(&secrets).unwrap(),
+            "[aegis] The network layer refused this container: \
+             (a name that holds a secret), example.org:443.\n"
+        );
+    }
 }

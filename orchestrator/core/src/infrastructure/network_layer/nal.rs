@@ -24,7 +24,9 @@ use super::tls::{read_client_hello, HANDSHAKE};
 use crate::domain::network_decision::{
     pin_address, ConnectTarget, Decision, DenyReason, Destination, InternalHosts, NetworkDecision,
 };
-use crate::domain::network_event::{NetworkEvent, NetworkEventContext, NetworkEventSink};
+use crate::domain::network_event::{
+    NetworkEvent, NetworkEventContext, NetworkEventSink, NetworkSummary,
+};
 use crate::domain::network_policy::{NetworkPolicy, Protocol, TlsMode};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
@@ -138,6 +140,21 @@ pub struct ContainerBinding {
     pub peers: HashMap<String, IpAddr>,
 }
 
+/// A bound container, with what the network layer carried and refused for
+/// it since it was bound (D11).
+struct Bound {
+    binding: ContainerBinding,
+    summary: Arc<Mutex<NetworkSummary>>,
+}
+
+impl std::ops::Deref for Bound {
+    type Target = ContainerBinding;
+
+    fn deref(&self) -> &ContainerBinding {
+        &self.binding
+    }
+}
+
 /// The network layer of one run.
 #[derive(Clone)]
 pub struct RunNal {
@@ -146,7 +163,7 @@ pub struct RunNal {
 
 struct Inner {
     nal_address: Ipv4Addr,
-    containers: RwLock<HashMap<IpAddr, Arc<ContainerBinding>>>,
+    containers: RwLock<HashMap<IpAddr, Arc<Bound>>>,
     /// The network layer's address on each bound container's own network,
     /// where it is not `nal_address`: a service's, on the service network.
     answers: RwLock<HashMap<IpAddr, Ipv4Addr>>,
@@ -237,12 +254,24 @@ impl RunNal {
         self.inner.nal_address
     }
 
-    /// Bind the container at `source` to its policy, at its start.
+    /// Bind the container at `source` to its policy, at its start. What is
+    /// carried and refused for it is counted from here.
     pub fn bind_container(&self, source: IpAddr, binding: ContainerBinding) {
+        let bound = Bound {
+            binding,
+            summary: Arc::new(Mutex::new(NetworkSummary::default())),
+        };
         self.inner
             .containers
             .write()
-            .insert(source, Arc::new(binding));
+            .insert(source, Arc::new(bound));
+    }
+
+    /// What the network layer carried and refused for the container bound
+    /// at `source`, since it was bound (D11); `None` for an address that is
+    /// not bound.
+    pub fn summary_of(&self, source: IpAddr) -> Option<NetworkSummary> {
+        Some(self.binding(source)?.summary.lock().clone())
     }
 
     /// Bind the container at `source`, on a network where the network
@@ -275,7 +304,7 @@ impl RunNal {
             .unwrap_or(self.inner.nal_address)
     }
 
-    fn binding(&self, source: IpAddr) -> Option<Arc<ContainerBinding>> {
+    fn binding(&self, source: IpAddr) -> Option<Arc<Bound>> {
         self.inner.containers.read().get(&source).cloned()
     }
 
@@ -307,6 +336,7 @@ impl RunNal {
         if peer || binding.policy.admits_name(&question.name) {
             return Some(question.answer(self.nal_address_for(source)));
         }
+        binding.summary.lock().deny(Some(&question.name), None);
         let count = {
             let mut counts = self.inner.dns_denied.lock();
             let count = counts.entry(question.name.clone()).or_insert(0);
@@ -511,7 +541,7 @@ impl RunNal {
 
     /// One request of an agent to the orchestrator: to one of
     /// [`DISPATCH_ROUTES`], and the only one its connection carries.
-    async fn handle_dispatch<S>(&self, mut stream: S, binding: &ContainerBinding)
+    async fn handle_dispatch<S>(&self, mut stream: S, binding: &Bound)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -587,7 +617,7 @@ impl RunNal {
         }
     }
 
-    async fn handle_proxy<S>(&self, mut stream: S, binding: Arc<ContainerBinding>)
+    async fn handle_proxy<S>(&self, mut stream: S, binding: Arc<Bound>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -636,7 +666,7 @@ impl RunNal {
     async fn handle_connect<S>(
         &self,
         mut stream: S,
-        binding: Arc<ContainerBinding>,
+        binding: Arc<Bound>,
         host: String,
         port: u16,
     ) where
@@ -733,7 +763,7 @@ impl RunNal {
 
     /// The run's service a stream port reaches for this container's peer
     /// rules (D6).
-    fn peer_for(&self, binding: &ContainerBinding, port: u16) -> Option<(String, IpAddr)> {
+    fn peer_for(&self, binding: &Bound, port: u16) -> Option<(String, IpAddr)> {
         binding.policy.peers.iter().find_map(|rule| {
             if !rule.ports.contains(&port) {
                 return None;
@@ -747,12 +777,13 @@ impl RunNal {
 
     fn denied(
         &self,
-        binding: &ContainerBinding,
+        binding: &Bound,
         host: Option<String>,
         port: u16,
         protocol: Option<Protocol>,
         reason: DenyReason,
     ) {
+        binding.summary.lock().deny(host.as_deref(), Some(port));
         self.record(NetworkEvent::NetworkConnectionDenied {
             context: binding.context.clone(),
             host,
@@ -768,7 +799,7 @@ impl RunNal {
     async fn carry<S>(
         &self,
         stream: S,
-        binding: &ContainerBinding,
+        binding: &Bound,
         decision: Decision,
         replay: Vec<u8>,
     ) where
@@ -835,7 +866,7 @@ impl RunNal {
     async fn terminate<S>(
         &self,
         stream: S,
-        binding: &ContainerBinding,
+        binding: &Bound,
         rule: String,
         host: String,
         address: IpAddr,
@@ -855,6 +886,7 @@ impl RunNal {
             return;
         };
         let connection_id = uuid::Uuid::new_v4();
+        binding.summary.lock().allow();
         self.record(NetworkEvent::NetworkConnectionAllowed {
             context: binding.context.clone(),
             connection_id,
@@ -871,8 +903,10 @@ impl RunNal {
         let denied = {
             let nal = self.clone();
             let context = binding.context.clone();
+            let summary = binding.summary.clone();
             let host = host.clone();
             move |reason: DenyReason| {
+                summary.lock().deny(Some(&host), Some(port));
                 nal.record(NetworkEvent::NetworkConnectionDenied {
                     context: context.clone(),
                     host: Some(host.clone()),
@@ -912,7 +946,7 @@ impl RunNal {
     async fn carry_peer<S>(
         &self,
         stream: S,
-        binding: &ContainerBinding,
+        binding: &Bound,
         service: &str,
         address: IpAddr,
         port: u16,
@@ -937,7 +971,7 @@ impl RunNal {
     async fn splice<S>(
         &self,
         mut stream: S,
-        binding: &ContainerBinding,
+        binding: &Bound,
         rule: String,
         host: String,
         address: IpAddr,
@@ -949,6 +983,7 @@ impl RunNal {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let connection_id = uuid::Uuid::new_v4();
+        binding.summary.lock().allow();
         self.record(NetworkEvent::NetworkConnectionAllowed {
             context: binding.context.clone(),
             connection_id,

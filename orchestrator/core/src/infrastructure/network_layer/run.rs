@@ -31,7 +31,7 @@ use super::forwarder::{self, Listen, CONN_SOCKET, CONTROL_SOCKET, DIAL_SOCKET};
 use super::nal::{ContainerBinding, Dialer, DirectDialer, Resolver, RunNal, Upstream};
 use super::terminate::{NodeTermination, RunTermination};
 use crate::domain::network_decision::InternalHosts;
-use crate::domain::network_event::NetworkEventSink;
+use crate::domain::network_event::{NetworkEventSink, NetworkSummary};
 use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider, Subnet, SubnetPool,
 };
@@ -425,6 +425,15 @@ impl RunNetworkLayer {
     pub async fn run_ca(&self, execution_id: uuid::Uuid, address: Ipv4Addr) -> Option<String> {
         let run = self.runs.lock().await.get(&execution_id).cloned()?;
         run.nal.run_ca_for(IpAddr::V4(address))
+    }
+
+    /// What the network layer carried and refused for `execution_id`'s
+    /// container at `address` since it was bound (D11); nothing for one it
+    /// does not hold.
+    pub async fn summary(&self, execution_id: uuid::Uuid, address: Ipv4Addr) -> NetworkSummary {
+        let run = self.runs.lock().await.get(&execution_id).cloned();
+        run.and_then(|run| run.nal.summary_of(IpAddr::V4(address)))
+            .unwrap_or_default()
     }
 
     /// Place a container of `execution_id` on its `kind` network, bound to

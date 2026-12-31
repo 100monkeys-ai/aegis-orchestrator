@@ -156,6 +156,14 @@ impl StepNetworks for PlacedNetworks {
         self.given_by(run).run_ca(run, endpoint).await
     }
 
+    async fn step_summary(
+        &self,
+        run: Uuid,
+        endpoint: &RunEndpoint,
+    ) -> crate::domain::network_event::NetworkSummary {
+        self.given_by(run).step_summary(run, endpoint).await
+    }
+
     async fn place_build(
         &self,
         run: Uuid,

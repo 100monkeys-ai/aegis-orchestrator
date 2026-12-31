@@ -215,6 +215,15 @@ pub trait StepNetworks: Send + Sync {
     ) -> Option<String> {
         None
     }
+    /// What the network layer carried and refused for the container at
+    /// `endpoint` since it was placed (D11). By default, nothing.
+    async fn step_summary(
+        &self,
+        _run: uuid::Uuid,
+        _endpoint: &crate::domain::runtime::RunEndpoint,
+    ) -> crate::domain::network_event::NetworkSummary {
+        crate::domain::network_event::NetworkSummary::default()
+    }
     /// Place an image build of `state` on the run's step network, bound to
     /// `declared` as a step is (AEGIS ADR-174 D5). The build's `RUN`
     /// containers share the one address it is given. By default, as a step.
@@ -2194,6 +2203,7 @@ impl RunContainerStepUseCase {
             .as_ref()
             .map(|plan| plan.notes.clone())
             .unwrap_or_default();
+        let place = endpoint.clone();
         let result = self
             .execute_with(input, start, endpoint, restore, collect, run_ca)
             .await;
@@ -2245,6 +2255,20 @@ impl RunContainerStepUseCase {
             use crate::domain::workspace_secrets::scrub;
             output.stdout = scrub(&output.stdout, &secrets);
             output.stderr = scrub(&output.stderr, &secrets);
+        }
+        // AEGIS ADR-169 D11: a failing step says in its own output what the
+        // network layer refused its container.
+        let refused = match (output.exit_code, identity.1, self.networks.get()) {
+            (code, Some(run), Some(networks)) if code != 0 => {
+                networks.step_summary(run, &place).await.said(&secrets)
+            }
+            _ => None,
+        };
+        if let Some(refused) = refused {
+            if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
+                output.stderr.push('\n');
+            }
+            output.stderr.push_str(&refused);
         }
         if without_its_cache {
             if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
@@ -4658,6 +4682,66 @@ spec:
         }
         let shared = read(&TenantId::consumer(), node()).await.unwrap_err();
         assert!(shared.contains("only a workspace's own run"), "{shared}");
+    }
+
+    /// A run network that refused its step one host.
+    struct RefusingNetwork;
+
+    #[async_trait]
+    impl StepNetworks for RefusingNetwork {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Ok(endpoint())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        async fn step_summary(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) -> crate::domain::network_event::NetworkSummary {
+            let mut summary = crate::domain::network_event::NetworkSummary::default();
+            summary.deny(Some("registry.example.org"), Some(443));
+            summary
+        }
+    }
+
+    /// AEGIS ADR-169 D11: a failing step shows in its own output what the
+    /// network layer refused it; a step refused nothing keeps its output.
+    #[tokio::test]
+    async fn a_failing_steps_output_names_the_host_it_was_refused() {
+        let failing = || {
+            Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "build".to_string(),
+                vec![StubOutcome::Success(ContainerStepResult {
+                    stderr: "install failed".to_string(),
+                    ..ok_result(1)
+                })],
+            )]))
+        };
+        let refused = RunContainerStepUseCase::new(failing());
+        refused.set_step_networks(Arc::new(RefusingNetwork));
+        let output = refused.run(make_input("build")).await.unwrap();
+        assert_eq!(output.exit_code, 1);
+        assert_eq!(
+            output.stderr,
+            "install failed\n[aegis] The network layer refused this container: \
+             registry.example.org:443.\n"
+        );
+
+        let output = placed(failing()).run(make_input("build")).await.unwrap();
+        assert_eq!(output.stderr, "install failed");
     }
 
     /// A run network whose run has a CA.

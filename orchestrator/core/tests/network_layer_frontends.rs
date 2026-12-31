@@ -22,6 +22,7 @@
 //! | D7 what a wildcard may not reach | `a_step_open_to_any_host_reaches_no_internal_host_and_no_address_of_the_operators_own` |
 //! | HTTP by Host | `plain_http_is_routed_by_host` |
 //! | D11 events | `an_admitted_connection_records_allowed_then_closed_with_its_bytes` |
+//! | D11 summary | `each_container_has_its_own_count_of_what_was_carried_and_refused` |
 //! | ADR-174 D5 builds | `an_image_builds_run_containers_reach_an_allowed_host_and_are_refused_a_disallowed_one` |
 
 use std::collections::HashMap;
@@ -289,6 +290,36 @@ async fn a_name_outside_the_policy_no_sni_and_ech_are_denied_and_never_dialled()
         assert_eq!(run.events.denials().last().unwrap().2, reason);
     }
     assert!(run.dialer.dialled.lock().unwrap().is_empty());
+}
+
+/// D11: what each container was refused, once each, and how many of its
+/// connections were carried. Another container's are not among them.
+#[tokio::test]
+async fn each_container_has_its_own_count_of_what_was_carried_and_refused() {
+    let run = run();
+    let received = upstream(&run, 443, None).await;
+    let (mut client, task) = connect(&run, STEP, 443, Frontend::Tls);
+    let hello = client_hello_record(Some("carbonforge.dev"), false);
+    client.write_all(&hello).await.unwrap();
+    received.await.unwrap();
+    read_all(&mut client).await;
+    drop(client);
+    task.await.unwrap();
+    for _ in 0..2 {
+        let (mut client, task) = connect(&run, STEP, 443, Frontend::Tls);
+        let hello = client_hello_record(Some("example.org"), false);
+        client.write_all(&hello).await.unwrap();
+        read_all(&mut client).await;
+        task.await.unwrap();
+    }
+
+    let step = run.nal.summary_of(STEP).unwrap();
+    assert_eq!(step.allowed, 1);
+    assert_eq!(step.denied, ["example.org:443"]);
+    assert_eq!(step.denied_further, 0);
+    let other = run.nal.summary_of(OTHER_STEP).unwrap();
+    assert_eq!((other.allowed, other.denied.len()), (0, 0));
+    assert!(run.nal.summary_of(PEER).is_none());
 }
 
 #[tokio::test]
