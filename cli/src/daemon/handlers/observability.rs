@@ -11,15 +11,32 @@ use axum::Json;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::repository::StorageEventRepository;
 
 use crate::daemon::cluster_helpers::cluster_status_view;
 use crate::daemon::handlers::{bounded_limit, is_operator, LimitQuery};
 use crate::daemon::state::AppState;
 
 use super::super::operator_read_models::{
-    storage_violation_views, SecurityIncidentView, StimulusView, StorageViolationView,
+    storage_violation_views, OperatorReadModelStore, SecurityIncidentView, StimulusView,
 };
 use crate::daemon::cluster_helpers::ClusterStatusView;
+
+/// The part of the daemon's state that the operators' lists are read from.
+#[derive(Clone)]
+pub(crate) struct OperatorReads {
+    pub(crate) operator_read_model: Arc<OperatorReadModelStore>,
+    pub(crate) storage_event_repo: Arc<dyn StorageEventRepository>,
+}
+
+impl axum::extract::FromRef<Arc<AppState>> for OperatorReads {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            operator_read_model: state.operator_read_model.clone(),
+            storage_event_repo: state.storage_event_repo.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DashboardSummaryView {
@@ -52,7 +69,7 @@ fn operator_required_response(resource: &str) -> axum::response::Response {
 }
 
 pub(crate) async fn list_stimuli_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<OperatorReads>,
     identity: Option<Extension<UserIdentity>>,
     Query(query): Query<LimitQuery>,
 ) -> axum::response::Response {
@@ -68,7 +85,7 @@ pub(crate) async fn list_stimuli_handler(
 }
 
 pub(crate) async fn get_stimulus_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<OperatorReads>,
     identity: Option<Extension<UserIdentity>>,
     Path(stimulus_id): Path<Uuid>,
 ) -> axum::response::Response {
@@ -83,12 +100,16 @@ pub(crate) async fn get_stimulus_handler(
         .await
     {
         Some(stimulus) => Json(serde_json::json!({ "stimulus": stimulus })).into_response(),
-        None => Json(serde_json::json!({"error": "stimulus not found"})).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "stimulus not found"})),
+        )
+            .into_response(),
     }
 }
 
 pub(crate) async fn list_security_incidents_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<OperatorReads>,
     identity: Option<Extension<UserIdentity>>,
     Query(query): Query<LimitQuery>,
 ) -> axum::response::Response {
@@ -104,7 +125,7 @@ pub(crate) async fn list_security_incidents_handler(
 }
 
 pub(crate) async fn list_storage_violations_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<OperatorReads>,
     identity: Option<Extension<UserIdentity>>,
     Query(query): Query<LimitQuery>,
 ) -> axum::response::Response {
@@ -114,11 +135,12 @@ pub(crate) async fn list_storage_violations_handler(
     let limit = bounded_limit(query.limit, 100, 500);
     match storage_violation_views(&*state.storage_event_repo, limit).await {
         Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
-        Err(e) => Json(serde_json::json!({
-            "error": e.to_string(),
-            "items": Vec::<StorageViolationView>::new(),
-        }))
-        .into_response(),
+        // No empty list beside the error: it would read as "nothing refused".
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 

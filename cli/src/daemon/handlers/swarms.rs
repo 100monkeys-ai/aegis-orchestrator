@@ -15,9 +15,24 @@ use uuid::Uuid;
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use aegis_orchestrator_swarm::application::SwarmService;
+use aegis_orchestrator_swarm::infrastructure::StandardSwarmService;
 
 use crate::daemon::handlers::{bounded_limit, is_operator, resolved_tenant, LimitQuery};
 use crate::daemon::state::AppState;
+
+/// The part of the daemon's state that swarms are read from.
+#[derive(Clone)]
+pub(crate) struct SwarmReads {
+    pub(crate) swarm_service: Arc<StandardSwarmService>,
+}
+
+impl axum::extract::FromRef<Arc<AppState>> for SwarmReads {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            swarm_service: state.swarm_service.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct SwarmMessageView {
@@ -50,7 +65,7 @@ pub(crate) struct SwarmView {
 }
 
 pub(crate) async fn list_swarms_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<SwarmReads>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     Query(query): Query<LimitQuery>,
@@ -116,7 +131,7 @@ pub(crate) async fn list_swarms_handler(
 }
 
 pub(crate) async fn get_swarm_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<SwarmReads>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     Path(swarm_id): Path<Uuid>,
@@ -189,6 +204,13 @@ pub(crate) async fn get_swarm_handler(
                 }).collect::<Vec<_>>(),
             })))
         }
-        Ok(None) | Err(_) => Ok(axum::Json(serde_json::json!({"error": "swarm not found"}))),
+        Ok(None) => Err((
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": "swarm not found"})),
+        )),
+        Err(e) => Err((
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"error": e.to_string()})),
+        )),
     }
 }

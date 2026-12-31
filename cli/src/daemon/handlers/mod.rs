@@ -48,6 +48,8 @@ pub(crate) mod machine_read;
 pub(crate) mod mcp_connections;
 pub(crate) mod network_grants;
 pub(crate) mod observability;
+#[cfg(test)]
+mod observability_tests;
 pub(crate) mod operator_escalations;
 pub(crate) mod payment_notice;
 pub(crate) mod price_list;
@@ -59,6 +61,8 @@ pub(crate) mod stimulus;
 #[cfg(test)]
 pub(crate) mod stripe_stand_in;
 pub(crate) mod swarms;
+#[cfg(test)]
+mod swarms_tests;
 pub(crate) mod team_invitation_mail;
 pub(crate) mod team_plan_ends;
 pub(crate) mod team_plans;
