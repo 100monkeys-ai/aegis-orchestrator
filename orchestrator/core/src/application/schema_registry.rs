@@ -28,6 +28,8 @@
 //! | `"host-state/manifest/v1"` | [`crate::domain::host_state::fields`] |
 
 use crate::domain::agent::AgentManifest;
+use crate::domain::tenant_schema::findings;
+use crate::infrastructure::manifest_refusal;
 use crate::infrastructure::workflow_parser::WorkflowManifest;
 use schemars::schema_for;
 use serde_json::Value;
@@ -185,7 +187,7 @@ impl SchemaRegistry {
         };
 
         // Parse YAML → serde_json::Value
-        let instance: Value = match serde_yaml::from_str(manifest_yaml) {
+        let instance: Value = match manifest_refusal::yaml_value(manifest_yaml) {
             Ok(v) => v,
             Err(e) => {
                 return ValidationResult {
@@ -206,7 +208,7 @@ impl SchemaRegistry {
             }
         };
 
-        let mut errors = crate::domain::tenant_schema::mismatches(&compiled, &instance);
+        let mut errors = findings(&compiled, &instance);
         // A workflow the schema admits is also held to what its parse
         // refuses, so validating says what registering would: an `approval`
         // on an action that touches nothing, a pattern that names no tool.
@@ -290,6 +292,25 @@ mod tests {
         );
         let result = registry.validate("workflow", &manifest);
         assert!(!result.valid, "a state with an unknown field validated");
+    }
+
+    /// A finding says where and what belongs there, and does not repeat what
+    /// stands there.
+    #[test]
+    fn a_finding_names_its_place() {
+        let registry = SchemaRegistry::build();
+        let misplaced = one_state_workflow(
+            "      kind: Action\n      action: image_generate\n      transitions: []\n",
+        )
+        .replace("name: one-state", "name: [cornerstone]");
+        for (manifest, says) in [
+            (misplaced.as_str(), "at /metadata/name"),
+            ("a: [cornerstone", "at line"),
+        ] {
+            let errors = registry.validate("workflow", manifest).errors.join("; ");
+            assert!(errors.contains(says), "{errors}");
+            assert!(!errors.contains("cornerstone"), "{errors}");
+        }
     }
 
     #[test]

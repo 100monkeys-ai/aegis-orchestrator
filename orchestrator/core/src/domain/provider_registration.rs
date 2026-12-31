@@ -311,8 +311,8 @@ impl ToolShape {
     /// its `api`, and checked with it.
     fn problems(&self, identity: &[String], by_api: bool) -> Vec<String> {
         let mut p = Vec::new();
-        for f in identity.iter().filter(|f| self.args.contains_key(*f)) {
-            p.push(format!("shape.args {f:?} is an identity field"));
+        if identity.iter().any(|f| self.args.contains_key(f)) {
+            p.push("shape.args sets a field which is an identity field".into());
         }
         if self.object.as_ref().is_some_and(|o| !o.is_object()) {
             p.push("shape.object must be a JSON object".into());
@@ -418,20 +418,21 @@ fn operation_ok(operation: &str) -> bool {
 }
 
 impl ProviderRegistrationSpec {
-    /// Every problem with the registration, or none.
+    /// Every problem with the registration, or none: each names the place and
+    /// what belongs there, not what stands there.
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if !name_ok(&self.name) {
-            p.push(format!(
-                "name {:?} must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit",
-                self.name
-            ));
+            p.push(
+                "name must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit"
+                    .into(),
+            );
         }
         if let Some(connection) = &self.connection {
             if !server_ok(connection) {
-                p.push(format!(
-                    "connection {connection:?} must name a provider: lowercase letters, digits, '-' or '_'"
-                ));
+                p.push(
+                    "connection must name a provider: lowercase letters, digits, '-' or '_'".into(),
+                );
             }
             if self.kinds.iter().all(|k| k.api().is_none()) {
                 p.push("connection is used only by a kind with an api".into());
@@ -440,10 +441,9 @@ impl ProviderRegistrationSpec {
         p.extend(self.rights_problems());
         p.extend(self.repository_problems());
         if !server_ok(&self.server) && (self.uses_server() || !self.server.is_empty()) {
-            p.push(format!(
-                "server {:?} must name an MCP server: lowercase letters, digits, '-' or '_'",
-                self.server
-            ));
+            p.push(
+                "server must name an MCP server: lowercase letters, digits, '-' or '_'".into(),
+            );
         }
         if self.kinds.is_empty() {
             p.push("kinds must map at least one kind".into());
@@ -453,24 +453,23 @@ impl ProviderRegistrationSpec {
             let at = format!("kinds[{i}]");
             if !kind_ok(&k.kind) {
                 p.push(format!(
-                    "{at}: kind {:?} must be lowercase letters, digits or '_', starting with a letter",
-                    k.kind
+                    "{at}: kind must be lowercase letters, digits or '_', starting with a letter"
                 ));
             }
             if !seen.insert(k.kind.clone()) {
-                p.push(format!("{at}: duplicate kind {:?}", k.kind));
+                p.push(format!("{at}: kind is an earlier entry's; name each once"));
             }
             let by_api = k.api().is_some();
             let mut tool = |role: &str, t: &str| {
                 if by_api {
                     if !operation_ok(t) {
                         p.push(format!(
-                            "{at}: {role} operation {t:?} must be an operationId of the api"
+                            "{at}: the {role} operation must be an operationId of the api"
                         ));
                     }
                 } else if !tool_ok(t) {
                     p.push(format!(
-                        "{at}: {role} tool {t:?} must be a tool name on the server, without the server's prefix"
+                        "{at}: the {role} tool must be a tool name on the server, without the server's prefix"
                     ));
                 }
             };
@@ -479,7 +478,7 @@ impl ProviderRegistrationSpec {
                     tool("code", t);
                     match CODE_GENERATORS.iter().find(|(g, _)| g == generator) {
                         None => p.push(format!(
-                            "{at}: generator {generator:?} is not one of {}",
+                            "{at}: generator must be one of {}",
                             CODE_GENERATORS
                                 .iter()
                                 .map(|(g, _)| *g)
@@ -487,8 +486,7 @@ impl ProviderRegistrationSpec {
                                 .join(", ")
                         )),
                         Some((_, kinds)) if !kinds.contains(&k.kind.as_str()) => p.push(format!(
-                            "{at}: generator {generator:?} does not generate {:?}; it generates {}",
-                            k.kind,
+                            "{at}: {generator} does not generate this kind; it generates {}",
                             kinds.join(", ")
                         )),
                         Some(_) => {}
@@ -614,8 +612,8 @@ impl ProviderRegistrationSpec {
             .filter_map(|(i, k)| Some((i, tools(k)?.0)))
             .flat_map(|(i, reads)| reads.into_iter().map(move |read| (i, read)))
             .filter(|(_, read)| writes.contains(read))
-            .map(|(i, (_, read))| {
-                format!("kinds[{i}]: read tool {read:?} also creates, updates or deletes, so it is no read")
+            .map(|(i, _)| {
+                format!("kinds[{i}]: the read tool also creates, updates or deletes, so it is no read")
             })
             .collect()
     }

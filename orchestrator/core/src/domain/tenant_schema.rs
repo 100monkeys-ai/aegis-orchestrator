@@ -184,11 +184,26 @@ fn check(schema: &Value, value: &Value) -> Result<(), Unmet> {
 
 /// What of `value` does not match, the first of it and each text cut.
 pub fn mismatches(compiled: &jsonschema::Validator, value: &Value) -> Vec<String> {
-    let mut found: Vec<String> = compiled
-        .iter_errors(value)
-        .take(MOST_MISMATCHES + 1)
-        .map(|e| cut(&e))
-        .collect();
+    the_first(compiled.iter_errors(value).map(|e| cut(&e)))
+}
+
+/// What of `value` does not match, each mismatch with its place (a JSON
+/// pointer) and without the value that stands there, for a text that is kept
+/// in records and logs. As many as [`mismatches`] tells, and each cut alike.
+pub fn findings(compiled: &jsonschema::Validator, value: &Value) -> Vec<String> {
+    the_first(compiled.iter_errors(value).map(|error| {
+        let at = error.instance_path().to_string();
+        if at.is_empty() {
+            cut(&error.masked())
+        } else {
+            cut(&format_args!("at {at}: {}", error.masked()))
+        }
+    }))
+}
+
+/// No more than [`MOST_MISMATCHES`] of `told`, and a word that there are more.
+fn the_first(told: impl Iterator<Item = String>) -> Vec<String> {
+    let mut found: Vec<String> = told.take(MOST_MISMATCHES + 1).collect();
     if found.len() > MOST_MISMATCHES {
         found[MOST_MISMATCHES] = "and more".to_string();
     }
@@ -272,6 +287,27 @@ mod tests {
                 "{schema}: {refusal}"
             );
         }
+    }
+
+    #[test]
+    fn a_finding_names_the_place_and_not_the_value() {
+        let schema = json!({
+            "type": "object",
+            "required": ["goal"],
+            "properties": { "goal": {}, "size": { "type": "integer" } },
+        });
+        let validator = compile_tenant_schema(&schema).expect("compiles");
+        assert_eq!(
+            findings(&validator, &json!({})),
+            ["\"goal\" is a required property"]
+        );
+        let found = findings(&validator, &json!({ "goal": 1, "size": "cornerstone" }));
+        let [found] = &found[..] else {
+            panic!("{found:?}");
+        };
+        assert!(found.starts_with("at /size: "), "{found}");
+        assert!(found.contains("integer"), "{found}");
+        assert!(!found.contains("cornerstone"), "{found}");
     }
 
     #[test]

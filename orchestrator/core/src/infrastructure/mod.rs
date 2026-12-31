@@ -61,6 +61,7 @@ pub mod image_manager;
 pub mod llm;
 pub mod log_sanitizer;
 pub mod mail;
+pub(crate) mod manifest_refusal;
 pub mod network_layer;
 pub mod nfs;
 pub(crate) mod path_room;

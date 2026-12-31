@@ -54,6 +54,7 @@
 
 use crate::domain::matrix::{Assignment, Axis, Matrix, MatrixStep, MatrixValue};
 use crate::domain::workflow::*;
+use crate::infrastructure::manifest_refusal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -569,12 +570,12 @@ impl WorkflowParser {
         // the retired `spec.schedule` is refused, never silently dropped
         // (AEGIS ADR-139 N12).
         let raw: serde_yaml::Value =
-            serde_yaml::from_str(yaml).map_err(|e| WorkflowParseError::YamlError(e.to_string()))?;
+            manifest_refusal::yaml_value(yaml).map_err(WorkflowParseError::YamlError)?;
         crate::domain::schedule::refuse_spec_schedule(&raw)
             .map_err(WorkflowParseError::ValidationError)?;
         refuse_retired_volumes(&raw).map_err(WorkflowParseError::ValidationError)?;
-        let manifest: WorkflowManifest = serde_yaml::from_value(raw)
-            .map_err(|e| WorkflowParseError::YamlError(e.to_string()))?;
+        let manifest: WorkflowManifest =
+            manifest_refusal::manifest(raw).map_err(WorkflowParseError::YamlError)?;
 
         Self::validate_and_convert(manifest)
     }
@@ -2786,6 +2787,17 @@ spec:
                 "expected {refusal:?}, got {error:?}\n{yaml}"
             );
         }
+        // A value in the wrong place: the refusal says where and what belongs
+        // there, and does not repeat it.
+        let misplaced = A_TEST_WITH_POSTGRES.replace(
+            "ports: [5432]\n      transitions",
+            "ports: [cornerstone]\n      transitions",
+        );
+        assert_ne!(misplaced, A_TEST_WITH_POSTGRES);
+        let error = needs_refusal(&misplaced);
+        assert!(error.contains("ports"), "{error}");
+        assert!(error.contains("not text"), "{error}");
+        assert!(!error.contains("cornerstone"), "{error}");
         let unknown = A_TEST_WITH_POSTGRES.replace(
             "ports: [5432]\n      transitions",
             "ports: [5432]\n          healthcheck: pg_isready\n      transitions",

@@ -32,6 +32,7 @@
 //! ```
 
 use crate::domain::agent::*;
+use crate::infrastructure::manifest_refusal;
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 
@@ -48,7 +49,7 @@ impl AgentManifestParser {
         // the retired `spec.schedule` is refused, never silently dropped
         // (AEGIS ADR-139 N12).
         let raw: serde_yaml::Value =
-            serde_yaml::from_str(yaml).context("Failed to parse YAML manifest")?;
+            manifest_refusal::yaml_value(yaml).map_err(Self::unreadable)?;
         crate::domain::schedule::refuse_spec_schedule(&raw).map_err(|refusal| anyhow!(refusal))?;
         // Nor is a field `spec.security` does not have (AEGIS ADR-169 D1).
         let security = raw
@@ -62,7 +63,7 @@ impl AgentManifestParser {
             return Err(anyhow!(refusal));
         }
         let mut manifest: AgentManifest =
-            serde_yaml::from_value(raw).context("Failed to parse YAML manifest")?;
+            manifest_refusal::manifest(raw).map_err(Self::unreadable)?;
 
         // Filter out empty tool names produced by YAML tool objects with missing name fields
         manifest.spec.tools.retain(|t| !t.is_empty());
@@ -73,6 +74,10 @@ impl AgentManifestParser {
             .map_err(|e| anyhow!("Manifest validation failed: {e}"))?;
 
         Ok(manifest)
+    }
+
+    fn unreadable(why: String) -> anyhow::Error {
+        anyhow!("Failed to parse YAML manifest: {why}")
     }
 
     /// Parse an agent manifest for a node whose image generation aliases are
@@ -306,6 +311,30 @@ spec:
             .expect_err("spec.security.firewall is refused")
             .to_string();
         assert!(why.contains("spec.security.firewall"), "{why}");
+    }
+
+    /// A refusal says where and what belongs there, and does not repeat what
+    /// stands there.
+    #[test]
+    fn a_value_in_the_wrong_place_is_refused_by_its_place() {
+        let manifest = |name: &str| {
+            format!(
+                "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: {name}\n  version: \"1.0.0\"\nspec:\n  runtime:\n    language: python\n    version: \"3.11\"\n  task:\n    instruction: \"Do it.\"\n"
+            )
+        };
+        AgentManifestParser::parse_yaml(&manifest("agent")).expect("the manifest reads");
+        let why = AgentManifestParser::parse_yaml(&manifest("[cornerstone]"))
+            .expect_err("a list is no name")
+            .to_string();
+        assert_eq!(
+            why,
+            "Failed to parse YAML manifest: metadata.name: a string belongs here, not a list"
+        );
+        let why = AgentManifestParser::parse_yaml("spec: [cornerstone")
+            .expect_err("not YAML")
+            .to_string();
+        assert!(why.contains("at line "), "{why}");
+        assert!(!why.contains("cornerstone"), "{why}");
     }
 
     #[test]

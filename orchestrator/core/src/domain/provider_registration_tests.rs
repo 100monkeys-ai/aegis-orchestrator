@@ -90,17 +90,21 @@ fn a_bad_registration_is_refused_with_every_problem() {
     .unwrap();
     let p = bad.problems();
     for needle in [
-        "name \"Bad Name\"",
+        "name must be 1-63",
         "server",
-        "generator \"route53\"",
-        "does not generate \"waf_rule\"",
-        "duplicate kind \"x\"",
+        "kinds[0]: generator must be one of cloudflare",
+        "kinds[1]: cloudflare does not generate this kind; it generates dns_record,",
+        "kinds[2]: kind is an earlier entry's",
         "identity",
-        "read",
-        "\"github.create\"",
-        "kind \"Bad-Kind\"",
+        "kinds[2]: the read tool must be",
+        "kinds[2]: the create tool must be",
+        "kinds[3]: kind must be lowercase",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+    // Each names the place, and none what stands there.
+    for held in ["Bad Name", "route53", "waf_rule", "github.create", "Bad-Kind"] {
+        assert!(!p.iter().any(|x| x.contains(held)), "{held}: {p:?}");
     }
     let empty: ProviderRegistrationSpec =
         serde_json::from_value(json!({ "name": "e", "server": "s", "kinds": [] })).unwrap();

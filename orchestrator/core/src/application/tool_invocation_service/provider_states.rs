@@ -89,14 +89,20 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// rendered argument).
 fn registration_arg(args: &Value) -> Result<ProviderRegistrationSpec, String> {
     let value = match args.get("registration") {
-        Some(Value::String(s)) => serde_json::from_str(s)
-            .map_err(|e| format!("`registration` is not a JSON object: {e}"))?,
+        Some(Value::String(s)) => serde_json::from_str(s).map_err(|e| {
+            format!(
+                "`registration` is not JSON, at line {}, column {}",
+                e.line(),
+                e.column()
+            )
+        })?,
         Some(v @ Value::Object(_)) => v.clone(),
         _ => {
             return Err("`registration` is required: an object with name, kinds, and server unless every kind has an api.".into())
         }
     };
-    serde_json::from_value(value).map_err(|e| format!("`registration` is not a registration: {e}"))
+    crate::infrastructure::manifest_refusal::from_json(value)
+        .map_err(|why| format!("`registration` cannot be taken: {why}"))
 }
 
 impl ToolInvocationService {
@@ -589,6 +595,29 @@ impl ToolInvocationService {
                 Ok(json!({ "deleted": name }))
             }
             other => Err(format!("unknown tool {other}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A registration that cannot be read is refused by the place, given as
+    /// an object or as text.
+    #[test]
+    fn a_registration_is_refused_by_the_place() {
+        let kind = json!({ "kind": "cornerstone", "mode": "tools", "identity": "cornerstone" });
+        let registration = json!({ "name": "s", "server": "s", "kinds": [kind] });
+        for (given, says) in [
+            (registration.clone(), "kinds, entry 1: "),
+            (json!(registration.to_string()), "kinds, entry 1: "),
+            (json!({ "name": ["cornerstone"] }), "`registration` cannot be taken"),
+            (json!("{\"name\": cornerstone"), "is not JSON, at line 1, column "),
+        ] {
+            let why = registration_arg(&json!({ "registration": given })).unwrap_err();
+            assert!(why.contains(says), "{why}");
+            assert!(!why.contains("cornerstone"), "{why}");
         }
     }
 }
