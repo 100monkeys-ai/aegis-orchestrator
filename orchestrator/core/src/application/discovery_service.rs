@@ -105,9 +105,11 @@ impl SearchUnavailable {
 
 fn search_error(rpc: &str, status: tonic::Status) -> anyhow::Error {
     match status.code() {
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unauthenticated => {
-            SearchUnavailable(format!("{rpc}: {status}")).into()
-        }
+        // Cortex answers `Cancelled` when it ends a call at its own limit.
+        tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Cancelled
+        | tonic::Code::Unauthenticated => SearchUnavailable(format!("{rpc}: {status}")).into(),
         _ => anyhow::anyhow!("Cortex {rpc} RPC failed: {status}"),
     }
 }

@@ -57,6 +57,9 @@ use crate::infrastructure::aegis_cortex_proto::{
 
 /// How long one connection attempt, and one health check, may take.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// How long any other call may take. Cortex ends a call itself after 45
+/// seconds, so its own answer comes first (zaru ITEM-2428).
+const CALL_WITHIN: Duration = Duration::from_secs(60);
 /// The wait between two health checks while Cortex answers.
 const ASK_EVERY: Duration = Duration::from_secs(30);
 /// The first wait once Cortex does not answer; each further one is twice the
@@ -92,6 +95,8 @@ pub struct CortexGrpcClient {
     api_key: Option<crate::domain::secrets::SensitiveString>,
     /// Shared by every clone.
     link: Arc<CortexLink>,
+    /// How long a call may take.
+    answer_within: Duration,
 }
 
 impl CortexGrpcClient {
@@ -111,6 +116,7 @@ impl CortexGrpcClient {
             client: CortexServiceClient::new(channel),
             api_key: api_key.map(crate::domain::secrets::SensitiveString::new),
             link: Arc::default(),
+            answer_within: CALL_WITHIN,
         })
     }
 
@@ -197,14 +203,26 @@ impl CortexGrpcClient {
         req
     }
 
+    /// What `call` answers, or `DEADLINE_EXCEEDED` when Cortex does not answer
+    /// in time.
+    async fn answer<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<tonic::Response<T>, Status>>,
+    ) -> Result<T, Status> {
+        match tokio::time::timeout(self.answer_within, call).await {
+            Ok(answer) => Ok(answer?.into_inner()),
+            Err(_) => Err(Status::deadline_exceeded("Cortex did not answer in time")),
+        }
+    }
+
     /// Forward a `QueryPatterns` RPC to the Cortex service.
     pub async fn query_patterns(
         &self,
         request: QueryPatternsRequest,
     ) -> Result<QueryPatternsResponse, Status> {
         let mut client = self.client.clone();
-        let response = client.query_patterns(self.authed_request(request)).await?;
-        Ok(response.into_inner())
+        let call = client.query_patterns(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Forward a `StorePattern` RPC to the Cortex service.
@@ -213,8 +231,8 @@ impl CortexGrpcClient {
         request: StorePatternRequest,
     ) -> Result<StorePatternResponse, Status> {
         let mut client = self.client.clone();
-        let response = client.store_pattern(self.authed_request(request)).await?;
-        Ok(response.into_inner())
+        let call = client.store_pattern(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Forward a `StoreTrajectoryPattern` RPC to the Cortex service (ADR-049).
@@ -223,10 +241,8 @@ impl CortexGrpcClient {
         request: StoreTrajectoryPatternRequest,
     ) -> Result<StoreTrajectoryPatternResponse, Status> {
         let mut client = self.client.clone();
-        let response = client
-            .store_trajectory_pattern(self.authed_request(request))
-            .await?;
-        Ok(response.into_inner())
+        let call = client.store_trajectory_pattern(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Index (upsert) an agent in the Cortex discovery index.
@@ -235,10 +251,8 @@ impl CortexGrpcClient {
         request: IndexAgentRequest,
     ) -> Result<IndexAgentResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .index_agent(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.index_agent(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Index (upsert) a workflow in the Cortex discovery index.
@@ -247,10 +261,8 @@ impl CortexGrpcClient {
         request: IndexWorkflowRequest,
     ) -> Result<IndexWorkflowResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .index_workflow(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.index_workflow(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Remove an agent from the Cortex discovery index.
@@ -259,10 +271,8 @@ impl CortexGrpcClient {
         request: RemoveDiscoveryAgentRequest,
     ) -> Result<RemoveDiscoveryAgentResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .remove_agent(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.remove_agent(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Remove a workflow from the Cortex discovery index.
@@ -271,10 +281,8 @@ impl CortexGrpcClient {
         request: RemoveDiscoveryWorkflowRequest,
     ) -> Result<RemoveDiscoveryWorkflowResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .remove_workflow(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.remove_workflow(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Search for agents in the Cortex discovery index.
@@ -283,10 +291,8 @@ impl CortexGrpcClient {
         request: DiscoverAgentsRequest,
     ) -> Result<DiscoverAgentsResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .discover_agents(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.discover_agents(self.authed_request(request));
+        self.answer(call).await
     }
 
     /// Search for workflows in the Cortex discovery index.
@@ -295,10 +301,8 @@ impl CortexGrpcClient {
         request: DiscoverWorkflowsRequest,
     ) -> Result<DiscoverWorkflowsResponse, Status> {
         let mut client = self.client.clone();
-        client
-            .discover_workflows(self.authed_request(request))
-            .await
-            .map(|r| r.into_inner())
+        let call = client.discover_workflows(self.authed_request(request));
+        self.answer(call).await
     }
 }
 
@@ -398,6 +402,7 @@ mod cortex_redaction_tests {
             client: CortexServiceClient::new(channel),
             api_key: Some("Mk7-cortex-api-key-marker".into()),
             link: Default::default(),
+            answer_within: CALL_WITHIN,
         };
         let printed = format!("{client:?}");
         assert!(
@@ -481,6 +486,8 @@ pub(crate) mod cortex_bearer_tests {
     /// QueryPatterns and StorePattern call asked.
     #[derive(Clone, Default)]
     pub(crate) struct RecordingCortex {
+        /// Take a QueryPatterns call and never answer it.
+        silent: bool,
         seen: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         pub(crate) queried: std::sync::Arc<std::sync::Mutex<Vec<QueryPatternsRequest>>>,
         pub(crate) stored: std::sync::Arc<std::sync::Mutex<Vec<StorePatternRequest>>>,
@@ -500,6 +507,9 @@ pub(crate) mod cortex_bearer_tests {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             self.queried.lock().unwrap().push(request.into_inner());
+            if self.silent {
+                std::future::pending::<()>().await;
+            }
             Ok(tonic::Response::new(QueryPatternsResponse::default()))
         }
         async fn store_pattern(
@@ -676,6 +686,36 @@ pub(crate) mod cortex_bearer_tests {
             .query_patterns(QueryPatternsRequest::default())
             .await
             .expect("the same client serves calls");
+    }
+
+    /// zaru ITEM-2428: a call that Cortex takes and does not answer ends.
+    #[tokio::test]
+    async fn a_call_cortex_never_answers_ends_at_the_limit() {
+        use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = RecordingCortex {
+            silent: true,
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(CortexServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let mut client =
+            CortexGrpcClient::new(format!("http://{addr}"), None).expect("a well-formed address");
+        client.answer_within = Duration::from_millis(200);
+
+        let call = client.query_patterns(QueryPatternsRequest::default());
+        let answer = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the call ends at the limit");
+
+        let status = answer.expect_err("Cortex never answered");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
     }
 
     #[tokio::test]

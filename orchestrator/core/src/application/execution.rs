@@ -2764,6 +2764,61 @@ mod tests {
         assert_eq!(command.tenant_id, "other-tenant");
     }
 
+    /// Refuses every trajectory, as Cortex does one that is too large.
+    struct RefusingCortexPort;
+
+    #[async_trait]
+    impl CortexPatternPort for RefusingCortexPort {
+        async fn store_trajectory_pattern(
+            &self,
+            _request: StoreTrajectoryPatternCommand,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("the texts are 70000 bytes")
+        }
+    }
+
+    /// zaru ITEM-2428: the log line of a trajectory that was not stored names
+    /// the execution and Cortex's reason, which holds the size, and quotes
+    /// neither its task nor its steps.
+    #[test]
+    fn a_trajectory_that_is_not_stored_is_logged_with_the_reason() {
+        let mut exec = make_parent_execution(AgentId::new());
+        exec.start_iteration("try".to_string()).unwrap();
+        let step = crate::domain::execution::TrajectoryStep {
+            tool_name: "fs.write".to_string(),
+            arguments_json: "marked-argument".to_string(),
+            status: "succeeded".to_string(),
+            result_json: None,
+            error: None,
+        };
+        exec.store_iteration_trajectory(1, vec![step]).unwrap();
+        let cortex: Option<Arc<dyn CortexPatternPort>> = Some(Arc::new(RefusingCortexPort));
+
+        let ((), log) = crate::presentation::test_log_capture::capture_logs(async {
+            StandardExecutionService::store_trajectory_in_cortex(&cortex, &exec);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let line = log
+            .lines()
+            .find(|line| line.contains("trajectory"))
+            .expect("a line about the trajectory");
+        let expected = [
+            format!("execution_id={}", exec.id.0),
+            "steps=1".to_string(),
+            "the texts are 70000 bytes".to_string(),
+        ];
+        for part in expected {
+            assert!(line.contains(&part), "{part} is not in: {line}");
+        }
+        assert!(!line.contains("marked-argument"), "{line}");
+        // Core sends the arguments without their values, so a count of its
+        // own taken here would name a size Cortex never saw.
+        assert!(!line.contains(" bytes="), "{line}");
+    }
+
     /// `RefinementApplied` carries the refinement recorded on the failed
     /// iteration (its `code_changes`) where there is one, and the empty diff
     /// as before where there is none.
@@ -16159,12 +16214,17 @@ impl StandardExecutionService {
                             tenant_id: exec.tenant_id.to_string(),
                         };
 
+                        let execution_id = exec.id.0;
+                        let steps = req.steps.len();
+
                         let cortex_clone = cortex.clone();
                         tokio::spawn(async move {
                             if let Err(e) = cortex_clone.store_trajectory_pattern(req).await {
                                 tracing::warn!(
-                                    "Failed to store trajectory pattern in Cortex: {}",
-                                    e
+                                    %execution_id,
+                                    steps,
+                                    error = %e,
+                                    "Failed to store trajectory pattern in Cortex"
                                 );
                             }
                         });
