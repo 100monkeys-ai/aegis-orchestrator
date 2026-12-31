@@ -369,7 +369,10 @@ pub struct ProviderRegistration {
     /// `None`: a platform registration, offered to every workspace.
     pub tenant_id: Option<TenantId>,
     pub spec: ProviderRegistrationSpec,
+    /// Who stored the name first; a replacement keeps them.
     pub created_by: String,
+    /// Who wrote it last; `None` when that is not known.
+    pub updated_by: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -426,6 +429,7 @@ impl InMemoryProviderRegistrationRepository {
                         tenant_id: None,
                         spec,
                         created_by: "platform".into(),
+                        updated_by: Some("platform".into()),
                         created_at: now,
                         updated_at: now,
                     })
@@ -484,6 +488,7 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
             .find(|r| r.tenant_id.as_ref() == Some(tenant) && r.spec.name == spec.name)
         {
             r.spec = spec.clone();
+            r.updated_by = Some(actor.to_string());
             r.updated_at = now;
             return Ok(r.clone());
         }
@@ -492,6 +497,7 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
             tenant_id: Some(tenant.clone()),
             spec: spec.clone(),
             created_by: actor.to_string(),
+            updated_by: Some(actor.to_string()),
             created_at: now,
             updated_at: now,
         };

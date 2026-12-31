@@ -13,14 +13,16 @@
 //! with the four kinds its generator supports, seen by every workspace; a
 //! workspace's registration is seen by that workspace alone, and its name
 //! may be reused by another; a registration is replaced in place; a
-//! workspace removes only its own; and a state stored before migration 074
-//! still validates against the seeded registration.
+//! workspace removes only its own; a registration tells who wrote it last,
+//! or that it is not known; and a state stored before migration 074 still
+//! validates against the seeded registration.
 
 use std::sync::Arc;
 
 use aegis_orchestrator_core::application::provider_state_service::ProviderStateService;
 use aegis_orchestrator_core::domain::provider_registration::{
-    KindVia, ProviderRegistrationRepository, ProviderRegistrationSpec, CLOUDFLARE_KINDS,
+    KindVia, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
+    CLOUDFLARE_KINDS,
 };
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_provider_registration::PgProviderRegistrationRepository;
@@ -210,6 +212,95 @@ async fn a_workspace_registration_is_its_own_and_replaced_in_place() {
     assert!(repo.remove(&a, "gh-labels").await.unwrap());
     assert!(repo.get(&a, "gh-labels").await.unwrap().is_none());
     assert!(repo.get(&b, "gh-labels").await.unwrap().is_some());
+    db.remove().await;
+}
+
+/// Who wrote `r` last, or null when it is not known.
+fn last_writer(r: &ProviderRegistration) -> serde_json::Value {
+    serde_json::to_value(r).unwrap()["updated_by"].clone()
+}
+
+#[tokio::test]
+async fn a_registration_tells_who_wrote_it_last() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgProviderRegistrationRepository::new(db.pool.clone());
+    let a = tenant("a");
+    let saved = repo
+        .upsert(&a, &labels("github-aaaa1111"), "alice")
+        .await
+        .unwrap();
+    assert_eq!(last_writer(&saved), "alice");
+    let replaced = repo
+        .upsert(&a, &labels("github-cccc3333"), "carol")
+        .await
+        .unwrap();
+    assert_eq!(replaced.created_by, "alice");
+    assert_eq!(last_writer(&replaced), "carol");
+    let read = repo.get(&a, "gh-labels").await.unwrap().unwrap();
+    assert_eq!(last_writer(&read), "carol");
+
+    // A server of the release before replaces it and does not say who did.
+    sqlx::query(
+        "UPDATE provider_registrations SET server = 'github-dddd4444', updated_at = now() \
+         WHERE tenant_id = $1 AND name = 'gh-labels'",
+    )
+    .bind(a.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let read = repo.get(&a, "gh-labels").await.unwrap().unwrap();
+    assert_eq!(read.spec.server, "github-dddd4444");
+    assert!(last_writer(&read).is_null(), "{}", last_writer(&read));
+
+    let replaced = repo
+        .upsert(&a, &labels("github-aaaa1111"), "alice")
+        .await
+        .unwrap();
+    assert_eq!(last_writer(&replaced), "alice");
+    db.remove().await;
+}
+
+/// A registration stored before the column was there and never replaced was
+/// last written by who created it; of a replaced one it is not known.
+#[tokio::test]
+async fn the_last_writer_of_an_older_registration_is_told_only_when_it_is_known() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PgProviderRegistrationRepository::new(db.pool.clone());
+    let a = tenant("a");
+    for (name, minutes) in [("untouched", 0.0_f64), ("replaced", 1.0)] {
+        sqlx::query(
+            "INSERT INTO provider_registrations \
+             (id, tenant_id, name, server, kinds, created_by, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'github-aaaa1111', '[]'::jsonb, 'alice', now(), \
+             now() + $4::float8 * interval '1 minute')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(a.as_str())
+        .bind(name)
+        .bind(minutes)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.sql.contains("updated_by_at"))
+        .expect("the migration that adds who wrote a registration last");
+    // Running it again changes nothing.
+    for _ in 0..2 {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let untouched = repo.get(&a, "untouched").await.unwrap().unwrap();
+        assert_eq!(last_writer(&untouched), "alice");
+        let replaced = repo.get(&a, "replaced").await.unwrap().unwrap();
+        assert!(last_writer(&replaced).is_null());
+    }
     db.remove().await;
 }
 

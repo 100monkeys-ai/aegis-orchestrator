@@ -1984,8 +1984,14 @@ impl ToolInvocationService {
                         contract: self.tool_router.approval_contract(tool),
                         profile_bounds: &[],
                         run_approval: Some(
-                            self.run_approval_of_step(tenant_id, execution_id, tool)
-                                .await,
+                            self.held_to_who_stored_it(
+                                tenant_id,
+                                tool,
+                                &arguments,
+                                self.run_approval_of_step(tenant_id, execution_id, tool)
+                                    .await,
+                            )
+                            .await,
                         ),
                     })
                     .await

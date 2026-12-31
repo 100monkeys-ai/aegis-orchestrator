@@ -1963,15 +1963,64 @@ fn provider_registration_view(
     }
 }
 
+/// Whether the caller sees `tenant`'s own provider registrations (DEC-159
+/// c3): in a team's workspace its active owner and admins do. A request with
+/// no identity does not; a role that cannot be read is answered 503.
+async fn sees_registrations(
+    s: &EdgeApiState,
+    identity: Option<&UserIdentity>,
+    tenant: &TenantId,
+) -> Result<bool, ApiError> {
+    if !tenant.is_team() {
+        return Ok(true);
+    }
+    let Some(person) = identity else {
+        return Ok(false);
+    };
+    crate::application::registration_authority::authority_in(
+        s.teams.as_deref(),
+        s.memberships.as_deref(),
+        &person.sub,
+        tenant,
+    )
+    .await
+    .map_err(|sentence| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "membership_unavailable",
+            sentence,
+        )
+    })
+}
+
+/// The platform's registrations and the workspace's own. A team's own are
+/// left out for anyone but its owner and admins, and the header
+/// `x-aegis-note` then says so.
 async fn list_provider_registrations(
     State(s): State<EdgeApiState>,
+    identity: Option<Extension<UserIdentity>>,
     Extension(tenant): Extension<TenantId>,
-) -> Result<Json<Vec<ProviderRegistrationView>>, ApiError> {
-    let list = provider_states(&s)?
-        .list_providers(&tenant)
-        .await
-        .map_err(provider_state_error)?;
-    Ok(Json(list.iter().map(provider_registration_view).collect()))
+) -> Result<axum::response::Response, ApiError> {
+    let service = provider_states(&s)?;
+    let whole = sees_registrations(&s, identity.as_ref().map(|i| &i.0), &tenant).await?;
+    let list = if whole {
+        service.list_providers(&tenant).await
+    } else {
+        service.list_platform_providers(&tenant).await
+    }
+    .map_err(provider_state_error)?;
+    let views: Vec<ProviderRegistrationView> =
+        list.iter().map(provider_registration_view).collect();
+    let mut answer = Json(views).into_response();
+    if !whole {
+        answer.headers_mut().insert(
+            "x-aegis-note",
+            axum::http::HeaderValue::from_static(
+                crate::application::provider_state_service::TEAM_PROVIDERS_NOTE,
+            ),
+        );
+    }
+    Ok(answer)
 }
 
 /// `aegis.provider_state.provider.put` over REST: the route takes a SEAL envelope calling the
@@ -2007,13 +2056,17 @@ async fn update_provider_registration(
 
 async fn get_provider_registration(
     State(s): State<EdgeApiState>,
+    identity: Option<Extension<UserIdentity>>,
     Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
 ) -> Result<Json<ProviderRegistrationView>, ApiError> {
-    let r = provider_states(&s)?
-        .get_provider(&tenant, &name)
-        .await
-        .map_err(provider_state_error)?;
+    let service = provider_states(&s)?;
+    let r = if sees_registrations(&s, identity.as_ref().map(|i| &i.0), &tenant).await? {
+        service.get_provider(&tenant, &name).await
+    } else {
+        service.get_platform_provider(&tenant, &name).await
+    }
+    .map_err(provider_state_error)?;
     Ok(Json(provider_registration_view(&r)))
 }
 

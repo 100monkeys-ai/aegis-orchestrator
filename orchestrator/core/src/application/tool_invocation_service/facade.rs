@@ -218,11 +218,7 @@ impl ToolInvocationService {
         args: &mut Value,
         scope: &TenantScope,
     ) -> Result<TenantId, SealSessionError> {
-        let supplied = args
-            .get("tenant_id")
-            .and_then(|v| v.as_str())
-            .or_else(|| args.get("tenant").and_then(|v| v.as_str()))
-            .map(|s| s.to_string());
+        let supplied = Self::tenant_named_in(args).map(str::to_string);
 
         let resolved = match supplied {
             None => scope.authenticated_tenant.clone(),
@@ -254,6 +250,14 @@ impl ToolInvocationService {
         }
 
         Ok(resolved)
+    }
+
+    /// The tenant a call's arguments name, as [`Self::enforce_tenant_arg`]
+    /// reads it; not yet held to the call's scope.
+    pub(super) fn tenant_named_in(args: &Value) -> Option<&str> {
+        args.get("tenant_id")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("tenant").and_then(Value::as_str))
     }
 
     pub fn new(
@@ -2564,6 +2568,27 @@ impl ToolInvocationService {
         {
             // The tenant the apply acts in, resolved as its handler does.
             let tenant = Self::enforce_tenant_arg(&mut args.clone(), tenant_scope)?;
+            // In a team a provider state's apply is its owner's or an
+            // admin's (DEC-159 c3), so nobody else is asked about one. A
+            // machine's waits for one of them.
+            if tool_name == super::provider_states::PROVIDER_STATE_APPLY
+                && tenant_scope.workload.is_none()
+            {
+                if let Some(sentence) = self
+                    .refuse_team_state_change(&tenant, caller_identity.map(|id| id.sub.as_str()))
+                    .await
+                {
+                    self.publish_invocation_failed(
+                        invocation_id,
+                        execution_id,
+                        *agent_id,
+                        sentence.to_string(),
+                    );
+                    return Ok(ToolInvocationResult::Direct(
+                        serde_json::json!({ "tool": tool_name, "error": sentence }),
+                    ));
+                }
+            }
             if let Err(sentence) = self
                 .show_state_to_apply(&tool_name, &tenant, &mut args)
                 .await
@@ -2699,7 +2724,7 @@ impl ToolInvocationService {
                         contract: own_contract.clone(),
                         profile_bounds: run_chain.bounds(),
                         run_approval: self
-                            .run_approval_of_agent_call(tenant_id, execution_id, &tool_name)
+                            .approval_of_agent_call(tenant_id, execution_id, &tool_name, &args)
                             .await,
                     })
                     .await;

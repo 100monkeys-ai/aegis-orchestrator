@@ -7,7 +7,9 @@
 //! `/v1/provider-registrations` routes use, in the call's tenant.
 
 use super::*;
-use crate::application::provider_state_service::ProviderStateError;
+use crate::application::provider_state_service::{ProviderStateError, TEAM_PROVIDERS_NOTE};
+use crate::application::registration_authority::authority_in;
+use crate::application::tool_approval_service::RunApproval;
 use crate::domain::iam::{TenantScope, UserIdentity};
 use crate::domain::provider_registration::{ProviderRegistration, ProviderRegistrationSpec};
 use crate::domain::provider_state::{ProviderState, ProviderStateManifest};
@@ -28,10 +30,28 @@ pub(super) const PROVIDER_STATE_TOOLS: [&str; 12] = [
     "aegis.provider_state.provider.delete",
 ];
 
+/// The one gated tool of the family.
+pub(super) const PROVIDER_STATE_APPLY: &str = "aegis.provider_state.apply";
+
 const NO_PROVIDER_STATES: &str = "Provider state is not available on this node.";
 
 const TEAM_REGISTRATION_REFUSED: &str =
     "In a team's workspace only the team's owner or an admin can add, change or remove a provider registration.";
+
+const TEAM_STATE_REFUSED: &str =
+    "In a team's workspace only the team's owner or an admin can create, change, archive or apply a provider state.";
+
+/// The tools that change a workspace's provider states or what they stand
+/// for; the rest read.
+fn changes_provider_states(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "aegis.provider_state.create"
+            | "aegis.provider_state.update"
+            | "aegis.provider_state.archive"
+            | "aegis.provider_state.apply"
+    )
+}
 
 fn state_view(s: &ProviderState) -> Value {
     json!({
@@ -103,6 +123,7 @@ impl ToolInvocationService {
                 agent_id,
                 caller_identity,
                 &tenant,
+                scope,
                 call_contexts,
             )
             .await;
@@ -124,25 +145,243 @@ impl ToolInvocationService {
         tenant: &TenantId,
         caller: Option<&UserIdentity>,
     ) -> Result<(), String> {
+        self.held_to_managers(
+            tenant,
+            caller.map(|person| person.sub.as_str()),
+            TEAM_REGISTRATION_REFUSED,
+        )
+        .await
+        .map_err(str::to_string)
+    }
+
+    /// Hold `person` to the role of an active owner or admin in a team's
+    /// workspace: `refused` for anyone else and for a call that names no
+    /// one, and a sentence of its own when the role cannot be read. A
+    /// personal workspace is its own person's.
+    pub(super) async fn held_to_managers(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        refused: &'static str,
+    ) -> Result<(), &'static str> {
         if !tenant.is_team() {
             return Ok(());
         }
-        let holds = match caller {
-            None => false,
-            Some(person) => {
-                crate::application::registration_authority::holds_registration_authority(
-                    self.team_repo.as_deref(),
-                    self.membership_repo.as_deref(),
-                    &person.sub,
-                    tenant,
-                )
-                .await
-            }
+        let Some(person) = person else {
+            return Err(refused);
         };
+        let holds = authority_in(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            person,
+            tenant,
+        )
+        .await?;
         if holds {
             Ok(())
         } else {
-            Err(TEAM_REGISTRATION_REFUSED.to_string())
+            Err(refused)
+        }
+    }
+
+    /// Whether `caller` sees `tenant`'s own registrations (DEC-159 c3): in a
+    /// team's workspace its active owner and admins do; a plain member, a
+    /// machine and a call that names no one do not. An error when the role
+    /// cannot be read.
+    async fn sees_registrations_in(
+        &self,
+        tenant: &TenantId,
+        caller: Option<&UserIdentity>,
+    ) -> Result<bool, String> {
+        if !tenant.is_team() {
+            return Ok(true);
+        }
+        let Some(person) = caller else {
+            return Ok(false);
+        };
+        authority_in(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            &person.sub,
+            tenant,
+        )
+        .await
+        .map_err(str::to_string)
+    }
+
+    /// The refusal of a change to `tenant`'s provider states by `person`
+    /// (DEC-159 c3): in a team's workspace they are its active owner's or
+    /// admins', as its host states are. A call that names no one is refused.
+    /// `None` when it may go on; a personal workspace is its own person's.
+    pub(super) async fn refuse_team_state_change(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+    ) -> Option<&'static str> {
+        self.held_to_managers(tenant, person, TEAM_STATE_REFUSED)
+            .await
+            .err()
+    }
+
+    /// `run`, how a run's workflow version decides its call of `tool`, held
+    /// for a provider state's apply in a team to who stored the version of
+    /// the state that `args` names and who wrote the team's registration it
+    /// goes through last: it goes on unattended when each is an active owner
+    /// or admin of the team, and asks when one is anyone else or cannot be
+    /// told.
+    pub(super) async fn held_to_who_stored_it(
+        &self,
+        tenant: &TenantId,
+        tool: &str,
+        args: &Value,
+        run: RunApproval,
+    ) -> RunApproval {
+        use crate::domain::workflow::StepApproval;
+        if tool != PROVIDER_STATE_APPLY
+            || run.approval != StepApproval::Unattended
+            || !tenant.is_team()
+            || self.a_manager_stored(tenant, args).await
+        {
+            return run;
+        }
+        tracing::info!(
+            tenant_id = %tenant.as_str(),
+            workflow_id = %run.workflow_id,
+            "An unattended provider state apply asks: its version or its registration is not known to be an owner's or an admin's"
+        );
+        RunApproval {
+            approval: StepApproval::Ask,
+            ..run
+        }
+    }
+
+    /// Whether the version of the provider state that `args` names is the
+    /// active one and was stored by a person who is an active owner or admin
+    /// of the team `tenant`, and so was the last write of the registration
+    /// it names, unless that is the platform's. What cannot be read is not.
+    async fn a_manager_stored(&self, tenant: &TenantId, args: &Value) -> bool {
+        let (Some(service), Some(name)) = (
+            self.provider_state_service.as_ref(),
+            args.get("name").and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        let Ok(state) = service.get(tenant, name).await else {
+            return false;
+        };
+        if args.get("version").and_then(Value::as_i64) != Some(i64::from(state.version)) {
+            return false;
+        }
+        let provider = &state.manifest.spec.provider;
+        let Ok(registration) = service.get_provider(tenant, provider).await else {
+            return false;
+        };
+        let mut writers = vec![state.created_by];
+        if registration.tenant_id.is_some() {
+            let Some(writer) = registration.updated_by else {
+                return false;
+            };
+            writers.push(writer);
+        }
+        for writer in &writers {
+            let holds = authority_in(
+                self.team_repo.as_deref(),
+                self.membership_repo.as_deref(),
+                writer,
+                tenant,
+            )
+            .await
+            .unwrap_or(false);
+            if !holds {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// [`Self::run_approval_of_agent_call`], with `args` read for the version
+    /// of a provider state the call applies. The run is one of `tenant`, the
+    /// call's session's; the state is the tenant's that `args` names, where
+    /// they name one, as its apply is.
+    pub(super) async fn approval_of_agent_call(
+        &self,
+        tenant: &TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        tool: &str,
+        args: &Value,
+    ) -> Option<RunApproval> {
+        let run = self
+            .run_approval_of_agent_call(tenant, execution_id, tool)
+            .await?;
+        let named = Self::tenant_named_in(args).map(TenantId::from_string);
+        let state_tenant = match &named {
+            None => tenant,
+            Some(Ok(named)) => named,
+            // The dispatch refuses a name that is no tenant's.
+            Some(Err(_)) => return Some(run),
+        };
+        Some(
+            self.held_to_who_stored_it(state_tenant, tool, args, run)
+                .await,
+        )
+    }
+
+    /// Whether a machine's call of a gated tool is here on a manager's yes
+    /// (ADR-164 W9): its card goes to the managers of the team, and the run
+    /// of the call on their answer says so. A call the gate let through
+    /// unattended raised no card, so it is not one.
+    fn a_manager_answered_provider_state_change(
+        &self,
+        tool_name: &str,
+        scope: &TenantScope,
+    ) -> bool {
+        scope.workload.is_some()
+            && scope.card_answered
+            && self.tool_router.requires_approval(tool_name)
+    }
+
+    /// DEC-159 c1: a registration names a server its person may call here:
+    /// one they have an active connection to, or an own MCP server that is
+    /// theirs or shared with them in this workspace (ADR-137). A
+    /// registration that names no server is answered for its shape when it
+    /// is saved. A node with no credential source knows of no connection and
+    /// asks nothing.
+    async fn refuse_unconnected_server(
+        &self,
+        tenant: &TenantId,
+        caller: Option<&UserIdentity>,
+        server: &str,
+    ) -> Result<(), String> {
+        let Some(source) = self.tool_credentials.as_ref() else {
+            return Ok(());
+        };
+        if server.is_empty() {
+            return Ok(());
+        }
+        let connected = match caller {
+            None => false,
+            Some(person) => {
+                self.person_bindings(tenant, &person.sub, server)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|bindings| !bindings.is_empty())
+                    || (self.own_server_family(&format!("{server}.call")).is_some()
+                        && source
+                            .own_mcp_handover(tenant, &person.sub, server, None)
+                            .await
+                            .map_err(|e| {
+                                tracing::warn!(server = %server, error = %e, "an own server named by a registration could not be read");
+                                format!("The server {server:?} could not be read; nothing was stored.")
+                            })?
+                            .is_some())
+            }
+        };
+        if connected {
+            Ok(())
+        } else {
+            Err(format!(
+                "You have no active connection to the server {server:?} in this workspace. Connect it first; nothing was stored."
+            ))
         }
     }
 
@@ -155,12 +394,23 @@ impl ToolInvocationService {
         agent_id: AgentId,
         caller_identity: Option<&UserIdentity>,
         tenant: &TenantId,
+        scope: &TenantScope,
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
     ) -> Result<Value, String> {
         let service = self
             .provider_state_service
             .as_ref()
             .ok_or_else(|| NO_PROVIDER_STATES.to_string())?;
+        if changes_provider_states(tool_name)
+            && !self.a_manager_answered_provider_state_change(tool_name, scope)
+        {
+            if let Some(refused) = self
+                .refuse_team_state_change(tenant, caller_identity.map(|i| i.sub.as_str()))
+                .await
+            {
+                return Err(refused.to_string());
+            }
+        }
         let actor = caller_identity
             .map(|i| i.sub.clone())
             .unwrap_or_else(|| format!("execution:{execution_id}"));
@@ -204,9 +454,13 @@ impl ToolInvocationService {
                 Ok(json!({ "archived": name }))
             }
             "aegis.provider_state.validate" => {
-                let problems = service
-                    .validate(tenant, text_arg(args, "manifest_yaml")?)
-                    .await;
+                let yaml = text_arg(args, "manifest_yaml")?;
+                let whole = self.sees_registrations_in(tenant, caller_identity).await?;
+                let problems = if whole {
+                    service.validate(tenant, yaml).await
+                } else {
+                    service.validate_on_platform(tenant, yaml).await
+                };
                 Ok(json!({ "valid": problems.is_empty(), "problems": problems }))
             }
             "aegis.provider_state.plan" | "aegis.provider_state.apply" => {
@@ -252,21 +506,35 @@ impl ToolInvocationService {
                     .await)
             }
             "aegis.provider_state.provider.list" => {
-                let list = service.list_providers(tenant).await.map_err(err)?;
-                Ok(json!({ "providers": list.iter().map(registration_view).collect::<Vec<_>>() }))
+                let views = |list: Vec<ProviderRegistration>| {
+                    list.iter().map(registration_view).collect::<Vec<_>>()
+                };
+                if self.sees_registrations_in(tenant, caller_identity).await? {
+                    let list = service.list_providers(tenant).await.map_err(err)?;
+                    Ok(json!({ "providers": views(list) }))
+                } else {
+                    let list = service.list_platform_providers(tenant).await.map_err(err)?;
+                    Ok(json!({ "providers": views(list), "note": TEAM_PROVIDERS_NOTE }))
+                }
             }
             "aegis.provider_state.provider.get" => {
-                let r = service
-                    .get_provider(tenant, text_arg(args, "name")?)
-                    .await
-                    .map_err(err)?;
+                let name = text_arg(args, "name")?;
+                let r = if self.sees_registrations_in(tenant, caller_identity).await? {
+                    service.get_provider(tenant, name).await
+                } else {
+                    service.get_platform_provider(tenant, name).await
+                }
+                .map_err(err)?;
                 Ok(json!({ "provider": registration_view(&r) }))
             }
             "aegis.provider_state.provider.put" => {
                 self.may_write_registrations_in(tenant, caller_identity)
                     .await?;
+                let spec = registration_arg(args)?;
+                self.refuse_unconnected_server(tenant, caller_identity, &spec.server)
+                    .await?;
                 let saved = service
-                    .save_provider(tenant, registration_arg(args)?, &actor)
+                    .save_provider(tenant, spec, &actor)
                     .await
                     .map_err(err)?;
                 Ok(json!({ "provider": registration_view(&saved) }))

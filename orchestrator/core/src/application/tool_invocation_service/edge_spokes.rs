@@ -427,26 +427,16 @@ impl ToolInvocationService {
         caller: Option<&UserIdentity>,
         person_required: bool,
     ) -> Result<(), String> {
-        if !tenant.is_team() {
+        if caller.is_none() && !person_required {
             return Ok(());
         }
-        let holds = match caller {
-            None => !person_required,
-            Some(person) => {
-                crate::application::registration_authority::holds_registration_authority(
-                    self.team_repo.as_deref(),
-                    self.membership_repo.as_deref(),
-                    &person.sub,
-                    tenant,
-                )
-                .await
-            }
-        };
-        if holds {
-            Ok(())
-        } else {
-            Err(TEAM_ENROLMENT_REFUSED.to_string())
-        }
+        self.held_to_managers(
+            tenant,
+            caller.map(|person| person.sub.as_str()),
+            TEAM_ENROLMENT_REFUSED,
+        )
+        .await
+        .map_err(str::to_string)
     }
 
     /// Whether this call is one of a machine's that a manager of the team
@@ -489,9 +479,13 @@ impl ToolInvocationService {
         {
             return Ok(());
         }
-        self.may_enrol_in(tenant, caller, true)
-            .await
-            .map_err(|_| TEAM_EDGE_CHANGE_REFUSED.to_string())
+        self.held_to_managers(
+            tenant,
+            caller.map(|person| person.sub.as_str()),
+            TEAM_EDGE_CHANGE_REFUSED,
+        )
+        .await
+        .map_err(str::to_string)
     }
 
     async fn edge_spoke_answer(

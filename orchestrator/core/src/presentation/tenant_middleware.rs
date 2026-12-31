@@ -993,6 +993,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A [`TeamRepository`] whose every read fails, as a store that is down.
+    pub(crate) struct UnreadableTeamRepo;
+
+    fn team_store_is_down<T>() -> Result<T, RepositoryError> {
+        Err(RepositoryError::Database("the team store is down".into()))
+    }
+
+    #[async_trait]
+    impl TeamRepository for UnreadableTeamRepo {
+        async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+            team_store_is_down()
+        }
+        async fn find_by_id(&self, _: &TeamId) -> Result<Option<Team>, RepositoryError> {
+            team_store_is_down()
+        }
+        async fn find_by_slug(&self, _: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+            team_store_is_down()
+        }
+        async fn find_by_owner(&self, _: &str) -> Result<Vec<Team>, RepositoryError> {
+            team_store_is_down()
+        }
+        async fn find_by_tenant_id(&self, _: &TenantId) -> Result<Option<Team>, RepositoryError> {
+            team_store_is_down()
+        }
+        async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+            team_store_is_down()
+        }
+    }
+
     /// In-memory [`MembershipRepository`] for middleware tests.
     #[derive(Default)]
     pub(crate) struct InMemoryMembershipRepo {

@@ -36,6 +36,17 @@ pub enum ProviderStateError {
     Repository(#[from] RepositoryError),
 }
 
+/// What a person who is no owner or admin of a team is told when they name a
+/// provider that is not the platform's: the same whether or not the team has
+/// one of that name (DEC-159 c3).
+pub const TEAM_PROVIDERS_REFUSED: &str =
+    "Only an owner or admin of the team can see its providers.";
+
+/// What stands beside a list that leaves a team's own providers out: it is
+/// said whether or not there are any.
+pub const TEAM_PROVIDERS_NOTE: &str =
+    "These are the platform's providers. A team's own providers are shown only to its owners and admins.";
+
 pub struct ProviderStateService {
     repo: Arc<dyn ProviderStateRepository>,
     registrations: Arc<dyn ProviderRegistrationRepository>,
@@ -184,6 +195,49 @@ impl ProviderStateService {
             .get(tenant, name)
             .await?
             .ok_or_else(|| ProviderStateError::NotFound(format!("no provider named {name}")))
+    }
+
+    /// The platform's registrations alone, for a person who may not see the
+    /// workspace's own.
+    pub async fn list_platform_providers(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<ProviderRegistration>, ProviderStateError> {
+        let mut list = self.registrations.list(tenant).await?;
+        list.retain(|r| r.tenant_id.is_none());
+        Ok(list)
+    }
+
+    /// The platform's registration `name`, for a person who may not see the
+    /// workspace's own. Any other name is refused in the same words, whether
+    /// or not the workspace has it.
+    pub async fn get_platform_provider(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        self.registrations
+            .get(tenant, name)
+            .await?
+            .filter(|r| r.tenant_id.is_none())
+            .ok_or_else(|| ProviderStateError::Forbidden(TEAM_PROVIDERS_REFUSED.to_string()))
+    }
+
+    /// Every problem with a manifest, for a person who may not see the
+    /// workspace's own registrations: one naming a provider that is not the
+    /// platform's is answered with that alone.
+    pub async fn validate_on_platform(&self, tenant: &TenantId, yaml: &str) -> Vec<String> {
+        let manifest = match ProviderStateManifest::from_yaml(yaml) {
+            Ok(manifest) => manifest,
+            Err(e) => return vec![e],
+        };
+        match self
+            .get_platform_provider(tenant, &manifest.spec.provider)
+            .await
+        {
+            Ok(_) => self.validate(tenant, yaml).await,
+            Err(e) => vec![e.to_string()],
+        }
     }
 
     /// Store the workspace's registration of `spec.name`, replacing one of

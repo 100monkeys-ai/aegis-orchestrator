@@ -74,7 +74,8 @@ impl ApprovedCallRunner for ToolInvocationService {
         };
         let tenant_scope =
             TenantScope::new(request.tenant_id.clone(), identity.identity_kind.clone())
-                .with_workload(request.workload_initiator.clone());
+                .with_workload(request.workload_initiator.clone())
+                .with_card_answered();
         let chain = stored_chain(request);
         let call_contexts = self
             .stored_choice(request, &chain)

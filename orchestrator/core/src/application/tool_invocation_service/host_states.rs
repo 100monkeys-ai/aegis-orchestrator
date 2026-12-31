@@ -322,23 +322,13 @@ impl ToolInvocationService {
         {
             return Ok(());
         }
-        let holds = match caller {
-            None => false,
-            Some(person) => {
-                crate::application::registration_authority::holds_registration_authority(
-                    self.team_repo.as_deref(),
-                    self.membership_repo.as_deref(),
-                    &person.sub,
-                    tenant,
-                )
-                .await
-            }
-        };
-        if holds {
-            Ok(())
-        } else {
-            Err(TEAM_HOST_STATE_CHANGE_REFUSED.to_string())
-        }
+        self.held_to_managers(
+            tenant,
+            caller.map(|person| person.sub.as_str()),
+            TEAM_HOST_STATE_CHANGE_REFUSED,
+        )
+        .await
+        .map_err(str::to_string)
     }
 
     async fn host_state_answer(
@@ -1032,14 +1022,14 @@ impl ToolInvocationService {
         {
             return None;
         }
-        let holds = crate::application::registration_authority::holds_registration_authority(
-            self.team_repo.as_deref(),
-            self.membership_repo.as_deref(),
-            execution.initiating_user_sub.as_deref().unwrap_or_default(),
+        self.held_to_managers(
             tenant,
+            execution.initiating_user_sub.as_deref(),
+            TEAM_DAEMON_RELEASE_REFUSED,
         )
-        .await;
-        (!holds).then(|| HostActionAnswer::refused(TEAM_DAEMON_RELEASE_REFUSED))
+        .await
+        .err()
+        .map(HostActionAnswer::refused)
     }
 
     /// The refusal of a step whose run is not `tenant`'s workflow run, or
@@ -1080,19 +1070,13 @@ impl ToolInvocationService {
             return None;
         }
         let run = crate::domain::execution::ExecutionId(run);
-        let holds = crate::application::registration_authority::holds_registration_authority(
-            self.team_repo.as_deref(),
-            self.membership_repo.as_deref(),
-            person,
-            tenant,
-        )
-        .await;
-        if holds {
-            return None;
-        }
+        let refused = self
+            .held_to_managers(tenant, Some(person), TEAM_HOST_STATE_STEP_REFUSED)
+            .await
+            .err()?;
         match self.workload_of_run(tenant, run).await {
             Ok(Some(_)) => None,
-            Ok(None) => Some(HostActionAnswer::refused(TEAM_HOST_STATE_STEP_REFUSED)),
+            Ok(None) => Some(HostActionAnswer::refused(refused)),
             Err(sentence) => Some(HostActionAnswer::refused(sentence)),
         }
     }
@@ -1956,6 +1940,14 @@ impl ToolInvocationService {
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
         let person = execution.initiating_user_sub.clone().unwrap_or_default();
+        // A step's apply is held as the tool is (DEC-159 c3). A workload's
+        // run has no person: its team's managers answer its card or
+        // registered its version to run unattended (ADR-164 W9).
+        if !check && execution.workload_initiator.is_none() {
+            if let Some(refused) = self.refuse_team_state_change(tenant, Some(&person)).await {
+                return HostActionAnswer::refused(refused);
+            }
+        }
         let acting = Self::run_acting(
             Some(person.as_str()),
             Some(execution.workflow_id.as_uuid()),

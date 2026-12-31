@@ -2034,6 +2034,348 @@ fn the_credential_is_in_no_log_line_and_no_error() {
     assert!(!logs.contains("Mk9-"), "a log line carries the credential");
 }
 
+/// DEC-159 c3 (CLAUSE-272), ADR-164: in a team, a workflow the owner's
+/// schedule starts applies a provider state unattended, with the owner's
+/// connection. A member's update of that state is refused, and what the run
+/// writes is the version the owner stored. A run a schedule starts carries
+/// the schedule's person, as the run here does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unattended_apply_in_a_team_writes_what_its_owner_stored() {
+    use crate::application::provider_state_service::ProviderStateService;
+    use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    use crate::domain::provider_state::InMemoryProviderStateRepository;
+    use crate::domain::repository::{WorkflowExecutionRepository, WorkflowRepository};
+    use crate::domain::team::{Membership, MembershipRole, Team};
+    use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution};
+    use crate::infrastructure::repositories::{
+        InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
+    };
+    use crate::presentation::tenant_middleware::tests::{InMemoryMembershipRepo, InMemoryTeamRepo};
+
+    const MEMBER: &str = "user-2";
+    const OWNERS_COLOR: &str = "d73a4a";
+    const MEMBERS_COLOR: &str = "ffffff";
+    const APPLY_LABELS: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: apply-labels
+  version: "1.0.0"
+spec:
+  initial_state: APPLY
+  states:
+    APPLY:
+      kind: Action
+      action: provider_state_apply
+      approval: unattended
+      args:
+        name: repo-labels
+      transitions: []
+"#;
+    let manifest = |color: &str| {
+        format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: {{ name: repo-labels }}\nspec:\n  provider: labels\n  resources:\n    - {{ id: bug, kind: label, name: bug, color: {color} }}\n"
+        )
+    };
+
+    let team = Team::provision(
+        "Infrastructure".into(),
+        USER.into(),
+        crate::domain::tenancy::TenantTier::Business,
+    )
+    .expect("a team");
+    let tenant = team.tenant_id.clone();
+    let memberships = Arc::new(InMemoryMembershipRepo::default());
+    for (person, role) in [
+        (USER, MembershipRole::Owner),
+        (MEMBER, MembershipRole::Member),
+    ] {
+        memberships.insert(Membership::new_active(team.id, person.into(), role));
+    }
+    let teams = Arc::new(InMemoryTeamRepo::default());
+    teams.insert(team);
+
+    // The server holds the label in a color nobody declared.
+    let stub = StubGateway::new(
+        vec![],
+        Answer::Result(
+            r#"{"content":[{"type":"text","text":"{\"name\":\"bug\",\"color\":\"000000\"}"}],"isError":false}"#
+                .to_string(),
+        ),
+    );
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        remote_servers: vec![SERVER.to_string()],
+        approvals: Some(approval_store().0),
+        tenant: Some(tenant.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let connection = vault
+        .bind(
+            &tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[],
+        )
+        .await;
+
+    let states = Arc::new(ProviderStateService::new(
+        Arc::new(InMemoryProviderStateRepository::default()),
+        Arc::new(InMemoryProviderRegistrationRepository::with_platform(
+            Vec::new(),
+        )),
+    ));
+    let labels = serde_json::from_value(json!({
+        "name": "labels", "server": SERVER,
+        "kinds": [{ "kind": "label", "mode": "tools", "identity": ["name"],
+                    "read": "get_label", "create": "create_label", "update": "update_label" }],
+    }))
+    .unwrap();
+    states.save_provider(&tenant, labels, USER).await.unwrap();
+
+    let mut workflow =
+        crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(APPLY_LABELS)
+            .expect("the manifest parses");
+    workflow.tenant_id = tenant.clone();
+    let workflows = Arc::new(InMemoryWorkflowRepository::new());
+    WorkflowRepository::save_for_tenant(workflows.as_ref(), &tenant, &workflow)
+        .await
+        .unwrap();
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let service = h
+        .service
+        .with_teams(teams, memberships)
+        .with_provider_state_service(states.clone())
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs.clone());
+
+    let mut answers = Vec::new();
+    for (person, tool, color) in [
+        (USER, "aegis.provider_state.create", OWNERS_COLOR),
+        (MEMBER, "aegis.provider_state.update", MEMBERS_COLOR),
+    ] {
+        let identity = UserIdentity {
+            sub: person.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::for_consumer_user(person).unwrap(),
+            },
+        };
+        let scope = TenantScope::new(tenant.clone(), identity.identity_kind.clone());
+        let mut args = json!({ "name": "repo-labels", "manifest_yaml": manifest(color) });
+        match service
+            .invoke_aegis_provider_state_tool(
+                tool,
+                &mut args,
+                ExecutionId::new(),
+                AgentId::new(),
+                Some(&identity),
+                &scope,
+                None,
+            )
+            .await
+        {
+            Ok(ToolInvocationResult::Direct(answer)) => answers.push(answer),
+            other => panic!("{tool} answered {other:?}"),
+        }
+    }
+
+    let now = chrono::Utc::now();
+    let run = WorkflowExecution {
+        workload_initiator: None,
+        seal_attestation: None,
+        id: ExecutionId::new(),
+        workflow_id: workflow.id,
+        tenant_id: tenant.clone(),
+        status: crate::domain::execution::ExecutionStatus::Running,
+        current_state: StateName::new("APPLY").unwrap(),
+        blackboard: Blackboard::new(),
+        input: json!({ "contexts": { SERVER: connection.0.to_string() } }),
+        state_outputs: HashMap::new(),
+        final_output: None,
+        started_at: now,
+        last_transition_at: now,
+        initiating_user_sub: Some(USER.to_string()),
+        initiating_identity_kind: None,
+        security_context_name: "zaru-business".to_string(),
+        running_states: Vec::new(),
+        edge_id: None,
+    };
+    WorkflowExecutionRepository::save_for_tenant(runs.as_ref(), &tenant, &run)
+        .await
+        .unwrap();
+    let applied = service
+        .run_host_action(
+            &tenant,
+            run.id.0,
+            Some("APPLY"),
+            "provider_state_apply",
+            r#"{"name":"repo-labels"}"#,
+        )
+        .await;
+
+    // The run read the label and wrote the owner's color, and nothing else.
+    assert!(applied.ok, "{:?}: {}", applied.sentence, applied.result);
+    let received = stub.received.lock().unwrap();
+    let sent: Vec<(&str, Value)> = received
+        .tools
+        .iter()
+        .map(|call| {
+            (
+                call.tool.as_str(),
+                serde_json::from_str(&call.arguments_json).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("get_label", json!({ "name": "bug" })),
+            (
+                "update_label",
+                json!({ "name": "bug", "color": OWNERS_COLOR }),
+            ),
+        ]
+    );
+    assert_eq!(applied.result["version"], 1, "{}", applied.result);
+    assert_eq!(answers[0]["provider_state"]["version"], 1, "{}", answers[0]);
+    assert!(
+        answers[1]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only the team's owner or an admin"),
+        "{}",
+        answers[1]
+    );
+}
+
+/// DEC-159 c3 (CLAUSE-272): a provider state's plan and apply present the
+/// person's credential to the server, and what they answer (the run's
+/// record of each resource, its error texts included), the stored manifest
+/// and the log lines do not carry it.
+#[test]
+fn a_provider_states_run_record_and_errors_carry_no_credential() {
+    use crate::application::provider_state_service::ProviderStateService;
+    use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    use crate::domain::provider_state::InMemoryProviderStateRepository;
+    let (records, logs) = crate::presentation::test_log_capture::capture_logs(async {
+        let mut records = Vec::new();
+        for answer in [
+            Answer::Refuse(
+                tonic::Code::FailedPrecondition,
+                Some("REMOTE_TOOL_ERROR"),
+                "the server refused".to_string(),
+            ),
+            Answer::Result(
+                r#"{"content":[{"type":"text","text":"no access"}],"isError":true}"#.to_string(),
+            ),
+            Answer::Result(
+                r#"{"content":[{"type":"text","text":"{\"name\":\"bug\",\"color\":\"000000\"}"}],"isError":false}"#
+                    .to_string(),
+            ),
+        ] {
+            let stub = StubGateway::new(vec![], answer);
+            let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+            let vault = Vault::new("https://token.example.test/token");
+            let h = remote_harness(&url, &tls, &vault, vec!["*"]).await;
+            let id = vault
+                .bind(
+                    &h.tenant,
+                    USER,
+                    SERVER,
+                    CredentialType::Secret,
+                    &[("value", MARKER)],
+                    &[],
+                )
+                .await;
+            h.choose(SERVER, id);
+            let states = Arc::new(ProviderStateService::new(
+                Arc::new(InMemoryProviderStateRepository::default()),
+                Arc::new(InMemoryProviderRegistrationRepository::with_platform(
+                    Vec::new(),
+                )),
+            ));
+            let labels = serde_json::from_value(json!({
+                "name": "labels", "server": SERVER,
+                "kinds": [{ "kind": "label", "mode": "tools", "identity": ["name"],
+                            "read": "get_label", "create": "create_label" }],
+            }))
+            .unwrap();
+            states.save_provider(&h.tenant, labels, USER).await.unwrap();
+            let manifest = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: repo-labels }\nspec:\n  provider: labels\n  resources:\n    - { id: bug, kind: label, name: bug, color: d73a4a }\n";
+            states.register(&h.tenant, manifest, USER).await.unwrap();
+            let service = h.service.with_provider_state_service(states);
+            let person = UserIdentity {
+                sub: USER.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Pro,
+                    tenant_id: h.tenant.clone(),
+                },
+            };
+            let scope = TenantScope::new(h.tenant.clone(), person.identity_kind.clone());
+            for tool in [
+                "aegis.provider_state.plan",
+                "aegis.provider_state.apply",
+                "aegis.provider_state.get",
+            ] {
+                let mut args = json!({ "name": "repo-labels" });
+                match service
+                    .invoke_aegis_provider_state_tool(
+                        tool,
+                        &mut args,
+                        h.execution,
+                        h.agent_id,
+                        Some(&person),
+                        &scope,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(ToolInvocationResult::Direct(record)) => records.push(record),
+                    other => panic!("{tool} answered {other:?}"),
+                }
+            }
+            let received = stub.received.lock().unwrap();
+            assert_eq!(received.tools.len(), 2, "the plan's read and the apply's");
+            for call in &received.tools {
+                assert_eq!(
+                    call.credential.as_ref().unwrap().value,
+                    MARKER,
+                    "the credential reached the gateway"
+                );
+            }
+        }
+        records
+    });
+    assert_eq!(records.len(), 9);
+    // The refused and the failed calls are recorded as failures.
+    for failed in [&records[0], &records[1], &records[3], &records[4]] {
+        assert_eq!(failed["resources"][0]["status"], "failed", "{failed}");
+    }
+    for record in &records {
+        assert!(
+            !record.to_string().contains("Mk9-"),
+            "a record carries the credential: {record}"
+        );
+    }
+    assert!(!logs.contains("Mk9-"), "a log line carries the credential");
+}
+
 // ---------------------------------------------------------------------------
 // G5, H4: the tools a user's agent sees
 // ---------------------------------------------------------------------------

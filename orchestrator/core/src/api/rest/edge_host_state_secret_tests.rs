@@ -468,3 +468,171 @@ async fn a_write_without_an_identity_is_refused_and_audited() {
         vec![("anonymous".into(), "authentication_required".into())]
     );
 }
+
+// ── aegis-architecture ITEM-400: a team's provider registrations ──────────
+//
+// DEC-159 c3 (CLAUSE-272): the reads of `/v1/provider-registrations` show a
+// team's own registrations only to its owner and admins.
+
+fn registration(name: &str) -> crate::domain::provider_registration::ProviderRegistrationSpec {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "server": "github-ab12cd34",
+        "kinds": [{ "kind": "label", "mode": "tools", "identity": ["owner", "repo", "name"],
+                    "read": "get_label", "create": "create_label" }],
+    }))
+    .unwrap()
+}
+
+/// The routes' state with a platform registration `platform-labels`, and
+/// `own-labels` registered in each of `workspaces`.
+async fn with_registrations(w: &World, workspaces: &[&TenantId]) -> EdgeApiState {
+    use crate::application::provider_state_service::ProviderStateService;
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    use crate::domain::provider_state::InMemoryProviderStateRepository;
+    let service = ProviderStateService::new(
+        Arc::new(InMemoryProviderStateRepository::default()),
+        Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+            registration("platform-labels"),
+        ])),
+    );
+    for workspace in workspaces {
+        service
+            .save_provider(workspace, registration("own-labels"), "owner")
+            .await
+            .unwrap();
+    }
+    let mut state = w.state.clone();
+    state.provider_states = Some(Arc::new(service));
+    state
+}
+
+/// `GET uri` in `tenant` as `sub`: the status, the note and the body.
+async fn read(
+    state: &EdgeApiState,
+    sub: Option<&str>,
+    tenant: &TenantId,
+    uri: &str,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let identity = sub.map(consumer_identity);
+    let tenant = tenant.clone();
+    let app = router(state.clone()).layer(from_fn(
+        move |mut req: axum::extract::Request, next: Next| {
+            let identity = identity.clone();
+            let tenant = tenant.clone();
+            async move {
+                if let Some(identity) = identity {
+                    req.extensions_mut().insert(identity);
+                }
+                req.extensions_mut().insert(tenant);
+                next.run(req).await
+            }
+        },
+    ));
+    let req = HttpRequest::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let answer = app.oneshot(req).await.unwrap();
+    let status = answer.status();
+    let note = answer
+        .headers()
+        .get("x-aegis-note")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        note,
+        serde_json::from_slice(&body).unwrap_or_default(),
+    )
+}
+
+fn names(body: &serde_json::Value) -> Vec<&str> {
+    body.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_teams_registrations_are_read_only_by_its_owner_and_admins() {
+    const LIST: &str = "/v1/provider-registrations";
+    let w = world(true);
+    let state = with_registrations(&w, &[&w.team]).await;
+    let empty = with_registrations(&w, &[]).await;
+
+    for manager in ["owner", "admin"] {
+        let (status, note, body) = read(&state, Some(manager), &w.team, LIST).await;
+        assert_eq!(status, StatusCode::OK, "{manager}: {body}");
+        assert_eq!(note, None, "{manager}");
+        let mut listed = names(&body);
+        listed.sort_unstable();
+        assert_eq!(listed, ["own-labels", "platform-labels"], "{manager}");
+        let one = format!("{LIST}/own-labels");
+        let (status, _, body) = read(&state, Some(manager), &w.team, &one).await;
+        assert_eq!(status, StatusCode::OK, "{manager}: {body}");
+    }
+
+    for other in [Some("member"), None] {
+        let (status, note, body) = read(&state, other, &w.team, LIST).await;
+        assert_eq!(status, StatusCode::OK, "{other:?}: {body}");
+        assert_eq!(names(&body), ["platform-labels"], "{other:?}");
+        assert!(
+            note.as_deref()
+                .unwrap_or_default()
+                .contains("only to its owners and admins"),
+            "{other:?}: {note:?}"
+        );
+        // The same answer where the team has none.
+        assert_eq!(
+            read(&empty, other, &w.team, LIST).await.1,
+            note,
+            "{other:?}"
+        );
+
+        // The same refusal for a name that exists and one that does not.
+        let there = read(&state, other, &w.team, &format!("{LIST}/own-labels")).await;
+        let not_there = read(&state, other, &w.team, &format!("{LIST}/nothing")).await;
+        assert_eq!(there.0, StatusCode::FORBIDDEN, "{other:?}");
+        assert_eq!(not_there, there, "{other:?}");
+        let platform = format!("{LIST}/platform-labels");
+        let (status, _, _) = read(&state, other, &w.team, &platform).await;
+        assert_eq!(status, StatusCode::OK, "{other:?}");
+    }
+}
+
+/// A role that cannot be read is said to be that, not that the caller is no
+/// owner.
+#[tokio::test]
+async fn a_teams_registrations_are_answered_503_when_the_role_cannot_be_read() {
+    let w = world(true);
+    let mut state = with_registrations(&w, &[&w.team]).await;
+    state.teams = Some(Arc::new(
+        crate::presentation::tenant_middleware::tests::UnreadableTeamRepo,
+    ));
+    for uri in [
+        "/v1/provider-registrations",
+        "/v1/provider-registrations/own-labels",
+    ] {
+        let (status, _, body) = read(&state, Some("owner"), &w.team, uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+        assert!(
+            body.to_string().contains("could not be read"),
+            "{uri}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_persons_own_workspace_still_reads_all_its_registrations() {
+    let w = world(true);
+    let own = TenantId::for_consumer_user("member").unwrap();
+    let state = with_registrations(&w, &[&own]).await;
+    let (status, note, body) =
+        read(&state, Some("member"), &own, "/v1/provider-registrations").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(note, None);
+    assert_eq!(names(&body).len(), 2, "{body}");
+}

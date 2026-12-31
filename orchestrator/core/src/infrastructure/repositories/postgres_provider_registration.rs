@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! PostgreSQL store of provider registrations (AEGIS ADR-157 D11, the
-//! Update of 2026-12-07; migration 074).
+//! Update of 2026-12-07; migrations 074 and 175).
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -12,8 +12,11 @@ use crate::domain::provider_registration::{
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
+/// `updated_by` is answered only for the write it was stored with: a later
+/// one that did not say whose it was leaves the last writer unknown.
 const SELECT_COLUMNS: &str =
-    "id, tenant_id, name, server, description, kinds, created_by, created_at, updated_at";
+    "id, tenant_id, name, server, description, kinds, created_by, created_at, updated_at, \
+     CASE WHEN updated_by_at = updated_at THEN updated_by END AS updated_by";
 
 pub struct PgProviderRegistrationRepository {
     pool: PgPool,
@@ -47,6 +50,7 @@ fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration
             kinds,
         },
         created_by: r.get("created_by"),
+        updated_by: r.get("updated_by"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -95,11 +99,12 @@ impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
         let row = sqlx::query(&format!(
             "INSERT INTO provider_registrations \
-             (id, tenant_id, name, server, description, kinds, created_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             (id, tenant_id, name, server, description, kinds, created_by, updated_by, updated_by_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, now()) \
              ON CONFLICT (tenant_id, name) WHERE tenant_id IS NOT NULL DO UPDATE SET \
              server = EXCLUDED.server, description = EXCLUDED.description, \
-             kinds = EXCLUDED.kinds, updated_at = now() \
+             kinds = EXCLUDED.kinds, updated_at = now(), \
+             updated_by = EXCLUDED.updated_by, updated_by_at = now() \
              RETURNING {SELECT_COLUMNS}"
         ))
         .bind(uuid::Uuid::new_v4())

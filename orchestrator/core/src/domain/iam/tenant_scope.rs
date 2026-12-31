@@ -51,6 +51,10 @@ pub struct TenantScope {
     /// other call: a chat's, an API key's, a machine's, a run's and one on a
     /// sign-in with another client among them.
     pub own_sign_in_at_route: bool,
+    /// Whether the dispatch is the run of a stored call whose card a person
+    /// answered with a yes. `false` for every call the approval gate let
+    /// through without asking, and for one of a tool that has no gate.
+    pub card_answered: bool,
 }
 
 /// What an active operator escalation adds to a dispatch (AEGIS ADR-129
@@ -72,6 +76,7 @@ impl TenantScope {
             workload: None,
             seal_attestation: None,
             own_sign_in_at_route: false,
+            card_answered: false,
         }
     }
 
@@ -98,6 +103,12 @@ impl TenantScope {
     /// action's own REST route, or not.
     pub fn with_own_sign_in_at_route(mut self, own_sign_in_at_route: bool) -> Self {
         self.own_sign_in_at_route = own_sign_in_at_route;
+        self
+    }
+
+    /// The same scope, for the run of a stored call on a person's yes.
+    pub fn with_card_answered(mut self) -> Self {
+        self.card_answered = true;
         self
     }
 

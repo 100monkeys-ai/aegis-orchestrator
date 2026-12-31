@@ -679,9 +679,7 @@ async fn in_a_teams_workspace_only_an_owner_or_admin_writes_its_registrations() 
     let put = call_in_team(&svc, BOB, &team, PUT, json!({ "registration": labels() })).await;
     assert_eq!(put["provider"]["name"], "gh-labels", "{put}");
 
-    // A plain member still reads it, and cannot delete it.
-    let listed = call_in_team(&svc, CAROL, &team, LIST, json!({})).await;
-    assert_eq!(workspace_names(&listed), ["gh-labels"], "{listed}");
+    // A plain member cannot delete it.
     let refused = call_in_team(&svc, CAROL, &team, DELETE, json!({ "name": "gh-labels" })).await;
     assert!(refused["error"].as_str().is_some(), "{refused}");
     let listed = call_in_team(&svc, ALICE, &team, LIST, json!({})).await;
@@ -690,4 +688,876 @@ async fn in_a_teams_workspace_only_an_owner_or_admin_writes_its_registrations() 
     // An admin deletes it.
     let deleted = call_in_team(&svc, BOB, &team, DELETE, json!({ "name": "gh-labels" })).await;
     assert_eq!(deleted["deleted"], "gh-labels", "{deleted}");
+}
+
+// ─── aegis-architecture ITEM-400: a team's provider states, and the server a
+// registration names ───────────────────────────────────────────────────────
+//
+// DEC-159 c3 (CLAUSE-272): in a team's workspace a provider state is made,
+// changed, archived and applied only by an active owner or admin, by tool,
+// REST route (which runs the tool) or workflow step, as the team's host
+// states are (ITEM-312). DEC-159 c1 (CLAUSE-270): a registration names a
+// server its person has connected.
+
+const OWNER_OR_ADMIN: &str = "only the team's owner or an admin";
+
+fn sentence_of(answer: &Value) -> String {
+    answer["error"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn in_a_teams_workspace_only_an_owner_or_admin_changes_or_applies_its_states() {
+    let (svc, team) = team_service();
+    let create = json!({ "manifest_yaml": DNS });
+    let update = json!({
+        "name": "zaru-dns",
+        "manifest_yaml": DNS.replace("lb.myzaru.com", "lb2.myzaru.com"),
+    });
+    let named = json!({ "name": "zaru-dns" });
+
+    let refused = call_in_team(
+        &svc,
+        CAROL,
+        &team,
+        "aegis.provider_state.create",
+        create.clone(),
+    )
+    .await;
+    assert!(sentence_of(&refused).contains(OWNER_OR_ADMIN), "{refused}");
+    let made = call_in_team(&svc, ALICE, &team, "aegis.provider_state.create", create).await;
+    assert_eq!(made["provider_state"]["version"], 1, "{made}");
+
+    for (tool, args) in [
+        ("aegis.provider_state.update", update.clone()),
+        ("aegis.provider_state.archive", named.clone()),
+        ("aegis.provider_state.apply", named.clone()),
+    ] {
+        let refused = call_in_team(&svc, CAROL, &team, tool, args).await;
+        assert!(
+            sentence_of(&refused).contains(OWNER_OR_ADMIN),
+            "{tool}: {refused}"
+        );
+        assert!(refused.get("resources").is_none(), "{tool}: {refused}");
+    }
+
+    // A plain member still reads and plans it, unchanged.
+    let got = call_in_team(
+        &svc,
+        CAROL,
+        &team,
+        "aegis.provider_state.get",
+        named.clone(),
+    )
+    .await;
+    assert_eq!(got["provider_state"]["version"], 1, "{got}");
+    let plan = call_in_team(
+        &svc,
+        CAROL,
+        &team,
+        "aegis.provider_state.plan",
+        named.clone(),
+    )
+    .await;
+    assert_eq!(plan["check"], true, "{plan}");
+
+    // An admin changes, applies and archives it.
+    let updated = call_in_team(&svc, BOB, &team, "aegis.provider_state.update", update).await;
+    assert_eq!(updated["provider_state"]["version"], 2, "{updated}");
+    let applied = call_in_team(
+        &svc,
+        BOB,
+        &team,
+        "aegis.provider_state.apply",
+        named.clone(),
+    )
+    .await;
+    assert_eq!(applied["check"], false, "{applied}");
+    let archived = call_in_team(&svc, BOB, &team, "aegis.provider_state.archive", named).await;
+    assert_eq!(archived["archived"], "zaru-dns", "{archived}");
+}
+
+/// A machine of the team's applies on the yes of a manager, whom its gated
+/// call waited for (ADR-164 W9); what waits for no one stays refused.
+#[tokio::test]
+async fn a_teams_machine_applies_its_state_and_changes_none() {
+    let (svc, team) = team_service();
+    call_in_team(
+        &svc,
+        ALICE,
+        &team,
+        "aegis.provider_state.create",
+        json!({ "manifest_yaml": DNS }),
+    )
+    .await;
+    let workload = super::super::approval_gate_tests::harness_workload();
+    let id = workload.identity(&workload.subject(&team), &team);
+    let scope = TenantScope::new(team.clone(), id.identity_kind.clone())
+        .with_workload(Some(workload))
+        .with_card_answered();
+    let mut answers = Vec::new();
+    for tool in ["aegis.provider_state.apply", "aegis.provider_state.archive"] {
+        let mut args = json!({ "name": "zaru-dns" });
+        match svc
+            .invoke_aegis_provider_state_tool(
+                tool,
+                &mut args,
+                ExecutionId::new(),
+                AgentId(uuid::Uuid::nil()),
+                Some(&id),
+                &scope,
+                None,
+            )
+            .await
+        {
+            Ok(ToolInvocationResult::Direct(v)) => answers.push(v),
+            other => panic!("{tool} answered {other:?}"),
+        }
+    }
+    assert_eq!(answers[0]["check"], false, "{}", answers[0]);
+    assert!(
+        sentence_of(&answers[1]).contains(OWNER_OR_ADMIN),
+        "{}",
+        answers[1]
+    );
+}
+
+/// A workflow step's apply is its run's person's, held as the tool is; a
+/// workload's run is left to the managers who answer its card.
+#[tokio::test]
+async fn a_provider_state_apply_step_in_a_team_is_its_owners_or_an_admins() {
+    use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
+    let (svc, team) = team_service();
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    let svc = svc.with_workflow_execution_repo(runs.clone());
+    call_in_team(
+        &svc,
+        ALICE,
+        &team,
+        "aegis.provider_state.create",
+        json!({ "manifest_yaml": DNS }),
+    )
+    .await;
+    let workload = super::super::approval_gate_tests::harness_workload();
+    let mut said = Vec::new();
+    for (person, machine) in [
+        (Some(CAROL), None),
+        (None, None),
+        (Some(BOB), None),
+        (None, Some(workload)),
+    ] {
+        let now = chrono::Utc::now();
+        let run = WorkflowExecution {
+            workload_initiator: machine,
+            seal_attestation: None,
+            id: ExecutionId::new(),
+            workflow_id: WorkflowId::new(),
+            tenant_id: team.clone(),
+            status: crate::domain::execution::ExecutionStatus::Running,
+            current_state: StateName::new("APPLY").unwrap(),
+            blackboard: Blackboard::new(),
+            input: json!({}),
+            state_outputs: std::collections::HashMap::new(),
+            final_output: None,
+            started_at: now,
+            last_transition_at: now,
+            initiating_user_sub: person.map(str::to_string),
+            initiating_identity_kind: None,
+            security_context_name: "aegis-system-operator".to_string(),
+            running_states: Vec::new(),
+            edge_id: None,
+        };
+        runs.save_for_tenant(&team, &run).await.unwrap();
+        let step = |action: &'static str| {
+            svc.run_host_action(
+                &team,
+                run.id.0,
+                Some("APPLY"),
+                action,
+                r#"{"name":"zaru-dns"}"#,
+            )
+        };
+        let planned = step("provider_state_plan").await;
+        assert_eq!(planned.result["check"], true, "{person:?}");
+        said.push(
+            step("provider_state_apply")
+                .await
+                .sentence
+                .unwrap_or_default(),
+        );
+    }
+    // The member's and nobody's are refused for whose they are; the
+    // admin's and the machine's go on to the gate, which this node has no
+    // approval store for.
+    assert!(said[0].contains(OWNER_OR_ADMIN), "{said:?}");
+    assert!(said[1].contains(OWNER_OR_ADMIN), "{said:?}");
+    assert!(said[2].contains("no approval store"), "{said:?}");
+    assert!(said[3].contains("no approval store"), "{said:?}");
+}
+
+/// `ALICE`'s one connection, to the server `github-ab12cd34`.
+struct OneConnection;
+
+#[async_trait]
+impl crate::application::credential_service::ToolCredentialSource for OneConnection {
+    async fn tool_server_credential(
+        &self,
+        _: &crate::application::credential_service::ToolCallActor<'_>,
+        _: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        Ok(None)
+    }
+
+    async fn context_bindings(
+        &self,
+        _: &TenantId,
+        user_id: &str,
+        server: &str,
+    ) -> anyhow::Result<Vec<crate::application::credential_service::ContextBinding>> {
+        Ok(if user_id == ALICE && server == "github-ab12cd34" {
+            vec![crate::application::credential_service::ContextBinding {
+                id: crate::domain::credential::CredentialBindingId::new(),
+                name: "github".to_string(),
+                reach: None,
+            }]
+        } else {
+            Vec::new()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_registration_names_a_server_its_person_has_connected() {
+    const PUT: &str = "aegis.provider_state.provider.put";
+    const LIST: &str = "aegis.provider_state.provider.list";
+    let svc = service().with_tool_credentials(Arc::new(OneConnection));
+
+    let mut elsewhere = labels();
+    elsewhere["server"] = "github-ffffffff".into();
+    let refused = call(&svc, ALICE, PUT, json!({ "registration": elsewhere })).await;
+    assert!(
+        sentence_of(&refused).contains("github-ffffffff"),
+        "{refused}"
+    );
+    let refused = call(&svc, BOB, PUT, json!({ "registration": labels() })).await;
+    assert!(
+        sentence_of(&refused).contains("github-ab12cd34"),
+        "{refused}"
+    );
+    for person in [ALICE, BOB] {
+        let listed = call(&svc, person, LIST, json!({})).await;
+        assert!(workspace_names(&listed).is_empty(), "{listed}");
+    }
+
+    let put = call(&svc, ALICE, PUT, json!({ "registration": labels() })).await;
+    assert_eq!(put["provider"]["server"], "github-ab12cd34", "{put}");
+}
+
+// DEC-159 c3 (CLAUSE-272), "listed": a team's own registrations are shown
+// only to its owner and admins, and nothing answers a plain member whether
+// one of a given name exists.
+
+const PROVIDERS_REFUSED: &str = "Only an owner or admin of the team can see its providers.";
+
+#[tokio::test]
+async fn in_a_teams_workspace_only_an_owner_or_admin_sees_its_registrations() {
+    let (svc, team) = team_service();
+    const LIST: &str = "aegis.provider_state.provider.list";
+    const GET: &str = "aegis.provider_state.provider.get";
+    let before = call_in_team(&svc, CAROL, &team, LIST, json!({})).await;
+    call_in_team(
+        &svc,
+        ALICE,
+        &team,
+        "aegis.provider_state.provider.put",
+        json!({ "registration": labels() }),
+    )
+    .await;
+
+    for manager in [ALICE, BOB] {
+        let listed = call_in_team(&svc, manager, &team, LIST, json!({})).await;
+        assert_eq!(workspace_names(&listed), ["gh-labels"], "{listed}");
+        assert!(listed.get("note").is_none(), "{listed}");
+        let got = call_in_team(&svc, manager, &team, GET, json!({ "name": "gh-labels" })).await;
+        assert_eq!(got["provider"]["name"], "gh-labels", "{got}");
+    }
+
+    // A plain member's list is the platform's and says it is not all, in the
+    // same words whether or not the team has any.
+    let listed = call_in_team(&svc, CAROL, &team, LIST, json!({})).await;
+    assert_eq!(listed, before);
+    assert_eq!(listed["providers"][0]["name"], "cloudflare", "{listed}");
+    assert_eq!(listed["providers"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(
+        listed["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only to its owners and admins"),
+        "{listed}"
+    );
+    for name in ["gh-labels", "no-such-provider"] {
+        let refused = call_in_team(&svc, CAROL, &team, GET, json!({ "name": name })).await;
+        assert_eq!(sentence_of(&refused), PROVIDERS_REFUSED, "{name}");
+    }
+    let platform = call_in_team(&svc, CAROL, &team, GET, json!({ "name": "cloudflare" })).await;
+    assert_eq!(platform["provider"]["scope"], "platform", "{platform}");
+}
+
+/// Checking a manifest does not tell a plain member which names exist.
+#[tokio::test]
+async fn a_members_validate_does_not_tell_which_registrations_exist() {
+    let (svc, team) = team_service();
+    const VALIDATE: &str = "aegis.provider_state.validate";
+    call_in_team(
+        &svc,
+        ALICE,
+        &team,
+        "aegis.provider_state.provider.put",
+        json!({ "registration": labels() }),
+    )
+    .await;
+    let there = json!({ "manifest_yaml": LABELS });
+    let not_there =
+        json!({ "manifest_yaml": LABELS.replace("provider: gh-labels", "provider: nothing") });
+    let first = call_in_team(&svc, CAROL, &team, VALIDATE, there.clone()).await;
+    let second = call_in_team(&svc, CAROL, &team, VALIDATE, not_there).await;
+    assert_eq!(first, second);
+    assert_eq!(first["problems"], json!([PROVIDERS_REFUSED]), "{first}");
+
+    let platform = json!({ "manifest_yaml": DNS });
+    let checked = call_in_team(&svc, CAROL, &team, VALIDATE, platform).await;
+    assert_eq!(checked["valid"], true, "{checked}");
+    let checked = call_in_team(&svc, BOB, &team, VALIDATE, there).await;
+    assert_eq!(checked["valid"], true, "{checked}");
+}
+
+/// A person's own workspace is unchanged: everything is listed, no note.
+#[tokio::test]
+async fn a_persons_own_registrations_are_listed_whole() {
+    let svc = service();
+    call(
+        &svc,
+        ALICE,
+        "aegis.provider_state.provider.put",
+        json!({ "registration": labels() }),
+    )
+    .await;
+    let listed = call(&svc, ALICE, "aegis.provider_state.provider.list", json!({})).await;
+    assert_eq!(workspace_names(&listed), ["gh-labels"], "{listed}");
+    assert!(listed.get("note").is_none(), "{listed}");
+}
+
+// DEC-159 c3 (CLAUSE-272) at the approval gate: an unattended apply in a team
+// goes on for a version one of its owner and admins stored and asks for any
+// other, and a member's own apply raises no card.
+
+const APPLY: &str = "aegis.provider_state.apply";
+
+/// The provider state service over in-memory stores, with the platform's
+/// `cloudflare`.
+fn platform_states() -> Arc<ProviderStateService> {
+    Arc::new(ProviderStateService::new(
+        Arc::new(InMemoryProviderStateRepository::default()),
+        Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+            cloudflare(),
+        ])),
+    ))
+}
+
+/// The workflow `yaml` of `team`, in a store of its own.
+async fn stored_workflow(
+    yaml: &str,
+    team: &TenantId,
+) -> (
+    crate::domain::workflow::Workflow,
+    Arc<InMemoryWorkflowRepository>,
+) {
+    let mut workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+        .expect("the manifest parses");
+    workflow.tenant_id = team.clone();
+    let workflows = Arc::new(InMemoryWorkflowRepository::new());
+    WorkflowRepository::save_for_tenant(workflows.as_ref(), team, &workflow)
+        .await
+        .unwrap();
+    (workflow, workflows)
+}
+
+/// The run `id` of `workflow`, started by `person` in `team`.
+async fn stored_run(
+    workflow: &crate::domain::workflow::Workflow,
+    id: ExecutionId,
+    person: &str,
+    team: &TenantId,
+) -> Arc<InMemoryWorkflowExecutionRepository> {
+    let mut run = crate::domain::workflow::WorkflowExecution::new(
+        workflow,
+        id,
+        json!({}),
+        "zaru-business".to_string(),
+    );
+    run.tenant_id = team.clone();
+    run.initiating_user_sub = Some(person.to_string());
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    WorkflowExecutionRepository::save_for_tenant(runs.as_ref(), team, &run)
+        .await
+        .unwrap();
+    runs
+}
+
+const APPLY_STEP: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: apply-dns
+  version: "1.0.0"
+spec:
+  initial_state: APPLY
+  states:
+    APPLY:
+      kind: Action
+      action: provider_state_apply
+      approval: unattended
+      args:
+        name: zaru-dns
+      transitions: []
+"#;
+
+#[tokio::test]
+async fn an_unattended_apply_step_in_a_team_asks_unless_a_manager_stored_the_version() {
+    use crate::application::tool_approval_service::ToolApprovalService;
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalRepository, ToolApprovalStatus};
+    use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+
+    let (svc, team) = team_service();
+    let states = platform_states();
+    let cards = Arc::new(InMemoryToolApprovalRepository::new());
+    let approvals = Arc::new(ToolApprovalService::new(
+        cards.clone(),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+    ));
+    let (workflow, workflows) = stored_workflow(APPLY_STEP, &team).await;
+    let run = ExecutionId::new();
+    let svc = svc
+        .with_provider_state_service(states.clone())
+        .with_tool_approvals(approvals)
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(stored_run(&workflow, run, ALICE, &team).await);
+
+    for (author, asks) in [
+        (ALICE, false),
+        (BOB, false),
+        (CAROL, true),
+        ("0f0f0000-nobody-here", true),
+        ("execution:7", true),
+    ] {
+        let stored = states.register(&team, DNS, author).await.unwrap();
+        // A step that asks waits for its answer and does not end here.
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.run_host_action(
+                &team,
+                run.0,
+                Some("APPLY"),
+                "provider_state_apply",
+                r#"{"name":"zaru-dns"}"#,
+            ),
+        )
+        .await
+        .is_ok();
+        let rows = cards.list_requests(None, RequestPage::ALL).await.unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.arguments["version"] == stored.version)
+            .unwrap_or_else(|| panic!("{author}: the gate saw no apply"));
+        let expected = if asks {
+            ToolApprovalStatus::Pending
+        } else {
+            ToolApprovalStatus::AutoAllowed
+        };
+        assert_eq!(row.status, expected, "{author}");
+        assert_eq!(ended, !asks, "{author}");
+    }
+}
+
+const APPLY_BY_AGENT: &str = r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: agent-applies-dns
+  version: "1.0.0"
+spec:
+  initial_state: DEPLOY
+  approvals:
+    - tool_pattern: "aegis.provider_state.apply"
+      approval: unattended
+  states:
+    DEPLOY:
+      kind: Agent
+      agent: deployer
+      input: "{{input}}"
+      transitions: []
+"#;
+
+/// The approval gate's harness acting in a team `ALICE` owns, in which its
+/// person holds `role`, with the team's provider states.
+async fn gate_in_a_team(
+    role: crate::domain::team::MembershipRole,
+) -> (
+    super::super::approval_gate_tests::Harness,
+    Arc<ProviderStateService>,
+) {
+    use super::super::approval_gate_tests::{harness_gating, USER};
+    use crate::domain::team::{Membership, MembershipRole, Team};
+    let mut h = harness_gating(
+        "aegis.*",
+        Arc::new(
+            crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+        ),
+        Default::default(),
+        APPLY,
+    )
+    .await;
+    let team = Team::provision(
+        "Infrastructure".into(),
+        ALICE.into(),
+        crate::domain::tenancy::TenantTier::Business,
+    )
+    .expect("a team");
+    h.tenant = team.tenant_id.clone();
+    let members = TeamMembers(vec![
+        Membership::new_active(team.id, ALICE.into(), MembershipRole::Owner),
+        Membership::new_active(team.id, USER.into(), role),
+        Membership::new_active(team.id, CAROL.into(), MembershipRole::Member),
+    ]);
+    let states = platform_states();
+    h.service = h
+        .service
+        .with_teams(Arc::new(OneTeam(team)), Arc::new(members))
+        .with_provider_state_service(states.clone());
+    (h, states)
+}
+
+#[tokio::test]
+async fn an_agents_unattended_apply_in_a_team_asks_unless_a_manager_stored_the_version() {
+    use super::super::approval_gate_tests::{direct, STEP_RUN, USER};
+    let (mut h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    let team = h.tenant.clone();
+    let (workflow, workflows) = stored_workflow(APPLY_BY_AGENT, &team).await;
+    let runs = stored_run(&workflow, ExecutionId(STEP_RUN), USER, &team).await;
+    // The harness's executions are recorded in its person's own workspace,
+    // where the check of a run's files looks for the run.
+    let run = runs
+        .find_by_id_for_tenant(&team, ExecutionId(STEP_RUN))
+        .await
+        .unwrap()
+        .expect("the run is stored");
+    runs.save_for_tenant(&TenantId::for_consumer_user(USER).unwrap(), &run)
+        .await
+        .unwrap();
+    h.service = h
+        .service
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs);
+    for (author, asks) in [(ALICE, false), (CAROL, true)] {
+        states.register(&team, DNS, author).await.unwrap();
+        let answer = direct(
+            h.call_as(h.step_execution, APPLY, json!({ "name": "zaru-dns" }))
+                .await,
+        );
+        assert_eq!(
+            answer["status"] == "approval_pending",
+            asks,
+            "{author}: {answer}"
+        );
+    }
+}
+
+/// Nobody is asked about an apply that is refused after their yes.
+#[tokio::test]
+async fn a_members_apply_in_a_team_raises_no_card() {
+    use super::super::approval_gate_tests::{direct, pending_id};
+    use crate::domain::team::MembershipRole;
+    let named = json!({ "name": "zaru-dns" });
+
+    let (h, states) = gate_in_a_team(MembershipRole::Member).await;
+    states.register(&h.tenant, DNS, ALICE).await.unwrap();
+    let refused = direct(h.call_as(h.execution, APPLY, named.clone()).await);
+    assert!(sentence_of(&refused).contains(OWNER_OR_ADMIN), "{refused}");
+    assert!(h.rows().await.is_empty());
+
+    let (h, states) = gate_in_a_team(MembershipRole::Admin).await;
+    states.register(&h.tenant, DNS, ALICE).await.unwrap();
+    pending_id(h.call_as(h.execution, APPLY, named).await);
+    assert_eq!(h.rows().await.len(), 1);
+}
+
+/// An own MCP server, `team-notes`, that its person shared with the team.
+struct SharedServer;
+
+#[async_trait]
+impl crate::application::credential_service::ToolCredentialSource for SharedServer {
+    async fn tool_server_credential(
+        &self,
+        _: &crate::application::credential_service::ToolCallActor<'_>,
+        _: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        Ok(None)
+    }
+
+    async fn own_mcp_handover(
+        &self,
+        _: &TenantId,
+        _: &str,
+        server: &str,
+        _: Option<crate::domain::credential::CredentialBindingId>,
+    ) -> anyhow::Result<Option<crate::domain::own_mcp::OwnMcpHandover>> {
+        Ok(
+            (server == "team-notes").then(|| crate::domain::own_mcp::OwnMcpHandover {
+                binding_id: crate::domain::credential::CredentialBindingId::new(),
+                label: "Notes".to_string(),
+                server_url: "https://notes.example.test/mcp".to_string(),
+                headers: Vec::new(),
+            }),
+        )
+    }
+}
+
+/// DEC-159 c1 (CLAUSE-270): a server shared with the team is one its admin
+/// may register, and a registration that names no server is answered for its
+/// shape, not for a connection.
+#[tokio::test]
+async fn a_registration_may_name_a_server_shared_with_the_team() {
+    const PUT: &str = "aegis.provider_state.provider.put";
+    let (svc, team) = team_service();
+    let svc = svc.with_tool_credentials(Arc::new(SharedServer));
+    let on = |server: &str| {
+        let mut registration = labels();
+        registration["server"] = server.into();
+        json!({ "registration": registration })
+    };
+
+    let put = call_in_team(&svc, BOB, &team, PUT, on("team-notes")).await;
+    assert_eq!(put["provider"]["server"], "team-notes", "{put}");
+    let refused = call_in_team(&svc, BOB, &team, PUT, on("other-notes")).await;
+    assert!(sentence_of(&refused).contains("other-notes"), "{refused}");
+    let unnamed = call_in_team(&svc, BOB, &team, PUT, on("")).await;
+    assert!(
+        sentence_of(&unnamed).contains("must name an MCP server"),
+        "{unnamed}"
+    );
+}
+
+/// A role that cannot be read is answered as that, for provider states, host
+/// states and edges alike; nothing is done.
+#[tokio::test]
+async fn a_role_that_cannot_be_read_is_said_to_be_that() {
+    let (svc, team) = team_service();
+    let svc = svc.with_teams(
+        Arc::new(crate::presentation::tenant_middleware::tests::UnreadableTeamRepo),
+        Arc::new(TeamMembers(Vec::new())),
+    );
+    let mut answers = Vec::new();
+    for (tool, args) in [
+        (
+            "aegis.provider_state.create",
+            json!({ "manifest_yaml": DNS }),
+        ),
+        (
+            "aegis.provider_state.provider.put",
+            json!({ "registration": labels() }),
+        ),
+        ("aegis.provider_state.provider.list", json!({})),
+        (
+            "aegis.provider_state.provider.get",
+            json!({ "name": "gh-labels" }),
+        ),
+        (
+            "aegis.provider_state.validate",
+            json!({ "manifest_yaml": LABELS }),
+        ),
+    ] {
+        answers.push((tool, call_in_team(&svc, ALICE, &team, tool, args).await));
+    }
+    let id = identity(ALICE);
+    let scope = TenantScope::new(team.clone(), identity(ALICE).identity_kind);
+    let host = svc
+        .invoke_aegis_host_state_tool(
+            "aegis.host_state.archive",
+            &mut json!({ "name": "web" }),
+            ExecutionId::new(),
+            Some(&id),
+            &scope,
+        )
+        .await;
+    let edge = svc
+        .invoke_aegis_edge_spoke_tool(
+            "aegis.edge.ring.delete",
+            &mut json!({}),
+            ExecutionId::new(),
+            Some(&id),
+            &scope,
+        )
+        .await;
+    for (tool, answer) in [
+        ("aegis.host_state.archive", host),
+        ("aegis.edge.ring.delete", edge),
+    ] {
+        match answer {
+            Ok(ToolInvocationResult::Direct(v)) => answers.push((tool, v)),
+            other => panic!("{tool} answered {other:?}"),
+        }
+    }
+    for (tool, answer) in answers {
+        let sentence = sentence_of(&answer);
+        assert!(sentence.contains("could not be read"), "{tool}: {answer}");
+        assert!(!sentence.contains(OWNER_OR_ADMIN), "{tool}: {answer}");
+    }
+}
+
+/// An unattended apply asks who wrote the registration its state names last,
+/// as it asks who stored the state: whoever wrote it first does not count.
+#[tokio::test]
+async fn an_unattended_apply_step_in_a_team_asks_unless_a_manager_wrote_its_registration_last() {
+    use crate::application::tool_approval_service::ToolApprovalService;
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalRepository, ToolApprovalStatus};
+    use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+
+    let (svc, team) = team_service();
+    let states = platform_states();
+    let cards = Arc::new(InMemoryToolApprovalRepository::new());
+    let approvals = Arc::new(ToolApprovalService::new(
+        cards.clone(),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+    ));
+    let step = APPLY_STEP.replace("zaru-dns", "repo-labels");
+    let (workflow, workflows) = stored_workflow(&step, &team).await;
+    let run = ExecutionId::new();
+    let svc = svc
+        .with_provider_state_service(states.clone())
+        .with_tool_approvals(approvals)
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(stored_run(&workflow, run, ALICE, &team).await);
+
+    for (writer, asks) in [(ALICE, false), (CAROL, true), (BOB, false)] {
+        let registration = serde_json::from_value(labels()).unwrap();
+        states
+            .save_provider(&team, registration, writer)
+            .await
+            .unwrap();
+        let stored = states.register(&team, LABELS, ALICE).await.unwrap();
+        // A step that asks waits for its answer and does not end here.
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.run_host_action(
+                &team,
+                run.0,
+                Some("APPLY"),
+                "provider_state_apply",
+                r#"{"name":"repo-labels"}"#,
+            ),
+        )
+        .await
+        .is_ok();
+        let rows = cards.list_requests(None, RequestPage::ALL).await.unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.arguments["version"] == stored.version)
+            .unwrap_or_else(|| panic!("{writer}: the gate saw no apply"));
+        let expected = if asks {
+            ToolApprovalStatus::Pending
+        } else {
+            ToolApprovalStatus::AutoAllowed
+        };
+        assert_eq!(row.status, expected, "{writer}");
+        assert_eq!(ended, !asks, "{writer}");
+    }
+}
+
+/// A machine's apply that no card was answered for is not taken for one that
+/// was, when the role is no longer readable once the call is past the gate.
+#[tokio::test]
+async fn a_machines_apply_nobody_answered_is_refused_when_the_role_cannot_be_read() {
+    use super::super::approval_gate_tests::{direct, harness_workload, STEP_RUN, USER};
+    let (mut h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    let team = h.tenant.clone();
+    states.register(&team, DNS, ALICE).await.unwrap();
+    let (workflow, workflows) = stored_workflow(APPLY_BY_AGENT, &team).await;
+    let runs = stored_run(&workflow, ExecutionId(STEP_RUN), USER, &team).await;
+    h.service = h
+        .service
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs)
+        .with_teams(
+            Arc::new(crate::presentation::tenant_middleware::tests::UnreadableTeamRepo),
+            Arc::new(TeamMembers(Vec::new())),
+        );
+    let workload = harness_workload();
+    let id = workload.identity(&workload.subject(&team), &team);
+    let scope =
+        TenantScope::new(team.clone(), id.identity_kind.clone()).with_workload(Some(workload));
+    let answer = direct(
+        h.service
+            .invoke_aegis_provider_state_tool(
+                APPLY,
+                &mut json!({ "name": "zaru-dns" }),
+                h.step_execution,
+                h.agent_id,
+                Some(&id),
+                &scope,
+                None,
+            )
+            .await,
+    );
+    assert!(sentence_of(&answer).contains("could not be read"), "{answer}");
+    assert!(answer.get("resources").is_none(), "{answer}");
+}
+
+/// A machine's apply waits for a manager of the team and goes on once one
+/// has answered its card.
+#[tokio::test]
+async fn a_machines_apply_goes_on_once_a_manager_answered_its_card() {
+    use super::super::approval_gate_tests::{pending_id, USER};
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let (h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    h.team_managers.set(&h.tenant, USER);
+    states.register(&h.tenant, DNS, ALICE).await.unwrap();
+    let id = pending_id(
+        h.call_as(h.workload_execution, APPLY, json!({ "name": "zaru-dns" }))
+            .await,
+    );
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let result = decided.result.unwrap_or_default();
+    assert_eq!(result["check"], false, "{result} {:?}", decided.error);
+    assert_eq!(result["version"], 1, "{result}");
+}
+
+/// Who stored a state is asked in the team the call names, where its apply
+/// acts, and not in the workspace its session is of.
+#[tokio::test]
+async fn who_stored_a_state_is_asked_in_the_team_the_call_names() {
+    use super::super::approval_gate_tests::{STEP_RUN, USER};
+    use crate::domain::workflow::StepApproval;
+    let (mut h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    let team = h.tenant.clone();
+    let own = TenantId::for_consumer_user(USER).unwrap();
+    let (workflow, workflows) = stored_workflow(APPLY_BY_AGENT, &own).await;
+    let runs = stored_run(&workflow, ExecutionId(STEP_RUN), USER, &own).await;
+    h.service = h
+        .service
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs);
+    for (author, expected) in [
+        (ALICE, StepApproval::Unattended),
+        (CAROL, StepApproval::Ask),
+    ] {
+        let stored = states.register(&team, DNS, author).await.unwrap();
+        let args = json!({
+            "name": "zaru-dns",
+            "version": stored.version,
+            "tenant_id": team.as_str(),
+        });
+        let run = h
+            .service
+            .approval_of_agent_call(&own, h.step_execution, APPLY, &args)
+            .await
+            .expect("an agent of a run");
+        assert_eq!(run.approval, expected, "{author}");
+    }
 }
