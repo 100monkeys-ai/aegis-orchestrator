@@ -53,7 +53,8 @@ pub struct PendingVaultDelete {
     pub prefix: bool,
     /// Attempts made before this one.
     pub attempts: i32,
-    /// Until when a write to `path` may still be made; none where none can.
+    /// Until when a write to `path`, or under it, may still be made; none where
+    /// none can.
     pub late_until: Option<DateTime<Utc>>,
 }
 
@@ -197,8 +198,8 @@ impl VaultDeleteDrain {
         Ok(report)
     }
 
-    /// Do it. Whether something was there, which is asked only where a write
-    /// may come late.
+    /// Do it. Whether something was there; at a single path that is asked only
+    /// where a write may come late.
     async fn delete(&self, pending: &PendingVaultDelete) -> Result<bool, SecretsError> {
         let (mount, path) = (&pending.mount, &pending.path);
         if !pending.prefix {
@@ -226,10 +227,10 @@ impl VaultDeleteDrain {
                 }
             }
         }
-        for leaf in leaves {
-            gone_is_done(self.store.delete(&pending.mount, &leaf).await)?;
+        for leaf in &leaves {
+            gone_is_done(self.store.delete(&pending.mount, leaf).await)?;
         }
-        Ok(true)
+        Ok(!leaves.is_empty())
     }
 }
 

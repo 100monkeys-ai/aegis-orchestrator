@@ -216,6 +216,9 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
         .owed()
         .await
         .contains(&("tenant-acme/kv".into(), String::new(), true)));
+    // The binding's and both trees' are looked at again. The source's is not:
+    // its path is its name, which another source can take at once.
+    assert_eq!((db.owed().await.len(), db.late().await), (4, 3));
 
     db.remove().await;
 }
@@ -325,6 +328,8 @@ async fn a_moved_binding_owes_its_old_secret_and_keeps_its_id_and_grants() {
         db.owed().await,
         vec![(REALM.into(), from.secret_path.path().to_string(), false)]
     );
+    // A replacement of the old secret may have been under way.
+    assert_eq!(db.late().await, 1);
     let stored = repo.find_by_id(&from.id).await.unwrap().expect("kept");
     assert_eq!(stored.tenant_id, moved.tenant_id);
     assert_eq!(stored.scope, CredentialScope::Personal);

@@ -256,7 +256,7 @@ impl TeamRepository for PgTeamRepository {
             .as_ref()
             .and_then(crate::application::vault_delete_outbox::owned_tree)
         {
-            super::postgres_vault_delete_queue::enqueue(&mut tx, &tree.0, &tree.1, true)
+            super::postgres_vault_delete_queue::enqueue_late(&mut tx, &tree.0, &tree.1, true)
                 .await
                 .map_err(db)?;
         }

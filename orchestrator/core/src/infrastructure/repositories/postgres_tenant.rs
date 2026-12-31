@@ -173,7 +173,7 @@ impl TenantRepository for PostgresTenantRepository {
             .await
             .map_err(failed)?;
             if let Some((mount, path)) = crate::application::vault_delete_outbox::owned_tree(slug) {
-                super::postgres_vault_delete_queue::enqueue(&mut tx, &mount, &path, true)
+                super::postgres_vault_delete_queue::enqueue_late(&mut tx, &mount, &path, true)
                     .await
                     .map_err(failed)?;
             }

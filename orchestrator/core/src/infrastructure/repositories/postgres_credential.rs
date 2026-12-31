@@ -733,7 +733,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 .map_err(|e| anyhow::anyhow!("credential binding {id} has tenant {tenant}: {e}"))?;
             let at = SecretPath::for_tenant(tenant, "kv", path);
             let mount = at.effective_mount();
-            super::postgres_vault_delete_queue::enqueue_late(&mut tx, &mount, at.path())
+            super::postgres_vault_delete_queue::enqueue_late(&mut tx, &mount, at.path(), false)
                 .await
                 .map_err(failed)?;
         }
@@ -948,7 +948,7 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         if !kept {
             return Ok(MoveAnswer::Changed);
         }
-        super::postgres_vault_delete_queue::enqueue(
+        super::postgres_vault_delete_queue::enqueue_late(
             &mut tx,
             &from.secret_path.effective_mount(),
             from.secret_path.path(),
@@ -1001,9 +1001,14 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
                 return Ok(false);
             }
         }
-        super::postgres_vault_delete_queue::enqueue_late(&mut tx, &at.effective_mount(), at.path())
-            .await
-            .map_err(failed)?;
+        super::postgres_vault_delete_queue::enqueue_late(
+            &mut tx,
+            &at.effective_mount(),
+            at.path(),
+            false,
+        )
+        .await
+        .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(true)
     }

@@ -60,22 +60,24 @@ pub async fn enqueue(
     Ok(())
 }
 
-/// Owe the delete of the one entry at `path` in `mount`, where a write that
-/// was under way may still come for [`LATE_WRITE`], in the caller's
-/// transaction. A delete that is owed there already is kept as long.
+/// [`enqueue`], where a write that was under way may still come for
+/// [`LATE_WRITE`]. A delete that is owed there already is kept as long. Only
+/// for a path that nothing new is stored at meanwhile: that would go too.
 pub async fn enqueue_late(
     conn: &mut PgConnection,
     mount: &str,
     path: &str,
+    prefix: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO pending_vault_deletes AS p (mount, path, prefix, late_until) \
-         VALUES ($1, $2, FALSE, now() + make_interval(secs => $3)) \
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4)) \
          ON CONFLICT (mount, path, prefix) DO UPDATE \
          SET late_until = GREATEST(p.late_until, EXCLUDED.late_until)",
     )
     .bind(mount)
     .bind(path)
+    .bind(prefix)
     .bind(LATE_WRITE.as_secs_f64())
     .execute(conn)
     .await?;

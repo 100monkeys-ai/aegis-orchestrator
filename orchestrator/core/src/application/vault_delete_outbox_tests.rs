@@ -340,6 +340,37 @@ async fn a_value_written_after_its_delete_is_deleted_too() {
     assert_eq!(queue.len(), 0);
 }
 
+/// The same for a whole tree: an entry that comes late, in a folder that was
+/// not there before, is deleted, and the row goes when a look finds none.
+#[tokio::test]
+async fn an_entry_written_into_a_tree_after_its_delete_is_deleted_too() {
+    let vault = Arc::new(Vault::default());
+    let queue = Arc::new(Queue::default());
+    put(&vault, "teams/t-1/secrets/a").await;
+    put(&vault, "teams/t-10/secrets/a").await;
+    let t0 = Utc::now();
+    let until = t0 + chrono::Duration::from_std(LATE_WRITE).unwrap();
+    let step = chrono::Duration::from_std(DRAIN_INTERVAL).unwrap();
+    queue.enqueue(REALM, "teams/t-1/", true, t0);
+    queue.late(until);
+    let drain = VaultDeleteDrain::new(vault.clone(), queue.clone(), "node-a");
+
+    let first = drain.drain_once(t0).await.unwrap();
+    assert_eq!((first.completed, first.waiting), (0, 1));
+    assert!(!present(&vault, "teams/t-1/secrets/a").await);
+
+    let late = "teams/t-1/users/t-1/sub-1/credentials/late";
+    put(&vault, late).await;
+    let last = drain.drain_once(until).await.unwrap();
+    assert_eq!((last.completed, last.waiting), (0, 1));
+    assert!(!present(&vault, late).await);
+
+    let done = drain.drain_once(until + step).await.unwrap();
+    assert_eq!((done.completed, done.waiting), (1, 0));
+    assert_eq!(queue.len(), 0);
+    assert!(present(&vault, "teams/t-10/secrets/a").await);
+}
+
 /// That a write may still come can be learned while the delete is under way.
 #[tokio::test]
 async fn a_delete_that_becomes_late_while_it_is_done_stays_owed() {
