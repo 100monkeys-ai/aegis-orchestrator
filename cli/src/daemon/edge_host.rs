@@ -249,6 +249,48 @@ async fn place_file(path: &Path, content: &str, r: &Value) -> Result<(), String>
     placed
 }
 
+/// What is at `path`, beside `content`: nothing, or a file's size and whether
+/// it holds exactly `content`. Only a regular file is opened, and it is read
+/// only when it has the size of `content`, so a check reads no more than the
+/// state itself carries. `/dev`, `/proc` and `/sys` hold no file of a state,
+/// whatever link leads there.
+fn compare(path: &Path, content: &[u8]) -> Result<Option<(u64, bool)>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let unread = |e: std::io::Error| format!("read {}: {e}", path.display());
+    let refused = || format!("{} is not a regular file", path.display());
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unread(e)),
+    };
+    // Looked at before it is opened: opening some devices already acts.
+    if ["/dev", "/proc", "/sys"].iter().any(|d| real.starts_with(d))
+        || !std::fs::metadata(&real).map_err(unread)?.is_file()
+    {
+        return Err(refused());
+    }
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&real)
+        .map_err(unread)?;
+    let meta = opened.metadata().map_err(unread)?;
+    if !meta.is_file() {
+        return Err(refused());
+    }
+    let size = content.len() as u64;
+    if meta.len() != size {
+        return Ok(Some((meta.len(), false)));
+    }
+    let mut have = Vec::with_capacity(content.len());
+    opened
+        .take(size + 1)
+        .read_to_end(&mut have)
+        .map_err(unread)?;
+    Ok(Some((size, have == content)))
+}
+
 async fn file(r: &Value, check: bool) -> Report {
     let Some(path) = s(r, "path").map(PathBuf::from) else {
         return failed("file needs path");
@@ -268,11 +310,14 @@ async fn file(r: &Value, check: bool) -> Report {
         return failed("file needs content (or state: absent)");
     };
     let mut diffs = Vec::new();
-    let have = std::fs::read(&path).ok();
-    if have.as_deref() != Some(content.as_bytes()) {
-        diffs.push(match &have {
+    let have = match compare(&path, content.as_bytes()) {
+        Ok(have) => have,
+        Err(e) => return failed(e),
+    };
+    if !matches!(have, Some((_, true))) {
+        diffs.push(match have {
             None => format!("created ({} bytes)", content.len()),
-            Some(h) => format!("content {} -> {} bytes", h.len(), content.len()),
+            Some((size, _)) => format!("content {size} -> {} bytes", content.len()),
         });
         if !check {
             if let Err(e) = place_file(&path, content, r).await {
@@ -1561,6 +1606,42 @@ mod tests {
             "a second apply changes nothing: {second}"
         );
         assert_eq!(second["failed"], 0);
+    }
+
+    /// Reading a pipe waits for a writer, and a device or a kernel file may
+    /// never end: each is refused by its kind, through a link too. The check
+    /// runs on its own thread, so one that waits fails the test.
+    #[test]
+    fn a_file_check_reads_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/proc/self/status", &link).unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for path in [
+            PathBuf::from("/dev/null"),
+            PathBuf::from("/proc/self/status"),
+            link,
+            dir.path().to_path_buf(),
+            pipe,
+        ] {
+            let state = json!({ "resources": [
+                { "id": "x", "kind": "file", "path": &path, "content": "" },
+            ]});
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let _ = tx.send(runtime.block_on(apply(&state, true)));
+            });
+            let report = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("the check of {} waits", path.display()));
+            let answer = &report["resources"][0];
+            assert_eq!(answer["status"], "failed", "{}: {report}", path.display());
+            let diff = answer["diff"].as_str().unwrap();
+            assert!(diff.contains("not a regular file"), "{diff}");
+        }
     }
 
     #[tokio::test]
