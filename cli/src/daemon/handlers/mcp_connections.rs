@@ -1117,22 +1117,29 @@ pub(crate) async fn record_cli_session_handler(
     (status, Json(body)).into_response()
 }
 
-/// The realms whose dynamically registered clients the purge looks at: the
-/// consumer realm and every `tenant-*` realm.
+/// The realms whose dynamically registered clients the purge looks at:
+/// [`purge_realm_names`] of the realms Keycloak holds.
 pub(crate) async fn purge_realms(
     keycloak: &KeycloakAdminClient,
     consumer_realm: &str,
 ) -> Result<Vec<String>, String> {
+    let names = keycloak
+        .list_realm_names()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(purge_realm_names(consumer_realm, names))
+}
+
+/// The consumer realm, then each of `names` that is a `tenant-*` or `team-*`
+/// realm: every realm an app may register a client in (ITEM-326).
+pub(crate) fn purge_realm_names(consumer_realm: &str, names: Vec<String>) -> Vec<String> {
     let mut realms = vec![consumer_realm.to_string()];
     realms.extend(
-        keycloak
-            .list_realm_names()
-            .await
-            .map_err(|e| e.to_string())?
+        names
             .into_iter()
-            .filter(|r| r.starts_with("tenant-")),
+            .filter(|r| r.starts_with("tenant-") || r.starts_with("team-")),
     );
-    Ok(realms)
+    realms
 }
 
 #[cfg(test)]

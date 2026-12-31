@@ -859,3 +859,22 @@ async fn a_consumer_connection_asks_keycloak_for_no_user() {
         "answered pending, without asking Keycloak for a user: {body}"
     );
 }
+
+/// The purge looks at every realm an app may register a client in: the
+/// consumer realm and every `tenant-*` and `team-*` realm, and no other
+/// (aegis-architecture ITEM-326).
+#[test]
+fn the_purge_looks_at_the_consumer_tenant_and_team_realms() {
+    let names = [
+        "tenant-a",
+        "team-b",
+        "aegis-system",
+        "master",
+        "zaru-consumer",
+    ];
+    let names = names.map(str::to_string).to_vec();
+    assert_eq!(
+        super::purge_realm_names("zaru-consumer", names),
+        ["zaru-consumer", "tenant-a", "team-b"]
+    );
+}
