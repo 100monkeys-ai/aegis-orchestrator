@@ -52,6 +52,82 @@ fn method_path(method: &str) -> String {
     format!("/{AEGIS_RUNTIME_SERVICE}/{method}")
 }
 
+/// The files a new workspace volume starts with, by their path in it
+/// (ADR-087 D6). A path that leaves the volume or names no file in it, and
+/// two names of one file, are refused.
+fn initial_files_of(
+    files: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Status> {
+    let sanitizer = crate::domain::path_sanitizer::PathSanitizer::new();
+    let mut checked = std::collections::BTreeMap::new();
+    for (name, contents) in files {
+        let path = sanitizer
+            .canonicalize(&name, Some("/"))
+            .map_err(|e| Status::invalid_argument(format!("Invalid initial_files path: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        if path == "/" {
+            return Err(Status::invalid_argument(
+                "Invalid initial_files path: it names no file",
+            ));
+        }
+        if checked.insert(path, contents).is_some() {
+            return Err(Status::invalid_argument(
+                "Invalid initial_files: two paths name one file",
+            ));
+        }
+    }
+    Ok(checked)
+}
+
+/// Write `files` into the workspace volume of `workflow_execution_id`, as a
+/// step of that run writes them: held to the volume's owner and its quota.
+async fn write_initial_files(
+    fsal: &crate::domain::fsal::AegisFSAL,
+    volume_id: crate::domain::volume::VolumeId,
+    workflow_execution_id: uuid::Uuid,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<(), Status> {
+    use crate::domain::fsal::{AegisFileHandle, CreateFsalFileRequest, FsalAccessPolicy, FsalError};
+
+    let policy = FsalAccessPolicy::for_step_volume(false);
+    let failed = |e: FsalError| match e {
+        FsalError::QuotaExceeded { .. } => {
+            Status::resource_exhausted(format!("The workspace cannot hold its first files: {e}"))
+        }
+        e => Status::internal(format!("Failed to write the workspace's first files: {e}")),
+    };
+    for (path, contents) in files {
+        fsal.create_file(CreateFsalFileRequest {
+            execution_id: crate::domain::execution::ExecutionId(workflow_execution_id),
+            volume_id,
+            path,
+            mode: 0o644,
+            policy: &policy,
+            emit_event: contents.is_empty(),
+            caller_node_id: None,
+            host_node_id: None,
+            workflow_execution_id: Some(workflow_execution_id),
+        })
+        .await
+        .map_err(failed)?;
+        if contents.is_empty() {
+            continue;
+        }
+        let handle = AegisFileHandle::new_for_workflow(workflow_execution_id, volume_id, path);
+        let written = fsal
+            .write(&handle, path, &policy, 0, contents)
+            .await
+            .map_err(failed)?;
+        if written != contents.len() {
+            return Err(Status::internal(
+                "Failed to write the workspace's first files: a file was cut short",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The run and the state a services request names.
 fn state_of(
     execution_id: &str,
@@ -199,6 +275,9 @@ pub struct AegisRuntimeService {
             tonic::transport::Channel,
         >,
     >,
+    /// BC-7: the FSAL a new workspace volume's first files are written
+    /// through (ADR-087 D6). Unset: a request that brings files is refused.
+    fsal: Option<Arc<crate::domain::fsal::AegisFSAL>>,
 }
 
 impl AegisRuntimeService {
@@ -335,6 +414,7 @@ impl AegisRuntimeService {
             workspace_volume_limits: WorkspaceVolumeLimits::default(),
             output_handler_service: None,
             fuse_mount_client: None,
+            fsal: None,
         }
     }
 
@@ -439,6 +519,13 @@ impl AegisRuntimeService {
         >,
     ) -> Self {
         self.fuse_mount_client = Some(client);
+        self
+    }
+
+    /// Set the FSAL a new workspace volume's first files are written through
+    /// (ADR-087 D6).
+    pub fn with_fsal(mut self, fsal: Arc<crate::domain::fsal::AegisFSAL>) -> Self {
+        self.fsal = Some(fsal);
         self
     }
 
@@ -1718,13 +1805,6 @@ impl AegisRuntime for AegisRuntimeService {
         // volume in the tenant its request names (ITEM-73).
         Self::service_account_only(&auth, "CreateWorkspaceVolume")?;
         let req = request.into_inner();
-        // This core writes no files into a new volume. aegis-architecture
-        // ITEM-104 brings that, and takes this refusal away.
-        if !req.initial_files.is_empty() {
-            return Err(Status::unimplemented(
-                "This node cannot write initial_files: no workspace volume was created",
-            ));
-        }
 
         let execution_id =
             crate::domain::execution::ExecutionId::from_string(&req.workflow_execution_id)
@@ -1762,6 +1842,18 @@ impl AegisRuntime for AegisRuntimeService {
             ));
         };
 
+        // ADR-087 D6: checked before anything is created.
+        let initial_files = initial_files_of(req.initial_files)?;
+        let first_files = match &self.fsal {
+            _ if initial_files.is_empty() => None,
+            Some(fsal) => Some(fsal),
+            None => {
+                return Err(Status::unimplemented(
+                    "This node cannot write initial_files: no workspace volume was created",
+                ));
+            }
+        };
+
         let workflow_execution_uuid =
             uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
                 Status::invalid_argument(format!("Invalid workflow_execution_id UUID: {e}"))
@@ -1783,6 +1875,23 @@ impl AegisRuntime for AegisRuntimeService {
             )
             .await
             .map_err(|e| Status::internal(format!("Failed to create workspace volume: {e}")))?;
+
+        if let Some(fsal) = first_files {
+            if let Err(refused) =
+                write_initial_files(fsal, volume_id, workflow_execution_uuid, &initial_files).await
+            {
+                // The caller is never told of this volume, so nobody else
+                // removes it before it expires.
+                if let Err(e) = volume_service.delete_volume(volume_id).await {
+                    tracing::warn!(
+                        volume_id = %volume_id,
+                        error = %e,
+                        "Failed to delete a workspace volume that did not take its first files"
+                    );
+                }
+                return Err(refused);
+            }
+        }
 
         let volume = volume_service
             .get_volume(volume_id)
@@ -2624,6 +2733,10 @@ pub async fn serve_grpc_server(
 
     if let Some(fuse_client) = config.fuse_mount_client {
         service = service.with_fuse_mount_client(fuse_client);
+    }
+
+    if let Some(fsal) = &config.fsal {
+        service = service.with_fsal(fsal.clone());
     }
 
     let server = service.into_server();
@@ -5666,6 +5779,148 @@ mod tests {
         }
     }
 
+    /// aegis-architecture ITEM-104 (ADR-087 D6): the files a request brings
+    /// are in the new workspace before `CreateWorkspaceVolume` answers, they
+    /// stay inside it, and a workspace that cannot take them is not kept.
+    mod workspace_initial_files {
+        use super::*;
+        use crate::application::volume_manager::StandardVolumeService;
+        use crate::domain::events::StorageEvent;
+        use crate::domain::fsal::{AegisFSAL, EventPublisher};
+        use crate::infrastructure::repositories::InMemoryVolumeRepository;
+        use crate::infrastructure::storage::LocalHostStorageProvider;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        struct NoEvents;
+
+        #[async_trait]
+        impl EventPublisher for NoEvents {
+            async fn publish_storage_event(&self, _: StorageEvent) {}
+        }
+
+        /// A node whose volumes are directories of this machine.
+        struct Node {
+            dir: tempfile::TempDir,
+            service: AegisRuntimeService,
+        }
+
+        impl Node {
+            fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let storage = Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap());
+                let volumes = Arc::new(InMemoryVolumeRepository::new());
+                let volume_service = StandardVolumeService::new(
+                    volumes.clone(),
+                    storage.clone(),
+                    Arc::new(EventBus::new(8)),
+                    "http://localhost:8888".to_string(),
+                    "local_host",
+                )
+                .unwrap();
+                let fsal = AegisFSAL::new(
+                    storage,
+                    volumes,
+                    Arc::new(parking_lot::RwLock::new(HashMap::new())),
+                    Arc::new(NoEvents),
+                );
+                let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                    execution_id: ExecutionId::new(),
+                    stream_events: Vec::new(),
+                    persisted_execution: None,
+                    tenant_lookups: Mutex::new(Vec::new()),
+                });
+                let validation_service = test_validation_service(execution_service.clone());
+                let service = AegisRuntimeService::new(execution_service, validation_service)
+                    .with_volume_service(Arc::new(volume_service))
+                    .with_fsal(Arc::new(fsal));
+                Self { dir, service }
+            }
+
+            async fn create(
+                &self,
+                files: &[(&str, &[u8])],
+            ) -> std::result::Result<CreateWorkspaceVolumeResponse, Status> {
+                self.service
+                    .create_workspace_volume(Request::new(CreateWorkspaceVolumeRequest {
+                        workflow_execution_id: uuid::Uuid::new_v4().to_string(),
+                        tenant_id: "tenant-a".to_string(),
+                        ttl_hours: 1,
+                        size_limit_mb: 1,
+                        initial_files: files
+                            .iter()
+                            .map(|(path, contents)| (path.to_string(), contents.to_vec()))
+                            .collect(),
+                    }))
+                    .await
+                    .map(Response::into_inner)
+            }
+
+            fn volumes(&self) -> PathBuf {
+                self.dir.path().join("aegis/volumes/tenant-a")
+            }
+
+            /// How many volumes the node's storage holds.
+            fn kept(&self) -> usize {
+                std::fs::read_dir(self.volumes()).map_or(0, |entries| entries.count())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_new_workspace_holds_the_files_its_request_brought() {
+            let node = Node::new();
+            let inputs = br#"{"city":"K\u00f6ln","n":3}"#;
+
+            let created = node
+                .create(&[("params.json", inputs), ("data/empty.txt", b"")])
+                .await
+                .unwrap();
+
+            let volume = node.volumes().join(&created.volume_id);
+            assert_eq!(std::fs::read(volume.join("params.json")).unwrap(), inputs);
+            assert_eq!(std::fs::read(volume.join("data/empty.txt")).unwrap(), b"");
+        }
+
+        #[tokio::test]
+        async fn a_path_that_leaves_the_workspace_is_refused_before_a_volume_is_made() {
+            for path in ["../params.json", "a/../../b", "%2e%2e/b", "..\\b", "", "/", "."] {
+                let node = Node::new();
+
+                let refused = node.create(&[(path, b"{}")]).await.unwrap_err();
+
+                assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{path:?}");
+                assert_eq!(node.kept(), 0, "{path:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn two_names_of_one_file_are_refused() {
+            let node = Node::new();
+
+            let refused = node
+                .create(&[("params.json", b"1"), ("./params.json", b"2")])
+                .await
+                .unwrap_err();
+
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+            assert_eq!(node.kept(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_workspace_too_small_for_its_files_is_refused_and_not_kept() {
+            let node = Node::new();
+            let too_large = vec![b'x'; 1024 * 1024 + 1];
+
+            let refused = node
+                .create(&[("params.json", too_large.as_slice())])
+                .await
+                .unwrap_err();
+
+            assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+            assert_eq!(node.kept(), 0);
+        }
+    }
+
     /// ITEM-73: `CreateWorkspaceVolume`, `DestroyWorkspaceVolume` and
     /// `StopStateServices` acted on the tenant or volume a request named for
     /// any authenticated caller. Only the workflow worker's service account
@@ -6022,10 +6277,11 @@ mod tests {
         }
 
         /// zaru ITEM-907: a workspace without the files its request brought is
-        /// not made in silence. The stub volume service answers Internal to a
+        /// not made in silence. This service has no FSAL to write them
+        /// through, and the stub volume service answers Internal to a
         /// creation, so this refusal comes before one.
         #[tokio::test]
-        async fn a_workspace_volume_request_that_brings_files_is_refused() {
+        async fn a_node_that_cannot_write_the_files_of_a_request_refuses_it() {
             let service = service(
                 worker_service_account(),
                 Some(workspace_volume(uuid::Uuid::new_v4())),
