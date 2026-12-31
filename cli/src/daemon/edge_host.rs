@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
+use super::bounded_output::{each_piece, LastLines, Whole};
 use super::edge_host_report;
 
 /// Where the daemon keeps what it needs between applies (pod fingerprints).
@@ -87,31 +88,49 @@ fn failed_at(step: &'static str, code: Option<i32>, diff: impl Into<String>) -> 
     }
 }
 
-/// Run a command, answering (success, stdout, stderr).
-pub(super) async fn run(argv: &[String]) -> (bool, String, String) {
+/// Run a command, answering (success, stdout, stderr), each as [`run_coded`]
+/// keeps it.
+pub(super) async fn run(argv: &[String]) -> (bool, Result<String, String>, String) {
     let (code, out, err) = run_coded(argv).await;
     (code == Some(0), out, err)
 }
 
 /// Run a command, answering (exit code, stdout, stderr); no code when it did
-/// not start or a signal ended it.
-async fn run_coded(argv: &[String]) -> (Option<i32>, String, String) {
+/// not start or a signal ended it. It may print any amount: stdout is all of
+/// it, or a sentence that it was too much to read, and stderr its last lines.
+async fn run_coded(argv: &[String]) -> (Option<i32>, Result<String, String>, String) {
     let Some((prog, rest)) = argv.split_first() else {
-        return (None, String::new(), "empty command".into());
+        return (None, Ok(String::new()), "empty command".into());
     };
-    match Command::new(prog)
+    let started = Command::new(prog)
         .args(rest)
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
-        Ok(o) => (
-            o.status.code(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => return (None, Ok(String::new()), format!("spawn {prog}: {e}")),
+    };
+    let (mut out, mut err) = (Whole::default(), LastLines::default());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let ended = tokio::try_join!(
+        child.wait(),
+        each_piece(stdout, |piece| out.take(piece)),
+        each_piece(stderr, |piece| err.take(piece)),
+    );
+    match ended {
+        Ok((status, (), ())) => (
+            status.code(),
+            out.finish(prog)
+                .map(|out| String::from_utf8_lossy(&out).into_owned()),
+            err.finish(),
         ),
-        Err(e) => (None, String::new(), format!("spawn {prog}: {e}")),
+        Err(e) => {
+            let why = format!("read {prog}: {e}");
+            (None, Err(why.clone()), why)
+        }
     }
 }
 
@@ -141,17 +160,22 @@ pub(super) fn mode_of(r: &Value) -> Result<Option<u32>, String> {
     }
 }
 
-pub(super) async fn uid_of(user: &str) -> Option<u32> {
+/// The uid of `user`, none when there is no such user, or why it could not be
+/// read.
+pub(super) async fn uid_of(user: &str) -> Result<Option<u32>, String> {
     let (okay, out, _) = run(&["id".into(), "-u".into(), user.into()]).await;
-    okay.then(|| out.trim().parse().ok()).flatten()
+    let out = out?;
+    Ok(okay.then(|| out.trim().parse().ok()).flatten())
 }
 
-pub(super) async fn gid_of(group: &str) -> Option<u32> {
+/// The gid of `group`, as [`uid_of`] answers.
+pub(super) async fn gid_of(group: &str) -> Result<Option<u32>, String> {
     let (okay, out, _) = run(&["getent".into(), "group".into(), group.into()]).await;
+    let out = out?;
     if !okay {
-        return None;
+        return Ok(None);
     }
-    out.split(':').nth(2).and_then(|g| g.trim().parse().ok())
+    Ok(out.split(':').nth(2).and_then(|g| g.trim().parse().ok()))
 }
 
 /// Owner, group and mode of `path` against the resource; the changes
@@ -170,11 +194,11 @@ async fn ensure_attrs(path: &Path, r: &Value, check: bool) -> Result<Vec<String>
         }
     }
     let uid = match s(r, "owner") {
-        Some(o) => Some(uid_of(o).await.ok_or_else(|| format!("no user {o}"))?),
+        Some(o) => Some(uid_of(o).await?.ok_or_else(|| format!("no user {o}"))?),
         None => None,
     };
     let gid = match s(r, "group") {
-        Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
+        Some(g) => Some(gid_of(g).await?.ok_or_else(|| format!("no group {g}"))?),
         None => None,
     };
     if uid.is_some_and(|u| u != meta.uid()) || gid.is_some_and(|g| g != meta.gid()) {
@@ -306,7 +330,10 @@ async fn package(r: &Value, check: bool) -> Report {
         name.into(),
     ])
     .await;
-    let installed = out.contains("install ok installed");
+    let installed = match out {
+        Ok(out) => out.contains("install ok installed"),
+        Err(e) => return failed(e),
+    };
     let want = want_present(r);
     if installed == want {
         return ok(if want { "installed" } else { "absent" });
@@ -407,8 +434,10 @@ async fn group(r: &Value, check: bool) -> Report {
     let Some(name) = s(r, "name") else {
         return failed("group needs name");
     };
-    if gid_of(name).await.is_some() {
-        return ok("exists");
+    match gid_of(name).await {
+        Ok(Some(_)) => return ok("exists"),
+        Ok(None) => {}
+        Err(e) => return failed(e),
     }
     if check {
         return changed("would create");
@@ -431,7 +460,11 @@ async fn user(r: &Value, check: bool) -> Report {
         return failed("user needs name");
     };
     let mut diffs = Vec::new();
-    if uid_of(name).await.is_none() {
+    let uid = match uid_of(name).await {
+        Ok(uid) => uid,
+        Err(e) => return failed(e),
+    };
+    if uid.is_none() {
         diffs.push("created".to_string());
         if !check {
             let mut cmd: Vec<String> = vec!["useradd".into(), "--create-home".into()];
@@ -450,6 +483,10 @@ async fn user(r: &Value, check: bool) -> Report {
     }
     if let Some(groups) = r.get("groups").and_then(Value::as_array) {
         let (_, out, _) = run(&["id".into(), "-nG".into(), name.into()]).await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => return failed(e),
+        };
         let have: HashSet<&str> = out.split_whitespace().collect();
         for g in groups.iter().filter_map(Value::as_str) {
             if !have.contains(g) {
@@ -530,6 +567,10 @@ async fn firewall(r: &Value, check: bool) -> Report {
         return failed("firewall needs rule, e.g. \"allow 443/tcp\"");
     };
     let (_, added, _) = run(&["ufw".into(), "show".into(), "added".into()]).await;
+    let added = match added {
+        Ok(added) => added,
+        Err(e) => return failed(e),
+    };
     let present = added.lines().any(|l| l.trim() == format!("ufw {rule}"));
     let want = want_present(r);
     if present == want {
@@ -616,14 +657,14 @@ fn strings(r: &Value, k: &str) -> Vec<String> {
 }
 
 /// `openssl ARGS`: (success, stdout). It reads files and prints public
-/// values only.
+/// values only. An output too long to read is no success.
 async fn openssl(args: &[&str]) -> (bool, String) {
     let argv: Vec<String> = std::iter::once("openssl")
         .chain(args.iter().copied())
         .map(str::to_string)
         .collect();
     let (okay, out, _) = run(&argv).await;
-    (okay, out)
+    (okay && out.is_ok(), out.unwrap_or_default())
 }
 
 /// The pair at `cert` and `key` is current: the key is the certificate's,
@@ -738,7 +779,7 @@ fn subuid_host_uid(subuid: &str, user: &str, user_uid: u32, container_uid: u32) 
 async fn private_ids(r: &Value) -> Result<(Option<u32>, Option<u32>), String> {
     let owner = s(r, "owner");
     let owner_uid = match owner {
-        Some(o) => Some(uid_of(o).await.ok_or_else(|| format!("no user {o}"))?),
+        Some(o) => Some(uid_of(o).await?.ok_or_else(|| format!("no user {o}"))?),
         None => None,
     };
     let uid = match (r.get("container_uid"), owner, owner_uid) {
@@ -760,7 +801,7 @@ async fn private_ids(r: &Value) -> Result<(Option<u32>, Option<u32>), String> {
         }
     };
     let gid = match s(r, "group") {
-        Some(g) => Some(gid_of(g).await.ok_or_else(|| format!("no group {g}"))?),
+        Some(g) => Some(gid_of(g).await?.ok_or_else(|| format!("no group {g}"))?),
         None => None,
     };
     Ok((uid, gid))
@@ -1132,8 +1173,10 @@ async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) -> Report {
             return failed(format!("pod network {n:?} is not a network name"));
         }
     }
-    let Some(uid) = uid_of(as_user).await else {
-        return failed(format!("no user {as_user}"));
+    let uid = match uid_of(as_user).await {
+        Ok(Some(uid)) => uid,
+        Ok(None) => return failed(format!("no user {as_user}")),
+        Err(e) => return failed(e),
     };
     // The network is part of what the pod is: a change replaces it.
     let fingerprint = hex::encode(Sha256::digest(
@@ -1233,8 +1276,11 @@ pub async fn apply(state: &Value, check: bool) -> Value {
     // rendered here, where the facts are, before anything is applied. A
     // fact the host lacks, with no default, refuses the whole state.
     if resources.iter().any(names_a_fact) {
-        let known = facts().await;
-        match render_facts(&Value::Array(resources), &known) {
+        let rendered = match facts().await {
+            Ok(known) => render_facts(&Value::Array(resources), &known),
+            Err(why) => Err(format!("{why}; nothing was applied")),
+        };
+        match rendered {
             Ok(Value::Array(rendered)) => resources = rendered,
             Ok(_) => unreachable!("an array renders to an array"),
             Err(missing) => {
@@ -1417,7 +1463,8 @@ fn interfaces_from(ip_output: &str) -> serde_json::Map<String, Value> {
     out
 }
 
-pub async fn facts() -> Value {
+/// The basics of `host.facts`, or why one of them could not be read.
+pub async fn facts() -> Result<Value, String> {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let field = |k: &str| {
         os.lines()
@@ -1438,7 +1485,8 @@ pub async fn facts() -> Value {
         "show".into(),
     ])
     .await;
-    json!({
+    let (kernel, addrs, ip_out) = (kernel?, addrs?, ip_out?);
+    Ok(json!({
         "hostname": std::fs::read_to_string("/etc/hostname").unwrap_or_default().trim(),
         "os_id": field("ID"),
         "os_version": field("VERSION_ID"),
@@ -1451,7 +1499,7 @@ pub async fn facts() -> Value {
         "systemd": Path::new("/run/systemd/system").exists(),
         "podman": run(&["podman".into(), "--version".into()]).await.0,
         "ufw": Path::new("/usr/sbin/ufw").exists(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1575,6 +1623,7 @@ mod tests {
     /// A pod that podman refuses, for the user the tests run as.
     async fn refused_pod() -> Value {
         let (_, user, _) = run(&["id".into(), "-un".into()]).await;
+        let user = user.unwrap();
         json!({
             "id": "p",
             "kind": "pod",
@@ -1898,6 +1947,44 @@ mod tests {
             json!([{ "what": "sysctl", "change": "changed", "secret": true }])
         );
         assert!(!report.to_string().contains("a-secret"), "{report}");
+    }
+
+    /// However much a command prints, its failure is told by its last line, and
+    /// a last line that is itself very long is not told in part.
+    #[tokio::test]
+    async fn a_command_that_prints_very_much_is_told_by_its_last_line() {
+        let told = |script: &'static str| async move {
+            let state = json!({ "resources": [
+                { "id": "c", "kind": "command", "unless": ["false"], "run": ["sh", "-c", script] },
+            ]});
+            apply(&state, false).await["resources"][0].clone()
+        };
+        let lines = told(
+            "yes 'a line of output' | head -c 52428800 >&2; echo >&2; echo 'the disk is full' >&2; exit 3",
+        )
+        .await;
+        assert_eq!(lines["status"], "failed");
+        assert_eq!(lines["diff"], "the disk is full");
+
+        let one_line = told("head -c 52428800 /dev/zero | tr '\\0' x >&2; exit 3").await;
+        assert_eq!(one_line["status"], "failed");
+        let diff = one_line["diff"].as_str().unwrap();
+        assert!(diff.len() < 200, "{} bytes", diff.len());
+        assert!(!diff.contains("xxx"), "{diff}");
+
+        // What nobody reads of an output does not make the command fail.
+        let printed = told("head -c 52428800 /dev/zero").await;
+        assert_eq!(printed["status"], "changed", "{}", printed["diff"]);
+    }
+
+    /// A list is never read in part, and how the program ended is still known.
+    #[tokio::test]
+    async fn an_output_too_long_to_read_is_a_sentence() {
+        let argv = ["head", "-c", "52428800", "/dev/zero"].map(String::from);
+        let (code, out, err) = run_coded(&argv).await;
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let why = out.unwrap_err();
+        assert!(why.starts_with("head answered more than 4 MiB"), "{why}");
     }
 
     #[tokio::test]

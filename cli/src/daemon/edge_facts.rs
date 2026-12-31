@@ -139,7 +139,7 @@ impl Asked {
 /// for. With no group asked for, the basics alone.
 pub async fn read(args: &Value) -> Result<Value, String> {
     let asked = Asked::from_args(args)?;
-    let mut facts = super::edge_host::facts().await;
+    let mut facts = super::edge_host::facts().await?;
     if let Some(asked) = asked {
         let units = asked.units.as_slice();
         let reading = asked.groups.iter().map(|group| async move {

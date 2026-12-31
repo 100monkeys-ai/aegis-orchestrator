@@ -40,6 +40,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 
 mod apply_card;
 pub use apply_card::{ApplyCard, ApprovedHost, ApprovedSpoke};
+mod errors_told;
 mod facts_reads;
 
 #[derive(Debug, thiserror::Error)]
@@ -845,12 +846,7 @@ impl HostStateService {
                 report: h
                     .report
                     .map(|r| redact_secrets(&with_unsent(r, &left_out), &secrets)),
-                error: h.error.map(|e| {
-                    redact_secrets(&Value::String(e), &secrets)
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string()
-                }),
+                error: h.error.map(|e| errors_told::without(e, &secrets)),
                 ..h
             })
             .collect();
@@ -1303,17 +1299,11 @@ impl HostStateService {
                 ..HostRun::default()
             },
         };
-        let redact = |e: String| {
-            redact_secrets(&Value::String(e), secrets)
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
-        };
         Ok((
             Some(fleet.fleet_command_id),
             HostRun {
                 report: run.report.map(|r| redact_secrets(&r, secrets)),
-                error: run.error.map(redact),
+                error: run.error.map(|e| errors_told::without(e, secrets)),
                 ..run
             },
         ))
@@ -1476,7 +1466,7 @@ impl HostStateService {
             return Err(HostStateError::Invalid(problems));
         }
         let spoke = self.bootstrap_target(tenant, spoke_id).await?;
-        let mut host = self
+        let host = self
             .on_hub(
                 tenant,
                 &spoke,
@@ -1489,16 +1479,6 @@ impl HostStateService {
                 principal,
             )
             .await?;
-        let token = enrollment_token.expose().to_string();
-        host.report = host.report.map(|r| {
-            redact_secrets(
-                &r,
-                &BTreeMap::from([("enrollment_token".to_string(), token.clone())]),
-            )
-        });
-        host.error = host
-            .error
-            .map(|e| e.replace(&token, "[secret enrollment_token]"));
         let enrolled = host
             .report
             .as_ref()
@@ -1627,8 +1607,9 @@ impl HostStateService {
     }
 
     /// Run a hub tool for `spoke` on its hub: `extra` and the spoke's access
-    /// (its key read for this run) as the arguments. The key is scrubbed
-    /// from what comes back; the host is the spoke.
+    /// (its key read for this run) as the arguments. The key, and the
+    /// `enrollment_token` where `extra` has one, are scrubbed from what comes
+    /// back; the host is the spoke.
     async fn on_hub(
         &self,
         tenant: &TenantId,
@@ -1663,7 +1644,10 @@ impl HostStateService {
             }
         };
         extra["spoke"] = spoke_access(spoke, &key);
-        let secrets = BTreeMap::from([(key_name, key)]);
+        let mut secrets = BTreeMap::from([(key_name, key)]);
+        if let Some(token) = extra.get("enrollment_token").and_then(Value::as_str) {
+            secrets.insert("enrollment_token".to_string(), token.to_string());
+        }
         let fleet = self
             .dispatch_fleet(
                 tenant,
@@ -1691,12 +1675,7 @@ impl HostStateService {
         Ok(HostRun {
             node_id: spoke.id.to_string(),
             report: host.report.map(|r| redact_secrets(&r, &secrets)),
-            error: host.error.map(|e| {
-                redact_secrets(&Value::String(e), &secrets)
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string()
-            }),
+            error: host.error.map(|e| errors_told::without(e, &secrets)),
             ok: host.ok,
             ..HostRun::default()
         })
@@ -1892,8 +1871,15 @@ impl HostStateService {
         if resolved.is_empty() {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
-        self.dispatch_fleet(tenant, resolved, tool, args, context, mode, principal)
-            .await
+        let secrets = errors_told::step_secrets(&args);
+        let mut run = self
+            .dispatch_fleet(tenant, resolved, tool, args, context, mode, principal)
+            .await?;
+        for host in &mut run.hosts {
+            let error = host.error.take();
+            host.error = error.map(|e| errors_told::without_step_secrets(&e, &secrets));
+        }
+        Ok(run)
     }
 
     /// Run `tool` with `args` on the `resolved` edges of `tenant`,
@@ -1924,7 +1910,9 @@ impl HostStateService {
 
     /// Run `tool` with `args` on the `resolved` edges of `tenant` under
     /// `failure`. A daemon's refusal of an attested call is reported as
-    /// [`OLD_DAEMON`].
+    /// [`OLD_DAEMON`]. What a host says of its failure comes back as it was
+    /// sent: the caller, who knows the call's values, takes them out and cuts
+    /// it ([`errors_told`]).
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fleet_with(
         &self,
@@ -2033,6 +2021,7 @@ fn facts_run(mut host: HostRun) -> HostRun {
     } else if let Some(why) = report.and_then(|r| r["resources"][0]["diff"].as_str()) {
         host.error = Some(why.to_string());
     }
+    host.error = host.error.map(errors_told::cut);
     host
 }
 
@@ -2410,6 +2399,7 @@ mod tests {
         }
     }
 
+    mod error_tests;
     mod hub_tests;
 
     struct World {

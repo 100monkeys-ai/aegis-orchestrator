@@ -41,6 +41,8 @@ use tokio::time::Instant;
 
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 
+use super::bounded_output::{LastLines, Whole};
+
 /// The capability a hub's configuration declares, advertised among its
 /// local tools.
 pub const SSH_HUB: &str = "ssh-hub";
@@ -194,11 +196,20 @@ impl client::Handler for Pinned {
     }
 }
 
-/// The output of one command.
+/// The output of one command. The spoke, another machine, may send any amount
+/// of it.
 struct Output {
     exit_status: Option<u32>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    /// All of it, or a sentence that it was too much to read.
+    stdout: Result<Vec<u8>, String>,
+    /// Its last lines.
+    stderr: String,
+}
+
+impl Output {
+    fn answer(&self) -> Result<&[u8], String> {
+        self.stdout.as_deref().map_err(String::clone)
+    }
 }
 
 async fn exec(
@@ -207,6 +218,7 @@ async fn exec(
     command: &str,
     stdin: Option<&[u8]>,
 ) -> Result<Output, String> {
+    let who = format!("spoke {}", session.spoke_name);
     let run = async {
         let mut channel = handle
             .channel_open_session()
@@ -223,20 +235,21 @@ async fn exec(
                 .map_err(|e| format!("send standard input: {e}"))?;
         }
         channel.eof().await.map_err(|e| format!("eof: {e}"))?;
-        let mut out = Output {
-            exit_status: None,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
+        let (mut stdout, mut stderr) = (Whole::default(), LastLines::default());
+        let mut ended = None;
         while let Some(msg) = channel.wait().await {
             match msg {
-                ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => out.exit_status = Some(exit_status),
+                ChannelMsg::Data { data } => stdout.take(&data),
+                ChannelMsg::ExtendedData { data, .. } => stderr.take(&data),
+                ChannelMsg::ExitStatus { exit_status } => ended = Some(exit_status),
                 _ => {}
             }
         }
-        Ok::<_, String>(out)
+        Ok::<_, String>(Output {
+            exit_status: ended,
+            stdout: stdout.finish(&who),
+            stderr: stderr.finish(),
+        })
     };
     let time = session.left();
     let result = tokio::time::timeout(time, run)
@@ -253,9 +266,8 @@ fn ok_status(o: &Output) -> bool {
     o.exit_status == Some(0)
 }
 
-fn tail(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
+fn tail(text: &str) -> String {
+    let s = text.trim();
     let start = s.len().saturating_sub(400);
     let start = (start..=s.len())
         .find(|i| s.is_char_boundary(*i))
@@ -474,10 +486,10 @@ async fn run_on(
     op: &Operation<'_>,
 ) -> Result<Value, String> {
     let arch = exec(handle, session, "uname -m", None).await?;
-    let theirs = String::from_utf8_lossy(&arch.stdout).trim().to_string();
     if !ok_status(&arch) {
         return Err(format!("uname failed on spoke {}", spoke.name));
     }
+    let theirs = String::from_utf8_lossy(arch.answer()?).trim().to_string();
     if let Some(built_for) = elf_arch(payload) {
         if built_for != theirs {
             return Err(format!(
@@ -510,6 +522,16 @@ async fn run_on(
         Ok(o) => Err(format!("{dir} was not removed: {}", tail(&o.stderr))),
         Err(e) => Err(format!("{dir} was not removed: {e}")),
     }
+}
+
+/// What `command`, which may have changed the spoke, answered there.
+fn answer_of<'a>(command: &str, ran: &'a Output) -> Result<&'a [u8], String> {
+    ran.answer().map_err(|e| {
+        format!(
+            "{e}; {command} ended there (exit {:?}), and what it did is not known",
+            ran.exit_status
+        )
+    })
 }
 
 /// The last non-empty line of `stdout` as JSON: the report a command
@@ -553,7 +575,7 @@ async fn ship_and_run(
                 Some(&input),
             )
             .await?;
-            last_json(&ran.stdout).ok_or_else(|| {
+            last_json(answer_of("host-apply", &ran)?).ok_or_else(|| {
                 format!(
                     "host-apply on spoke {} answered no report (exit {:?}): {}",
                     spoke.name,
@@ -570,7 +592,7 @@ async fn ship_and_run(
                 Some(asked.to_string().as_bytes()),
             )
             .await?;
-            last_json(&ran.stdout)
+            last_json(ran.answer()?)
                 .filter(|_| ok_status(&ran))
                 .ok_or_else(|| {
                     format!(
@@ -588,7 +610,7 @@ async fn ship_and_run(
         } => {
             // What arrived is what was released.
             let sum = exec(handle, session, &format!("sha256sum {dir}/aegis"), None).await?;
-            let arrived = String::from_utf8_lossy(&sum.stdout)
+            let arrived = String::from_utf8_lossy(sum.answer()?)
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
@@ -612,7 +634,7 @@ async fn ship_and_run(
                 Some(input.as_bytes()),
             )
             .await?;
-            let install = last_json(&ran.stdout)
+            let install = last_json(answer_of("install-host", &ran)?)
                 .filter(|_| ok_status(&ran))
                 .ok_or_else(|| {
                     format!(
@@ -955,6 +977,37 @@ mod tests {
         assert!(read.get("failed").is_none(), "{read}");
         let commands = read["ssh_session"]["commands"].as_array().unwrap();
         assert_eq!(commands.len(), 5, "{commands:?}");
+        let removed = commands[4]["command"].as_str().unwrap();
+        let tmp = removed.strip_prefix("rm -rf ").unwrap();
+        assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");
+    }
+
+    /// A spoke's answer is read as a whole or not at all: one that is too long
+    /// is refused with a sentence, though its last line is a report, and
+    /// nothing is left on the spoke.
+    #[tokio::test]
+    async fn a_spoke_that_answers_very_much_is_refused() {
+        let (host, client) = (key(1), key(2));
+        let (port, _ran) = test_spoke::start(host.clone(), client.public_key().clone()).await;
+        let spoke = access(port, &public_line(&host), &client);
+        let loud = b"#!/bin/sh\ncat > /dev/null\nhead -c 52428800 /dev/zero | tr '\\0' x\n\
+            echo\necho '{\"changed\":0,\"failed\":0,\"resources\":[]}'\n";
+        let state = state();
+        let op = Operation::Apply {
+            state: &state,
+            check: false,
+        };
+
+        let report = on_spoke("hub-1", &spoke, loud, op).await;
+
+        assert_eq!(report["failed"], 1, "{report}");
+        let why = report["resources"][0]["diff"].as_str().unwrap();
+        assert!(why.contains("appliance-1"), "{why}");
+        assert!(why.contains("more than 4 MiB"), "{why}");
+        assert!(why.len() < 400, "{} bytes", why.len());
+        let commands = report["ssh_session"]["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 5, "{commands:?}");
+        assert_eq!(commands[3]["exit_status"], 0, "how it ended is kept");
         let removed = commands[4]["command"].as_str().unwrap();
         let tmp = removed.strip_prefix("rm -rf ").unwrap();
         assert!(!Path::new(tmp).exists(), "{tmp} was left on the spoke");

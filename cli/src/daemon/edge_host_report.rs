@@ -118,11 +118,14 @@ pub(super) async fn look(r: &Value, restart: bool) -> Look {
         Some("user") => user(r, &mut look).await,
         Some("group") => {
             if let Some(name) = s(r, "name") {
+                // Of what could not be read nothing is said here: the resource
+                // itself then fails and says why. So for every kind below.
                 match gid_of(name).await {
-                    Some(_) => look.equal.push("group"),
-                    None => look
+                    Ok(Some(_)) => look.equal.push("group"),
+                    Ok(None) => look
                         .changes
                         .push(json!({ "what": "group", "name": name, "change": "added" })),
+                    Err(_) => {}
                 }
             }
         }
@@ -146,8 +149,10 @@ pub(super) async fn look(r: &Value, restart: bool) -> Look {
         Some("firewall") => {
             if let Some(rule) = s(r, "rule") {
                 let (_, added, _) = run(&["ufw".into(), "show".into(), "added".into()]).await;
-                let present = added.lines().any(|l| l.trim() == format!("ufw {rule}"));
-                presence("rule", rule, present, want_present(r), &mut look);
+                if let Ok(added) = added {
+                    let present = added.lines().any(|l| l.trim() == format!("ufw {rule}"));
+                    presence("rule", rule, present, want_present(r), &mut look);
+                }
             }
         }
         _ => {}
@@ -176,12 +181,12 @@ async fn attrs(path: &Path, r: &Value, look: &mut Look) {
         look.compare("mode", format!("{have:o}"), format!("{mode:o}"));
     }
     if let Some(owner) = s(r, "owner") {
-        if let Some(uid) = uid_of(owner).await {
+        if let Ok(Some(uid)) = uid_of(owner).await {
             look.compare("owner", meta.uid().to_string(), uid.to_string());
         }
     }
     if let Some(group) = s(r, "group") {
-        if let Some(gid) = gid_of(group).await {
+        if let Ok(Some(gid)) = gid_of(group).await {
             look.compare("group", meta.gid().to_string(), gid.to_string());
         }
     }
@@ -396,6 +401,9 @@ async fn package(r: &Value, look: &mut Look) {
         name.into(),
     ])
     .await;
+    let Ok(out) = out else {
+        return;
+    };
     let installed = out
         .split_once('\t')
         .filter(|(status, _)| status.contains("install ok installed"))
@@ -409,6 +417,8 @@ async fn package(r: &Value, look: &mut Look) {
             let (_, policy, _) = run(&["apt-cache".into(), "policy".into(), name.into()]).await;
             let mut added = json!({ "what": "package", "name": name, "change": "added" });
             let version = policy
+                .as_deref()
+                .unwrap_or_default()
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("Candidate:"))
                 .map(str::trim);
@@ -447,8 +457,11 @@ async fn user(r: &Value, look: &mut Look) {
     let Some(name) = s(r, "name") else {
         return;
     };
-    presence("user", name, uid_of(name).await.is_some(), true, look);
     let (_, out, _) = run(&["id".into(), "-nG".into(), name.into()]).await;
+    let (Ok(uid), Ok(out)) = (uid_of(name).await, out) else {
+        return;
+    };
+    presence("user", name, uid.is_some(), true, look);
     let have: HashSet<&str> = out.split_whitespace().collect();
     let groups = r.get("groups").and_then(Value::as_array);
     for group in groups.into_iter().flatten().filter_map(Value::as_str) {
