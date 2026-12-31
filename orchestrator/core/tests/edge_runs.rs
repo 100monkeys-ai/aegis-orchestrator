@@ -424,7 +424,7 @@ async fn a_hosts_long_error_is_cut() {
     let id = start_service(&open, &postgres()).await.unwrap();
     open.host
         .ends_with(Uuid::parse_str(&id).unwrap(), Some(&long));
-    let of_service = open.runs.exited(&id).await.expect("it did not start");
+    let of_service = end_of(&open, &id).await.expect("it did not start");
     for told in [of_step, of_service] {
         assert!(told.contains("no such image"));
         assert!(told.len() < 8 * 1024, "{} bytes were told", told.len());
@@ -1070,10 +1070,15 @@ async fn start_service(open: &Open, service: &ContainerService) -> Result<String
         nal_address: "10.90.0.34".parse().unwrap(),
     };
     let state = StateName::new("TEST").unwrap();
-    let tenant = TenantId::consumer();
+    let (tenant, none) = (TenantId::consumer(), HashMap::new());
     open.runs
-        .start_service(open.run, &tenant, &state, service, &endpoint)
+        .start_service(open.run, &tenant, &state, service, &endpoint, &none)
         .await
+}
+
+/// Why the service `id` of `open`'s run is no longer running, or `None`.
+async fn end_of(open: &Open, id: &str) -> Option<String> {
+    open.runs.exited(id, &HashMap::new()).await
 }
 
 /// A service runs on its run's host, on its own network and with limits. When
@@ -1092,11 +1097,11 @@ async fn a_service_runs_on_its_runs_host_and_its_early_end_is_told() {
         order.env.get("POSTGRES_PASSWORD").map(String::as_str),
         Some("test")
     );
-    assert_eq!(open.runs.exited(&id).await, None);
+    assert_eq!(end_of(&open, &id).await, None);
     assert_eq!(open.runs.find_step(ExecutionId(open.run)).await, None);
 
     open.host.ends(order.step);
-    let told = open.runs.exited(&id).await.expect("it ended");
+    let told = end_of(&open, &id).await.expect("it ended");
     assert_eq!(told, "exited with code 0; its last output: done");
     open.runs.remove_service(&id).await;
     assert_eq!(open.host.has_heard(&format!("stop {id}")), 0);
@@ -1104,7 +1109,7 @@ async fn a_service_runs_on_its_runs_host_and_its_early_end_is_told() {
     let id = start_service(&open, &postgres()).await.unwrap();
     let step = Uuid::parse_str(&id).unwrap();
     open.host.ends_with(step, Some("pull image: no space left"));
-    let told = open.runs.exited(&id).await.expect("it did not start");
+    let told = end_of(&open, &id).await.expect("it did not start");
     assert!(told.contains("no space left"), "{told}");
 }
 
@@ -1121,7 +1126,7 @@ async fn a_services_end_is_told_without_its_runs_secrets() {
     let service = Uuid::parse_str(&id).unwrap();
     let error = "no such role: hunter2-canary";
     open.host.ends_with(service, Some(error));
-    let told = open.runs.exited(&id).await.expect("it ended");
+    let told = end_of(&open, &id).await.expect("it ended");
     assert!(told.contains("[secret deploy/key#token]"), "{told}");
     assert!(!told.contains("hunter2"), "{told}");
     open.host.ends(step);
@@ -1154,7 +1159,7 @@ async fn a_lost_runs_service_is_told_as_ended() {
     let id = start_service(&open, &postgres()).await.unwrap();
     drop(open.host.stream.lock().take());
     until(|| open.host.has_heard(&format!("close {}", open.run)) == 1).await;
-    let told = open.runs.exited(&id).await.expect("it is over");
+    let told = end_of(&open, &id).await.expect("it is over");
     assert!(told.contains("stream was down"), "{told}");
     let late = start_service(&open, &postgres()).await.unwrap_err();
     assert!(late.contains("is over"), "{late}");
@@ -1271,11 +1276,12 @@ impl ServiceContainers for Hosted {
         _: &StateName,
         _: &ContainerService,
         _: &RunEndpoint,
+        _: &HashMap<SecretRef, String>,
     ) -> Result<String, String> {
         self.0.lock().push(format!("start {run}"));
         Ok("c".repeat(64))
     }
-    async fn exited(&self, _: &str) -> Option<String> {
+    async fn exited(&self, _: &str, _: &HashMap<SecretRef, String>) -> Option<String> {
         Some("hosted".to_string())
     }
     async fn remove_service(&self, id: &str) {
@@ -1300,8 +1306,9 @@ async fn a_service_runs_where_its_run_is() {
                 nal_address: "10.90.0.18".parse().unwrap(),
             };
             let (tenant, state) = (TenantId::consumer(), StateName::new("TEST").unwrap());
+            let none = HashMap::new();
             services
-                .start_service(run, &tenant, &state, &postgres(), &endpoint)
+                .start_service(run, &tenant, &state, &postgres(), &endpoint, &none)
                 .await
                 .unwrap()
         }
@@ -1310,8 +1317,10 @@ async fn a_service_runs_where_its_run_is() {
     let (on_edge, here) = (start(open.run).await, start(other).await);
     assert_eq!(open.host.containers.lock()[0].service, Some(1));
     assert_eq!(*hosted.0.lock(), [format!("start {other}")]);
-    assert_eq!(services.exited(&on_edge).await, None);
-    assert_eq!(services.exited(&here).await.as_deref(), Some("hosted"));
+    let none = HashMap::new();
+    assert_eq!(services.exited(&on_edge, &none).await, None);
+    let of_ours = services.exited(&here, &none).await;
+    assert_eq!(of_ours.as_deref(), Some("hosted"));
     open.host.ends(Uuid::parse_str(&on_edge).unwrap());
     services.remove_service(&on_edge).await;
     services.remove_service(&here).await;

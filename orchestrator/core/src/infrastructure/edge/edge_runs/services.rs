@@ -15,7 +15,7 @@ use crate::domain::runtime::RunEndpoint;
 use crate::domain::step_room::Room;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{ContainerService, StateName};
-use crate::domain::workspace_secrets::{scrub_lines, SecretRef};
+use crate::domain::workspace_secrets::{scrub_lines, SecretRef, SecretValues};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -155,7 +155,8 @@ impl EdgeRuns {
 #[async_trait]
 impl ServiceContainers for EdgeRuns {
     /// Answers once the host took the service. That its image could not be
-    /// pulled, or that it did not start, is told as its end.
+    /// pulled, or that it did not start, is told as its end. A service whose
+    /// env names a secret is refused, so its values go to no host.
     async fn start_service(
         &self,
         execution_id: Uuid,
@@ -163,6 +164,7 @@ impl ServiceContainers for EdgeRuns {
         state: &StateName,
         service: &ContainerService,
         endpoint: &RunEndpoint,
+        _secrets: &SecretValues,
     ) -> Result<String, String> {
         let run = self.run(execution_id);
         let run = run.ok_or_else(|| format!("run {execution_id} has no edge host here"))?;
@@ -189,7 +191,7 @@ impl ServiceContainers for EdgeRuns {
         Ok(step.to_string())
     }
 
-    async fn exited(&self, id: &str) -> Option<String> {
+    async fn exited(&self, id: &str, _secrets: &SecretValues) -> Option<String> {
         match self.service(id) {
             Some((_, _, ended)) => {
                 let told = ended.borrow().clone();
@@ -259,17 +261,18 @@ impl ServiceContainers for ServicesByRun {
         state: &StateName,
         service: &ContainerService,
         endpoint: &RunEndpoint,
+        secrets: &SecretValues,
     ) -> Result<String, String> {
         let on: &dyn ServiceContainers = match self.edges.get() {
             Some(edges) if edges.run(execution_id).is_some() => edges.as_ref(),
             _ => self.hosted.as_ref(),
         };
-        on.start_service(execution_id, tenant_id, state, service, endpoint)
+        on.start_service(execution_id, tenant_id, state, service, endpoint, secrets)
             .await
     }
 
-    async fn exited(&self, id: &str) -> Option<String> {
-        self.starter_of(id).exited(id).await
+    async fn exited(&self, id: &str, secrets: &SecretValues) -> Option<String> {
+        self.starter_of(id).exited(id, secrets).await
     }
 
     async fn remove_service(&self, id: &str) {

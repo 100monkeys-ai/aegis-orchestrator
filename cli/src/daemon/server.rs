@@ -3173,6 +3173,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         ));
     }
+    // What a service's env names is read as its state's step's is.
+    state_services.set_service_secrets(run_container_step_use_case.clone());
     // A service of a run that reads no vault is pulled with
     // no vault credential, as its steps are.
     if let Some(runs) = run_container_step_use_case.proposed_runs() {

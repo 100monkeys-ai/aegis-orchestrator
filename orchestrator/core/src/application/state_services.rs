@@ -18,6 +18,7 @@
 use crate::domain::runtime::{ContainerResources, RunEndpoint};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{ContainerService, StateName};
+use crate::domain::workspace_secrets::{openings, scrub_lines, SecretValues};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -34,7 +35,8 @@ const READINESS_POLL: Duration = Duration::from_millis(500);
 #[async_trait::async_trait]
 pub trait ServiceContainers: Send + Sync {
     /// Start `service` of `state` in run `execution_id` at `endpoint`; the
-    /// container's id.
+    /// container's id. `secrets` are the values of the references its env
+    /// names, which stand in it as they are written.
     async fn start_service(
         &self,
         execution_id: uuid::Uuid,
@@ -42,9 +44,12 @@ pub trait ServiceContainers: Send + Sync {
         state: &StateName,
         service: &ContainerService,
         endpoint: &RunEndpoint,
+        secrets: &SecretValues,
     ) -> Result<String, String>;
-    /// Why the container is no longer running, or `None` while it runs.
-    async fn exited(&self, container_id: &str) -> Option<String>;
+    /// Why the container is no longer running, or `None` while it runs. The
+    /// `secrets` it was started with are taken out of its output before that
+    /// is cut, so that no half of one is left.
+    async fn exited(&self, container_id: &str, secrets: &SecretValues) -> Option<String>;
     /// Remove the container, running or not.
     async fn remove_service(&self, container_id: &str);
 }
@@ -61,6 +66,22 @@ pub trait ServiceResources: Send + Sync {
         run: uuid::Uuid,
         state: &StateName,
     ) -> Result<HashMap<String, ContainerResources>, String>;
+}
+
+/// Where the `((secret.PATH#FIELD))` references of a service's env are read:
+/// the run's own workspace, under the rules a step's are read by (AEGIS
+/// ADR-169, Update of 2026-12-24, item 7).
+#[async_trait::async_trait]
+pub trait ServiceSecrets: Send + Sync {
+    /// The value of each reference in the env of `service` of `state`; the
+    /// refusal is a sentence that names a reference and never a value.
+    async fn of_service(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        service: &ContainerService,
+    ) -> Result<SecretValues, String>;
 }
 
 /// A service's place on the run's service network.
@@ -133,6 +154,8 @@ struct RunningService {
     name: String,
     container_id: Option<String>,
     endpoint: RunEndpoint,
+    /// What its env was given, taken out of what is told of its end.
+    secrets: SecretValues,
     /// The tenant the state's services were started in; only a stop in
     /// that tenant removes them (ITEM-73).
     tenant_id: TenantId,
@@ -152,6 +175,8 @@ pub struct StateServicesUseCase {
     networks: parking_lot::RwLock<Option<Arc<dyn ServiceNetworks>>>,
     /// Unset: every service counts as one that names no size.
     resources: std::sync::OnceLock<Arc<dyn ServiceResources>>,
+    /// Unset: a service whose env names a secret is refused.
+    secrets: std::sync::OnceLock<Arc<dyn ServiceSecrets>>,
     peers: Arc<StatePeers>,
     runs: std::sync::OnceLock<Arc<dyn crate::domain::proposed_run::ProposedRuns>>,
     ready_within: Duration,
@@ -168,6 +193,7 @@ impl StateServicesUseCase {
             containers,
             networks: parking_lot::RwLock::new(None),
             resources: std::sync::OnceLock::new(),
+            secrets: std::sync::OnceLock::new(),
             peers,
             runs: std::sync::OnceLock::new(),
             ready_within: SERVICES_READY_WITHIN,
@@ -191,6 +217,30 @@ impl StateServicesUseCase {
     /// Read the services' sizes from `resources`. Wired once at startup.
     pub fn set_service_resources(&self, resources: Arc<dyn ServiceResources>) {
         let _ = self.resources.set(resources);
+    }
+
+    /// Read the secrets the services' env names from `secrets`. Wired once at
+    /// startup; a second call is ignored.
+    pub fn set_service_secrets(&self, secrets: Arc<dyn ServiceSecrets>) {
+        let _ = self.secrets.set(secrets);
+    }
+
+    /// The secrets the env of `service` names; nothing is asked for one that
+    /// names none.
+    async fn secrets_of(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        state: &StateName,
+        service: &ContainerService,
+    ) -> Result<SecretValues, String> {
+        if service.env.values().all(|value| openings(value) == 0) {
+            return Ok(SecretValues::new());
+        }
+        match self.secrets.get() {
+            Some(secrets) => secrets.of_service(tenant_id, run, state, service).await,
+            None => Err("this node has no secret store for a step's ((secret.…))".to_string()),
+        }
     }
 
     /// Which runs read no vault: a service of one that names registry
@@ -304,9 +354,17 @@ impl StateServicesUseCase {
             .collect();
         let services = services.as_slice();
 
+        // Every service's secrets are read before any starts, so one that may
+        // not be read starts none.
+        let mut secrets = Vec::with_capacity(services.len());
+        for service in services {
+            let read = self.secrets_of(run, tenant_id, state, service).await;
+            secrets.push(read.map_err(|e| did_not_start(&service.name, e))?);
+        }
+
         let mut started: Vec<RunningService> = Vec::new();
         let outcome: Result<(), String> = async {
-            for service in services {
+            for (service, secrets) in services.iter().zip(secrets) {
                 let names_peers = service
                     .network
                     .as_ref()
@@ -334,14 +392,17 @@ impl StateServicesUseCase {
                     name: service.name.clone(),
                     container_id: None,
                     endpoint: endpoint.clone(),
+                    secrets,
                     tenant_id: tenant_id.clone(),
                 });
+                let placed = started.last_mut().expect("just pushed");
+                let secrets = &placed.secrets;
                 let id = self
                     .containers
-                    .start_service(run, tenant_id, state, service, &endpoint)
+                    .start_service(run, tenant_id, state, service, &endpoint, secrets)
                     .await
-                    .map_err(|e| did_not_start(&service.name, e))?;
-                started.last_mut().expect("just pushed").container_id = Some(id);
+                    .map_err(|e| did_not_start(&service.name, scrub_lines(&e, secrets)))?;
+                placed.container_id = Some(id);
             }
             self.wait_until_ready(
                 run,
@@ -422,8 +483,9 @@ impl StateServicesUseCase {
                 return Ok(());
             }
             for (i, _) in &still {
-                let id = started[*i].container_id.as_deref().unwrap_or_default();
-                if let Some(reason) = self.containers.exited(id).await {
+                let service = &started[*i];
+                let id = service.container_id.as_deref().unwrap_or_default();
+                if let Some(reason) = self.containers.exited(id, &service.secrets).await {
                     return Err(did_not_start(&services[*i].name, reason));
                 }
             }
@@ -546,6 +608,136 @@ mod tests {
         refuses: Vec<String>,
         /// The memory each started service names, by its name.
         memory: parking_lot::Mutex<HashMap<String, Option<String>>>,
+        /// The env and the secrets each started service was given, by its
+        /// name.
+        given: parking_lot::Mutex<HashMap<String, (HashMap<String, String>, SecretValues)>>,
+    }
+
+    /// Reads this value for each secret a service names, or refuses so.
+    struct Vault(Result<String, &'static str>);
+
+    #[async_trait::async_trait]
+    impl ServiceSecrets for Vault {
+        async fn of_service(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            _: &StateName,
+            service: &ContainerService,
+        ) -> Result<SecretValues, String> {
+            let value = self.0.clone()?;
+            let mut values = SecretValues::new();
+            for text in service.env.values() {
+                for (_, reference) in crate::domain::workspace_secrets::references(text)? {
+                    values.insert(reference, value.clone());
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    /// [`postgres`] whose password is a secret of its run's workspace.
+    fn postgres_with_a_secret() -> ContainerService {
+        let named = "((secret.db/main#password))".to_string();
+        ContainerService {
+            env: HashMap::from([("POSTGRES_PASSWORD".to_string(), named)]),
+            ..postgres()
+        }
+    }
+
+    /// AEGIS ADR-169, Update of 2026-12-24, item 7: the engine is given the
+    /// value of each secret a service names, beside the env that names it.
+    #[tokio::test]
+    async fn a_service_starts_with_the_secrets_its_env_names() {
+        let value = uuid::Uuid::new_v4().to_string();
+        let containers = Arc::new(FakeContainers::default());
+        let services = use_case(
+            containers.clone(),
+            Arc::new(FakeNetworks::new(vec![], vec![])),
+        );
+        services.set_service_secrets(Arc::new(Vault(Ok(value.clone()))));
+        services
+            .start(
+                uuid::Uuid::new_v4(),
+                &TenantId::consumer(),
+                &test_state(),
+                &[postgres_with_a_secret(), redis()],
+            )
+            .await
+            .expect("the services start");
+        let given = containers.given.lock();
+        let (env, secrets) = &given["postgres"];
+        assert_eq!(env["POSTGRES_PASSWORD"], "((secret.db/main#password))");
+        assert!(secrets.values().eq([&value]));
+        assert!(given["redis"].1.is_empty(), "it names none");
+    }
+
+    /// A service whose run may not read its secret fails the state in the
+    /// sentence a step gets, and so does one on a node with no secret store.
+    /// No service of the state is given a place.
+    #[tokio::test]
+    async fn a_service_that_may_not_read_its_secret_is_refused_before_any_starts() {
+        use crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT;
+        for (vault, sentence) in [
+            (
+                Some(Vault(Err(PROPOSED_RUN_READS_NO_VAULT))),
+                PROPOSED_RUN_READS_NO_VAULT,
+            ),
+            (None, "this node has no secret store"),
+        ] {
+            let containers = Arc::new(FakeContainers::default());
+            let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+            let services = use_case(containers.clone(), networks.clone());
+            if let Some(vault) = vault {
+                services.set_service_secrets(Arc::new(vault));
+            }
+            let refused = services
+                .start(
+                    uuid::Uuid::new_v4(),
+                    &TenantId::consumer(),
+                    &test_state(),
+                    &[redis(), postgres_with_a_secret()],
+                )
+                .await
+                .expect_err("refused");
+            let expected = format!("service postgres of state TEST did not start: {sentence}");
+            assert!(refused.starts_with(&expected), "{refused}");
+            assert!(containers.started.lock().is_empty());
+            assert!(networks.placed.lock().is_empty());
+        }
+    }
+
+    /// What is told of a service that did not start or that ended early names
+    /// its secret and never holds the value.
+    #[tokio::test]
+    async fn a_services_failure_is_told_without_its_secrets() {
+        let value = uuid::Uuid::new_v4().to_string();
+        let ended = FakeContainers {
+            exits: HashMap::from([("postgres".to_string(), format!("no role {value}"))]),
+            ..Default::default()
+        };
+        let refused = FakeContainers {
+            refuses: vec!["postgres".to_string()],
+            ..Default::default()
+        };
+        for containers in [ended, refused] {
+            let services = use_case(
+                Arc::new(containers),
+                Arc::new(FakeNetworks::new(vec![5432], vec![])),
+            );
+            services.set_service_secrets(Arc::new(Vault(Ok(value.clone()))));
+            let told = services
+                .start(
+                    uuid::Uuid::new_v4(),
+                    &TenantId::consumer(),
+                    &test_state(),
+                    &[postgres_with_a_secret()],
+                )
+                .await
+                .expect_err("the state fails");
+            assert!(told.contains("[secret db/main#password]"), "{told}");
+            assert!(!told.contains(&value), "{told}");
+        }
     }
 
     /// The manifest gives postgres a size and redis none.
@@ -630,10 +822,14 @@ mod tests {
             _: &StateName,
             service: &ContainerService,
             _: &RunEndpoint,
+            secrets: &SecretValues,
         ) -> Result<String, String> {
             if self.refuses.contains(&service.name) {
-                return Err(format!("image {} could not be pulled", service.image));
+                let env: String = secrets.values().map(|v| format!(" with {v}")).collect();
+                return Err(format!("image {} could not be pulled{env}", service.image));
             }
+            let given = (service.env.clone(), secrets.clone());
+            self.given.lock().insert(service.name.clone(), given);
             self.started.lock().push(service.name.clone());
             self.memory.lock().insert(
                 service.name.clone(),
@@ -641,8 +837,9 @@ mod tests {
             );
             Ok(format!("ctr-{}", service.name))
         }
-        async fn exited(&self, id: &str) -> Option<String> {
-            self.exits.get(id.trim_start_matches("ctr-")).cloned()
+        async fn exited(&self, id: &str, secrets: &SecretValues) -> Option<String> {
+            let why = self.exits.get(id.trim_start_matches("ctr-"))?;
+            Some(scrub_lines(why, secrets))
         }
         async fn remove_service(&self, id: &str) {
             self.removed.lock().push(id.to_string());

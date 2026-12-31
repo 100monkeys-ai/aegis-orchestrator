@@ -580,8 +580,21 @@ impl Workflow {
         }
     }
 
-    /// Why a container step of this version may not name a secret as `text`,
-    /// the manifest's text of one of its variables, does; `None` where it may.
+    /// The env this version declares for the service `service` of `state`, its
+    /// templates not filled in.
+    pub fn service_env(
+        &self,
+        state: &StateName,
+        service: &str,
+    ) -> Option<&HashMap<String, String>> {
+        let services = &self.spec.states.get(state)?.services;
+        let declared = services.iter().find(|declared| declared.name == service)?;
+        Some(&declared.env)
+    }
+
+    /// Why a container step or a service of this version may not name a secret
+    /// as `text`, the manifest's text of one of its variables, does; `None`
+    /// where it may.
     pub fn reference_refusal(&self, text: &str) -> Option<&'static str> {
         reference_refusal(text, has_an_agent(&self.spec))
     }

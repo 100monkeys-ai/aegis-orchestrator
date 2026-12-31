@@ -2668,6 +2668,7 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         state: &crate::domain::workflow::StateName,
         service: &crate::domain::workflow::ContainerService,
         endpoint: &crate::domain::runtime::RunEndpoint,
+        secrets: &crate::domain::workspace_secrets::SecretValues,
     ) -> Result<String, String> {
         let credentials = self
             .registry_credentials_for(
@@ -2703,12 +2704,14 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
             endpoint.nal_address,
             crate::infrastructure::network_layer::nal::PROXY_PORT
         );
-        // As declared, whatever the names, as a step's (ADR-050 E12).
-        let mut env_strings: Vec<String> = service
-            .env
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        // As declared, whatever the names, as a step's (ADR-050 E12), with
+        // the secrets it names filled in (ADR-169, Update of 2026-12-24, item
+        // 7). A reference with no value is refused, never given as it stands.
+        let mut env_strings: Vec<String> = Vec::new();
+        for (key, text) in &service.env {
+            let value = crate::domain::workspace_secrets::render(text, secrets)?;
+            env_strings.push(format!("{key}={value}"));
+        }
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             if !service.env.contains_key(key) {
                 env_strings.push(format!("{key}={proxy}"));
@@ -2791,7 +2794,11 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         Ok(created.id)
     }
 
-    async fn exited(&self, container_id: &str) -> Option<String> {
+    async fn exited(
+        &self,
+        container_id: &str,
+        secrets: &crate::domain::workspace_secrets::SecretValues,
+    ) -> Option<String> {
         use bollard::query_parameters::InspectContainerOptions;
         let inspected = match self
             .docker
@@ -2805,7 +2812,7 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
         if state.running == Some(true) {
             return None;
         }
-        let tail = self.log_tail(container_id).await;
+        let tail = self.log_tail(container_id, secrets).await;
         Some(match state.exit_code {
             Some(code) => format!("exited with code {code}{tail}"),
             None => format!("is not running{tail}"),
@@ -2831,8 +2838,13 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
 }
 
 impl ContainerStepRunnerImpl {
-    /// The last lines a stopped service wrote, for its failure's reason.
-    async fn log_tail(&self, container_id: &str) -> String {
+    /// The last lines a stopped service wrote, for its failure's reason,
+    /// without the `secrets` it was given: taken out before the text is cut.
+    async fn log_tail(
+        &self,
+        container_id: &str,
+        secrets: &crate::domain::workspace_secrets::SecretValues,
+    ) -> String {
         let mut logs = self.docker.logs(
             container_id,
             Some(LogsOptions {
@@ -2846,6 +2858,7 @@ impl ContainerStepRunnerImpl {
         while let Some(Ok(line)) = logs.next().await {
             tail.push_str(&String::from_utf8_lossy(&line.into_bytes()));
         }
+        let tail = crate::domain::workspace_secrets::scrub_lines(&tail, secrets);
         let tail = tail.trim();
         if tail.is_empty() {
             String::new()
@@ -3193,6 +3206,7 @@ mod tests {
                 &StateName::new("TEST").unwrap(),
                 &service,
                 &endpoint,
+                &HashMap::new(),
             )
             .await;
         assert!(started.is_err());
@@ -3727,8 +3741,9 @@ mod tests {
         .unwrap();
         let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
         let state = StateName::new("TEST").unwrap();
+        let (run, none) = (uuid::Uuid::new_v4(), HashMap::new());
         let started = runner
-            .start_service(uuid::Uuid::new_v4(), &tenant, &state, &service, &endpoint)
+            .start_service(run, &tenant, &state, &service, &endpoint, &none)
             .await;
         assert!(started.is_err(), "the stand-in creates no container");
 
@@ -4512,6 +4527,7 @@ mod tests {
                         address: Ipv4Addr::new(10, 1, 0, 2),
                         nal_address: Ipv4Addr::new(10, 1, 0, 1),
                     },
+                    &std::collections::HashMap::new(),
                 )
                 .await;
             assert!(started.is_err());
@@ -5453,6 +5469,104 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-169, Update of 2026-12-24, item 7: a service's container is
+    /// given the value of the secret its env names, and never the reference.
+    /// What is told of its end names the secret in the value's place, also
+    /// where its last output is cut in the middle of the value.
+    #[tokio::test]
+    async fn a_services_secret_is_in_its_env_and_in_nothing_told_of_its_end() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::RunEndpoint;
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::domain::workspace_secrets::SecretRef;
+        use crate::infrastructure::event_bus::EventBus;
+        use axum::http::{header, StatusCode, Uri};
+        use serde_json::{json, Value};
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        let value = uuid::Uuid::new_v4().to_string();
+        // The 800 characters that are told end within the value.
+        let printed = format!("{} {value} is wrong\n", "x".repeat(780));
+        // An engine on loopback whose container ended at once.
+        let created = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen = created.clone();
+        let answer = move |uri: Uri, asked: axum::body::Bytes| {
+            let (seen, output) = (seen.clone(), frame(printed.as_bytes()));
+            async move {
+                let path = uri.path();
+                let mut kind = "application/json";
+                let (status, body) = if path.ends_with("/containers/create") {
+                    let create = serde_json::from_slice(&asked).expect("a JSON request");
+                    seen.lock().push(create);
+                    let body = json!({"Id": "service-1", "Warnings": []});
+                    (StatusCode::CREATED, body.to_string().into_bytes())
+                } else if path.contains("/images/") {
+                    let body = json!({"Id": "sha256:1"});
+                    (StatusCode::OK, body.to_string().into_bytes())
+                } else if path.ends_with("/logs") {
+                    kind = "application/vnd.docker.multiplexed-stream";
+                    (StatusCode::OK, output)
+                } else if path.ends_with("/containers/service-1/json") {
+                    let body = json!({
+                        "Id": "service-1",
+                        "State": {"Running": false, "ExitCode": 1},
+                        "Config": {"Tty": false},
+                    });
+                    (StatusCode::OK, body.to_string().into_bytes())
+                } else {
+                    (StatusCode::NO_CONTENT, Vec::new())
+                };
+                (status, [(header::CONTENT_TYPE, kind)], body)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, Arc::new(EventBus::new(16)));
+
+        let service: ContainerService = serde_json::from_value(json!({
+            "name": "postgres",
+            "image": "postgres:17",
+            "env": {"DATABASE_URL": "postgres://app:((secret.db/main#password))@localhost/app"},
+            "ports": [5432],
+        }))
+        .unwrap();
+        let (run, tenant) = (uuid::Uuid::new_v4(), TenantId::consumer());
+        let state = StateName::new("TEST").unwrap();
+        let endpoint = RunEndpoint {
+            network: "aegis-svc-run".to_string(),
+            address: Ipv4Addr::new(10, 1, 0, 2),
+            nal_address: Ipv4Addr::new(10, 1, 0, 1),
+        };
+        let none = HashMap::new();
+        let unread = runner
+            .start_service(run, &tenant, &state, &service, &endpoint, &none)
+            .await;
+        assert!(unread.is_err(), "the reference is not given as it stands");
+        assert!(created.lock().is_empty());
+
+        let reference = SecretRef::parse("db/main#password").unwrap();
+        let secrets = HashMap::from([(reference, value.clone())]);
+        let id = runner
+            .start_service(run, &tenant, &state, &service, &endpoint, &secrets)
+            .await
+            .expect("the service starts");
+        let given = format!("DATABASE_URL=postgres://app:{value}@localhost/app");
+        let env = created.lock()[0]["Env"].clone();
+        assert!(env.as_array().unwrap().contains(&json!(given)));
+
+        let told = runner.exited(&id, &secrets).await.expect("it ended");
+        assert!(told.starts_with("exited with code 1"), "{told}");
+        assert!(told.contains("[secret db/main"), "{told}");
+        assert!(!told.contains(&value[..8]), "{told}");
+    }
+
     /// A service is a tenant's container on a run network, as a step is, so
     /// the engine is asked to drop every capability and add back those an
     /// image that starts as root needs, never NET_RAW (AEGIS ADR-169 D8; zaru
@@ -5519,6 +5633,7 @@ mod tests {
                     address: Ipv4Addr::new(10, 1, 0, 2),
                     nal_address: Ipv4Addr::new(10, 1, 0, 1),
                 },
+                &HashMap::new(),
             )
             .await
             .expect("the service starts");

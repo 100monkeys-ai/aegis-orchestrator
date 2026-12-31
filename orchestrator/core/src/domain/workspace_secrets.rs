@@ -49,6 +49,9 @@ impl SecretRef {
     }
 }
 
+/// The values read for the references of a container's env.
+pub type SecretValues = std::collections::HashMap<SecretRef, String>;
+
 /// What opens a reference.
 const OPENING: &str = "((secret.";
 

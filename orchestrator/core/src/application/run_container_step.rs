@@ -9,6 +9,7 @@
 use crate::application::container_step_metrics::StepTry;
 use crate::application::git_repo_service::{RunMount, RunRepositories, RunRepositoryError};
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
+use crate::application::state_services::ServiceSecrets;
 use crate::application::step_log::StepLog;
 use crate::domain::agent::ImagePullPolicy;
 use crate::domain::events::ContainerRunEvent;
@@ -23,8 +24,10 @@ use crate::domain::step_log::{NewTry, Server, StepLogs};
 use crate::domain::step_output::KeptOutput;
 pub use crate::domain::workflow::RUN_ATTACHMENTS_VOLUME;
 use crate::domain::workflow::{run_repository_volume, RUN_REPOSITORY_VOLUME};
-use crate::domain::workflow::{ContainerRunConfig, ParallelCompletionStrategy, StateName};
-use crate::domain::workspace_secrets::{RunSecrets, SecretRef};
+use crate::domain::workflow::{
+    ContainerRunConfig, ContainerService, ParallelCompletionStrategy, StateName,
+};
+use crate::domain::workspace_secrets::{RunSecrets, SecretRef, SecretValues};
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -438,6 +441,76 @@ impl RunSecrets for InjectedSecrets {
     }
 }
 
+/// Whose env of a state it is: a step's or a service's, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvOf<'a> {
+    Step(&'a str),
+    Service(&'a str),
+}
+
+impl EnvOf<'_> {
+    /// What it is called in a sentence.
+    fn kind(self) -> &'static str {
+        match self {
+            EnvOf::Step(_) => "step",
+            EnvOf::Service(_) => "service",
+        }
+    }
+
+    /// How a registration names it in `state`: `<STATE>`, or
+    /// `<STATE>.<service>`
+    /// ([`crate::domain::workflow::Workflow::open_secret_variables`]).
+    fn named_in(self, state: &StateName) -> String {
+        match self {
+            EnvOf::Step(_) => state.as_str().to_string(),
+            EnvOf::Service(service) => format!("{}.{service}", state.as_str()),
+        }
+    }
+}
+
+/// A container about to start, as the secrets its env names are read for it.
+struct EnvHolder<'a> {
+    tenant: &'a crate::domain::tenant::TenantId,
+    run: Option<uuid::Uuid>,
+    state: &'a StateName,
+    of: EnvOf<'a>,
+    env: &'a std::collections::HashMap<String, String>,
+    /// What it declares that it may reach.
+    network: &'a crate::domain::network_policy::NetworkPolicy,
+}
+
+/// A service's secrets, read by every rule its state's step is held to (AEGIS
+/// ADR-169, Update of 2026-12-24, item 7).
+#[async_trait::async_trait]
+impl ServiceSecrets for RunContainerStepUseCase {
+    async fn of_service(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        service: &ContainerService,
+    ) -> Result<SecretValues, String> {
+        let environment = match self.environments.get() {
+            Some(gate) => gate.admitted(tenant_id, run, state.as_str()).await?,
+            None => None,
+        };
+        // A service reaches nothing it does not declare.
+        let network = service
+            .network
+            .clone()
+            .unwrap_or_else(crate::domain::network_policy::NetworkPolicy::deny_all);
+        let holder = EnvHolder {
+            tenant: tenant_id,
+            run: Some(run),
+            state,
+            of: EnvOf::Service(&service.name),
+            env: &service.env,
+            network: &network,
+        };
+        self.read_env_secrets(holder, environment.as_deref()).await
+    }
+}
+
 /// Why a step was not run: a refusal before any container, in its own
 /// sentence (AEGIS ADR-141 F6, F7), or the step's own failure.
 #[derive(Debug, thiserror::Error)]
@@ -611,11 +684,11 @@ impl StepVolumes for WorkflowRunVolumes {
     }
 }
 
-/// What a run's manifest declares for its steps.
+/// What a run's manifest declares for its steps and services.
 #[async_trait::async_trait]
 pub trait StepManifests: Send + Sync {
-    /// The env the manifest of the workflow run `run` declares for the step
-    /// `step` of `state`, its templates not filled in; empty for a step it
+    /// The env the manifest of the workflow run `run` declares for the step or
+    /// service `of` of `state`, its templates not filled in; empty for one it
     /// does not have. A manifest that cannot be read is a refusal, and so is
     /// an env that names a secret in a way
     /// [`crate::domain::workflow::Workflow::reference_refusal`] refuses.
@@ -624,7 +697,7 @@ pub trait StepManifests: Send + Sync {
         tenant: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
         state: &StateName,
-        step: &str,
+        of: EnvOf<'_>,
     ) -> Result<std::collections::HashMap<String, String>, String>;
 }
 
@@ -654,7 +727,7 @@ impl StepManifests for RecordedStepManifests {
         tenant: &crate::domain::tenant::TenantId,
         run: uuid::Uuid,
         state: &StateName,
-        step: &str,
+        of: EnvOf<'_>,
     ) -> Result<std::collections::HashMap<String, String>, String> {
         let unread = |e: String| {
             warn!(execution_id = %run, error = %e, "a run's manifest could not be read for its step's secrets");
@@ -673,17 +746,19 @@ impl StepManifests for RecordedStepManifests {
             .await
             .map_err(|e| unread(e.to_string()))?
             .ok_or_else(|| unread("the run's workflow has no record".to_string()))?;
-        let env = workflow
-            .container_step_env(state, step)
-            .cloned()
-            .unwrap_or_default();
+        let declared = match of {
+            EnvOf::Step(step) => workflow.container_step_env(state, step),
+            EnvOf::Service(service) => workflow.service_env(state, service),
+        };
+        let env = declared.cloned().unwrap_or_default();
         match env
             .values()
             .find_map(|text| workflow.reference_refusal(text))
         {
             Some(reason) => Err(format!(
-                "the env of step {} {reason}, and register the workflow again",
-                state.as_str()
+                "the env of {} {} {reason}, and register the workflow again",
+                of.kind(),
+                of.named_in(state)
             )),
             None => Ok(env),
         }
@@ -1352,20 +1427,45 @@ impl RunContainerStepUseCase {
         let _ = self.environments.set(environments);
     }
 
-    /// Read each `((secret.PATH#FIELD))` in the step's env from the run's own
-    /// workspace and fill it in. A system or shared tenant names none; a
-    /// reference that cannot be read refuses the step, naming it, never a
-    /// value. Answers the values read, so the output can be scrubbed.
+    /// Read each `((secret.PATH#FIELD))` in the step's env
+    /// ([`Self::read_env_secrets`]) and fill it in. Answers the values read, so
+    /// the output can be scrubbed.
     async fn resolve_step_secrets(
         &self,
         input: &mut RunContainerStepInput,
         environment: Option<&str>,
-    ) -> Result<
-        std::collections::HashMap<crate::domain::workspace_secrets::SecretRef, String>,
-        RunContainerStepError,
-    > {
-        use crate::domain::workspace_secrets::{names_only_declared, openings, references, render};
-        let holding: std::collections::BTreeMap<String, usize> = input
+    ) -> Result<SecretValues, RunContainerStepError> {
+        let holder = EnvHolder {
+            tenant: &input.tenant_id,
+            run: input.workflow_execution_id,
+            state: &input.state_name,
+            of: EnvOf::Step(&input.name),
+            env: &input.env,
+            network: &input.network,
+        };
+        let values = self
+            .read_env_secrets(holder, environment)
+            .await
+            .map_err(RunContainerStepError::Refused)?;
+        for value in input.env.values_mut() {
+            *value = crate::domain::workspace_secrets::render(value, &values)
+                .map_err(RunContainerStepError::Refused)?;
+        }
+        Ok(values)
+    }
+
+    /// The value of each `((secret.PATH#FIELD))` in the env of `holder`, read
+    /// from the run's own workspace. A system or shared tenant names none; a
+    /// reference that cannot be read refuses the container, naming it, never a
+    /// value. `environment` is the deploy environment its state has entered.
+    async fn read_env_secrets(
+        &self,
+        holder: EnvHolder<'_>,
+        environment: Option<&str>,
+    ) -> Result<SecretValues, String> {
+        use crate::domain::workspace_secrets::{names_only_declared, openings, references};
+        let (kind, named) = (holder.of.kind(), holder.of.named_in(holder.state));
+        let holding: std::collections::BTreeMap<String, usize> = holder
             .env
             .iter()
             .map(|(variable, value)| (variable.clone(), openings(value)))
@@ -1374,74 +1474,56 @@ impl RunContainerStepUseCase {
         // AEGIS ADR-169, Update of 2026-12-24, item 7: counted as filled in,
         // so a reference that came with the run's input is seen too, and one
         // half written.
-        if let (false, Some(networks), Some(run)) = (
-            holding.is_empty(),
-            self.networks.get(),
-            input.workflow_execution_id,
-        ) {
+        let asked = (holding.is_empty(), self.networks.get(), holder.run);
+        if let (false, Some(networks), Some(run)) = asked {
             let acknowledged = networks
-                .open_step_secrets(run, &input.tenant_id, &input.network)
-                .await
-                .map_err(RunContainerStepError::Refused)?;
-            let state = input.state_name.as_str();
+                .open_step_secrets(run, holder.tenant, holder.network)
+                .await?;
             if let Some((variable, _)) = acknowledged.and_then(|acknowledged| {
                 holding.iter().find(|(variable, opened)| {
-                    let entry = format!("{state}/{variable}");
+                    let entry = format!("{named}/{variable}");
                     acknowledged.iter().filter(|a| **a == entry).count() != **opened
                 })
             }) {
-                return Err(RunContainerStepError::Refused(format!(
-                    "variable {variable} of step {state} holds a ((secret.…)) that this workflow's registration did not acknowledge, and the step may reach any host: write each reference in the workflow's manifest and register the workflow again, acknowledging the warning, or give the step a network that names its hosts"
-                )));
+                return Err(format!(
+                    "variable {variable} of {kind} {named} holds a ((secret.…)) that this workflow's registration did not acknowledge, and the {kind} may reach any host: write each reference in the workflow's manifest and register the workflow again, acknowledging the warning, or give the {kind} a network that names its hosts"
+                ));
             }
         }
         let mut wanted = Vec::new();
-        for value in input.env.values() {
-            wanted.extend(
-                references(value)
-                    .map_err(RunContainerStepError::Refused)?
-                    .into_iter()
-                    .map(|(_, r)| r),
-            );
+        for value in holder.env.values() {
+            wanted.extend(references(value)?.into_iter().map(|(_, r)| r));
         }
-        let mut values = std::collections::HashMap::new();
+        let mut values = SecretValues::new();
         if wanted.is_empty() {
             return Ok(values);
         }
         let Some((store, proposed)) = self.secrets.get() else {
-            return Err(RunContainerStepError::Refused(
-                "this node has no secret store for a step's ((secret.…))".into(),
-            ));
+            return Err("this node has no secret store for a step's ((secret.…))".into());
         };
-        let Some(run) = input.workflow_execution_id else {
-            return Err(RunContainerStepError::Refused(
-                "a step that names no workflow run reads no ((secret.…))".into(),
-            ));
+        let Some(run) = holder.run else {
+            return Err("a step that names no workflow run reads no ((secret.…))".into());
         };
-        let tenant = &input.tenant_id;
-        may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run)
-            .await
-            .map_err(RunContainerStepError::Refused)?;
-        // Every step is given the secrets its manifest names, whatever it may
-        // reach.
+        let tenant = holder.tenant;
+        may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run).await?;
+        // Every step and service is given the secrets its manifest names,
+        // whatever it may reach.
         let Some(manifests) = self.manifests.get() else {
-            return Err(RunContainerStepError::Refused(
+            return Err(
                 "this node cannot read the manifest of the step's run, so its ((secret.…)) is not read"
                     .into(),
-            ));
+            );
         };
         let declared = manifests
-            .declared_env(tenant, run, &input.state_name, &input.name)
-            .await
-            .map_err(RunContainerStepError::Refused)?;
-        let state = input.state_name.as_str();
+            .declared_env(tenant, run, holder.state, holder.of)
+            .await?;
         let text_of = |variable: &str| declared.get(variable).map_or("", String::as_str);
         if let Some(variable) = holding.keys().find(|variable| {
-            !names_only_declared(text_of(variable.as_str()), &input.env[variable.as_str()])
+            !names_only_declared(text_of(variable.as_str()), &holder.env[variable.as_str()])
         }) {
-            return Err(RunContainerStepError::Refused(format!(
-                "variable {variable} of step {state} holds a ((secret.…)) that the workflow's manifest does not name there, and a run's input never names a secret: take the reference out of the input, write it in the manifest in the env of the step that uses it, with any other template in a variable of its own, and register the workflow again"
-            )));
+            return Err(format!(
+                "variable {variable} of {kind} {named} holds a ((secret.…)) that the workflow's manifest does not name there, and a run's input never names a secret: take the reference out of the input, write it in the manifest in the env of the {kind} that uses it, with any other template in a variable of its own, and register the workflow again"
+            ));
         }
         // Carbon Forge ADR-0217 D3.9: an environment's scoped secrets are
         // read only by a state that entered it. Asked after the manifest, so
@@ -1450,8 +1532,7 @@ impl RunContainerStepUseCase {
             let paths: Vec<String> = wanted.iter().map(|r| r.path.clone()).collect();
             environments
                 .check_scopes(tenant, environment, &paths)
-                .await
-                .map_err(RunContainerStepError::Refused)?;
+                .await?;
         }
         for r in wanted {
             if values.contains_key(&r) {
@@ -1467,15 +1548,12 @@ impl RunContainerStepUseCase {
                 )
                 .await
                 .map_err(|_| {
-                    RunContainerStepError::Refused(format!(
+                    format!(
                         "the step's secret {}#{} could not be read from the workspace's secrets/",
                         r.path, r.field
-                    ))
+                    )
                 })?;
             values.insert(r, read.expose().to_string());
-        }
-        for value in input.env.values_mut() {
-            *value = render(value, &values).map_err(RunContainerStepError::Refused)?;
         }
         Ok(values)
     }
@@ -3458,7 +3536,7 @@ mod tests {
         }
     }
 
-    /// A manifest that declares this env for every step.
+    /// A manifest that declares this env for every step and service.
     struct Declares(HashMap<String, String>);
 
     #[async_trait]
@@ -3468,7 +3546,7 @@ mod tests {
             _tenant: &crate::domain::tenant::TenantId,
             _run: uuid::Uuid,
             _state: &StateName,
-            _step: &str,
+            _of: EnvOf<'_>,
         ) -> Result<HashMap<String, String>, String> {
             Ok(self.0.clone())
         }
@@ -3483,8 +3561,8 @@ mod tests {
     }
 
     /// The env is the one of the version the run was started with, for a
-    /// state's one step and for each of a parallel state's; a run with no
-    /// record has no manifest to read.
+    /// state's one step, for each of a parallel state's and for a service; a
+    /// run with no record has no manifest to read.
     #[tokio::test]
     async fn a_steps_declared_env_is_read_from_its_runs_version() {
         use crate::domain::repository::WorkflowRepository;
@@ -3510,6 +3588,11 @@ spec:
       image: "docker.io/library/alpine:3.20"
       command: ["true"]
       env: {TOKEN: "((secret.one#k))"}
+      services:
+        - name: cache
+          image: "docker.io/library/redis:7"
+          ports: [6379]
+          env: {TOKEN: "((secret.cache#k))"}
       transitions:
         - condition: always
           target: BOTH
@@ -3542,27 +3625,30 @@ spec:
         let executions = Arc::new(InMemoryWorkflowExecutionRepository::new());
         executions.save_for_tenant(&team, &execution).await.unwrap();
         let manifests = RecordedStepManifests::new(executions, workflows);
-        for (state, step, token) in [
-            ("ONE", "one", Some("((secret.one#k))")),
-            ("BOTH", "left", Some("((secret.left#k))")),
-            ("BOTH", "right", None),
-            ("BOTH", "other", None),
-            ("NONE", "one", None),
+        for (state, of, token) in [
+            ("ONE", EnvOf::Step("one"), Some("((secret.one#k))")),
+            ("ONE", EnvOf::Service("cache"), Some("((secret.cache#k))")),
+            ("ONE", EnvOf::Service("one"), None),
+            ("BOTH", EnvOf::Step("left"), Some("((secret.left#k))")),
+            ("BOTH", EnvOf::Step("right"), None),
+            ("BOTH", EnvOf::Step("other"), None),
+            ("BOTH", EnvOf::Service("cache"), None),
+            ("NONE", EnvOf::Step("one"), None),
         ] {
             let state = StateName::new(state).unwrap();
             let env = manifests
-                .declared_env(&team, run, &state, step)
+                .declared_env(&team, run, &state, of)
                 .await
                 .unwrap();
             assert_eq!(
                 env.get("TOKEN").map(String::as_str),
                 token,
-                "{state}.{step}"
+                "{state} {of:?}"
             );
         }
         let state = StateName::new("ONE").unwrap();
         assert!(manifests
-            .declared_env(&team, uuid::Uuid::new_v4(), &state, "one")
+            .declared_env(&team, uuid::Uuid::new_v4(), &state, EnvOf::Step("one"))
             .await
             .is_err());
     }
@@ -4305,6 +4391,148 @@ spec:
             placed(runner.clone()).run(shared).await,
             Err(RunContainerStepError::Refused(_))
         ));
+    }
+
+    /// AEGIS ADR-169, Update of 2026-12-24, item 7: a service is given the
+    /// secret its env names under every rule its state's step is, and refused
+    /// in the same words.
+    #[tokio::test]
+    async fn a_service_is_given_a_secret_under_a_steps_rules() {
+        use crate::domain::proposed_run::PROPOSED_RUN_READS_NO_VAULT;
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workspace_secrets::MEMBER_RUN_READS_NO_TEAM_SECRET;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+        ));
+        let named = "((secret.cloudflare/zaru#password))";
+        let reference = SecretRef::parse("cloudflare/zaru#password").unwrap();
+        let value = uuid::Uuid::new_v4().to_string();
+        let stored = SensitiveString::new(value.as_str());
+        let at = reference.location(&team);
+        store
+            .write_secret(
+                &at.effective_mount(),
+                at.path(),
+                HashMap::from([("password".to_string(), stored)]),
+                &AccessContext::system("test"),
+            )
+            .await
+            .unwrap();
+        let postgres: ContainerService = serde_json::from_value(serde_json::json!({
+            "name": "postgres",
+            "image": "postgres:17",
+            "env": { "POSTGRES_PASSWORD": named },
+            "ports": [5432],
+        }))
+        .unwrap();
+        let state = StateName::new("BUILD").unwrap();
+
+        struct Node {
+            proposed: bool,
+            readers: Option<&'static str>,
+            declared: &'static str,
+            environment: Option<InEnvironment>,
+            networks: Arc<dyn StepNetworks>,
+        }
+        let node = || Node {
+            proposed: false,
+            readers: None,
+            declared: named,
+            environment: None,
+            networks: Arc::new(OneNetwork),
+        };
+        let read = |tenant: &TenantId, node: Node| {
+            let uc = RunContainerStepUseCase::new(Arc::new(StubContainerStepRunner::default()))
+                .with_secrets(store.clone(), Arc::new(Proposed(node.proposed)));
+            uc.set_step_networks(node.networks);
+            uc.set_secret_readers(Arc::new(Readers(node.readers)));
+            uc.set_step_manifests(declares(&[("POSTGRES_PASSWORD", node.declared)]));
+            if let Some(environment) = node.environment {
+                uc.set_state_environments(Arc::new(environment));
+            }
+            let (tenant, state, service) = (tenant.clone(), state.clone(), postgres.clone());
+            async move {
+                uc.of_service(&tenant, uuid::Uuid::new_v4(), &state, &service)
+                    .await
+            }
+        };
+        let acknowledged: &[&str] = &["BUILD.postgres/POSTGRES_PASSWORD"];
+        let as_the_steps: &[&str] = &["BUILD/POSTGRES_PASSWORD"];
+
+        for given in [
+            node(),
+            Node {
+                environment: Some(InEnvironment(Ok(Some("production")))),
+                ..node()
+            },
+            Node {
+                networks: Arc::new(OpenNetwork(acknowledged)),
+                ..node()
+            },
+        ] {
+            let values = read(&team, given).await.expect("the service may read it");
+            assert_eq!(values.len(), 1);
+            assert!(values.get(&reference) == Some(&value));
+        }
+
+        for (refusing, sentence) in [
+            (
+                Node {
+                    proposed: true,
+                    ..node()
+                },
+                PROPOSED_RUN_READS_NO_VAULT,
+            ),
+            (
+                Node {
+                    readers: Some(MEMBER_RUN_READS_NO_TEAM_SECRET),
+                    ..node()
+                },
+                MEMBER_RUN_READS_NO_TEAM_SECRET,
+            ),
+            (
+                Node {
+                    environment: Some(InEnvironment(Err("not entered"))),
+                    ..node()
+                },
+                "not entered",
+            ),
+            (
+                Node {
+                    environment: Some(InEnvironment(Ok(None))),
+                    ..node()
+                },
+                "read only in the environment production",
+            ),
+        ] {
+            assert_eq!(read(&team, refusing).await.unwrap_err(), sentence);
+        }
+        for refusing in [
+            Node {
+                declared: "{{input.password}}",
+                ..node()
+            },
+            Node {
+                networks: Arc::new(OpenNetwork(&[])),
+                ..node()
+            },
+            Node {
+                networks: Arc::new(OpenNetwork(as_the_steps)),
+                ..node()
+            },
+        ] {
+            let refused = read(&team, refusing).await.unwrap_err();
+            assert!(
+                refused.contains("variable POSTGRES_PASSWORD of service BUILD.postgres"),
+                "{refused}"
+            );
+        }
+        let shared = read(&TenantId::consumer(), node()).await.unwrap_err();
+        assert!(shared.contains("only a workspace's own run"), "{shared}");
     }
 
     /// A run network whose run has a CA.
