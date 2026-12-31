@@ -773,13 +773,28 @@ fn judge_ended_error(judge_name: &str, exec: &Execution) -> String {
     }
 }
 
-/// Start the judge as a child of `run.parent_execution_id`; when that child
-/// is refused and the parent is stored nowhere (the unscoped lookup answers
-/// none), start it instead as a top-level execution in `run.tenant_id` under
+/// Start the judge as a child of `run.parent_execution_id`. A child takes its
+/// parent's tenant, context and person, so a stored parent of another tenant
+/// than `run.tenant_id` is refused before anything starts (ITEM-443). When
+/// the child is refused and the parent is stored nowhere, start the judge
+/// instead as a top-level execution in `run.tenant_id` under
 /// [`TOP_LEVEL_JUDGE_SECURITY_CONTEXT`], as `run.caller`, with the same input
-/// and the tenant written onto it. A refused child of a stored parent stays refused, with
-/// the child start's own error.
+/// and the tenant written onto it. A refused child of a stored parent stays
+/// refused, with the child start's own error.
 async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<ExecutionId> {
+    let parent_tenant = stored_tenant_of(run.service, run.parent_execution_id).await?;
+    if parent_tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant != run.tenant_id)
+    {
+        return Err(judge_could_not_start(
+            run.judge_name,
+            anyhow!(
+                "the judged execution {} is not one of this tenant",
+                run.parent_execution_id
+            ),
+        ));
+    }
     let child_refused = match run
         .service
         .start_child_execution(run.judge_id, input.clone(), run.parent_execution_id)
@@ -788,7 +803,7 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         Ok(exec_id) => return Ok(exec_id),
         Err(e) => e,
     };
-    if parent_is_stored(run.service, run.parent_execution_id).await? {
+    if parent_tenant.is_some() {
         return Err(judge_could_not_start(run.judge_name, child_refused));
     }
     tracing::info!(
@@ -808,18 +823,21 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         .map_err(|e| judge_could_not_start(run.judge_name, e))
 }
 
-/// Whether `id` names a stored execution. The unscoped lookup answers a
-/// missing execution with an error that carries no repository error, or a
-/// repository `NotFound`; any other repository error is the lookup failing,
-/// and is returned.
-async fn parent_is_stored(service: &dyn ExecutionService, id: ExecutionId) -> Result<bool> {
+/// The tenant of the stored execution `id`, or `None` when it is stored
+/// nowhere. The unscoped lookup answers a missing execution with an error that
+/// carries no repository error, or a repository `NotFound`; any other
+/// repository error is the lookup failing, and is returned.
+async fn stored_tenant_of(
+    service: &dyn ExecutionService,
+    id: ExecutionId,
+) -> Result<Option<TenantId>> {
     match service.get_execution_unscoped(id).await {
-        Ok(_) => Ok(true),
+        Ok(execution) => Ok(Some(execution.tenant_id)),
         Err(e) => match e
             .chain()
             .find_map(|cause| cause.downcast_ref::<RepositoryError>())
         {
-            None | Some(RepositoryError::NotFound(_)) => Ok(false),
+            None | Some(RepositoryError::NotFound(_)) => Ok(None),
             Some(_) => Err(e.context(format!("reading the judge's parent execution {id}"))),
         },
     }
@@ -1779,6 +1797,8 @@ mod tests {
         faults_at: Duration,
         clock: tokio::time::Instant,
         starts: Mutex<Vec<(ExecutionId, Duration)>>,
+        /// The tenant of the judge's stored parent, when it has one.
+        parent_tenant: Option<TenantId>,
     }
 
     impl FaultsOnceThenRuns {
@@ -1787,6 +1807,7 @@ mod tests {
                 faults_at,
                 clock: tokio::time::Instant::now(),
                 starts: Mutex::new(Vec::new()),
+                parent_tenant: None,
             }
         }
 
@@ -1857,7 +1878,12 @@ mod tests {
         }
 
         async fn get_execution_unscoped(&self, _id: ExecutionId) -> Result<Execution> {
-            bail!("a judge's parent is not read here")
+            let Some(tenant_id) = self.parent_tenant.clone() else {
+                bail!("the judge's parent is stored nowhere")
+            };
+            let mut parent = Execution::new(AgentId::new(), judge_input(), 1, "run".to_string());
+            parent.tenant_id = tenant_id;
+            Ok(parent)
         }
 
         async fn get_iterations_for_tenant(
@@ -1930,6 +1956,45 @@ mod tests {
 
     fn judge_input() -> ExecutionInput {
         serde_json::from_value(serde_json::json!({ "input": {} })).expect("a judge's input")
+    }
+
+    /// A judge is started in the run it judges only when that run is of the
+    /// tenant the verdict is asked in; in another tenant's run no judge
+    /// starts (ITEM-443).
+    #[tokio::test(start_paused = true)]
+    async fn no_judge_is_started_in_another_tenants_run() {
+        let tenant = TenantId::system();
+        let other = TenantId::for_consumer_user("user-b-sub").expect("consumer tenant");
+        for (parent_tenant, starts) in [(tenant.clone(), 1), (other.clone(), 0)] {
+            let mut service = FaultsOnceThenRuns::new(Duration::from_secs(60));
+            service.parent_tenant = Some(parent_tenant.clone());
+            let error = run_judge_with_one_rerun(JudgeRun {
+                service: &service,
+                tenant_id: &tenant,
+                judge_id: AgentId::new(),
+                judge_name: "email-draft-judge",
+                input: judge_input(),
+                bound: JudgeBound {
+                    context: JudgeContext::UNCONFIGURED,
+                    reserve_bytes: 0,
+                },
+                parent_execution_id: ExecutionId::new(),
+                caller: &crate::domain::iam::UserIdentity::internal_service(
+                    crate::application::validation_service::JUDGE_SERVICE,
+                ),
+                timeout_seconds: 1,
+                poll_interval_ms: 100,
+                event_bus: None,
+            })
+            .await
+            .expect_err("this judge never answers");
+            assert_eq!(
+                service.started_at().len(),
+                starts,
+                "a judged run of tenant {parent_tenant}: {error:#}"
+            );
+            assert!(!format!("{error:#}").contains(other.as_str()), "{error:#}");
+        }
     }
 
     /// AEGIS ADR-141, Update `tries-end-names-their-cause-2026-10-16`, clause

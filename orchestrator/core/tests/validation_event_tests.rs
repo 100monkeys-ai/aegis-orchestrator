@@ -520,9 +520,11 @@ impl ExecutionService for StoredExecutionsService {
         if !self.stored.contains(&id) {
             anyhow::bail!("Execution not found");
         }
-        MockExecutionService
+        let mut parent = MockExecutionService
             .get_execution_for_tenant(&TenantId::system(), id)
-            .await
+            .await?;
+        parent.tenant_id = TenantId::system();
+        Ok(parent)
     }
     async fn get_iterations_for_tenant(
         &self,

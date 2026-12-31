@@ -549,6 +549,19 @@ impl AegisRuntime for AegisRuntimeService {
                 ScopeGuard::default(),
             ),
         };
+        // ADR-087: only a service account names a workflow run or a workspace
+        // volume (ITEM-443).
+        let names = |id: &Option<String>| id.as_deref().is_some_and(|id| !id.is_empty());
+        if (names(&request.get_ref().workflow_execution_id)
+            || names(&request.get_ref().workspace_volume_id))
+            && identity.as_ref().is_some_and(|caller| {
+                !matches!(caller.identity_kind, IdentityKind::ServiceAccount { .. })
+            })
+        {
+            return Err(Status::permission_denied(
+                "only a service account may name a workflow execution or a workspace volume",
+            ));
+        }
         if identity.is_some() {
             scope_guard.require("agent:execute").map_err(|(_, body)| {
                 tonic::Status::permission_denied(
@@ -876,9 +889,10 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
         let auth = self.authorize(&request, "ValidateWithJudges").await?;
-        // The run's tenant: the workflow interpreter's service account names
-        // it by `x-tenant-id`; any other caller acts in its own tenant and
-        // the header is ignored.
+        // Only the workflow worker asks for a verdict (ITEM-443).
+        Self::service_account_only(&auth, "ValidateWithJudges")?;
+        // The run's tenant, which the workflow interpreter's service account
+        // names by `x-tenant-id`.
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
 
@@ -5815,6 +5829,184 @@ mod tests {
         }
     }
 
+    /// ITEM-443: who may name a workflow run or a workspace volume to
+    /// `ExecuteAgent`.
+    mod execute_agent_named_ids {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::domain::iam::{
+            AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, UserIdentity,
+            ValidatedIdentityToken, ZaruTier,
+        };
+
+        /// [`StaticIdentityProvider`] whose token may execute agents.
+        struct MayExecute(StaticIdentityProvider);
+
+        #[async_trait]
+        impl IdentityProvider for MayExecute {
+            async fn validate_token(
+                &self,
+                raw_jwt: &str,
+            ) -> std::result::Result<ValidatedIdentityToken, IamError> {
+                let mut token = self.0.validate_token(raw_jwt).await?;
+                token.raw_claims = serde_json::json!({ "scope": "agent:execute" });
+                Ok(token)
+            }
+            fn resolve_tier(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<ZaruTier, IamError> {
+                self.0.resolve_tier(token)
+            }
+            fn resolve_role(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<AegisRole, IamError> {
+                self.0.resolve_role(token)
+            }
+            fn known_realms(&self) -> Vec<IdentityRealm> {
+                self.0.known_realms()
+            }
+        }
+
+        fn identity(sub: &str, realm_slug: &str, identity_kind: IdentityKind) -> UserIdentity {
+            UserIdentity {
+                sub: sub.to_string(),
+                realm_slug: realm_slug.to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind,
+            }
+        }
+
+        fn person() -> UserIdentity {
+            identity(
+                "user-a-sub",
+                "zaru-consumer",
+                IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            )
+        }
+
+        fn worker() -> UserIdentity {
+            identity(
+                "service-account-aegis-temporal-worker",
+                "aegis-system",
+                IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            )
+        }
+
+        /// The refusal, if any, of `caller`'s run of an agent naming a
+        /// workflow run and a workspace volume.
+        async fn refusal(
+            caller: UserIdentity,
+            workflow_run: Option<&str>,
+            volume: Option<&str>,
+        ) -> Option<Status> {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(MayExecute(StaticIdentityProvider { identity: caller })),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth);
+            let mut request = Request::new(ExecuteAgentRequest {
+                agent_id: AgentId::new().0.to_string(),
+                input: "hello".to_string(),
+                workflow_execution_id: workflow_run.map(str::to_string),
+                workspace_volume_id: volume.map(str::to_string),
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            service.execute_agent(request).await.err()
+        }
+
+        /// A caller of every kind but a service account.
+        pub(super) fn every_kind_but_a_service_account() -> Vec<UserIdentity> {
+            vec![
+                person(),
+                identity(
+                    "user-b-sub",
+                    "tenant-acme",
+                    IdentityKind::TenantUser {
+                        tenant_slug: "acme".to_string(),
+                    },
+                ),
+                identity(
+                    "operator-sub",
+                    "aegis-system",
+                    IdentityKind::Operator {
+                        aegis_role: AegisRole::Operator,
+                    },
+                ),
+                identity(
+                    "workload-sub",
+                    "aegis-system",
+                    IdentityKind::Workload {
+                        tenant_id: TenantId::for_consumer_user("a").unwrap(),
+                        binding: uuid::Uuid::nil(),
+                        issuer: uuid::Uuid::nil(),
+                    },
+                ),
+            ]
+        }
+
+        /// Only a service account names a workflow run or a workspace volume.
+        /// The refusal does not repeat the id.
+        #[tokio::test]
+        async fn a_person_who_names_a_workflow_run_or_a_volume_is_refused() {
+            let id = uuid::Uuid::new_v4().to_string();
+            for caller in every_kind_but_a_service_account() {
+                for (workflow_run, volume) in [
+                    (Some(id.as_str()), Some(id.as_str())),
+                    (Some(id.as_str()), None),
+                    (None, Some(id.as_str())),
+                ] {
+                    let kind = &caller.identity_kind;
+                    let Some(refused) = refusal(caller.clone(), workflow_run, volume).await else {
+                        panic!("{kind:?} may not name either");
+                    };
+                    assert_eq!(
+                        refused.code(),
+                        tonic::Code::PermissionDenied,
+                        "{kind:?}: {refused:?}"
+                    );
+                    assert!(!refused.message().contains(&id), "{}", refused.message());
+                }
+            }
+        }
+
+        /// An empty field names nothing, and the worker may name both.
+        #[tokio::test]
+        async fn a_person_who_names_neither_and_the_worker_are_served() {
+            let id = uuid::Uuid::new_v4().to_string();
+            for (caller, named) in [
+                (person(), None),
+                (person(), Some("")),
+                (worker(), Some(id.as_str())),
+            ] {
+                let refused = refusal(caller, named, named).await;
+                assert!(refused.is_none(), "{refused:?}");
+            }
+        }
+    }
+
     /// The tenant a judge is looked for in when the workflow interpreter asks
     /// for a verdict: the run's tenant, which only the worker's service
     /// account may name by `x-tenant-id`; and a judge is taken by its agent id
@@ -5822,7 +6014,7 @@ mod tests {
     mod validate_with_judges_tenant {
         use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
         use super::*;
-        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use crate::domain::iam::{IdentityKind, UserIdentity};
 
         fn worker_service_account() -> UserIdentity {
             UserIdentity {
@@ -5833,20 +6025,6 @@ mod tests {
                 name: None,
                 identity_kind: IdentityKind::ServiceAccount {
                     client_id: "aegis-temporal-worker".to_string(),
-                },
-            }
-        }
-
-        fn consumer_user() -> UserIdentity {
-            UserIdentity {
-                sub: "user-a-sub".to_string(),
-                realm_slug: "zaru-consumer".to_string(),
-                email: None,
-                email_verified: false,
-                name: None,
-                identity_kind: IdentityKind::ConsumerUser {
-                    zaru_tier: ZaruTier::Free,
-                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
                 },
             }
         }
@@ -5985,37 +6163,34 @@ mod tests {
             );
         }
 
+        /// Only the workflow worker asks for a verdict (ITEM-443).
         #[tokio::test]
-        async fn a_person_cannot_pick_another_tenant_for_their_judge() {
-            let judge = AgentId::new();
-            let own_tenant = TenantId::for_consumer_user("user-a-sub")
-                .expect("consumer tenant")
-                .to_string();
-            let (service, agents) = service_with_judges(
-                consumer_user(),
-                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
-            );
+        async fn a_person_is_refused_a_verdict_before_any_judge_is_looked_for() {
+            let callers = super::execute_agent_named_ids::every_kind_but_a_service_account();
+            for caller in callers {
+                let kind = caller.identity_kind.clone();
+                let judge = AgentId::new();
+                let (service, agents) = service_with_judges(
+                    caller,
+                    vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+                );
 
-            let by_name = service
-                .validate_with_judges(verdict_of("my-judge", Some("tenant-a")))
-                .await;
-            let _ = service
-                .validate_with_judges(verdict_of(&judge.0.to_string(), Some("tenant-a")))
-                .await;
-
-            assert_eq!(
-                by_name.as_ref().err().map(|status| status.code()),
-                Some(tonic::Code::NotFound),
-                "a person naming tenant A must not reach tenant A's judge: {by_name:?}"
-            );
-            assert_eq!(
-                reads(&agents),
-                vec![
-                    (own_tenant.clone(), "my-judge".to_string()),
-                    (own_tenant, judge.0.to_string()),
-                ],
-                "x-tenant-id from a caller other than the worker's service account is ignored"
-            );
+                for (named, delegated) in [
+                    ("my-judge".to_string(), Some("tenant-a")),
+                    (judge.0.to_string(), None),
+                ] {
+                    let refused = service
+                        .validate_with_judges(verdict_of(&named, delegated))
+                        .await
+                        .expect_err("only the worker asks for a verdict");
+                    assert_eq!(
+                        refused.code(),
+                        tonic::Code::PermissionDenied,
+                        "{kind:?}: {refused:?}"
+                    );
+                }
+                assert_eq!(reads(&agents), Vec::<(String, String)>::new());
+            }
         }
     }
 

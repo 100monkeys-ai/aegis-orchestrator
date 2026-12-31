@@ -4260,6 +4260,28 @@ mod tests {
         assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-person"));
     }
 
+    /// aa ITEM-443: a run holds its own tenant from its start, also in a
+    /// store that keeps it as it is given; its judges are checked against it.
+    #[tokio::test]
+    async fn a_started_run_holds_the_tenant_it_was_started_in() {
+        let tenant_id = CoreTenantId::new("t-other").unwrap();
+        let mut agent = make_agent("executor", None, None);
+        agent.tenant_id = tenant_id.clone();
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        // A run started on its own has no workflow workspace (AEGIS ITEM-176).
+        input.workspace_volume_id = None;
+        input.input = serde_json::json!({ "tenant_id": "t-other" });
+        let id = service
+            .start_execution(agent.id, input, "test-ctx".to_string(), None)
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.tenant_id, tenant_id);
+    }
+
     fn operator_caller() -> UserIdentity {
         caller(
             "u-operator",
@@ -11413,6 +11435,9 @@ impl StandardExecutionService {
             max_retries,
             security_context_name,
         );
+        // Its judges are held to it (aa ITEM-443). A store in memory keeps
+        // the run as it is given here.
+        execution.tenant_id = tenant_id.clone();
         // The supervisor's bound on this execution, recorded from its first
         // save, so every record of it carries its deadline (ADR-040).
         execution.timeout_seconds = Some(agent.manifest.execution_bound_seconds());
