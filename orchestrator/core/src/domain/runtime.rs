@@ -810,6 +810,37 @@ pub struct ContainerStepResult {
     pub collected: Vec<Vec<CollectedArchive>>,
 }
 
+/// What a step's container used, as far as the engine could be asked while it
+/// ran (zaru ITEM-2019).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepUse {
+    /// The most memory a reading found it holding, without idle file cache.
+    /// A peak between two readings is missed. `None`: never read.
+    pub memory_highest_bytes: Option<u64>,
+    /// Its CPU time at the last reading, in milliseconds; what it used after
+    /// that is not in it. `None`: never read.
+    pub cpu_ms: Option<u64>,
+    /// How many readings found its memory.
+    pub readings: u32,
+    /// Whether the engine says that something in it was killed for lack of
+    /// memory; `None` when it did not answer.
+    pub memory_killed: Option<bool>,
+}
+
+impl StepUse {
+    /// Take in one reading. An engine answers zero for a container that has
+    /// ended, which is no reading.
+    pub fn take(&mut self, memory_bytes: Option<u64>, cpu_ms: Option<u64>) {
+        if let Some(held) = memory_bytes.filter(|bytes| *bytes > 0) {
+            self.memory_highest_bytes = self.memory_highest_bytes.max(Some(held));
+            self.readings += 1;
+        }
+        if let Some(cpu_ms) = cpu_ms.filter(|ms| *ms > 0) {
+            self.cpu_ms = self.cpu_ms.max(Some(cpu_ms));
+        }
+    }
+}
+
 /// Errors that can arise during a container step execution (ADR-050).
 #[derive(Debug, Error)]
 pub enum ContainerStepError {

@@ -20,7 +20,7 @@
 
 use crate::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
 use crate::application::volume_manager::VolumeService;
-use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason};
+use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, ExecutionEvent};
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::runtime::{
@@ -38,6 +38,7 @@ use crate::infrastructure::network_layer::{
     contained_host_config, tenant_host_config, widened_setting,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
+use crate::infrastructure::step_meter::StepMeter;
 use async_trait::async_trait;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, Mount, MountType};
@@ -1404,6 +1405,7 @@ impl ContainerStepRunnerImpl {
 
         // ─── 8. Hand it its input, read its output, wait for its end ──────────
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
+        let meter = StepMeter::start(&self.docker, &container_id);
         let capture_result = capture_attached(
             &self.docker,
             &container_id,
@@ -1413,6 +1415,8 @@ impl ContainerStepRunnerImpl {
             &config.output,
         )
         .await;
+        // What it used goes with the container (zaru ITEM-2019).
+        let used = meter.end().await;
 
         if let Some(live) = live {
             live.phase(StepPhase::SavingResults);
@@ -1438,6 +1442,7 @@ impl ContainerStepRunnerImpl {
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
+        self.publish_used(&config, &capture_result, used, duration_ms);
 
         self.settle(
             &config,
@@ -1601,8 +1606,10 @@ impl ContainerStepRunnerImpl {
             live.container(container);
         }
         let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
+        let meter = StepMeter::start(&self.docker, container);
         let capture_result =
             capture_left(&self.docker, container, timeout_duration, &config.output).await;
+        let used = meter.end().await;
         if let Some(live) = live {
             live.phase(StepPhase::SavingResults);
         }
@@ -1618,6 +1625,7 @@ impl ContainerStepRunnerImpl {
             detach_after_step(volume_service.as_ref(), &config.volumes, container).await;
         }
         let duration_ms = start.elapsed().as_millis() as u64;
+        self.publish_used(&config, &capture_result, used, duration_ms);
         self.settle(&config, container, capture_result, collected, duration_ms)
     }
 }
@@ -1650,6 +1658,36 @@ impl ContainerStepRunnerImpl {
         );
         self.publish_failed_event(config, Self::failure_reason_for_error(&failure));
         failure
+    }
+
+    /// Put what a workflow run's step used into the run's own list of events.
+    /// A step of no run, a clone for example, has no such list.
+    fn publish_used(
+        &self,
+        config: &ContainerStepConfig,
+        captured: &Result<CapturedOutput, CaptureError>,
+        used: crate::domain::runtime::StepUse,
+        duration_ms: u64,
+    ) {
+        let Some(run) = config.workflow_execution_id else {
+            return;
+        };
+        let asked = config.resources.as_ref();
+        self.event_bus
+            .publish_execution_event(ExecutionEvent::ContainerStepUsed {
+                execution_id: ExecutionId(run),
+                state_name: config.state_name.to_string(),
+                step_name: config.name.clone(),
+                asked_memory_bytes: asked
+                    .and_then(|asked| asked.memory.as_deref())
+                    .and_then(parse_memory_string)
+                    .and_then(|bytes| u64::try_from(bytes).ok()),
+                asked_cpu_millicores: asked.and_then(|asked| asked.cpu),
+                used,
+                exit_code: captured.as_ref().ok().map(|captured| captured.exit_code),
+                duration_ms,
+                ended_at: Utc::now(),
+            });
     }
 
     /// A step's result from what was captured of its container, and the
@@ -5345,6 +5383,84 @@ mod tests {
             timeout.as_secs()
         );
         assert!(left.is_empty(), "the timed-out step's container was left");
+    }
+
+    /// A run's step leaves a row in the run's own list with what it used,
+    /// beside what it asked for (zaru ITEM-2019). An engine that answers no
+    /// figures leaves them out. Needs a container engine (see
+    /// `container_engine`).
+    #[tokio::test]
+    async fn a_runs_step_leaves_what_it_used_on_the_run() {
+        use crate::application::git_test_server::{container_engine, container_runner};
+        use crate::domain::events::ExecutionEvent;
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerResources, ContainerStepRunner};
+        use crate::domain::shared_kernel::ImagePullPolicy;
+        use crate::domain::workflow::StateName;
+        use crate::infrastructure::event_bus::EventBus;
+        use std::sync::Arc;
+
+        let test = "a_runs_step_leaves_what_it_used_on_the_run";
+        let Some(docker) = container_engine(test).await else {
+            return;
+        };
+        let bus = Arc::new(EventBus::new(64));
+        let mut trail = bus.subscribe_execution_trail();
+        let runner = container_runner(docker, bus.clone());
+        let run = uuid::Uuid::new_v4();
+        let config = ContainerStepConfig {
+            name: "measured".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
+            image_pull_policy: ImagePullPolicy::IfNotPresent,
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            command: vec!["sleep 3".to_string()],
+            stdin: None,
+            env: HashMap::new(),
+            workdir: None,
+            volumes: vec![],
+            resources: Some(ContainerResources {
+                cpu: Some(500),
+                memory: Some("64Mi".to_string()),
+                timeout: Some(std::time::Duration::from_secs(120)),
+            }),
+            registry_credentials: None,
+            tenant_id: None,
+            execution_id: ExecutionId::new(),
+            state_name: StateName::new("MEASURED").unwrap(),
+            read_only_root_filesystem: true,
+            run_as_user: None,
+            network_mode: None,
+            run_endpoint: None,
+            workflow_execution_id: Some(run),
+            files: Vec::new(),
+            restore: Vec::new(),
+            collect: Vec::new(),
+            output: KeptOutput::both_ends(),
+        };
+        runner.run_step(config).await.expect("the step ran");
+
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), trail.recv()).await;
+        let Ok(Some(ExecutionEvent::ContainerStepUsed {
+            execution_id,
+            state_name,
+            asked_memory_bytes,
+            asked_cpu_millicores,
+            used,
+            exit_code,
+            ..
+        })) = told
+        else {
+            panic!("the run was not told what its step used: {told:?}");
+        };
+        assert_eq!(execution_id.0, run);
+        assert_eq!(state_name, "MEASURED");
+        assert_eq!(asked_memory_bytes, Some(64 << 20));
+        assert_eq!(asked_cpu_millicores, Some(500));
+        assert_eq!(exit_code, Some(0));
+        assert_ne!(used.memory_killed, Some(true));
+        if let Some(held) = used.memory_highest_bytes {
+            assert!(held <= 64 << 20, "{used:?}");
+        }
     }
 
     /// `storage-faults`, 2026-12-12: the refresh the Zaru UI asked for ran

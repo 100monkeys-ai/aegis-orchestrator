@@ -51,7 +51,7 @@ pub use super::script::ScriptEvent;
 // enums in the single domain event catalog (ADR-111).
 pub use super::team::TeamEvent;
 use crate::domain::execution::{CodeDiff, IterationError};
-use crate::domain::runtime::InstanceId;
+use crate::domain::runtime::{InstanceId, StepUse};
 use crate::domain::secrets::AccessContext;
 use crate::domain::shared_kernel::{
     AgentId, DispatchId, ExecutionId, ImagePullPolicy, NodeId, VolumeId,
@@ -846,11 +846,57 @@ pub enum ExecutionEvent {
         branch_url: crate::domain::secrets::RedactedUrl,
         landed_at: DateTime<Utc>,
     },
+
+    /// A container step of the run ended, however it ended, and this is what
+    /// it used beside what it asked for (zaru ITEM-2019): one row for each of
+    /// its tries.
+    ContainerStepUsed {
+        /// The workflow run.
+        execution_id: ExecutionId,
+        state_name: String,
+        /// Empty in a row that is read without it.
+        #[serde(default)]
+        step_name: String,
+        asked_memory_bytes: Option<u64>,
+        asked_cpu_millicores: Option<u32>,
+        used: StepUse,
+        /// `None` when the step did not exit by itself, as at its time limit.
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        ended_at: DateTime<Utc>,
+    },
 }
 
 /// The narrative line of a landing (AEGIS ADR-141 F8).
 pub fn repository_landed_line(commit_sha: &str, label: &str, git_ref: &str) -> String {
     format!("Landed {commit_sha} of repository {label} on {git_ref}")
+}
+
+/// The narrative line of what a container step used (zaru ITEM-2019).
+pub fn container_step_used_line(
+    step_name: &str,
+    used: &StepUse,
+    asked_memory_bytes: Option<u64>,
+) -> String {
+    let mib = |bytes: u64| format!("{} MiB", bytes.div_ceil(1 << 20));
+    let memory = match (used.memory_highest_bytes, asked_memory_bytes) {
+        (None, _) => "its memory was not read".to_string(),
+        (Some(held), None) => format!("held up to {} of memory", mib(held)),
+        (Some(held), Some(asked)) => {
+            format!("held up to {} of the {} it asked for", mib(held), mib(asked))
+        }
+    };
+    let killed = if used.memory_killed == Some(true) {
+        "; something in it was killed for lack of memory"
+    } else {
+        ""
+    };
+    let step = if step_name.is_empty() {
+        "A step".to_string()
+    } else {
+        format!("Step {step_name}")
+    };
+    format!("{step}: {memory}{killed}")
 }
 
 /// Structured classification of an LLM upstream failure.

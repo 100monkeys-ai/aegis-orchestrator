@@ -30,6 +30,11 @@
 //! its later events recorded instead of colliding with the earlier
 //! process's and being dropped by `ON CONFLICT DO NOTHING`.
 //!
+//! The container steps of one run end on several nodes at once, where two
+//! counters would hand out the same numbers, and one node's rows would be
+//! dropped. What a step used is numbered by the moment it ended instead, in
+//! microseconds, above the same start (zaru ITEM-2019).
+//!
 //! # Architecture
 //!
 //! - **Layer:** Application Layer
@@ -42,7 +47,9 @@ use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, LOCAL_SEQUENCE_START};
 use crate::infrastructure::event_bus::{event_not_recorded, EventBus, TRAIL_WRITE_LIMIT};
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -61,6 +68,8 @@ pub struct ExecutionEventPersister {
     /// is single-threaded (one tokio task) so contention is minimal; the
     /// `Mutex` is used purely so the test helper can assert state.
     sequence_counters: Arc<Mutex<HashMap<ExecutionId, i64>>>,
+    /// The last number given to what a container step used.
+    last_by_time: AtomicI64,
 }
 
 impl ExecutionEventPersister {
@@ -70,7 +79,20 @@ impl ExecutionEventPersister {
             repository,
             event_bus,
             sequence_counters: Arc::new(Mutex::new(HashMap::new())),
+            last_by_time: AtomicI64::new(0),
         }
+    }
+
+    /// The number of a row told by its time: the same moment on this process
+    /// gets the next one.
+    fn sequence_by_time(&self, at: DateTime<Utc>) -> i64 {
+        let by_time = LOCAL_SEQUENCE_START.saturating_add(at.timestamp_micros());
+        let after = |last: i64| by_time.max(last.saturating_add(1));
+        let last = self
+            .last_by_time
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(after(last)))
+            .unwrap_or_else(|last| last);
+        after(last)
     }
 
     /// Spawn the background persistence task.
@@ -109,7 +131,9 @@ impl ExecutionEventPersister {
         let payload =
             serde_json::to_value(event).map_err(|e| format!("serialize ExecutionEvent: {e}"))?;
 
-        let sequence_number = {
+        let sequence_number = if let ExecutionEvent::ContainerStepUsed { ended_at, .. } = event {
+            self.sequence_by_time(*ended_at)
+        } else {
             let mut counters = self.sequence_counters.lock().await;
             let counter = match counters.entry(execution_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -197,7 +221,8 @@ fn execution_id_for(event: &ExecutionEvent) -> ExecutionId {
         | ExecutionEvent::ToolDispatched { execution_id, .. }
         | ExecutionEvent::ToolDispatchEnded { execution_id, .. }
         | ExecutionEvent::InstanceSpawned { execution_id, .. }
-        | ExecutionEvent::InstanceTerminated { execution_id, .. } => *execution_id,
+        | ExecutionEvent::InstanceTerminated { execution_id, .. }
+        | ExecutionEvent::ContainerStepUsed { execution_id, .. } => *execution_id,
         // Variants not enumerated above use serde to extract the field. This
         // is robust against new variants and is only used as a last resort —
         // the common path matches above with no allocation.
@@ -281,6 +306,8 @@ fn event_type_str(event: &ExecutionEvent) -> &'static str {
         // AEGIS ADR-141's Update of 2026-10-15: a workflow run's landing, a
         // row of the run as its siblings are.
         ExecutionEvent::RepositoryLanded { .. } => "repository_landed",
+        // What a container step used, on the run it belongs to.
+        ExecutionEvent::ContainerStepUsed { .. } => "container_step_used",
         // A workflow state's output handler, on the run it belongs to.
         ExecutionEvent::OutputHandlerStarted { .. } => "OutputHandlerStarted",
         ExecutionEvent::OutputHandlerCompleted { .. } => "OutputHandlerCompleted",
@@ -905,6 +932,52 @@ mod tests {
             ],
             "the repository rows were stored as {stored:?}"
         );
+    }
+
+    /// The steps of one run end on several nodes, each with a persister of its
+    /// own. Two rows of one number would be one row in the table (zaru
+    /// ITEM-2019).
+    #[tokio::test]
+    async fn what_two_nodes_steps_used_is_stored_in_two_rows() {
+        let repo = Arc::new(RecordingRepo::new());
+        let run = ExecutionId::new();
+        let ended_at = chrono::Utc::now();
+        for (node, step) in ["build", "test"].into_iter().enumerate() {
+            let event_bus = Arc::new(EventBus::with_default_capacity());
+            let persister = Arc::new(ExecutionEventPersister::new(
+                repo.clone(),
+                event_bus.clone(),
+            ));
+            let _h = persister.start();
+            for twice in 0..2 {
+                event_bus.publish_execution_event(ExecutionEvent::ContainerStepUsed {
+                    execution_id: run,
+                    state_name: step.to_uppercase(),
+                    step_name: step.to_string(),
+                    asked_memory_bytes: Some(1 << 30),
+                    asked_cpu_millicores: Some(1000),
+                    used: crate::domain::runtime::StepUse::default(),
+                    exit_code: Some(0),
+                    duration_ms: 1000,
+                    // Both of a node's rows at one moment, the nodes' apart.
+                    ended_at: ended_at + chrono::Duration::milliseconds(node as i64),
+                });
+                let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+                while repo.events.read().await.len() < 2 * node + twice + 1
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+                }
+            }
+        }
+        let events = repo.events.read().await.clone();
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(events.iter().all(|(id, sequence, name, ..)| *id == run
+            && *sequence >= LOCAL_SEQUENCE_START
+            && name == "container_step_used"));
+        let numbers: std::collections::HashSet<i64> =
+            events.iter().map(|(_, sequence, ..)| *sequence).collect();
+        assert_eq!(numbers.len(), 4, "{events:?}");
     }
 
     /// An output handler's start and outcome are stored under their own

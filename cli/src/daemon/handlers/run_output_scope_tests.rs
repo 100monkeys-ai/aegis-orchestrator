@@ -11,6 +11,7 @@ use super::*;
 use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::events::ExecutionEvent;
 use aegis_orchestrator_core::domain::git_repo::TreeReset;
+use aegis_orchestrator_core::domain::runtime::StepUse;
 use aegis_orchestrator_core::domain::secrets::RedactedUrl;
 use aegis_orchestrator_core::domain::workflow::{StateName, Workflow, WorkflowExecution};
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
@@ -495,6 +496,54 @@ fn the_id_of_a_child_workflow_is_told_where_the_workflow_writes_it_out() {
 
         let (event, _) = event_read_by(&reads_with_output(), stored);
         assert_eq!(event["details"]["child_workflow_id"], held);
+    }
+}
+
+/// The name of a step in the row of what it used, and in that row's line, is
+/// told where the workflow writes it out. Every other field is told to every
+/// reader (zaru ITEM-2019).
+#[test]
+fn the_name_of_a_measured_step_is_told_where_the_workflow_writes_it_out() {
+    let held = "held up to 700 MiB of the 1024 MiB it asked for";
+    for (state, name, told) in [
+        ("TEST", "test", true),
+        ("TEST", PRINTED, false),
+        ("GONE", "test", false),
+    ] {
+        let stored = serde_json::to_value(ExecutionEvent::ContainerStepUsed {
+            execution_id: ExecutionId::new(),
+            state_name: state.to_string(),
+            step_name: name.to_string(),
+            asked_memory_bytes: Some(1 << 30),
+            asked_cpu_millicores: Some(1000),
+            used: StepUse {
+                memory_highest_bytes: Some(700 << 20),
+                cpu_ms: Some(1500),
+                readings: 30,
+                memory_killed: Some(false),
+            },
+            exit_code: Some(0),
+            duration_ms: 61_000,
+            ended_at: chrono::Utc::now(),
+        })
+        .unwrap();
+
+        let (event, left_out) = event_read_by(&reads(), stored.clone());
+        let mut row = stored["ContainerStepUsed"].clone();
+        let mut line = format!("Step {name}: {held}");
+        if !told {
+            take_out(&mut row, &["step_name"]);
+            line = format!("A step: {held}");
+        }
+        assert_eq!(event["event_type"], "container_step_used");
+        assert_eq!(event["message"], line);
+        assert_eq!(event["details"]["ContainerStepUsed"], row);
+        let said = left_out.contains(&"step_name".to_string());
+        assert_eq!(said, !told, "{state}: {left_out:?}");
+
+        let (event, _) = event_read_by(&reads_with_output(), stored.clone());
+        assert_eq!(event["message"], format!("Step {name}: {held}"));
+        assert_eq!(event["details"], stored);
     }
 }
 

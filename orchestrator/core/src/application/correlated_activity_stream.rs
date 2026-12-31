@@ -625,7 +625,8 @@ fn execution_to_history(execution: &Execution) -> Vec<CorrelatedActivityEvent> {
 /// A stored row of one of a run's repository steps, as the activity it was
 /// published as, with its line (AEGIS ADR-141's Update of 2026-10-15): the
 /// row's payload read as `RepositoryPrepared`, `RepositoryCommitted`,
-/// `RepositoryPushed` or `RepositoryLanded`. Any other row is `None`: the
+/// `RepositoryPushed` or `RepositoryLanded`, and so is what a container step
+/// of the run used (`ContainerStepUsed`). Any other row is `None`: the
 /// execution aggregate already holds the events it would replay, and they
 /// would appear twice.
 pub fn stored_repository_row(
@@ -636,7 +637,11 @@ pub fn stored_repository_row(
     let variant = object.keys().next()?;
     if !matches!(
         variant.as_str(),
-        "RepositoryPrepared" | "RepositoryCommitted" | "RepositoryPushed" | "RepositoryLanded"
+        "RepositoryPrepared"
+            | "RepositoryCommitted"
+            | "RepositoryPushed"
+            | "RepositoryLanded"
+            | "ContainerStepUsed"
     ) {
         return None;
     }
@@ -875,6 +880,13 @@ fn event_message(event: &DomainEvent) -> String {
             git_ref,
             ..
         }) => crate::domain::events::repository_landed_line(commit_sha, label, git_ref),
+        // zaru ITEM-2019: what a container step of the run used.
+        DomainEvent::Execution(ExecutionEvent::ContainerStepUsed {
+            step_name,
+            used,
+            asked_memory_bytes,
+            ..
+        }) => crate::domain::events::container_step_used_line(step_name, used, *asked_memory_bytes),
         DomainEvent::Execution(ExecutionEvent::Validation(
             ValidationEvent::GradientValidationPerformed {
                 iteration_number,
@@ -1704,6 +1716,53 @@ mod tests {
         assert!(
             !next.message.contains("/system/global.log"),
             "system-level (execution_id=None) event must not appear in a tenant-scoped stream"
+        );
+    }
+
+    /// What a container step used is in its run's activity and logs, with a
+    /// line a person can read (zaru ITEM-2019).
+    #[test]
+    fn what_a_step_used_is_a_row_of_its_run() {
+        use crate::domain::runtime::StepUse;
+        let row = |used: StepUse, asked_memory_bytes| {
+            let event = ExecutionEvent::ContainerStepUsed {
+                execution_id: ExecutionId::new(),
+                state_name: "TEST".to_string(),
+                step_name: "Test (Node 24)".to_string(),
+                asked_memory_bytes,
+                asked_cpu_millicores: Some(1000),
+                used,
+                exit_code: Some(137),
+                duration_ms: 61_000,
+                ended_at: Utc::now(),
+            };
+            let stored = serde_json::to_value(event).unwrap();
+            stored_repository_row(&stored, None).expect("the row is a line of its run")
+        };
+        let read = StepUse {
+            memory_highest_bytes: Some(700 << 20),
+            cpu_ms: Some(1500),
+            readings: 30,
+            memory_killed: Some(false),
+        };
+        let told = row(read, Some(1 << 30));
+        assert_eq!(told.event_type, "container_step_used");
+        assert_eq!(
+            told.message,
+            "Step Test (Node 24): held up to 700 MiB of the 1024 MiB it asked for"
+        );
+        let killed = StepUse {
+            memory_killed: Some(true),
+            ..read
+        };
+        assert_eq!(
+            row(killed, None).message,
+            "Step Test (Node 24): held up to 700 MiB of memory; something in it was killed for \
+             lack of memory"
+        );
+        assert_eq!(
+            row(StepUse::default(), Some(1 << 30)).message,
+            "Step Test (Node 24): its memory was not read"
         );
     }
 

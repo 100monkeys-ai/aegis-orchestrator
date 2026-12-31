@@ -207,7 +207,8 @@ impl DomainEvent {
                 ExecutionEvent::RepositoryPrepared { execution_id, .. }
                 | ExecutionEvent::RepositoryCommitted { execution_id, .. }
                 | ExecutionEvent::RepositoryPushed { execution_id, .. }
-                | ExecutionEvent::RepositoryLanded { execution_id, .. } => *execution_id,
+                | ExecutionEvent::RepositoryLanded { execution_id, .. }
+                | ExecutionEvent::ContainerStepUsed { execution_id, .. } => *execution_id,
             }),
             DomainEvent::Workflow(event) => Some(match event {
                 WorkflowEvent::WorkflowExecutionStarted { execution_id, .. }
@@ -378,8 +379,9 @@ impl DomainEvent {
                 ExecutionEvent::RepositoryPrepared { agent_id, .. }
                 | ExecutionEvent::RepositoryCommitted { agent_id, .. }
                 | ExecutionEvent::RepositoryPushed { agent_id, .. } => Some(*agent_id),
-                // The workflow interpreter's own step: no agent made it.
-                ExecutionEvent::RepositoryLanded { .. } => None,
+                // The workflow interpreter's own steps: no agent made them.
+                ExecutionEvent::RepositoryLanded { .. }
+                | ExecutionEvent::ContainerStepUsed { .. } => None,
             },
             DomainEvent::Workflow(_)
             | DomainEvent::Volume(_)
@@ -477,6 +479,7 @@ impl DomainEvent {
                 ExecutionEvent::RepositoryCommitted { committed_at, .. } => *committed_at,
                 ExecutionEvent::RepositoryPushed { pushed_at, .. } => *pushed_at,
                 ExecutionEvent::RepositoryLanded { landed_at, .. } => *landed_at,
+                ExecutionEvent::ContainerStepUsed { ended_at, .. } => *ended_at,
             },
             DomainEvent::Workflow(event) => match event {
                 WorkflowEvent::WorkflowRegistered { registered_at, .. } => *registered_at,
@@ -739,6 +742,7 @@ impl DomainEvent {
                 ExecutionEvent::RepositoryCommitted { .. } => "repository_committed",
                 ExecutionEvent::RepositoryPushed { .. } => "repository_pushed",
                 ExecutionEvent::RepositoryLanded { .. } => "repository_landed",
+                ExecutionEvent::ContainerStepUsed { .. } => "container_step_used",
             },
             DomainEvent::Workflow(event) => match event {
                 WorkflowEvent::WorkflowRegistered { .. } => "workflow_registered",
@@ -1051,7 +1055,8 @@ impl DomainEvent {
                 | ExecutionEvent::RepositoryPrepared { .. }
                 | ExecutionEvent::RepositoryCommitted { .. }
                 | ExecutionEvent::RepositoryPushed { .. }
-                | ExecutionEvent::RepositoryLanded { .. } => None,
+                | ExecutionEvent::RepositoryLanded { .. }
+                | ExecutionEvent::ContainerStepUsed { .. } => None,
             },
             DomainEvent::Workflow(WorkflowEvent::WorkflowIterationStarted {
                 iteration_number,
@@ -1100,6 +1105,7 @@ impl DomainEvent {
                 | ExecutionEvent::RepositoryCommitted { .. }
                 | ExecutionEvent::RepositoryPushed { .. }
                 | ExecutionEvent::RepositoryLanded { .. } => "repository",
+                ExecutionEvent::ContainerStepUsed { .. } => "container",
             }),
             DomainEvent::Workflow(_) => Some("workflow"),
             DomainEvent::Learning(_) => Some("learning"),
@@ -2288,7 +2294,8 @@ impl ExecutionEventReceiver {
             ExecutionEvent::RepositoryPrepared { execution_id, .. }
             | ExecutionEvent::RepositoryCommitted { execution_id, .. }
             | ExecutionEvent::RepositoryPushed { execution_id, .. }
-            | ExecutionEvent::RepositoryLanded { execution_id, .. } => {
+            | ExecutionEvent::RepositoryLanded { execution_id, .. }
+            | ExecutionEvent::ContainerStepUsed { execution_id, .. } => {
                 execution_id == &self.execution_id
             }
         }
@@ -2408,8 +2415,9 @@ impl AgentEventReceiver {
                 ExecutionEvent::RepositoryPrepared { agent_id, .. }
                 | ExecutionEvent::RepositoryCommitted { agent_id, .. }
                 | ExecutionEvent::RepositoryPushed { agent_id, .. } => agent_id == &self.agent_id,
-                // The workflow interpreter's own step: no agent's.
-                ExecutionEvent::RepositoryLanded { .. } => false,
+                // The workflow interpreter's own steps: no agent's.
+                ExecutionEvent::RepositoryLanded { .. }
+                | ExecutionEvent::ContainerStepUsed { .. } => false,
             },
             DomainEvent::Learning(e) => match e {
                 LearningEvent::PatternDiscovered { agent_id, .. } => agent_id == &self.agent_id,

@@ -885,6 +885,23 @@ fn take_out_removed(event: &mut serde_json::Value, fields: &mut Vec<&'static str
     }
 }
 
+/// Take the name of the step out of `event`, if it is the row of what a step
+/// of a run of `workflow` used and not every reader is told the name, and add
+/// its field to `fields`.
+fn take_out_measured_step(
+    event: &mut serde_json::Value,
+    workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+    fields: &mut Vec<&'static str>,
+) {
+    let Some(row) = event.get_mut("ContainerStepUsed") else {
+        return;
+    };
+    // A row that names no state is read as one of a state nobody knows.
+    let state = row["state_name"].as_str().unwrap_or_default().to_string();
+    let rendered = [("step_name", Rendered::StepName)];
+    take_out_rendered(row, &rendered, workflow, Some(state.as_str()), fields);
+}
+
 /// What an answer says of the `fields` it was given without.
 fn left_out(fields: &[&str]) -> serde_json::Value {
     serde_json::json!({ "fields": fields, "needs": OUTPUT_SCOPE })
@@ -1623,6 +1640,7 @@ fn logs_answer(
                 let rendered = &EVENT_RENDERED_BY_PARENT;
                 take_out_rendered(event, rendered, workflow, parent, &mut fields);
                 take_out_removed(event, &mut fields);
+                take_out_measured_step(event, workflow, &mut fields);
             }
             let mut view = workflow_log_event_from_record(
                 record,
