@@ -504,6 +504,8 @@ impl NodeImageEngine {
                 network_mode: Some(
                     endpoint.map_or_else(|| "none".to_string(), |step| step.network.clone()),
                 ),
+                // As every container of a run has.
+                dns: endpoint.map(|step| vec![step.nal_address.to_string()]),
                 privileged: Some(false),
                 cap_drop: Some(vec!["ALL".to_string()]),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
@@ -1295,6 +1297,7 @@ mod tests {
         let holder = &sent[created].3;
         assert_eq!(holder["Image"], "holder-image:1");
         assert_eq!(holder["HostConfig"]["NetworkMode"], "aegis-run-net");
+        assert_eq!(holder["HostConfig"]["Dns"], serde_json::json!(["10.9.0.1"]));
         assert_eq!(
             holder["NetworkingConfig"]["EndpointsConfig"]["aegis-run-net"]["IPAMConfig"]
                 ["IPv4Address"],
@@ -1336,6 +1339,7 @@ mod tests {
             .find(|(_, path, _, _)| path.ends_with("/containers/create"))
             .expect("a build with no network has a holder too");
         assert_eq!(holder["HostConfig"]["NetworkMode"], "none");
+        assert!(holder["HostConfig"]["Dns"].is_null());
         assert_eq!(holder["Labels"][HOLDER_LABEL], "node-7");
         // A `RUN` may take the holder's user: what it could run in there is
         // held too.
