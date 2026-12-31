@@ -21,7 +21,8 @@
 //! - A layer is free JSON and may hold a credential. `aegis:admin` and
 //!   `aegis:operator` are answered what is stored, because they store it
 //!   back. `aegis:readonly` is answered it through [`without_secrets`].
-//! - A parameter or field the routes do not know is refused 400.
+//! - A parameter or field the routes do not know is refused 400, and so is a
+//!   node's layer that sets `security_contexts`: all nodes share one set.
 
 use std::sync::Arc;
 
@@ -37,7 +38,9 @@ use aegis_orchestrator_core::domain::cluster::{
     ConfigLayerRepository, ConfigScope, ConfigSnapshot, ConfigType, MergedConfig, NodeId,
 };
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
-use aegis_orchestrator_core::domain::node_config::check_stored_security_contexts;
+use aegis_orchestrator_core::domain::node_config::{
+    check_node_layer_sets_no_contexts, check_stored_security_contexts,
+};
 use aegis_orchestrator_core::domain::secrets::{redact_url, secret_reference};
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository;
@@ -417,11 +420,15 @@ pub(crate) async fn write_layer_handler(
         return bad_request("payload must be a JSON object: the fields this layer sets".to_string());
     }
     // A node would refuse every call under a security context it cannot read.
-    let unreadable = match place.config_type {
-        ConfigType::AegisConfig => check_stored_security_contexts(&write.payload).err(),
-        ConfigType::RuntimeRegistry => None,
+    let contexts = match (&place.config_type, &place.scope) {
+        (ConfigType::RuntimeRegistry, _) => Ok(()),
+        (ConfigType::AegisConfig, ConfigScope::Node) => {
+            check_stored_security_contexts(&write.payload)
+                .and_then(|()| check_node_layer_sets_no_contexts(&write.payload))
+        }
+        (ConfigType::AegisConfig, _) => check_stored_security_contexts(&write.payload),
     };
-    if let Some(e) = unreadable {
+    if let Err(e) = contexts {
         return bad_request(e.to_string());
     }
     let Some(layers) = &state.layers else {

@@ -82,6 +82,7 @@ pub mod postgres_realm;
 pub mod postgres_run_starts;
 pub mod postgres_schedule;
 pub mod postgres_script;
+pub mod postgres_security_context;
 pub mod postgres_step_logs;
 pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
@@ -110,6 +111,8 @@ pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTe
 pub use postgres_team_plan_grant::PostgresTeamPlanGrantRepository;
 #[cfg(test)]
 mod named_columns_tests;
+#[cfg(test)]
+mod postgres_security_context_tests;
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
 pub mod postgres_workload_identity;

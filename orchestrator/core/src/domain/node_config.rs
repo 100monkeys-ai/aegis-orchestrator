@@ -2229,7 +2229,7 @@ pub struct ClusterTlsConfig {
 /// Declarative security context definition for YAML configuration (ADR-035 §2).
 ///
 /// Allows security contexts to be defined in `aegis-config.yaml` and loaded
-/// into the `InMemorySecurityContextRepository` at startup. Each definition
+/// into the node's `SecurityContextRepository` at startup. Each definition
 /// specifies a named permission boundary with capabilities and deny lists.
 /// An unknown key is refused: ignored, a misspelt limit would leave the
 /// context wider than its operator wrote it.
@@ -3786,6 +3786,54 @@ impl std::fmt::Display for ClosedContext {
 
 impl std::error::Error for ClosedContext {}
 
+/// How much of the set of security contexts that the nodes of one database
+/// share a start could read. The set comes from the configuration file and
+/// the global configuration layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SharedContexts {
+    /// Every name of the set is known, those of closed contexts included.
+    #[default]
+    Whole,
+    /// The set holds a context whose name is not known.
+    InPart,
+    /// The global layer could not be read: what it sets is not known.
+    Unread,
+}
+
+impl SharedContexts {
+    /// How much of the set `stored`, the global layer, lets a start read.
+    pub fn of_global_layer(stored: &serde_json::Value) -> Self {
+        let Some(settings) = stored.as_object() else {
+            return Self::Unread;
+        };
+        match settings.get("security_contexts") {
+            None | Some(serde_json::Value::Null) => Self::Whole,
+            Some(serde_json::Value::Array(contexts))
+                if contexts.iter().all(|context| {
+                    context
+                        .get("name")
+                        .is_some_and(serde_json::Value::is_string)
+                }) =>
+            {
+                Self::Whole
+            }
+            Some(_) => Self::InPart,
+        }
+    }
+}
+
+/// Why a layer for one node sets no security contexts, and where to set them.
+const CONTEXTS_ARE_SHARED: &str = "security_contexts cannot be set for one node, because all nodes of a database share one set; set them in the configuration file or in the global layer";
+
+/// Refuses a configuration layer for one node that sets security contexts,
+/// an empty list or null included.
+pub fn check_node_layer_sets_no_contexts(spec: &serde_json::Value) -> anyhow::Result<()> {
+    if spec.get("security_contexts").is_some() {
+        anyhow::bail!(CONTEXTS_ARE_SHARED);
+    }
+    Ok(())
+}
+
 /// Reads the security contexts of a configuration stored as JSON one by one:
 /// those that read, and those that do not with the reason.
 fn read_stored_contexts(
@@ -4068,6 +4116,32 @@ impl NodeConfigManifest {
                     .map(|error| format!("{key}: {error}"))
             })
             .collect()
+    }
+
+    /// Close every security context on this node, because `layer`, stored for
+    /// this node alone, sets `contexts` of its own: those of the shared set
+    /// and those it names. Left out in silence, it could leave the node wider
+    /// than its operator wrote it. The shared set itself stays as it is.
+    pub fn close_contexts_of_node_layer(
+        &self,
+        layer: &str,
+        contexts: &serde_json::Value,
+        closed: &mut Vec<ClosedContext>,
+    ) {
+        let shared = self.spec.security_contexts.iter().flatten();
+        let own = contexts.as_array().into_iter().flatten();
+        let names: std::collections::BTreeSet<&str> = shared
+            .map(|context| context.name.as_str())
+            .chain(own.filter_map(|context| context.get("name")?.as_str()))
+            .collect();
+        for name in names {
+            if !closed.iter().any(|context| context.name == name) {
+                closed.push(ClosedContext {
+                    name: name.to_string(),
+                    reason: format!("{layer} is refused: {CONTEXTS_ARE_SHARED}"),
+                });
+            }
+        }
     }
 
     /// Merge `settings` over the spec, or change nothing: when they cannot be

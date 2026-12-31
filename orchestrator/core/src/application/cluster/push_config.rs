@@ -5,7 +5,9 @@
 //! Controller pushes config update to a specific node.
 
 use crate::domain::cluster::{ConfigLayerRepository, ConfigScope, ConfigType, NodeId};
-use crate::domain::node_config::check_stored_security_contexts;
+use crate::domain::node_config::{
+    check_node_layer_sets_no_contexts, check_stored_security_contexts,
+};
 use std::sync::Arc;
 
 pub struct PushConfigUseCase {
@@ -26,6 +28,7 @@ impl PushConfigUseCase {
         let payload: serde_json::Value = serde_json::from_str(config_payload)?;
         // The node would refuse every call under a context it cannot read.
         check_stored_security_contexts(&payload)?;
+        check_node_layer_sets_no_contexts(&payload)?;
 
         // Store as node-scoped override
         self.config_repo
@@ -130,14 +133,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_layer_that_reads_is_stored() {
-        for payload in [
-            serde_json::json!({ "deploy_builtins": true }),
-            serde_json::json!({
-                "security_contexts": [{ "name": "npm-only", "deny_list": ["cmd.run"] }]
-            }),
+        let (stored, error) = push(serde_json::json!({ "deploy_builtins": true })).await;
+        assert!(stored, "{error}");
+    }
+
+    /// The nodes of a database share one set of contexts, so a layer for one
+    /// node sets none, not even an empty list.
+    #[tokio::test]
+    async fn a_layer_for_one_node_sets_no_security_contexts() {
+        for contexts in [
+            serde_json::json!([{ "name": "npm-only", "deny_list": ["cmd.run"] }]),
+            serde_json::json!([]),
+            serde_json::Value::Null,
         ] {
-            let (stored, error) = push(payload).await;
-            assert!(stored, "{error}");
+            let (stored, error) = push(serde_json::json!({ "security_contexts": contexts })).await;
+            assert!(!stored, "{contexts} was stored");
+            assert!(error.contains("global layer"), "{error}");
         }
     }
 }

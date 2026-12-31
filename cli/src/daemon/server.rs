@@ -185,6 +185,7 @@ use aegis_orchestrator_core::{
         iam::IdentityProvider,
         node_config::{
             resolve_env_value, ClosedContext, IamConfig, IamRealmConfig, NodeConfigManifest,
+            SharedContexts,
         },
         repository::AgentRepository,
         runtime_registry::StandardRuntimeRegistry,
@@ -644,17 +645,39 @@ mod platform_startup_tests;
 #[path = "pool_round_trips_tests.rs"]
 mod pool_round_trips_tests;
 
+/// What the configuration layers stored in the database leave of the security
+/// contexts, beside those in the configuration itself.
+#[derive(Debug, Default)]
+struct StoredLayers {
+    /// The contexts that are closed on this node.
+    closed: Vec<ClosedContext>,
+    /// How much of the set that all nodes share was read.
+    shared: SharedContexts,
+}
+
 /// Applies the configuration layers stored in the database over the file's,
 /// in order (ADR-060). Only the node's own file may stop the start: what a
 /// stored layer holds that cannot be read is said in the log, and the
 /// security contexts it closes are answered, so that the calls they govern
-/// are refused and every other runs (zaru ITEM-2125).
+/// are refused and every other runs (zaru ITEM-2125). The contexts are one
+/// set for all nodes, so a layer for this node that sets its own closes them
+/// here (DEC-168 C2).
 fn apply_stored_layers(
     config: &mut NodeConfigManifest,
     layers: &[ConfigSnapshot],
-) -> Vec<ClosedContext> {
+) -> StoredLayers {
     let mut closed = Vec::new();
+    let mut shared = SharedContexts::Whole;
     for stored in layers {
+        let mut payload = stored.payload.clone();
+        let own_contexts = if stored.scope == ConfigScope::Node {
+            payload
+                .as_object_mut()
+                .and_then(|settings| settings.remove("security_contexts"))
+        } else {
+            shared = SharedContexts::of_global_layer(&payload);
+            None
+        };
         let layer = if stored.scope_key.is_empty() {
             format!(
                 "the configuration layer `{}` stored in the database",
@@ -666,7 +689,10 @@ fn apply_stored_layers(
                 stored.scope, stored.scope_key
             )
         };
-        for reason in config.apply_stored_layer(&layer, &stored.payload, &mut closed) {
+        if let Some(contexts) = own_contexts {
+            config.close_contexts_of_node_layer(&layer, &contexts, &mut closed);
+        }
+        for reason in config.apply_stored_layer(&layer, &payload, &mut closed) {
             tracing::error!(
                 %layer,
                 %reason,
@@ -679,13 +705,67 @@ fn apply_stored_layers(
         tracing::error!(
             security_context = %context.name,
             reason = %context.reason,
-            "a security context cannot be read and is closed; every call under it is refused until the layer is corrected and the node restarted"
+            "a security context is closed; every call under it is refused until the layer is corrected and the node restarted"
         );
     }
     if !layers.is_empty() {
         config.warn_of_limits_not_enforced();
     }
-    closed
+    StoredLayers { closed, shared }
+}
+
+/// The node's security contexts (DEC-168 C2). With a database they are the
+/// table `security_contexts`, one set for all its nodes, which this start
+/// makes equal to the configuration file and the global layer; without one
+/// they are kept in memory. The contexts `stored` closed are refused here.
+async fn security_context_store(
+    pool: Option<&PgPool>,
+    config: &NodeConfigManifest,
+    stored: StoredLayers,
+) -> Result<Arc<dyn SecurityContextRepository>> {
+    let StoredLayers { closed, shared } = stored;
+    let mut declared = Vec::new();
+    for def in config.spec.security_contexts.iter().flatten() {
+        declared.push(def.to_security_context());
+    }
+    let Some(pool) = pool else {
+        let repo = aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository::new();
+        info!("Loaded {} security contexts from config", declared.len());
+        for context in declared {
+            repo.save(context).await?;
+        }
+        for context in closed {
+            repo.close(context).await;
+        }
+        return Ok(Arc::new(repo));
+    };
+
+    match shared {
+        SharedContexts::Whole => {}
+        SharedContexts::InPart => tracing::error!(
+            "The global configuration layer holds a security context whose name cannot be read; no stored context is removed until the layer is corrected and the node restarted"
+        ),
+        SharedContexts::Unread => tracing::error!(
+            "The global configuration layer could not be read; the stored security contexts are used as they are until the node is restarted"
+        ),
+    }
+    let repo = aegis_orchestrator_core::infrastructure::repositories::postgres_security_context::PostgresSecurityContextRepository::new(pool.clone())
+        .closing(closed);
+    let report = repo.sync_config(&declared, shared).await?;
+    if declared.is_empty() && !report.removed.is_empty() {
+        warn!(
+            removed = ?report.removed,
+            "The configuration declares no security contexts; every context it had declared is removed, for all nodes of this database"
+        );
+    } else {
+        info!(
+            declared = declared.len(),
+            written = ?report.written,
+            removed = ?report.removed,
+            "Security contexts stored from the configuration"
+        );
+    }
+    Ok(Arc::new(repo))
 }
 
 pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Option<PgPool>> {
@@ -1253,7 +1333,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         crate::daemon::cluster_helpers::cluster_repository(&config, db_pool.as_ref());
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
-    let mut closed_contexts = Vec::new();
+    let mut stored_layers = StoredLayers::default();
     if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository;
 
@@ -1264,6 +1344,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
 
         let mut layers = Vec::new();
+        let mut global_unread = false;
         for (scope, key) in [
             (ConfigScope::Global, String::new()),
             (ConfigScope::Node, node_id.to_string()),
@@ -1273,17 +1354,23 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .await
             {
                 Ok(layer) => layers.extend(layer),
-                Err(e) => tracing::error!(
-                    error = %e,
-                    %scope,
-                    "The database could not be asked for a stored configuration layer; the node starts without it"
-                ),
+                Err(e) => {
+                    global_unread |= scope == ConfigScope::Global;
+                    tracing::error!(
+                        error = %e,
+                        %scope,
+                        "The database could not be asked for a stored configuration layer; the node starts without it"
+                    );
+                }
             }
         }
         if layers.is_empty() {
             debug!("No stored configuration layer found, using the file alone");
         }
-        closed_contexts = apply_stored_layers(&mut config, &layers);
+        stored_layers = apply_stored_layers(&mut config, &layers);
+        if global_unread {
+            stored_layers.shared = SharedContexts::Unread;
+        }
     }
 
     // Checked again: a database overlay may have been merged since.
@@ -2000,25 +2087,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     }
 
     // Initialize security context repository early — needed by StandardAgentLifecycleService (ADR-102).
-    let security_context_repo: Arc<
-        dyn aegis_orchestrator_core::domain::security_context::repository::SecurityContextRepository,
-    > = {
-        let repo = aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository::new();
-
-        // Seed security contexts from aegis-config.yaml (ADR-071 §ZaruTier SecurityContext Definitions)
-        if let Some(definitions) = &config.spec.security_contexts {
-            for def in definitions {
-                repo.save(def.to_security_context()).await?;
-                info!("Loaded security context: {}", def.name);
-            }
-            info!("Loaded {} security contexts from config", definitions.len());
-        }
-        for context in closed_contexts {
-            repo.close(context).await;
-        }
-
-        Arc::new(repo)
-    };
+    let security_context_repo =
+        security_context_store(db_pool.as_ref(), &config, stored_layers).await?;
 
     // The tenant quotas (ADR-056; ADR-112, Update of 2026-12-12, the
     // switch-on): a tenant's plan limits on adding agents and on executions
@@ -7157,19 +7227,9 @@ mod tests {
     /// (zaru ITEM-2125).
     #[test]
     fn a_stored_layer_that_cannot_be_read_closes_what_it_governs() {
-        use super::{
-            apply_stored_layers, ConfigScope, ConfigSnapshot, ConfigType, NodeConfigManifest,
-        };
-        let layer = |scope: ConfigScope, key: &str, payload: serde_json::Value| ConfigSnapshot {
-            scope,
-            scope_key: key.to_string(),
-            config_type: ConfigType::AegisConfig,
-            payload,
-            version: "v1".to_string(),
-            updated_at: chrono::Utc::now(),
-        };
+        use super::{apply_stored_layers, ConfigScope, NodeConfigManifest, SharedContexts};
         let mut config = NodeConfigManifest::default();
-        let closed = apply_stored_layers(
+        let super::StoredLayers { closed, shared } = apply_stored_layers(
             &mut config,
             &[
                 layer(
@@ -7195,10 +7255,101 @@ mod tests {
             config.spec.security_contexts.as_ref().map(Vec::len),
             Some(1)
         );
+        assert_eq!(shared, SharedContexts::Whole);
         assert_eq!(closed.len(), 1, "{closed:?}");
         let refused = closed[0].to_string();
         for part in ["npm-only", "`global`", "denylist"] {
             assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
+    fn layer(
+        scope: super::ConfigScope,
+        key: &str,
+        payload: serde_json::Value,
+    ) -> super::ConfigSnapshot {
+        super::ConfigSnapshot {
+            scope,
+            scope_key: key.to_string(),
+            config_type: super::ConfigType::AegisConfig,
+            payload,
+            version: "v1".to_string(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// The nodes of a database share one set of contexts. A layer stored for
+    /// one node that sets its own closes every context on that node, and
+    /// leaves the shared set and its other settings as they are.
+    #[test]
+    fn a_layer_for_one_node_that_sets_contexts_closes_them_on_that_node() {
+        use super::{apply_stored_layers, ConfigScope, NodeConfigManifest, SharedContexts};
+        let mut config = NodeConfigManifest::default();
+        let stored = apply_stored_layers(
+            &mut config,
+            &[
+                layer(
+                    ConfigScope::Global,
+                    "",
+                    serde_json::json!({ "security_contexts": [{ "name": "shared" }] }),
+                ),
+                layer(
+                    ConfigScope::Node,
+                    "n-1",
+                    serde_json::json!({
+                        "deploy_builtins": true,
+                        "security_contexts": [{ "name": "mine" }]
+                    }),
+                ),
+            ],
+        );
+        assert!(config.spec.deploy_builtins);
+        let shared: Vec<&str> = config
+            .spec
+            .security_contexts
+            .iter()
+            .flatten()
+            .map(|context| context.name.as_str())
+            .collect();
+        assert_eq!(shared, ["shared"]);
+        assert_eq!(stored.shared, SharedContexts::Whole);
+        let closed: Vec<&str> = stored.closed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(closed, ["mine", "shared"]);
+        for part in ["`node n-1`", "global layer"] {
+            let refused = stored.closed[0].to_string();
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
+    /// How much of the shared set a global layer lets a start read.
+    #[test]
+    fn a_global_layer_says_how_much_of_the_shared_set_was_read() {
+        use super::{apply_stored_layers, ConfigScope, NodeConfigManifest, SharedContexts};
+        for (payload, read) in [
+            (serde_json::json!({}), SharedContexts::Whole),
+            (
+                serde_json::json!({ "security_contexts": null }),
+                SharedContexts::Whole,
+            ),
+            (
+                serde_json::json!({ "security_contexts": [{ "name": "a", "x": 1 }] }),
+                SharedContexts::Whole,
+            ),
+            (
+                serde_json::json!({ "security_contexts": [{ "name": "a" }, { "x": 1 }] }),
+                SharedContexts::InPart,
+            ),
+            (
+                serde_json::json!({ "security_contexts": "none" }),
+                SharedContexts::InPart,
+            ),
+            (serde_json::json!("none"), SharedContexts::Unread),
+        ] {
+            let stored = apply_stored_layers(
+                &mut NodeConfigManifest::default(),
+                &[layer(ConfigScope::Global, "", payload.clone())],
+            );
+            assert_eq!(stored.shared, read, "{payload}");
         }
     }
 

@@ -381,6 +381,18 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         answer["message"].as_str().unwrap().contains("npm-only"),
         "{answer}"
     );
+    // Every node of a database shares one set of security contexts.
+    let for_one_node = Some(json!({
+        "scope": "node",
+        "scope_key": "7b0c6f0e-3c0c-4f43-9a51-0f4a0d1f7a11",
+        "payload": { "security_contexts": [{ "name": "npm-only" }] },
+    }));
+    let (status, answer) = send(&base, &Method::PUT, LAYERS, &for_one_node, Some("admin")).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer["message"].as_str().unwrap().contains("global layer"),
+        "{answer}"
+    );
     assert!(layers.written.lock().is_empty(), "a refused layer was stored");
 
     for query in [
