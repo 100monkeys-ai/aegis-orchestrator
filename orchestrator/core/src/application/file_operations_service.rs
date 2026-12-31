@@ -451,12 +451,7 @@ impl FileOperationsService {
         data: &[u8],
         tier: &crate::domain::iam::ZaruTier,
     ) -> Result<(), FileOperationsError> {
-        let tier_limits = crate::domain::volume::StorageTierLimits::default();
-        let max_file_size = tier_limits
-            .limits
-            .get(tier)
-            .map(|l| l.max_file_size_bytes)
-            .unwrap_or(50 * 1024 * 1024);
+        let max_file_size = max_file_size_for_tier(tier);
         self.write_file(volume_id, tenant_id, owner, path, data, max_file_size)
             .await
     }
@@ -976,11 +971,8 @@ impl FileOperationsService {
             .map(|volume| volume.id))
     }
 
-    /// Read `path_in_volume` from `volume_id` through the FSAL as
-    /// `execution`, then as its workflow execution on `UnauthorizedAccess`
-    /// (as `FsalOutputReader::read_head` reads a declared output). A volume
-    /// that is missing, of another tenant or not open to `person` is not
-    /// found.
+    /// Read `path_in_volume` from `volume_id` whole, as [`Self::open_run_file`]
+    /// and [`Self::read_run_part`] have it.
     async fn read_in_volume(
         &self,
         execution: &crate::domain::execution::Execution,
@@ -990,8 +982,27 @@ impl FileOperationsService {
         path_in_volume: &str,
         requested: &str,
     ) -> Result<FileContent, FileOperationsError> {
-        use crate::domain::fsal::{AegisFileHandle, FsalAccessPolicy};
+        let file = self
+            .open_run_file(execution, tenant_id, person, volume_id, path_in_volume)
+            .await?;
+        Ok(FileContent {
+            data: self.read_run_part(&file, 0, file.size_bytes).await?,
+            content_type: guess_content_type(requested),
+            size_bytes: file.size_bytes,
+        })
+    }
 
+    /// The file at `path_in_volume` of `volume_id`, to be read as `execution`.
+    /// A volume that is missing, of another tenant or not open to `person` is
+    /// not found.
+    async fn open_run_file(
+        &self,
+        execution: &crate::domain::execution::Execution,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        volume_id: VolumeId,
+        path_in_volume: &str,
+    ) -> Result<RunFile, FileOperationsError> {
         let volume = self
             .fsal
             .volume_repository()
@@ -1021,49 +1032,87 @@ impl FileOperationsService {
         if attributes.file_type != FileType::File {
             return Err(FileOperationsError::NotFound(path_in_volume.to_string()));
         }
-        let length =
-            usize::try_from(attributes.size).map_err(|_| FileOperationsError::FileTooLarge)?;
+        Ok(RunFile {
+            execution_id: execution.id,
+            workflow_execution_id,
+            volume_id,
+            path: path_in_volume.to_string(),
+            size_bytes: attributes.size,
+            modified: attributes.mtime,
+        })
+    }
+
+    /// The `length` bytes of `file` at `offset`, through the FSAL as its
+    /// execution, then as its workflow execution on `UnauthorizedAccess` (as
+    /// `FsalOutputReader::read_head` reads a declared output). Fewer are an
+    /// error: the file has become shorter.
+    async fn read_run_part(
+        &self,
+        file: &RunFile,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FileOperationsError> {
+        use crate::domain::fsal::{AegisFileHandle, FsalAccessPolicy};
+
+        let bytes = usize::try_from(length).map_err(|_| FileOperationsError::FileTooLarge)?;
         let policy = FsalAccessPolicy {
             read: vec!["/**".to_string()],
             write: Vec::new(),
         };
-        let as_execution = AegisFileHandle::new(execution.id, volume_id, path_in_volume);
+        let as_execution = AegisFileHandle::new(file.execution_id, file.volume_id, &file.path);
         let data = match self
             .fsal
-            .read(&as_execution, path_in_volume, &policy, 0, length)
+            .read(&as_execution, &file.path, &policy, offset, bytes)
             .await
         {
             Ok(data) => data,
-            Err(FsalError::UnauthorizedAccess { .. }) if workflow_execution_id.is_some() => {
+            Err(FsalError::UnauthorizedAccess { .. }) if file.workflow_execution_id.is_some() => {
                 let as_workflow = AegisFileHandle::new_for_workflow(
-                    workflow_execution_id.unwrap_or_default(),
-                    volume_id,
-                    path_in_volume,
+                    file.workflow_execution_id.unwrap_or_default(),
+                    file.volume_id,
+                    &file.path,
                 );
                 self.fsal
-                    .read(&as_workflow, path_in_volume, &policy, 0, length)
+                    .read(&as_workflow, &file.path, &policy, offset, bytes)
                     .await?
             }
             Err(error) => return Err(error.into()),
         };
-        if data.len() as u64 != attributes.size {
+        if data.len() as u64 != length {
             return Err(FileOperationsError::Fsal(format!(
-                "{path_in_volume} changed while it was read: {} bytes of {}",
-                data.len(),
-                attributes.size
+                "{} changed while it was read: {} bytes of {length} at {offset}",
+                file.path,
+                data.len()
             )));
         }
-        Ok(FileContent {
-            data,
-            content_type: guess_content_type(requested),
-            size_bytes: attributes.size,
-        })
+        Ok(data)
     }
+}
+
+/// A file a run left in a volume, opened to be read in parts
+/// ([`FileOperationsService::read_run_part`]).
+struct RunFile {
+    execution_id: crate::domain::execution::ExecutionId,
+    workflow_execution_id: Option<uuid::Uuid>,
+    volume_id: VolumeId,
+    path: String,
+    size_bytes: u64,
+    /// When it was last written, in Unix seconds.
+    modified: i64,
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// The largest file a person of `tier` may have.
+fn max_file_size_for_tier(tier: &crate::domain::iam::ZaruTier) -> u64 {
+    crate::domain::volume::StorageTierLimits::default()
+        .limits
+        .get(tier)
+        .map(|l| l.max_file_size_bytes)
+        .unwrap_or(50 * 1024 * 1024)
+}
 
 /// Whether `volume` is open to `person`, somebody of the volume's tenant: a
 /// person's persistent volume is open to that person alone.

@@ -18,22 +18,32 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
-use super::{open_to, routed_path, FileOperationsError, FileOperationsService};
+use super::{
+    max_file_size_for_tier, open_to, routed_path, FileOperationsError, FileOperationsService,
+    RunFile, UploadPiece,
+};
 use crate::application::user_volume_service::{UserVolumeService, CHAT_ATTACHMENTS_VOLUME_NAME};
 use crate::domain::execution::{Execution, ExecutionId, ProducedFile};
 use crate::domain::fsal::FsalError;
 use crate::domain::iam::{IdentityKind, ZaruTier};
 use crate::domain::storage::{FileType, StorageError};
 use crate::domain::tenant::TenantId;
-use crate::domain::volume::{Volume, VolumeOwnership};
+use crate::domain::volume::{Volume, VolumeId, VolumeOwnership};
 
 /// The folder of the `chat-attachments` volume that holds what runs made.
 pub const MADE_FOLDER: &str = "made";
 
-/// The largest file copied, which is whole in memory meanwhile. A larger one
-/// can be fetched while the run's own volume lives.
+/// The largest file copied: the run's end waits for the copy. A larger one can
+/// be fetched while the run's own volume lives.
 const COPY_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// The most bytes of a file in memory while it is copied (ITEM-480).
+const COPY_PART_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How often a file is copied that changes meanwhile, before it is left.
+const COPY_TRIES: usize = 3;
 
 /// Where a file a run made can be fetched from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -115,15 +125,12 @@ impl MadeFiles {
             return Ok(());
         }
         anyhow::ensure!(file.size_bytes <= COPY_MAX_BYTES, "it is too large to copy");
-        let content = self
-            .files
-            .read_file_for_execution(
-                execution.id,
-                tenant_id,
-                Some(owner),
-                &file.path["/workspace/".len()..],
-            )
-            .await?;
+        let kept = self.files.kept_file(execution, Some(owner), &file.path);
+        if matches!(kept.await, Ok(Some(_))) {
+            return Ok(());
+        }
+        // Before the person gets a volume for a file that is not there.
+        self.files.open_made_file(execution, owner, file).await?;
 
         let tier = match &execution.initiating_user_kind {
             Some(IdentityKind::ConsumerUser { zaru_tier, .. }) => zaru_tier.clone(),
@@ -133,27 +140,92 @@ impl MadeFiles {
             .volumes
             .find_or_provision_chat_attachments(tenant_id, owner, &tier)
             .await?;
-        let written = self
-            .files
-            .write_file_for_tier(&volume_id, tenant_id, owner, &path, &content.data, &tier)
-            .await;
-        match written {
-            Ok(()) => Ok(()),
-            Err(
-                e @ (FileOperationsError::QuotaExceeded { .. }
-                | FileOperationsError::UsageUnreadable(_)
-                | FileOperationsError::FileTooLarge),
-            ) => Err(e.into()),
-            Err(e) => {
-                // Part of it may be there, and would pass for the file.
+        for _ in 0..COPY_TRIES {
+            let source = self.files.open_made_file(execution, owner, file).await?;
+            anyhow::ensure!(
+                source.size_bytes <= COPY_MAX_BYTES,
+                "it is too large to copy"
+            );
+            if source.size_bytes == 0 {
+                // A piece holds at least one byte.
+                self.files
+                    .write_file_for_tier(&volume_id, tenant_id, owner, &path, &[], &tier)
+                    .await?;
+                return Ok(());
+            }
+            let copy = OneCopy {
+                execution,
+                owner,
+                file,
+                volume_id,
+                path: &path,
+                id: Uuid::new_v4(),
+                max_file_size: max_file_size_for_tier(&tier),
+            };
+            let copied = self.copy(&copy, &source).await;
+            if !matches!(copied, Ok(true)) {
+                // What has arrived counts against the person's storage.
                 let _ = self
                     .files
-                    .delete_path(&volume_id, tenant_id, owner, &path)
+                    .abandon_upload(&volume_id, tenant_id, owner, &path, copy.id)
                     .await;
-                Err(e.into())
+            }
+            if copied? {
+                return Ok(());
             }
         }
+        anyhow::bail!("it changed each time it was copied")
     }
+
+    /// Copy `source` a part at a time, as an upload in pieces: nothing is in
+    /// its place before the last part is. `false` when the file has changed
+    /// meanwhile; then the last part was not written.
+    async fn copy(&self, copy: &OneCopy<'_>, source: &RunFile) -> anyhow::Result<bool> {
+        let mut offset = 0;
+        while offset < source.size_bytes {
+            let length = (source.size_bytes - offset).min(COPY_PART_BYTES);
+            let part = self.files.read_run_part(source, offset, length).await?;
+            if offset + length == source.size_bytes {
+                let now = self
+                    .files
+                    .open_made_file(copy.execution, copy.owner, copy.file)
+                    .await?;
+                if (now.size_bytes, now.modified) != (source.size_bytes, source.modified) {
+                    return Ok(false);
+                }
+            }
+            let piece = UploadPiece {
+                upload_id: copy.id,
+                path: copy.path,
+                offset,
+                total: source.size_bytes,
+                data: &part,
+            };
+            self.files
+                .write_piece(
+                    &copy.volume_id,
+                    &copy.execution.tenant_id,
+                    copy.owner,
+                    &piece,
+                    copy.max_file_size,
+                )
+                .await?;
+            offset += length;
+        }
+        Ok(true)
+    }
+}
+
+/// One try to copy `file` to `path` in the person's volume.
+struct OneCopy<'a> {
+    execution: &'a Execution,
+    owner: &'a str,
+    file: &'a ProducedFile,
+    volume_id: VolumeId,
+    path: &'a str,
+    /// What its parts are gathered under.
+    id: Uuid,
+    max_file_size: u64,
 }
 
 fn is_missing(e: &FsalError) -> bool {
@@ -239,6 +311,33 @@ impl FileOperationsService {
                 other => Err(other),
             },
         }
+    }
+
+    /// The `file` on the record of `execution`, where the run left it, for the
+    /// person who started the run.
+    async fn open_made_file(
+        &self,
+        execution: &Execution,
+        owner: &str,
+        file: &ProducedFile,
+    ) -> Result<RunFile, FileOperationsError> {
+        let tenant_id = &execution.tenant_id;
+        let (volume_id, path) = match (file.volume_id, &file.path_in_volume) {
+            (Some(volume_id), Some(path)) => (volume_id, path.clone()),
+            _ => {
+                let path = file.path.strip_prefix("/workspace").unwrap_or(&file.path);
+                let volume_id = self.workspace_volume(execution, tenant_id).await?;
+                let volume_id = volume_id.ok_or_else(|| {
+                    FileOperationsError::NotFound(format!(
+                        "no workspace volume for execution {}",
+                        execution.id.0
+                    ))
+                })?;
+                (volume_id, self.sanitize(path)?)
+            }
+        };
+        self.open_run_file(execution, tenant_id, Some(owner), volume_id, &path)
+            .await
     }
 
     /// The kept copy of the file `execution` made at `path` in its container:

@@ -4,8 +4,10 @@
 //! deleted (AEGIS ADR-005 I8), over a real FSAL on a local directory.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -21,6 +23,9 @@ use aegis_orchestrator_core::domain::execution::{
 };
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher, VolumeContextLookup};
 use aegis_orchestrator_core::domain::repository::{ExecutionRepository, VolumeRepository};
+use aegis_orchestrator_core::domain::storage::{
+    DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
     StorageClass, StorageTierLimits, Volume, VolumeBackend, VolumeId, VolumeOwnership,
@@ -54,10 +59,116 @@ impl VolumeContextLookup for Registered {
     }
 }
 
+/// What happens once, at the second part of a file or a later one.
+enum Mishap {
+    WriteFails,
+    WriteHangs,
+    /// The file at the path holds these bytes from then on.
+    Changes(PathBuf, Vec<u8>),
+}
+
+/// A local directory that notes the longest read, and may have a mishap.
+struct Storage {
+    inner: LocalHostStorageProvider,
+    longest_read: AtomicUsize,
+    mishap: parking_lot::Mutex<Option<Mishap>>,
+}
+
+#[async_trait]
+impl StorageProvider for Storage {
+    async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.inner.create_directory(path).await
+    }
+    async fn delete_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.inner.delete_directory(path).await
+    }
+    async fn set_quota(&self, path: &str, bytes: u64) -> Result<(), StorageError> {
+        self.inner.set_quota(path, bytes).await
+    }
+    async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+        self.inner.get_usage(path).await
+    }
+    async fn health_check(&self) -> Result<(), StorageError> {
+        self.inner.health_check().await
+    }
+    async fn open_file(&self, path: &str, mode: OpenMode) -> Result<FileHandle, StorageError> {
+        self.inner.open_file(path, mode).await
+    }
+    async fn read_at(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.longest_read.fetch_max(length, Ordering::Relaxed);
+        if offset > 0 {
+            let changes = |mishap: &mut Mishap| matches!(mishap, Mishap::Changes(..));
+            let mishap = self.mishap.lock().take_if(changes);
+            if let Some(Mishap::Changes(path, bytes)) = mishap {
+                write_later(&path, &bytes);
+            }
+        }
+        self.inner.read_at(handle, offset, length).await
+    }
+    async fn write_at(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, StorageError> {
+        if offset > 0 {
+            let stops = |mishap: &mut Mishap| !matches!(mishap, Mishap::Changes(..));
+            let mishap = self.mishap.lock().take_if(stops);
+            match mishap {
+                Some(Mishap::WriteFails) => {
+                    return Err(StorageError::IoError("the disk is gone".to_string()));
+                }
+                Some(Mishap::WriteHangs) => std::future::pending::<()>().await,
+                _ => {}
+            }
+        }
+        self.inner.write_at(handle, offset, data).await
+    }
+    async fn close_file(&self, handle: &FileHandle) -> Result<(), StorageError> {
+        self.inner.close_file(handle).await
+    }
+    async fn stat(&self, path: &str) -> Result<FileAttributes, StorageError> {
+        self.inner.stat(path).await
+    }
+    async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, StorageError> {
+        self.inner.readdir(path).await
+    }
+    async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
+        self.inner.create_file(path, mode).await
+    }
+    async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
+        self.inner.delete_file(path).await
+    }
+    async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        self.inner.rename(from, to).await
+    }
+}
+
+/// Write `bytes` to the file at `path`, as if some seconds later.
+fn write_later(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(10);
+    file.set_modified(later).unwrap();
+}
+
+/// 5 MB and 3 bytes, no part of them like another.
+fn a_long_file(seed: usize) -> Vec<u8> {
+    (0..5 * MB + 3).map(|n| ((n + seed) % 251) as u8).collect()
+}
+
+const MB: usize = 1024 * 1024;
+
 /// A person whose own `chat-attachments` volume takes `room` bytes.
 struct World {
     _dir: tempfile::TempDir,
     root: PathBuf,
+    storage: Arc<Storage>,
     tenant: TenantId,
     volumes: Arc<InMemoryVolumeRepository>,
     executions: Arc<InMemoryExecutionRepository>,
@@ -73,7 +184,11 @@ impl World {
         let tenant = TenantId::for_consumer_user(PERSON).unwrap();
         let volumes = Arc::new(InMemoryVolumeRepository::new());
         let executions = Arc::new(InMemoryExecutionRepository::new());
-        let storage = Arc::new(LocalHostStorageProvider::new(&root).unwrap());
+        let storage = Arc::new(Storage {
+            inner: LocalHostStorageProvider::new(&root).unwrap(),
+            longest_read: AtomicUsize::new(0),
+            mishap: parking_lot::Mutex::new(None),
+        });
         let fsal = AegisFSAL::new(
             storage.clone(),
             volumes.clone(),
@@ -89,7 +204,7 @@ impl World {
         let bus = Arc::new(EventBus::with_default_capacity());
         let volume_service = StandardVolumeService::new(
             volumes.clone(),
-            storage,
+            storage.clone(),
             bus.clone(),
             "http://localhost:8888".to_string(),
             "local_host",
@@ -107,6 +222,7 @@ impl World {
         let mut world = Self {
             _dir: dir,
             root,
+            storage,
             tenant,
             volumes,
             executions,
@@ -403,6 +519,89 @@ async fn a_copy_that_is_as_it_should_be_is_the_file_whatever_its_size() {
         let place = w.place(&run).await;
         assert!(matches!(place, FilePlace::Kept { .. }), "{place:?}");
     }
+}
+
+#[tokio::test]
+async fn a_long_file_is_copied_a_part_at_a_time() {
+    let w = World::with_room_for(6 * MB as u64).await;
+    let film = a_long_file(0);
+    let (run, volume) = w.run(&film).await;
+
+    w.made.keep(&run).await;
+
+    let longest = w.storage.longest_read.load(Ordering::Relaxed);
+    assert!(longest <= 2 * MB, "{longest} bytes at once");
+    w.expire(volume).await;
+    assert!(w.read(&run).await.unwrap() == film, "the copy is changed");
+}
+
+#[tokio::test]
+async fn an_empty_file_is_kept() {
+    let w = World::with_room_for(1024).await;
+    let (run, volume) = w.run(b"").await;
+
+    w.made.keep(&run).await;
+    w.expire(volume).await;
+
+    assert_eq!(w.read(&run).await.unwrap(), b"");
+}
+
+#[tokio::test]
+async fn a_copy_that_breaks_off_leaves_nothing_behind() {
+    let w = World::with_room_for(6 * MB as u64).await;
+    let (run, _) = w.run(&a_long_file(0)).await;
+    *w.storage.mishap.lock() = Some(Mishap::WriteFails);
+
+    w.made.keep(&run).await;
+
+    assert!(w.storage.mishap.lock().is_none(), "no write failed");
+    let place = w.place(&run).await;
+    assert!(matches!(place, FilePlace::Temporary { .. }), "{place:?}");
+    let left = files_below(&w.root.join(format!("hosts/{}", w.own)));
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Every file in `folder` and the folders below it.
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// A run's end waits for the copy only so long, and then stops it.
+#[tokio::test]
+async fn a_copy_that_is_stopped_does_not_pass_for_the_file() {
+    let w = World::with_room_for(6 * MB as u64).await;
+    let (run, _) = w.run(&a_long_file(0)).await;
+    *w.storage.mishap.lock() = Some(Mishap::WriteHangs);
+
+    let kept = tokio::time::timeout(Duration::from_secs(1), w.made.keep(&run)).await;
+
+    assert!(kept.is_err(), "the copy was not stopped");
+    let place = w.place(&run).await;
+    assert!(matches!(place, FilePlace::Temporary { .. }), "{place:?}");
+}
+
+#[tokio::test]
+async fn a_file_that_changes_while_it_is_copied_is_kept_as_it_is_then() {
+    let w = World::with_room_for(6 * MB as u64).await;
+    let (run, volume) = w.run(&a_long_file(0)).await;
+    let path = w.root.join(format!("hosts/{volume}/Müller 1/report.pdf"));
+    let changed = a_long_file(7);
+    *w.storage.mishap.lock() = Some(Mishap::Changes(path, changed.clone()));
+
+    w.made.keep(&run).await;
+    w.expire(volume).await;
+
+    let kept = w.read(&run).await.unwrap();
+    assert!(kept == changed, "the copy is not the file as it is");
 }
 
 #[tokio::test]
