@@ -14305,9 +14305,10 @@ impl StandardExecutionService {
         // index or belongs to one of the node's remote servers (AEGIS ADR-132):
         // a remote tool's admission is decided at its call, not here.
         if let Some(router) = &self.tool_router {
-            let available_tools = router.list_tools().await.map_err(|e| {
-                ExecutionError::InvalidExecutionInput(format!("Failed to query tool router: {e}"))
-            })?;
+            let available_tools = router
+                .list_tools()
+                .await
+                .context("Failed to query tool router")?;
 
             for req_tool in &agent.manifest.spec.tools {
                 if available_tools.iter().any(|t| &t.name == req_tool) {

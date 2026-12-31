@@ -4242,6 +4242,14 @@ mod tests {
             err.to_string().contains("Input validation failed"),
             "expected input validation error, got: {err}"
         );
+        // The routes answer 422 from the error's type, not from its text.
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::domain::execution::ExecutionError>(),
+                Some(crate::domain::execution::ExecutionError::InvalidExecutionInput(_))
+            ),
+            "not an ExecutionError::InvalidExecutionInput: {err:?}"
+        );
         // Temporal must not have been invoked
         assert!(
             engine.calls().is_empty(),

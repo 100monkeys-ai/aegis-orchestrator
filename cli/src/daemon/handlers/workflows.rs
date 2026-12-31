@@ -309,6 +309,7 @@ pub(crate) async fn execute_temporal_workflow_handler(
 fn workflow_start_failure(
     e: &anyhow::Error,
 ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    use aegis_orchestrator_core::domain::execution::ExecutionError;
     // AEGIS ADR-072 §9: an exhausted rate limit is 429 with its headers.
     if let Some(limited) = super::agents::rate_limit_refusal(e) {
         return limited;
@@ -328,7 +329,12 @@ fn workflow_start_failure(
         );
     }
     let error_str = e.to_string();
-    let status = if error_str.contains("InvalidExecutionInput") {
+    // AEGIS ADR-092 D7: an input the workflow's input_schema refuses is 422.
+    let unfit = matches!(
+        e.downcast_ref::<ExecutionError>(),
+        Some(ExecutionError::InvalidExecutionInput(_))
+    );
+    let status = if unfit {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
         StatusCode::BAD_REQUEST
@@ -1022,6 +1028,26 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-092 D7: a workflow run whose input the `input_schema`
+    /// refuses answers 422 with the validation's sentence; any other failure
+    /// to start stays a 400.
+    #[test]
+    fn a_workflow_run_with_an_input_the_schema_refuses_answers_422() {
+        use aegis_orchestrator_core::domain::execution::ExecutionError;
+        let unmet = "Input validation failed: \"branch\" is a required property";
+        let unfit: anyhow::Error = ExecutionError::InvalidExecutionInput(unmet.into()).into();
+        let (status, _, body) = workflow_start_failure(&unfit);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|told| told.contains(unmet)),
+            "{body}"
+        );
+        let (status, _, body) = workflow_start_failure(&anyhow::anyhow!("no such workflow"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
     fn run_naming_context(context: Option<&str>) -> StartWorkflowExecutionRequest {
         StartWorkflowExecutionRequest {
             workload_initiator: None,
@@ -1521,6 +1547,7 @@ mod workflow_run_route_tests {
         consumer, identity_provider, send_with_headers, serve,
     };
     use aegis_orchestrator_core::application::start_workflow_execution::StartedWorkflowExecution;
+    use aegis_orchestrator_core::domain::execution::ExecutionError;
     use aegis_orchestrator_core::domain::rate_limit::{
         RateLimitBucket, RateLimitExceeded, RateLimitResourceType, RateLimitScope,
     };
@@ -1625,5 +1652,90 @@ mod workflow_run_route_tests {
         )
         .await;
         assert_rate_limited(status, &headers, &body);
+    }
+
+    const BRANCH_UNMET: &str = "Input validation failed: \"branch\" is a required property";
+
+    /// A workflow whose `input_schema` requires `branch`: a start whose input
+    /// lacks it is refused with the typed refusal the use case returns
+    /// (AEGIS ADR-092 D7). Any other start fails for want of an engine.
+    struct RequiresBranch;
+
+    #[async_trait::async_trait]
+    impl StartWorkflowExecutionUseCase for RequiresBranch {
+        async fn start_execution_for_tenant(
+            &self,
+            _tenant_id: &TenantId,
+            request: StartWorkflowExecutionRequest,
+            _identity: Option<&UserIdentity>,
+        ) -> anyhow::Result<StartedWorkflowExecution> {
+            if request.input.get("branch").is_none() {
+                return Err(ExecutionError::InvalidExecutionInput(BRANCH_UNMET.into()).into());
+            }
+            anyhow::bail!("no engine in this test")
+        }
+    }
+
+    async fn serve_runs_requiring_branch() -> String {
+        serve(
+            workflow_run_router(WorkflowRunState {
+                start_workflow_execution: Arc::new(RequiresBranch),
+            }),
+            Some(identity_provider(&[(TOKEN, consumer(SUB), "workflow:run")])),
+            None,
+        )
+        .await
+    }
+
+    /// The 422 the route answered, with the validation's sentence.
+    fn assert_input_refused(status: u16, body: &serde_json::Value) {
+        assert_eq!(
+            status, 422,
+            "a run whose input the schema refuses was answered {status}: {body}"
+        );
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|told| told.contains(BRANCH_UNMET)),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workflow_execute_missing_a_required_input_is_answered_422_at_the_route() {
+        let base = serve_runs_requiring_branch().await;
+        let (status, _, body) = send_with_headers(
+            &base,
+            &reqwest::Method::POST,
+            "/v1/workflows/temporal/execute",
+            &Some(serde_json::json!({"workflow_id": "outreach", "input": {}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_input_refused(status, &body);
+        // Any other failure to start stays the route's 400.
+        let (status, _, body) = send_with_headers(
+            &base,
+            &reqwest::Method::POST,
+            "/v1/workflows/temporal/execute",
+            &Some(serde_json::json!({"workflow_id": "outreach", "input": {"branch": "main"}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_workflow_run_missing_a_required_input_is_answered_422_at_the_route() {
+        let base = serve_runs_requiring_branch().await;
+        let (status, _, body) = send_with_headers(
+            &base,
+            &reqwest::Method::POST,
+            "/v1/workflows/outreach/run",
+            &Some(serde_json::json!({"input": {}})),
+            Some(TOKEN),
+        )
+        .await;
+        assert_input_refused(status, &body);
     }
 }

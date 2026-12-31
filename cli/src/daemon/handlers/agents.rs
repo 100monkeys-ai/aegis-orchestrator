@@ -519,6 +519,17 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_jso
             serde_json::json!({"error": refused.to_string()}),
         );
     }
+    // AEGIS ADR-092 D7: an input the agent cannot take, its input_schema's
+    // refusal among them, is refused 422.
+    if let Some(unfit @ ExecutionError::InvalidExecutionInput(_)) =
+        e.downcast_ref::<ExecutionError>()
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            HeaderMap::new(),
+            serde_json::json!({"error": unfit.to_string()}),
+        );
+    }
     // AEGIS ADR-148, A10: a run naming an archived version is refused 409
     // with the name's active version.
     if let Some(archived) =
@@ -533,16 +544,10 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_jso
             }),
         );
     }
-    let error_str = e.to_string();
-    let status = if error_str.contains("InvalidExecutionInput") {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
     (
-        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
         HeaderMap::new(),
-        serde_json::json!({"error": error_str}),
+        serde_json::json!({"error": e.to_string()}),
     )
 }
 
@@ -1728,6 +1733,26 @@ mod tests {
                 serde_json::json!({ "error": format!("Execution refused: {sentence}") })
             )
         );
+    }
+
+    /// AEGIS ADR-092 D7: an input the agent's `input_schema` refuses answers
+    /// 422 with the validation's sentence; a fault of the platform stays a
+    /// 500.
+    #[test]
+    fn execute_with_an_input_the_schema_refuses_answers_422() {
+        use aegis_orchestrator_core::domain::execution::ExecutionError;
+        let unmet = "Input validation failed: \"goal\" is a required property";
+        let unfit: anyhow::Error = ExecutionError::InvalidExecutionInput(unmet.into()).into();
+        let (status, _, body) = execute_start_failure(&unfit);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|told| told.contains(unmet)),
+            "{body}"
+        );
+        let (status, _, body) = execute_start_failure(&anyhow::anyhow!("the store is down"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     }
 
     /// AEGIS ADR-136 G3: the execute route keeps the caller's `repositories`
