@@ -1238,12 +1238,21 @@ pub struct InMemoryWorkflowExecutionRepository {
             >,
         >,
     >,
+    events: Arc<
+        RwLock<
+            HashMap<
+                crate::domain::execution::ExecutionId,
+                Vec<crate::domain::workflow::WorkflowExecutionEventRecord>,
+            >,
+        >,
+    >,
 }
 
 impl InMemoryWorkflowExecutionRepository {
     pub fn new() -> Self {
         Self {
             executions: Arc::new(RwLock::new(HashMap::new())),
+            events: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -1450,23 +1459,35 @@ impl crate::domain::repository::WorkflowExecutionRepository
 
     async fn append_event(
         &self,
-        _execution_id: ExecutionId,
-        _sequence_number: i64,
-        _event_type: String,
-        _payload: serde_json::Value,
-        _iteration_number: Option<u8>,
+        execution_id: ExecutionId,
+        sequence_number: i64,
+        event_type: String,
+        payload: serde_json::Value,
+        iteration_number: Option<u8>,
     ) -> Result<(), RepositoryError> {
-        // No-op for in-memory repositories.
+        let mut events = self.events.write().unwrap();
+        let trail = events.entry(execution_id).or_default();
+        trail.push(crate::domain::workflow::WorkflowExecutionEventRecord {
+            sequence: sequence_number,
+            event_type,
+            state_name: None,
+            iteration_number,
+            payload,
+            recorded_at: chrono::Utc::now(),
+        });
+        trail.sort_by_key(|event| event.sequence);
         Ok(())
     }
 
     async fn find_events_by_execution(
         &self,
-        _id: ExecutionId,
-        _limit: usize,
-        _offset: usize,
+        id: ExecutionId,
+        limit: usize,
+        offset: usize,
     ) -> Result<Vec<crate::domain::workflow::WorkflowExecutionEventRecord>, RepositoryError> {
-        Ok(vec![])
+        let events = self.events.read().unwrap();
+        let trail = events.get(&id).into_iter().flatten();
+        Ok(trail.skip(offset).take(limit).cloned().collect())
     }
 
     async fn count_by_workflow_for_tenant(

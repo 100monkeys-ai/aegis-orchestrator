@@ -11,8 +11,8 @@
 #              file and line it names and the source lines shown there
 #   formatter  each place rustfmt would change, with the lines it would change,
 #              and what it could not read
-#   tests      the names of the failed tests, and compile errors; nothing that
-#              a test printed
+#   tests      the names of the failed tests, the file and line each panicked
+#              at, and compile errors; nothing that a test printed
 #
 # The command's output passes through unchanged, and its exit code is this
 # script's own. An error without a place in the source gives only its first
@@ -94,6 +94,16 @@ annotate() {
         finish()
         sub(/^test /, "")
         sub(/ \.\.\. FAILED$/, "")
+        add($0)
+        finish()
+        next
+      }
+
+      # What the panic says stands on the lines after it, and is not told.
+      kind == "tests" && /^thread .* panicked at [^ ]+:[0-9]+:[0-9]+:$/ {
+        finish()
+        sub(/^thread .* panicked at /, "panicked at ")
+        sub(/:$/, "")
         add($0)
         finish()
         next

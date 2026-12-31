@@ -134,11 +134,14 @@ TXT
   [[ "$said" == *'Diff in cli/src/other.rs:7:%0A-use b;%0A+use b;'* ]]
 }
 
-@test "of failed tests the names are told, once each, and nothing they printed" {
+@test "of failed tests the names and places are told, once each, and nothing they printed" {
   cat >"$dir/text" <<'TXT'
 units | test store::keeps ... ok
 units | test store::loses ... FAILED
 units | ---- store::loses stdout ----
+units | 
+units | thread 'store::loses' (4711) panicked at core/src/store.rs:12:9:
+units | the key was somewhere
 units | error: reached postgres://somebody@somewhere
 units | error: test failed, to rerun pass `-p core --lib`
 services | test goals::ends - should panic ... FAILED
@@ -150,7 +153,8 @@ TXT
   echo "$output"
   [ "$status" -eq 1 ]
   said="$(annotations)"
-  [[ "$said" == *'3 found'* ]]
+  [[ "$said" == *'4 found'* ]]
+  [[ "$said" == *'panicked at core/src/store.rs:12:9%0A'* ]]
   [ "$(grep -o 'store::loses' <<<"$said" | wc -l)" -eq 1 ]
   [[ "$said" == *'goals::ends - should panic'* ]]
   [[ "$said" == *'to rerun pass `-p core --lib`'* ]]

@@ -82,7 +82,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Option<Fixture> {
-    let db = TestDb::migrated().await?;
+    let db = TestDb::migrated_direct().await?;
     let slug = "tenant-owner";
     sqlx::query(
         "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \

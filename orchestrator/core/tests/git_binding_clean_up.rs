@@ -117,7 +117,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Option<Fixture> {
-    let db = TestDb::migrated().await?;
+    let db = TestDb::migrated_direct().await?;
     let bindings = Arc::new(PostgresGitRepoBindingRepository::new(db.pool.clone()));
     let event_bus = Arc::new(EventBus::new(64));
     Some(Fixture {

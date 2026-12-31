@@ -615,7 +615,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        let Some(db) = TestDb::migrated().await else {
+        let Some(db) = TestDb::migrated_direct().await else {
             return;
         };
         let repository = Arc::new(PostgresVolumeRepository::new(db.pool.clone()));

@@ -282,6 +282,7 @@ mod placed {
     };
     use aegis_orchestrator_core::application::ports::{StartWorkflowParams, WorkflowEnginePort};
     use aegis_orchestrator_core::application::run_container_step::StepNetworks;
+    use aegis_orchestrator_core::application::run_context::TenantRunContexts;
     use aegis_orchestrator_core::application::start_workflow_execution::{
         StandardStartWorkflowExecutionUseCase, StartWorkflowExecutionRequest,
         StartWorkflowExecutionUseCase, StartedWorkflowExecution,
@@ -430,6 +431,16 @@ spec:
         }
     }
 
+    /// Every tenant is on the Pro plan.
+    struct ProTenants;
+
+    #[async_trait]
+    impl TenantRunContexts for ProTenants {
+        async fn tenant_context(&self, _: &TenantId) -> Result<String, String> {
+            Ok("zaru-pro".to_string())
+        }
+    }
+
     /// A server that starts one person's runs, and their machines.
     struct Server {
         mine: TenantId,
@@ -466,6 +477,7 @@ spec:
             ));
             let records = Arc::new(InMemoryRunStarts::default());
             starts.set_run_starts(records.clone());
+            starts.set_run_contexts(Arc::new(ProTenants));
             Self {
                 mine,
                 repo: Arc::new(StubRepo::default()),

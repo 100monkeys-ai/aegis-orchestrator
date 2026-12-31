@@ -114,6 +114,11 @@ const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "where the model API's key is kept in the workspace's secrets, as PATH#FIELD (AEGIS DEC-172 D3), not the key",
     ),
     (
+        "AppConnectionsConfig",
+        "token_address",
+        "the public https address of the provider's API where tokens are fetched, from the node's configuration, not a token",
+    ),
+    (
         "OAuthTokenResponse",
         "token_type",
         "the token's type name (\"bearer\"), not a token",

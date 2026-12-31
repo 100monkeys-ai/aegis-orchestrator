@@ -451,17 +451,28 @@ async fn a_yes_taken_back_stands_no_longer() {
     assert!(f.refused(Some(ALICE)).await.is_some());
 }
 
-/// A person with no credential chosen for the server is told so, and no card
-/// is raised that could name none.
+/// A registration on a server its person has no connection to is refused. For
+/// one whose connection is gone since, its person is told so, and no card is
+/// raised that could name none.
 #[tokio::test]
 async fn with_no_credential_there_is_no_card() {
     let f = fixture();
     let mut elsewhere = labels("get_label");
     elsewhere["server"] = json!("gitlab-ab12cd34");
-    let put = f.put(elsewhere).await;
-    assert_eq!(put["provider"]["scope"], "workspace", "{put}");
-    assert_eq!(put["reads"]["status"], "not_confirmed", "{put}");
-    assert!(put["reads"]["message"].as_str().unwrap().contains("gitlab-ab12cd34"));
+    let put = f.put(elsewhere.clone()).await;
+    let refused = put["error"].as_str().unwrap_or_default();
+    assert!(refused.contains("nothing was stored"), "{put}");
+
+    let states = f.svc.provider_states().unwrap();
+    let elsewhere = serde_json::from_value(elsewhere).unwrap();
+    states
+        .save_provider(&tenant(), elsewhere, ALICE)
+        .await
+        .unwrap();
+    let asked = f.ask().await;
+    assert_eq!(asked["status"], "not_confirmed", "{asked}");
+    let message = asked["message"].as_str().unwrap();
+    assert!(message.contains("gitlab-ab12cd34"), "{asked}");
 }
 
 /// A plan in the person's own conversation calls nothing without their yes,

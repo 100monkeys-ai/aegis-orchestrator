@@ -1302,7 +1302,7 @@ mod tests {
         }))
         .unwrap();
         service
-            .save_provider(&TenantId::new("t-a").unwrap(), labels, "alice")
+            .save_provider(&TenantId::new("u-a").unwrap(), labels, "alice")
             .await
             .unwrap();
         let mut state = build_state();
@@ -1342,7 +1342,7 @@ mod tests {
 
         let (status, v) = json_of(
             app.clone()
-                .oneshot(get("/v1/provider-registrations", "t-a"))
+                .oneshot(get("/v1/provider-registrations", "u-a"))
                 .await
                 .unwrap(),
         )
@@ -1369,7 +1369,7 @@ mod tests {
 
         let (status, v) = json_of(
             app.clone()
-                .oneshot(get("/v1/provider-registrations/gh-labels", "t-a"))
+                .oneshot(get("/v1/provider-registrations/gh-labels", "u-a"))
                 .await
                 .unwrap(),
         )
@@ -1380,7 +1380,7 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(get("/v1/provider-registrations/gh-labels", "t-b"))
+            .oneshot(get("/v1/provider-registrations/gh-labels", "u-b"))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);

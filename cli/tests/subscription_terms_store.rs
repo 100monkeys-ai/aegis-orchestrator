@@ -103,6 +103,14 @@ async fn the_terms_kept_are_those_of_the_stored_subscription() {
     };
     let rows = PostgresBillingRepository::new(db.pool.clone());
     let tenant = TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, $1, $1, $1)",
+    )
+    .bind(tenant.as_str())
+    .execute(&db.pool)
+    .await
+    .expect("the tenant that pays");
     assert_eq!(rows.subscription_terms(&tenant).await.unwrap(), None);
 
     let first = subscription(&tenant, "sub_1");

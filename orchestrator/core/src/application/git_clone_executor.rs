@@ -1906,11 +1906,15 @@ fn redact_user_info_in_run(run: &str, out: &mut String) {
     let last_mark = run[..last_at].rfind(['?', '#', '\\']);
     let mut done = 0;
     while let Some(i) = run[done..last_at].find("://") {
-        let before = &run[done..done + i];
+        let before = &run[..done + i];
         let start = done + i + 3;
-        let end = run[start..]
+        let mut end = run[start..]
             .find(['/', '?', '#'])
             .map_or(run.len(), |n| start + n);
+        // The colon of an address that follows at once belongs to that one.
+        if run[start..end].ends_with(':') && run[end..].starts_with("//") {
+            end -= 1;
+        }
         let authority = &run[start..end];
         out.push_str(&run[done..start]);
         if last_at < end
@@ -4817,6 +4821,10 @@ mod credential_tests {
         assert_eq!(
             shown,
             "https://[REDACTED]@a.example/x,https://b.example/y,https://[REDACTED]@c.example/z"
+        );
+        assert_eq!(
+            redact_git_output("at a.b://c.d://u:mark-3@e.example/r", &[]),
+            "at a.b://c.d://[REDACTED]@e.example/r"
         );
     }
 

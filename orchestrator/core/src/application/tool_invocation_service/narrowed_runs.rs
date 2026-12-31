@@ -115,7 +115,7 @@ impl ToolInvocationService {
             Err(e) => {
                 tracing::error!(execution_id = %execution_id, tool = tool_name, error = %e, "whether a call's run is narrowed could not be read");
                 Some(format!(
-                    "{tool_name} is refused: whether this run is narrowed by a `network` could not be read just now. Try again"
+                    "{tool_name} is refused: whether this run is narrowed by a `network` could not be read just now. The call was not made. Try again"
                 ))
             }
         }

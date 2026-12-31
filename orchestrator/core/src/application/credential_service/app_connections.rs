@@ -443,14 +443,14 @@ impl StandardCredentialManagementService {
         if let Err(refused) = self.save_with_its_key(&dated, &mut binding).await {
             tracing::warn!(
                 error = %refused,
-                connection = %id,
+                connection_id = %id,
                 "an App's key was replaced and its connection could not be stored with it"
             );
             // It may be stored all the same, and only its answer lost.
             if let Err(e) = self.end_standing_choices(&binding).await {
                 tracing::error!(
                     error = %e,
-                    connection = %id,
+                    connection_id = %id,
                     "the standing choices of a connection whose App or installation may have changed could not be ended"
                 );
             }
@@ -570,7 +570,7 @@ impl StandardCredentialManagementService {
             return Err("you were not found as an active member of its active team".into());
         }
         let found = self.repo.find_by_id(&call.app.id).await.map_err(|e| {
-            tracing::error!(error = %e, connection = %call.app.id, "an App's connection could not be read");
+            tracing::error!(error = %e, connection_id = %call.app.id, "an App's connection could not be read");
             "the connection could not be read"
         })?;
         let binding = found

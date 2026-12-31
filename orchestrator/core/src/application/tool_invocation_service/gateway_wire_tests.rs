@@ -2370,19 +2370,20 @@ fn a_provider_states_run_record_and_errors_carry_no_credential() {
                 )
                 .await;
             h.choose(SERVER, id);
-            let states = Arc::new(ProviderStateService::new(
-                Arc::new(InMemoryProviderStateRepository::default()),
-                Arc::new(InMemoryProviderRegistrationRepository::with_platform(
-                    Vec::new(),
-                )),
-            ));
+            // The platform's: a workspace's own is planned with calls only
+            // once a person confirmed its reads.
             let labels = serde_json::from_value(json!({
                 "name": "labels", "server": SERVER,
                 "kinds": [{ "kind": "label", "mode": "tools", "identity": ["name"],
                             "read": "get_label", "create": "create_label" }],
             }))
             .unwrap();
-            states.save_provider(&h.tenant, labels, USER).await.unwrap();
+            let states = Arc::new(ProviderStateService::new(
+                Arc::new(InMemoryProviderStateRepository::default()),
+                Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+                    labels,
+                ])),
+            ));
             let manifest = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: repo-labels }\nspec:\n  provider: labels\n  resources:\n    - { id: bug, kind: label, name: bug, color: d73a4a }\n";
             states.register(&h.tenant, manifest, USER).await.unwrap();
             let service = h.service.with_provider_state_service(states);

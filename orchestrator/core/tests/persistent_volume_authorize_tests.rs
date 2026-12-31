@@ -273,6 +273,7 @@ async fn what_the_file_service_does_is_recorded_as_done_over_fuse() {
     let run = uuid::Uuid::new_v4();
     let events = Arc::new(Transports::default());
     let fixture = Fixture::publishing(VolumeOwnership::workflow(run), events.clone()).await;
+    std::fs::create_dir(fixture._root.path().join("binding")).expect("the volume's folder");
     let step = ExecutionId::new();
     fixture.register_in(step, Some(run), all_paths());
 

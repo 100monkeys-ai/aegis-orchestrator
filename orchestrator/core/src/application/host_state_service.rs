@@ -2455,6 +2455,28 @@ mod tests {
         rings: Arc<crate::domain::edge_ring::InMemoryHubRingRepository>,
     }
 
+    /// A record of the secrets hosts are sent that always has room.
+    struct AnySecretIsRecorded;
+
+    #[async_trait::async_trait]
+    impl crate::domain::edge_secrets::EdgeSecretLog for AnySecretIsRecorded {
+        async fn sending(
+            &self,
+            _: &crate::domain::edge::Enrolment,
+            _: Option<&str>,
+            _: &std::collections::BTreeSet<String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn sent(
+            &self,
+            _: &TenantId,
+            _: &NodeId,
+        ) -> anyhow::Result<Vec<crate::domain::edge_secrets::SentSecret>> {
+            Ok(vec![])
+        }
+    }
+
     fn world() -> World {
         let edges = Arc::new(Edges::default());
         let spokes = Arc::new(InMemorySpokeRepository::default());
@@ -2470,6 +2492,7 @@ mod tests {
             .with_rings(rings.clone()),
         );
         let dispatch = Arc::new(DispatchToEdgeService::new(edges.clone(), registry.clone()));
+        dispatch.set_secret_log(Arc::new(AnySecretIsRecorded));
         let dispatcher = Arc::new(FleetDispatcher::new(dispatch, FleetRegistry::new()));
         let secrets = Arc::new(SecretsManager::from_store(
             Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),

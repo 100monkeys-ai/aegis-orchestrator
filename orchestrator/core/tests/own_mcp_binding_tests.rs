@@ -992,18 +992,7 @@ async fn a_shared_server_is_listed_again_for_the_admin_who_asks() {
     let workspace = TeamSlug::new(team_id)
         .to_tenant_id()
         .expect("a team's workspace");
-    let teams = Arc::new(Teams(Some(Team {
-        id: team_id,
-        slug: TeamSlug::new(team_id),
-        display_name: "Platform".to_string(),
-        owner_user_id: BOB.to_string(),
-        tier: TenantTier::Business,
-        tenant_id: workspace.clone(),
-        status: TeamStatus::Active,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        domain_events: Vec::new(),
-    })));
+    let teams = Arc::new(Teams(Some(active_team(team_id))));
     let vault = vault();
     let listing: Arc<dyn OwnMcpListing> = vault.listing.clone();
     let service_with = |admins: &[&str]| {
@@ -1167,8 +1156,9 @@ fn a_teams_tenant() -> TenantId {
 /// themselves alone, in a team's. Each is called with its own secret.
 #[tokio::test]
 async fn one_name_is_free_in_each_workspace_of_a_person() {
-    let vault = vault();
-    let team = a_teams_tenant();
+    let team_id = TeamId::new();
+    let vault = team_vault(team_id);
+    let team = team_tenant(team_id);
     let own = vault
         .service
         .store_own_mcp_server(personal(ALICE, "stripe", Some("sekret")))
@@ -1366,6 +1356,21 @@ fn team_tenant(team: TeamId) -> TenantId {
     TenantId::new(format!("t-{team}")).expect("a team's tenant")
 }
 
+fn active_team(id: TeamId) -> Team {
+    Team {
+        id,
+        slug: TeamSlug::new(id),
+        display_name: "Platform".to_string(),
+        owner_user_id: BOB.to_string(),
+        tier: TenantTier::Business,
+        tenant_id: team_tenant(id),
+        status: TeamStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        domain_events: Vec::new(),
+    }
+}
+
 fn person_in(user_id: &str, tenant_id: TenantId) -> CredentialActor {
     CredentialActor::User {
         user_id: user_id.to_string(),
@@ -1386,6 +1391,7 @@ fn vault_of(team: TeamId, other: Option<TeamId>) -> (Vault, Arc<Members>) {
         secrets,
         listing,
     } = vault();
+    let teams = Arc::new(Teams(Some(active_team(team))));
     let mut rows = vec![Membership::new_active(
         team,
         BOB.to_string(),
@@ -1403,7 +1409,9 @@ fn vault_of(team: TeamId, other: Option<TeamId>) -> (Vault, Arc<Members>) {
     let members = Members::of(rows);
     *bindings.1.members.lock().unwrap() = Some(members.clone());
     let vault = Vault {
-        service: service.with_membership_repo(members.clone()),
+        service: service
+            .with_membership_repo(members.clone())
+            .with_team_members(teams, members.clone()),
         bindings,
         secrets,
         listing,

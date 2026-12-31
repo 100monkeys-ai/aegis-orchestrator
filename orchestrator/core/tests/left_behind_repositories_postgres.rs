@@ -68,7 +68,7 @@ struct Left {
 
 impl Left {
     async fn new() -> Option<Self> {
-        let db = TestDb::migrated().await?;
+        let db = TestDb::migrated_direct().await?;
         let team = Team::provision(
             "Platform".to_string(),
             MANAGER.to_string(),

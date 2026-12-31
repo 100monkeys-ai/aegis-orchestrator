@@ -49,8 +49,13 @@ pub struct TestDb {
 impl TestDb {
     /// An empty database; `None` (said) outside CI without the harness.
     pub async fn empty() -> Option<Self> {
+        Self::reached_by("AEGIS_TEST_PGBOUNCER_URL").await
+    }
+
+    /// An empty database, its pool through the URL in `variable`.
+    async fn reached_by(variable: &str) -> Option<Self> {
         let postgres = url("AEGIS_TEST_POSTGRES_URL")?;
-        let bouncer = url("AEGIS_TEST_PGBOUNCER_URL")?;
+        let through = url(variable)?;
         let server = PgPoolOptions::new()
             .max_connections(1)
             .connect(&postgres)
@@ -61,21 +66,32 @@ impl TestDb {
             .execute(format!("CREATE DATABASE {name}").as_str())
             .await
             .expect("create the test database");
-        let options = bouncer
+        let options = through
             .parse::<PgConnectOptions>()
-            .expect("the PgBouncer URL parses")
+            .expect("the URL parses")
             .database(&name);
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options)
             .await
-            .expect("connect through PgBouncer");
+            .expect("connect to the new database");
         Some(Self { pool, server, name })
     }
 
     /// A database holding every migration, in order.
     pub async fn migrated() -> Option<Self> {
-        let db = Self::empty().await?;
+        Some(Self::empty().await?.with_migrations().await)
+    }
+
+    /// [`Self::migrated`], reached without PgBouncer: for a test in which one
+    /// transaction waits for another, for which the one server connection that
+    /// PgBouncer keeps to a database is not enough.
+    pub async fn migrated_direct() -> Option<Self> {
+        let db = Self::reached_by("AEGIS_TEST_POSTGRES_URL").await?;
+        Some(db.with_migrations().await)
+    }
+
+    async fn with_migrations(self) -> Self {
         let mut migrations: Vec<_> = std::fs::read_dir(MIGRATIONS_DIR)
             .expect("the migrations")
             .map(|e| e.expect("a migration").path())
@@ -83,11 +99,11 @@ impl TestDb {
             .collect();
         migrations.sort();
         for migration in migrations {
-            db.apply(&std::fs::read_to_string(&migration).expect("read a migration"))
+            self.apply(&std::fs::read_to_string(&migration).expect("read a migration"))
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", migration.display()));
         }
-        Some(db)
+        self
     }
 
     /// Run `sql` (a migration's whole text) in one round trip.
