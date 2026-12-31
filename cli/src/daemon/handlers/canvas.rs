@@ -92,11 +92,21 @@ pub(crate) struct CreateCanvasSessionRequest {
     pub(crate) name: Option<String>,
 }
 
+/// A field that was sent, `null` included: `Some(None)` for `null`, `None`
+/// (by `default`) when it was not sent. Without it serde reads `null` as a
+/// field that was not sent.
+fn sent<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Request body for `PATCH /v1/canvas/sessions/:id`.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct UpdateCanvasSessionRequest {
     /// If present, sets the session name. Pass `null` to clear.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sent")]
     pub(crate) name: Option<Option<String>>,
     /// If present, sets the archived flag.
     #[serde(default)]

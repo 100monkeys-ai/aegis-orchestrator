@@ -377,6 +377,40 @@ async fn a_session_is_opened_and_listed_in_the_workspace_the_request_names() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A change of a session sets its name to a text, leaves it when the body
+/// names none, and clears it for `null`.
+#[tokio::test]
+async fn a_sessions_name_is_set_by_a_text_kept_when_not_sent_and_cleared_by_null() {
+    let served = serve_canvas().await;
+    let session = served.session_in(&own_workspace()).await;
+    let path = format!("/v1/canvas/sessions/{}", session.id.0);
+    for (body, name, archived) in [
+        (json!({ "name": "renamed" }), json!("renamed"), false),
+        (json!({ "archived": true }), json!("renamed"), true),
+        (json!({ "name": null }), Value::Null, true),
+    ] {
+        let (status, answer) = call(
+            &served.base,
+            "member",
+            None,
+            Method::PATCH,
+            &path,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}: {answer}");
+        assert_eq!(answer["name"], name, "{body}: {answer}");
+        assert_eq!(answer["archived"], json!(archived), "{body}: {answer}");
+        let kept = served
+            .sessions
+            .find_by_id(&session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json!(kept.name), name, "{body}: the name kept");
+    }
+}
+
 /// A session is the person's who opened it: another member of the team is
 /// answered 404 by every route that names it and does not see it listed.
 #[tokio::test]
