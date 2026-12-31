@@ -4523,31 +4523,129 @@ mod tests {
         assert_eq!(execution.initiating_user_sub, None);
     }
 
-    /// A workflow execution of another tenant, or one written before
-    /// migration 041 (no starter), gives the agent no user.
+    /// A workflow execution written before migration 041 (no starter) gives
+    /// the agent no user.
     #[tokio::test]
-    async fn a_workflow_of_another_tenant_or_with_no_starter_gives_no_user() {
+    async fn a_workflow_with_no_starter_gives_no_user() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (workflows, workflow_execution_id) = workflow_started_by(&tenant_id, None).await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+        let id = service
+            .start_execution(
+                agent.id,
+                workflow_step_input(VolumeId::new(), workflow_execution_id),
+                "test-ctx".to_string(),
+                Some(&temporal_worker()),
+            )
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.initiating_user_sub, None);
+    }
+
+    /// An agent state starts only in a workflow execution its tenant has on
+    /// record. Another tenant's and one nobody recorded are refused in the
+    /// same words, and nothing is recorded or spawned.
+    #[tokio::test]
+    async fn an_agent_state_starts_only_in_a_workflow_execution_on_record() {
         let tenant_id = CoreTenantId::consumer();
         let other = CoreTenantId::new("other-tenant".to_string()).unwrap();
         let agent = make_agent("executor", None, None);
-        for (workflows, workflow_execution_id) in [
-            workflow_started_by(&other, Some("u-elsewhere")).await,
-            workflow_started_by(&tenant_id, None).await,
-        ] {
-            let (service, _runtime, _gw) =
+        let (theirs, their_run) = workflow_started_by(&other, Some("u-elsewhere")).await;
+        let (ours, _) = workflow_started_by(&tenant_id, Some("u-starter")).await;
+        let mut answers = Vec::new();
+        for (workflows, named) in [(theirs, their_run), (ours, uuid::Uuid::new_v4())] {
+            let (service, runtime, _gw) =
                 workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
             let service = service.with_workflow_executions(workflows);
-            let id = service
+            let refused = service
                 .start_execution(
                     agent.id,
-                    workflow_step_input(VolumeId::new(), workflow_execution_id),
+                    workflow_step_input(VolumeId::new(), named),
                     "test-ctx".to_string(),
                     Some(&temporal_worker()),
                 )
                 .await
+                .expect_err("the workflow execution is not on record");
+            assert!(
+                matches!(
+                    refused.downcast_ref::<ExecutionError>(),
+                    Some(ExecutionError::Refused(_))
+                ),
+                "failed, not refused: {refused:#}"
+            );
+            answers.push(refused.to_string());
+            let recorded = service
+                .list_executions_for_tenant(&tenant_id, Some(agent.id), None, 10, 0)
+                .await
                 .unwrap();
-            let execution = service.get_execution_unscoped(id).await.unwrap();
-            assert_eq!(execution.initiating_user_sub, None);
+            assert!(recorded.is_empty(), "{} recorded", recorded.len());
+            assert!(
+                runtime.spawned.lock().unwrap().is_empty(),
+                "an agent container was spawned"
+            );
+        }
+        assert!(answers[0].contains("has no record"), "{}", answers[0]);
+        assert_eq!(answers[0], answers[1]);
+    }
+
+    /// Nor does a child start when the workflow execution its parent, or the
+    /// first execution above that, runs in is not on record: it is refused
+    /// and not recorded, whatever its parent was given.
+    #[tokio::test]
+    async fn a_child_starts_only_in_a_workflow_execution_on_record() {
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let (workflows, own) = workflow_started_by(&tenant, Some("u-starter")).await;
+        for (run, starts) in [(own, true), (uuid::Uuid::new_v4(), false)] {
+            let parent_agent = make_agent("parent-worker", None, None);
+            let child_agent = make_agent("child-worker", None, None);
+            let mut first = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+            first.input.workflow_execution_id = Some(run);
+            first.input.input["contexts"] = serde_json::json!({ "nuclear-notes": CONTEXT_BINDING });
+            // A child names no workflow execution of its own: it runs in the
+            // first one's.
+            let mut below_input = first.input.clone();
+            below_input.workflow_execution_id = None;
+            let below = Execution::new_child(parent_agent.id, below_input, 1, &first).unwrap();
+            let (service, executions) =
+                build_child_spawn_service(&tenant, &parent_agent, &child_agent, &first).await;
+            executions.save_for_tenant(&tenant, &below).await.unwrap();
+            let service = service.with_workflow_executions(workflows.clone());
+
+            for (which, parent) in [("the first", first.id), ("a child", below.id)] {
+                let started = service
+                    .start_child_execution(
+                        child_agent.id,
+                        input_with(serde_json::json!({ "task": "read" })),
+                        parent,
+                    )
+                    .await;
+                match started {
+                    Ok(_) => assert!(starts, "below {which}: a child was started"),
+                    Err(e) => {
+                        assert!(!starts, "below {which}: {e:#}");
+                        assert!(
+                            matches!(
+                                e.downcast_ref::<ExecutionError>(),
+                                Some(ExecutionError::Refused(_))
+                            ),
+                            "below {which}: failed, not refused: {e:#}"
+                        );
+                        assert!(
+                            e.to_string().contains("has no record"),
+                            "below {which}: {e}"
+                        );
+                    }
+                }
+            }
+            let children = service
+                .list_executions_for_tenant(&tenant, Some(child_agent.id), None, 10, 0)
+                .await
+                .unwrap();
+            assert_eq!(children.len(), if starts { 2 } else { 0 });
         }
     }
 
@@ -5497,7 +5595,7 @@ mod tests {
                 "a person's run",
                 false,
                 Some(persons_run),
-                Some(persons.clone()),
+                Some(persons),
                 false,
             ),
             (
@@ -5505,13 +5603,6 @@ mod tests {
                 false,
                 Some(unsaid_run),
                 Some(unsaid),
-                true,
-            ),
-            (
-                "a run with no record",
-                false,
-                Some(unsaid_run),
-                Some(persons),
                 true,
             ),
         ] {
@@ -11960,6 +12051,32 @@ impl StandardExecutionService {
         }
     }
 
+    /// An agent runs only in a workflow execution that `tenant_id` has on
+    /// record: what it may use is read there. One that is named and not found
+    /// refuses the start, and another tenant's is answered in the same words.
+    /// A node that keeps no workflow executions has none to ask.
+    async fn refuse_unrecorded_run(
+        &self,
+        tenant_id: &TenantId,
+        named: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        let (Some(run), Some(workflow_executions)) = (named, &self.workflow_executions) else {
+            return Ok(());
+        };
+        let recorded = workflow_executions
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+            .context("reading the workflow execution an agent runs in")?;
+        if recorded.is_some() {
+            return Ok(());
+        }
+        Err(ExecutionError::Refused(
+            "the workflow execution this agent runs in has no record, so it was not started"
+                .to_string(),
+        )
+        .into())
+    }
+
     /// The run an execution belongs to (AEGIS ADR-136 G4a): its root's
     /// workflow execution, or its root agent execution.
     async fn run_of(&self, execution: &Execution) -> Result<uuid::Uuid> {
@@ -12341,6 +12458,10 @@ impl StandardExecutionService {
                 .await
                 .map_err(|e| anyhow!("quota_exceeded:{}", e))?;
         }
+
+        // Before anything is charged or taken from the workflow execution.
+        self.refuse_unrecorded_run(&tenant_id, input.workflow_execution_id)
+            .await?;
 
         // 0. Rate limit check (ADR-072): enforce AgentExecution quota at tenant scope
         if let (Some(enforcer), Some(resolver)) =
@@ -14160,6 +14281,22 @@ impl ExecutionService for StandardExecutionService {
                 parent.depth(),
                 parent_execution_id
             ));
+        }
+
+        // The workflow execution the child runs in: the one it names, its
+        // parent's, and the one of the first execution above them, whose id
+        // is the run's own when it is in none.
+        let first = parent.hierarchy.path.first().copied().unwrap_or(parent.id);
+        let run = self.run_of(&parent).await?;
+        let of_the_first = (run != first.0 && run != parent.id.0).then_some(run);
+        let mut named = vec![
+            input.workflow_execution_id,
+            parent.input.workflow_execution_id,
+            of_the_first,
+        ];
+        named.dedup();
+        for run in named {
+            self.refuse_unrecorded_run(&tenant_id, run).await?;
         }
 
         // 2. Fetch judge agent.
