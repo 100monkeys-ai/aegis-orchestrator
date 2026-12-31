@@ -2404,7 +2404,8 @@ fn configure_credentials<'cb>(
 /// feature of the git CLI's checkout, not libgit2. To actually prune the
 /// working tree we walk it and delete any path not covered by a sparse
 /// prefix. Paths are compared in "cone mode" semantics: a sparse entry
-/// `keep` matches `keep/**`. The `.git` directory is always preserved.
+/// `keep` matches `keep/**`, and the files directly in the root and in each
+/// folder above a sparse entry stay. The `.git` directory is always preserved.
 fn apply_sparse_checkout(repo: &Repository, paths: &[String]) -> Result<(), CloneError> {
     let mut cfg = repo.config()?;
     cfg.set_bool("core.sparseCheckout", true)?;
@@ -2487,12 +2488,16 @@ fn prune_dir_recursive(root: &Path, dir: &Path, prefixes: &[String]) -> Result<(
     Ok(())
 }
 
-/// A file at `rel` is kept iff some prefix `p` satisfies `rel == p` or
-/// `rel` starts with `p/`.
+/// A file at `rel` is kept as git's cone mode keeps it: it is a sparse path
+/// or under one, or it sits directly in the repository's root or in a folder
+/// above a sparse path.
 fn sparse_file_is_kept(rel: &str, prefixes: &[String]) -> bool {
-    prefixes
-        .iter()
-        .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
+    let Some((folder, _)) = rel.rsplit_once('/') else {
+        return true;
+    };
+    prefixes.iter().any(|p| {
+        rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{folder}/"))
+    })
 }
 
 /// A directory at `rel` is worth descending into if any prefix either
@@ -2997,7 +3002,17 @@ mod tests {
         let prefixes = vec!["keep".to_string()];
         assert!(!sparse_file_is_kept("prune/b.txt", &prefixes));
         assert!(!sparse_file_is_kept("keepsake/x.txt", &prefixes));
-        assert!(!sparse_file_is_kept("top.txt", &prefixes));
+    }
+
+    /// Cone mode keeps the files directly in the repository's root and in
+    /// each folder above a sparse path, and no other file beside them.
+    #[test]
+    fn sparse_file_kept_directly_in_the_root_and_in_an_ancestor() {
+        let prefixes = vec!["src/app".to_string()];
+        assert!(sparse_file_is_kept("top.txt", &prefixes));
+        assert!(sparse_file_is_kept("src/mod.txt", &prefixes));
+        assert!(!sparse_file_is_kept("src/other/x.txt", &prefixes));
+        assert!(!sparse_file_is_kept("docs/x.txt", &prefixes));
     }
 
     #[test]
@@ -3046,8 +3061,8 @@ mod tests {
         assert!(root.join("keep/a.txt").exists(), "included path kept");
         assert!(!root.join("prune").exists(), "excluded dir removed");
         assert!(
-            !root.join("top.txt").exists(),
-            "excluded top-level file removed"
+            root.join("top.txt").exists(),
+            "a top-level file is kept, as cone mode keeps it"
         );
     }
 }
