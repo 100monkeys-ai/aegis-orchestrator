@@ -7103,6 +7103,63 @@ async fn a_call_of_a_persons_own_server_waits_for_their_approval() {
     );
 }
 
+/// AEGIS ADR-137 R10: each call of a person's own server waits for that
+/// person's answer and nothing is sent while it waits. "Once" sends that one
+/// call. After "Always allow" the next call is sent without a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_servers_call_waits_for_its_person_until_they_always_allow_it() {
+    use crate::domain::own_mcp::OwnMcpListing;
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
+
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+    assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+    let (approvals, _policies) = approval_store();
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        approvals: Some(approvals.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    h.service.admit_own_servers(CONTEXT);
+    let own = store_acme(&vault, &h.tenant, USER, "whoami").await;
+    let token = h
+        .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
+        .await;
+    let meta = || Some(json!({ "contexts": { "acme": own.id.0.to_string() } }));
+    let sent = || stub.received.lock().unwrap().tools.len();
+
+    for (already_sent, decision) in [
+        (0, ToolApprovalDecision::Once),
+        (1, ToolApprovalDecision::Always),
+    ] {
+        let answer = h
+            .route_with_meta(&token, "acme.whoami", meta())
+            .await
+            .expect("the gate answers");
+        assert_eq!(answer["status"], "approval_pending", "{answer}");
+        assert_eq!(sent(), already_sent, "the call was sent while it waits");
+        let id = ToolApprovalId::from_string(answer["approval_id"].as_str().expect("an id"))
+            .expect("an approval id");
+        let decided = approvals
+            .decide(id, &h.tenant, USER, decision, &h.service)
+            .await
+            .expect("the answer is taken");
+        assert_eq!(decided.error, None, "the approved call failed");
+        assert_eq!(sent(), already_sent + 1, "the approved call was sent once");
+    }
+
+    let answer = h
+        .route_with_meta(&token, "acme.whoami", meta())
+        .await
+        .expect("the allowed call is made");
+    assert_ne!(answer["status"], "approval_pending", "{answer}");
+    assert_eq!(sent(), 3, "the allowed call was sent once");
+}
+
 /// AEGIS ADR-137 R8, R9: admission never reaches another account's server.
 /// With only `user-2`'s `acme` stored, the person's call of `acme.*` through
 /// the invoke route, naming that binding in `_meta.contexts` and in
