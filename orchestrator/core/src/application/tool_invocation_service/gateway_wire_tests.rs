@@ -1696,7 +1696,7 @@ async fn a_grant_to_all_agents_or_to_the_runs_workflow_opens_nothing() {
 /// run's person, whatever its record chose, so nothing reaches the gateway.
 /// The same step of a trunk's run carries the connection its run chose. It is
 /// so too for the run of a workload, whose record holds the profile of its
-/// binding and that profile's connections.
+/// binding, which lists the tool, and that profile's connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
     use super::approval_gate_tests::harness_workload;
@@ -1736,10 +1736,16 @@ async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
         let mut input = input;
         input[crate::domain::execution::CONTEXTS_INPUT_KEY] =
             json!({ SERVER: binding.0.to_string() });
+        let profile = uuid::Uuid::new_v4();
         if workload.is_some() {
-            input[crate::domain::execution::PROFILE_INPUT_KEY] =
-                json!(uuid::Uuid::new_v4().to_string());
+            input[crate::domain::execution::PROFILE_INPUT_KEY] = json!(profile.to_string());
         }
+        let profiles = Arc::new(answered_step_tests::Profiles::default());
+        profiles.set(vec![answered_step_tests::Named {
+            id: profile,
+            connection: None,
+            tools: vec!["notes-1.pages.read"],
+        }]);
         let now = chrono::Utc::now();
         let run = crate::domain::workflow::WorkflowExecution {
             workload_initiator: workload,
@@ -1771,7 +1777,10 @@ async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
         )
         .await
         .unwrap();
-        h.service = h.service.with_workflow_execution_repo(runs);
+        h.service = h
+            .service
+            .with_workflow_execution_repo(runs)
+            .with_profiles(profiles);
 
         let args = json!({ "tool": format!("{SERVER}.pages.read"), "args": { "query": "q" } });
         let step = h

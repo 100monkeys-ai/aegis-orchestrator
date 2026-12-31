@@ -2428,9 +2428,10 @@ impl ToolInvocationService {
     /// The state `name` with its calls, for a step of `run`: as the run's
     /// person, with the connections the run's `contexts` chose and the App's
     /// connection the step itself `named`. An apply is held to the person's
-    /// role as it is now, before its card and after it. After it, the run must
-    /// not have ended, and its profiles must hold the connections it chose. A
-    /// proposed or a shadow run plans and applies none.
+    /// role as it is now, before its card and after it, and either step to the
+    /// run's profiles, which list the tool of its name. After its card, the run
+    /// must not have ended, and its profiles must hold the connections it chose.
+    /// A proposed or a shadow run plans and applies none.
     async fn provider_state_of_run(
         &self,
         tenant: &TenantId,
@@ -2458,6 +2459,9 @@ impl ToolInvocationService {
             false => "aegis.provider_state.apply",
         };
         if let Some(refused) = super::unlanded_runs::step_refusal(&execution, tool) {
+            return Err(refused);
+        }
+        if let Some(refused) = self.step_tool_refusal(tenant, &execution, tool).await {
             return Err(refused);
         }
         if gate == StepGate::Approved && !goes_on(&execution) {
@@ -2952,11 +2956,58 @@ impl ToolInvocationService {
         })
     }
 
+    /// Whom the profiles of `execution` are read as: its person, and for a
+    /// workload's run, which has none, the owner of its profile `primary`, as
+    /// its start reads them (AEGIS ADR-164 W6).
+    async fn reader_of_profiles(
+        &self,
+        tenant: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+        primary: uuid::Uuid,
+    ) -> Option<String> {
+        match (&execution.workload_initiator, self.run_profiles.as_ref()) {
+            (Some(_), Some(profiles)) => profiles.owner_of(tenant, primary).await,
+            _ => execution.initiating_user_sub.clone(),
+        }
+    }
+
+    /// Why `execution`'s own step may not call `tool`, or `None` when it may:
+    /// every profile of the run, its own and those bounding it, lists the tool,
+    /// read as the step runs (AEGIS ADR-140 D7; Updates, 2026-12-13). A run on
+    /// no profile is bounded by none. Asked before the approval gate, so that no
+    /// person is asked for a call that may not be made, and again after their
+    /// answer.
+    async fn step_tool_refusal(
+        &self,
+        tenant: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+        tool: &str,
+    ) -> Option<String> {
+        let chain = match crate::domain::execution::ProfileChain::from_input(&execution.input) {
+            Ok(chain) => chain,
+            Err(sentence) => return Some(sentence.to_string()),
+        };
+        let person = self
+            .reader_of_profiles(tenant, execution, chain.primary()?)
+            .await;
+        let contexts = self
+            .remote_tool_former_names
+            .execution_contexts(contexts_of_steps(execution));
+        self.step_profile_refusal(
+            tenant,
+            person.as_deref(),
+            &chain,
+            tool,
+            execution.id,
+            &contexts,
+        )
+        .await
+    }
+
     /// `contexts`, the choices of `execution`, without the connections that a
     /// profile of the run, its own or one bounding it, does not hold now
     /// (AEGIS ADR-140 D6; Updates, 2026-12-13); as they are for a run on no
-    /// profile. A workload's run reads its profiles as their owner, as its
-    /// start does (AEGIS ADR-164 W6). `Err` says why they could not be read.
+    /// profile. `Err` says why they could not be read.
     async fn contexts_still_held(
         &self,
         tenant: &TenantId,
@@ -2967,10 +3018,7 @@ impl ToolInvocationService {
         let Some(primary) = chain.primary() else {
             return Ok(contexts.clone());
         };
-        let person = match (&execution.workload_initiator, self.run_profiles.as_ref()) {
-            (Some(_), Some(profiles)) => profiles.owner_of(tenant, primary).await,
-            _ => execution.initiating_user_sub.clone(),
-        };
+        let person = self.reader_of_profiles(tenant, execution, primary).await;
         let held = self
             .chain_contexts(tenant, person.as_deref(), &chain)
             .await
@@ -3008,7 +3056,9 @@ impl ToolInvocationService {
     /// run's own `contexts` chose for that server, so a server the run chose
     /// nothing for is reached with none of the person's credentials. Carbon
     /// Forge, the run's tree server, is called with the run's execution
-    /// token as every run's Carbon Forge call is. A tool the configuration
+    /// token as every run's Carbon Forge call is; a proposed or a shadow run
+    /// calls no other server. Every profile of the run lists the tool
+    /// ([`Self::step_tool_refusal`]). A tool the configuration
     /// gates waits at the approval gate as the run's person, or runs at once
     /// where the run's registered manifest declares it `unattended`; a
     /// person's standing "always allow" is not asked for a run's step (AEGIS
@@ -3056,6 +3106,14 @@ impl ToolInvocationService {
             contexts,
         );
         let tree_server = self.run_tree_server() == Some(server);
+        if !tree_server {
+            if let Some(refused) = super::unlanded_runs::connection_refusal(&execution, tool) {
+                return HostActionAnswer::refused(refused);
+            }
+        }
+        if let Some(refused) = self.step_tool_refusal(tenant, &execution, tool).await {
+            return HostActionAnswer::refused(refused);
+        }
         let mut acting = acting;
         if gate == StepGate::Approved {
             if !goes_on(&execution) {
@@ -3096,23 +3154,6 @@ impl ToolInvocationService {
             }
         };
         if gate == StepGate::Approved {
-            let chain = match crate::domain::execution::ProfileChain::from_input(&execution.input) {
-                Ok(chain) => chain,
-                Err(sentence) => return HostActionAnswer::refused(sentence),
-            };
-            let refused = self
-                .step_profile_refusal(
-                    tenant,
-                    Some(person.as_str()),
-                    &chain,
-                    tool,
-                    execution.id,
-                    &acting.contexts,
-                )
-                .await;
-            if let Some(sentence) = refused {
-                return HostActionAnswer::refused(sentence);
-            }
             return match call().await {
                 Ok(result) => HostActionAnswer {
                     ok: true,

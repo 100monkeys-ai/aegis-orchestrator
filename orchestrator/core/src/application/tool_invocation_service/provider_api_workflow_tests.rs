@@ -406,8 +406,12 @@ async fn a_yes_after_the_run_has_ended_writes_nothing() {
     }
 }
 
-/// `USER`'s one profile, which holds the connection given, or none.
-struct Holding(StdMutex<Option<CredentialBindingId>>);
+/// `USER`'s one profile, which holds the connection given, or none, and lists
+/// `tools`.
+struct Holding {
+    connection: StdMutex<Option<CredentialBindingId>>,
+    tools: Vec<&'static str>,
+}
 
 #[async_trait]
 impl RunProfiles for Holding {
@@ -418,7 +422,7 @@ impl RunProfiles for Holding {
         _: uuid::Uuid,
     ) -> Result<serde_json::Map<String, Value>, ProfileError> {
         let mut contexts = serde_json::Map::new();
-        if let Some(held) = &*self.0.lock().unwrap() {
+        if let Some(held) = &*self.connection.lock().unwrap() {
             contexts.insert(PROVIDER.to_string(), json!([held.0.to_string()]));
         }
         Ok(contexts)
@@ -430,7 +434,12 @@ impl RunProfiles for Holding {
         _: uuid::Uuid,
     ) -> Result<ProfileAdmission, ProfileError> {
         Ok(ProfileAdmission {
-            tools: crate::domain::profile::ToolAllowList(Vec::new()),
+            tools: crate::domain::profile::ToolAllowList(
+                self.tools
+                    .iter()
+                    .map(|tool| crate::domain::profile::ToolPattern::parse(tool).unwrap())
+                    .collect(),
+            ),
             families: Vec::new(),
         })
     }
@@ -445,17 +454,56 @@ async fn an_approved_apply_uses_only_a_connection_its_runs_profile_still_holds()
         for then in [None, Some(another)] {
             let profile = uuid::Uuid::new_v4().to_string();
             let (mut run, chosen) = choosing(json!({ "profile": profile })).await;
-            let holding = Arc::new(Holding(StdMutex::new(Some(chosen))));
+            let holding = Arc::new(Holding {
+                connection: StdMutex::new(Some(chosen)),
+                tools: vec!["aegis.provider_state.apply"],
+            });
             run.t.h.service = run.t.h.service.with_profiles(holding.clone());
             let changes = async {
                 if !still {
-                    *holding.0.lock().unwrap() = then;
+                    *holding.connection.lock().unwrap() = then;
                 }
             };
             let answer = run.apply_after(json!({ "name": "sites" }), changes).await;
             assert_eq!(answer["ok"], still, "{then:?}: {answer}");
             assert_eq!(run.writes(), writes, "{then:?}");
         }
+    }
+}
+
+/// A step plans or applies a provider state when its run's profile lists the
+/// tool of that name, as a call of the tool does. Nobody is asked about one
+/// that the profile does not list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_plans_and_applies_only_what_its_runs_profile_lists() {
+    for (listed, plans) in [("hosting.*", false), ("aegis.provider_state.plan", true)] {
+        let profile = uuid::Uuid::new_v4().to_string();
+        let (mut run, chosen) = choosing(json!({ "profile": profile })).await;
+        run.t.h.service = run.t.h.service.with_profiles(Arc::new(Holding {
+            connection: StdMutex::new(Some(chosen)),
+            tools: vec![listed],
+        }));
+        for (action, tool, runs) in [
+            ("provider_state_plan", "aegis.provider_state.plan", plans),
+            ("provider_state_apply", "aegis.provider_state.apply", false),
+        ] {
+            let step = run.t.h.service.run_host_action(
+                &run.t.h.tenant,
+                run.id,
+                None,
+                action,
+                "{\"name\":\"sites\"}",
+            );
+            // A step that asks waits for its answer and does not end here.
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(5), step).await;
+            let answer = answer.unwrap_or_else(|_| panic!("{listed}: {action} asked"));
+            assert_eq!(answer.ok, runs, "{listed}: {action}: {}", answer.result);
+            let sentence = answer.sentence.unwrap_or_default();
+            assert_eq!(sentence.contains(tool), !runs, "{listed}: {sentence}");
+        }
+        assert!(run.cards().await.is_empty(), "{listed}");
+        assert_eq!(run.writes(), 0, "{listed}");
+        assert_eq!(run.t.calls().is_empty(), !plans, "{listed}");
     }
 }
 

@@ -12,6 +12,9 @@ use crate::domain::tool_approval::{
 };
 use crate::domain::workflow::{StateName, WorkflowExecution, WorkflowExecutionEventRecord};
 
+#[path = "step_profile_tests.rs"]
+mod step_profile_tests;
+
 /// The security context the platform's own calls are stored under.
 const PLATFORM_CONTEXT: &str = "aegis-system-operator";
 /// The one a workflow's `tool_call` is stored under.
@@ -21,18 +24,18 @@ const RUN_TOKEN: &str = "Mk15-token-of-the-run";
 /// A profile of `USER`: the `github` connection it names, if any, and its
 /// list of tools.
 #[derive(Clone)]
-struct Named {
-    id: uuid::Uuid,
-    connection: Option<CredentialBindingId>,
-    tools: Vec<&'static str>,
+pub(super) struct Named {
+    pub(super) id: uuid::Uuid,
+    pub(super) connection: Option<CredentialBindingId>,
+    pub(super) tools: Vec<&'static str>,
 }
 
 /// `USER`'s profiles, which a test may change while a card waits.
 #[derive(Default)]
-struct Profiles(StdMutex<Vec<Named>>);
+pub(super) struct Profiles(StdMutex<Vec<Named>>);
 
 impl Profiles {
-    fn set(&self, profiles: Vec<Named>) {
+    pub(super) fn set(&self, profiles: Vec<Named>) {
         *self.0.lock().unwrap() = profiles;
     }
 
@@ -80,6 +83,12 @@ impl RunProfiles for Profiles {
                 .into_iter()
                 .collect(),
         })
+    }
+    async fn owner_of(&self, _: &TenantId, id: uuid::Uuid) -> Option<String> {
+        self.of(Some(USER), id).ok().map(|_| USER.to_string())
+    }
+    async fn name_of(&self, _: &TenantId, person: Option<&str>, id: uuid::Uuid) -> Option<String> {
+        self.of(person, id).ok().map(|_| "triage".to_string())
     }
 }
 
@@ -166,8 +175,13 @@ impl World {
         run.id.0
     }
 
-    /// Keep `RUN_TOKEN` as `run`'s execution token.
+    /// Keep `RUN_TOKEN` as the execution token of `USER`'s `run`.
     async fn give_token(&self, run: uuid::Uuid) {
+        self.give_token_of(USER, run).await;
+    }
+
+    /// The same, of a run that `sub` started.
+    async fn give_token_of(&self, sub: &str, run: uuid::Uuid) {
         let token = crate::domain::execution_token::ExecutionToken {
             token_id: uuid::Uuid::new_v4().to_string(),
             secret: crate::domain::secrets::SensitiveString::new(RUN_TOKEN),
@@ -175,7 +189,7 @@ impl World {
         };
         self.vault
             .service
-            .store_execution_token(&self.h.tenant, USER, run, &token)
+            .store_execution_token(&self.h.tenant, sub, run, &token)
             .await
             .unwrap();
     }

@@ -176,6 +176,19 @@ impl<E: EnvelopeVerifier> EnvelopeVerifier for FormerNamesEnvelope<'_, E> {
     }
 }
 
+/// The refusal of a workflow's own step whose run's profile, `name` where it
+/// can be read, does not list `tool`: which one, and where it is added.
+fn step_not_in_profile(tool: &str, name: Option<&str>) -> String {
+    let refused = crate::domain::execution::PROFILE_NOT_ADMITTED;
+    let profile = match name {
+        Some(name) => format!("The profile '{name}'"),
+        None => "That profile".to_string(),
+    };
+    format!(
+        "{refused} {profile} does not list {tool}: add it there on the Profiles page in Zaru Web, then run the workflow again."
+    )
+}
+
 /// The refusal of a profile that is not the person's or was deleted, at a
 /// call: its sentence and code as before, needing the Profiles page (Zaru
 /// ADR-0070 D1 (d)).
@@ -3966,12 +3979,20 @@ impl ToolInvocationService {
         contexts: &crate::domain::execution::ExecutionContexts,
     ) -> Option<String> {
         for profile in chain.all() {
-            if let Err(refused) = self
+            let Err(refused) = self
                 .admit_by_profile(tenant_id, person, profile, tool_name, run, Some(contexts))
                 .await
-            {
+            else {
+                continue;
+            };
+            if !matches!(refused, ProfileRefusal::NotAdmitted(_)) {
                 return Some(refused.sentence(true));
             }
+            let name = match self.run_profiles.as_ref() {
+                Some(profiles) => profiles.name_of(tenant_id, person, profile).await,
+                None => None,
+            };
+            return Some(step_not_in_profile(tool_name, name.as_deref()));
         }
         None
     }

@@ -56,6 +56,12 @@ const PROPOSED_RUN: &str =
 const SHADOW_RUN: &str =
     "this run shadows its tree's old CI, and such a run changes no state and acts on no host";
 
+const PROPOSED_RUN_HAS_NO_CONNECTION: &str =
+    "this run is a proposed change, and such a run uses no connection of a person";
+
+const SHADOW_RUN_HAS_NO_CONNECTION: &str =
+    "this run shadows its tree's old CI, and such a run uses no connection of a person";
+
 const LANE_RUN_USES_NO_SECRET: &str =
     "this run is not known to run landed files, and such a run is given no secret: the host state \
      names one. Land the lane, then run it from the trunk or a cut";
@@ -136,6 +142,17 @@ pub(super) fn step_refusal(run: &WorkflowExecution, tool_name: &str) -> Option<S
     let why = match Unlanded::of_run(run)? {
         Unlanded::Proposed => PROPOSED_RUN,
         Unlanded::Shadow => SHADOW_RUN,
+        Unlanded::Lane => return None,
+    };
+    Some(format!("{tool_name} is refused: {why}"))
+}
+
+/// Why a step of `run` does not call `tool_name`, a tool of a server that is
+/// reached with a person's connection; `None` when it may go on.
+pub(super) fn connection_refusal(run: &WorkflowExecution, tool_name: &str) -> Option<String> {
+    let why = match Unlanded::of_run(run)? {
+        Unlanded::Proposed => PROPOSED_RUN_HAS_NO_CONNECTION,
+        Unlanded::Shadow => SHADOW_RUN_HAS_NO_CONNECTION,
         Unlanded::Lane => return None,
     };
     Some(format!("{tool_name} is refused: {why}"))
