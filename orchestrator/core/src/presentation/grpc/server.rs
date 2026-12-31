@@ -243,6 +243,43 @@ impl AegisRuntimeService {
         }
     }
 
+    /// The tenant whose patterns a call reads or stores: for a service
+    /// account the one it names, by the request's own `body_tenant` or else by
+    /// `x-tenant-id`; for any other caller its own, the only one it may name.
+    /// A service account that names none is refused: no tenant is meant then.
+    fn pattern_tenant<T>(
+        auth: Option<(UserIdentity, TenantId, ScopeGuard)>,
+        request: &Request<T>,
+        body_tenant: &str,
+    ) -> Result<String, Status> {
+        let Some((identity, tenant_id, _)) = auth else {
+            return Ok(body_tenant.to_string());
+        };
+        if !matches!(identity.identity_kind, IdentityKind::ServiceAccount { .. }) {
+            let own = tenant_id.to_string();
+            if body_tenant.is_empty() || body_tenant == own {
+                return Ok(own);
+            }
+            return Err(Status::permission_denied("tenant mismatch"));
+        }
+        let header = request
+            .metadata()
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok());
+        let named = [Some(body_tenant), header]
+            .into_iter()
+            .flatten()
+            .find(|named| !named.is_empty())
+            .ok_or_else(|| {
+                Status::invalid_argument(
+                    "a service account names the tenant, in tenant_id or x-tenant-id",
+                )
+            })?;
+        TenantId::from_realm_slug(named)
+            .map(|tenant| tenant.to_string())
+            .map_err(|_| Status::invalid_argument("the tenant named is not a tenant's name"))
+    }
+
     /// Refuse an authenticated caller other than a service account: `method`
     /// acts on a tenant or resource its request names, which only the
     /// workflow worker's service account may do (ITEM-73), as
@@ -1890,34 +1927,9 @@ impl AegisRuntime for AegisRuntimeService {
         // patterns belonging to other tenants. Mirrors the SEAL-side fix
         // landed in 9a13cf4 — gRPC Cortex proxy was missed.
         let auth = self.authorize(&request, "QueryCortexPatterns").await?;
-        let authenticated_tenant = match auth {
-            Some((id, tid, _)) => {
-                let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
-                if matches!(
-                    id.identity_kind,
-                    crate::domain::iam::IdentityKind::ServiceAccount { .. }
-                ) {
-                    Some((effective_tid, true))
-                } else {
-                    Some((tid, false))
-                }
-            }
-            None => None,
-        };
+        let resolved_tenant_id =
+            Self::pattern_tenant(auth, &request, &request.get_ref().tenant_id)?;
         let req = request.into_inner();
-
-        let resolved_tenant_id = match &authenticated_tenant {
-            Some((tid, may_delegate)) => {
-                if req.tenant_id.is_empty() {
-                    tid.to_string()
-                } else if req.tenant_id == tid.to_string() || *may_delegate {
-                    req.tenant_id
-                } else {
-                    return Err(Status::permission_denied("tenant mismatch"));
-                }
-            }
-            None => req.tenant_id,
-        };
 
         let Some(cortex_client) = self.cortex_client.as_ref().filter(|c| c.has_answered()) else {
             tracing::debug!("QueryCortexPatterns called in memoryless mode — returning empty");
@@ -1968,34 +1980,9 @@ impl AegisRuntime for AegisRuntimeService {
         // caller-supplied `req.tenant_id` to the authenticated tenant before
         // forwarding to Cortex.
         let auth = self.authorize(&request, "StoreCortexPattern").await?;
-        let authenticated_tenant = match auth {
-            Some((id, tid, _)) => {
-                let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
-                if matches!(
-                    id.identity_kind,
-                    crate::domain::iam::IdentityKind::ServiceAccount { .. }
-                ) {
-                    Some((effective_tid, true))
-                } else {
-                    Some((tid, false))
-                }
-            }
-            None => None,
-        };
+        let resolved_tenant_id =
+            Self::pattern_tenant(auth, &request, &request.get_ref().tenant_id)?;
         let req = request.into_inner();
-
-        let resolved_tenant_id = match &authenticated_tenant {
-            Some((tid, may_delegate)) => {
-                if req.tenant_id.is_empty() {
-                    tid.to_string()
-                } else if req.tenant_id == tid.to_string() || *may_delegate {
-                    req.tenant_id
-                } else {
-                    return Err(Status::permission_denied("tenant mismatch"));
-                }
-            }
-            None => req.tenant_id,
-        };
 
         let Some(cortex_client) = self.cortex_client.as_ref().filter(|c| c.has_answered()) else {
             tracing::debug!("StoreCortexPattern called in memoryless mode — returning noop");
@@ -5225,6 +5212,10 @@ mod tests {
         }
 
         fn build_service_with_auth() -> AegisRuntimeService {
+            build_service_as(tenant_a_identity())
+        }
+
+        fn build_service_as(identity: UserIdentity) -> AegisRuntimeService {
             let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
                 execution_id: ExecutionId::new(),
                 stream_events: Vec::new(),
@@ -5233,9 +5224,7 @@ mod tests {
             });
             let validation_service = test_validation_service(execution_service.clone());
             let auth = GrpcIamAuthInterceptor::new(
-                Arc::new(StaticIdentityProvider {
-                    identity: tenant_a_identity(),
-                }),
+                Arc::new(StaticIdentityProvider { identity }),
                 &crate::domain::node_config::GrpcAuthConfig {
                     enabled: true,
                     exempt_methods: vec![],
@@ -5249,6 +5238,105 @@ mod tests {
             req.metadata_mut()
                 .insert("authorization", "Bearer test-token".parse().unwrap());
             req
+        }
+
+        fn worker_identity() -> UserIdentity {
+            UserIdentity {
+                sub: "worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn a_query(tenant_id: &str) -> QueryCortexPatternsRequest {
+            QueryCortexPatternsRequest {
+                error_signature: "sig".to_string(),
+                error_type: None,
+                limit: None,
+                min_success_score: None,
+                tenant_id: tenant_id.to_string(),
+            }
+        }
+
+        fn a_pattern(tenant_id: &str) -> StoreCortexPatternRequest {
+            StoreCortexPatternRequest {
+                error_signature: "sig".to_string(),
+                error_type: "type".to_string(),
+                error_message: "msg".to_string(),
+                solution_approach: "approach".to_string(),
+                solution_code: None,
+                agent_id: None,
+                tags: vec![],
+                tenant_id: tenant_id.to_string(),
+            }
+        }
+
+        fn naming<T>(tenant: &str, payload: T) -> Request<T> {
+            let mut request = make_request(payload);
+            if !tenant.is_empty() {
+                request
+                    .metadata_mut()
+                    .insert("x-tenant-id", tenant.parse().unwrap());
+            }
+            request
+        }
+
+        /// A service account reads and stores patterns for a tenant it names,
+        /// in the request or in the header, and for no other.
+        #[tokio::test]
+        async fn a_service_account_names_the_tenant_of_a_pattern() {
+            let service = build_service_as(worker_identity());
+            for (body, header, refused) in [
+                ("", "", true),
+                ("Not A Tenant", "", true),
+                ("", "Not A Tenant", true),
+                ("acme", "", false),
+                ("", "acme", false),
+            ] {
+                let query = service
+                    .query_cortex_patterns(naming(header, a_query(body)))
+                    .await
+                    .err();
+                let store = service
+                    .store_cortex_pattern(naming(header, a_pattern(body)))
+                    .await
+                    .err();
+                let expected = refused.then_some(tonic::Code::InvalidArgument);
+                for (call, answer) in [("query", query), ("store", store)] {
+                    assert_eq!(
+                        answer.map(|e| e.code()),
+                        expected,
+                        "{call}, body {body:?}, header {header:?}"
+                    );
+                }
+            }
+        }
+
+        /// The tenant that goes on to Cortex.
+        #[tokio::test]
+        async fn a_pattern_goes_to_the_tenant_named_or_the_callers_own() {
+            let own = TenantId::for_consumer_user("user-a-sub").unwrap().to_string();
+            for (identity, body, header, tenant) in [
+                (worker_identity(), "acme", "", "acme"),
+                (worker_identity(), "", "acme", "acme"),
+                (worker_identity(), "acme", "other", "acme"),
+                (tenant_a_identity(), "", "", own.as_str()),
+                (tenant_a_identity(), "", "acme", own.as_str()),
+            ] {
+                let service = build_service_as(identity);
+                let request = naming(header, a_query(body));
+                let auth = service
+                    .authorize(&request, "QueryCortexPatterns")
+                    .await
+                    .unwrap();
+                let named = AegisRuntimeService::pattern_tenant(auth, &request, body).unwrap();
+                assert_eq!(named, tenant, "body {body:?}, header {header:?}");
+            }
         }
 
         #[tokio::test]
