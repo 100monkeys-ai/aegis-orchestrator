@@ -10,6 +10,7 @@
 //! - **Purpose:** Implements validation event tests
 
 use aegis_orchestrator_core::application::agent::AgentLifecycleService;
+use aegis_orchestrator_core::application::dispatch_capability::DispatchCapabilities;
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::validation_service::ValidationService;
 use aegis_orchestrator_core::domain::agent::{
@@ -445,6 +446,8 @@ struct StoredExecutionsService {
     /// The identity each top-level start was made by.
     top_level_callers:
         std::sync::Mutex<Vec<Option<aegis_orchestrator_core::domain::iam::UserIdentity>>>,
+    /// Whether each start, of either kind, was a judge's.
+    judge_marks: std::sync::Mutex<Vec<Option<bool>>>,
 }
 
 impl StoredExecutionsService {
@@ -454,7 +457,20 @@ impl StoredExecutionsService {
             child_starts: std::sync::Mutex::new(Vec::new()),
             top_level_starts: std::sync::Mutex::new(Vec::new()),
             top_level_callers: std::sync::Mutex::new(Vec::new()),
+            judge_marks: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Mint the run's grant as a launch does, and keep what it says.
+    fn launch(&self) -> ExecutionId {
+        let id = ExecutionId::new();
+        let customer = aegis_orchestrator_core::domain::shared_kernel::TenantId::consumer();
+        let _grant = DispatchCapabilities::global().mint(id, customer);
+        self.judge_marks
+            .lock()
+            .unwrap()
+            .push(DispatchCapabilities::global().started_as_judge(&id));
+        id
     }
 }
 
@@ -470,7 +486,7 @@ impl ExecutionService for StoredExecutionsService {
             anyhow::bail!("Parent execution {parent_execution_id} not found");
         }
         self.child_starts.lock().unwrap().push(parent_execution_id);
-        Ok(ExecutionId::new())
+        Ok(self.launch())
     }
     async fn start_execution(
         &self,
@@ -487,7 +503,7 @@ impl ExecutionService for StoredExecutionsService {
             .lock()
             .unwrap()
             .push((input, security_context_name));
-        Ok(ExecutionId::new())
+        Ok(self.launch())
     }
     async fn start_execution_with_id(
         &self,
@@ -639,6 +655,7 @@ async fn a_judge_whose_parent_is_in_no_repository_runs_top_level_in_the_callers_
     assert!(consensus.final_score > 0.9, "consensus: {consensus:?}");
 
     assert!(exec_service.child_starts.lock().unwrap().is_empty());
+    assert_eq!(*exec_service.judge_marks.lock().unwrap(), vec![Some(true)]);
     let starts = exec_service.top_level_starts.lock().unwrap();
     assert_eq!(starts.len(), 1, "the judge starts once, top-level");
     let (input, security_context_name) = &starts[0];
@@ -770,5 +787,6 @@ async fn a_judge_whose_parent_is_stored_stays_its_child() {
         .expect("a judge of a stored parent reaches a consensus");
 
     assert_eq!(*exec_service.child_starts.lock().unwrap(), vec![parent]);
+    assert_eq!(*exec_service.judge_marks.lock().unwrap(), vec![Some(true)]);
     assert!(exec_service.top_level_starts.lock().unwrap().is_empty());
 }

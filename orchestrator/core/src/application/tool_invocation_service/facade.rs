@@ -3239,15 +3239,19 @@ impl ToolInvocationService {
                             };
 
                             // Start the single iteration judge as child execution
-                            let exec_id = self
-                                .execution_service
-                                .start_child_execution(judge_id, input, execution_id)
-                                .await
-                                .map_err(|e| {
-                                    SealSessionError::InternalError(format!(
-                                        "Failed to spawn judge child execution: {e}"
-                                    ))
-                                })?;
+                            let exec_id = crate::application::dispatch_capability::as_judge(
+                                self.execution_service.start_child_execution(
+                                    judge_id,
+                                    input,
+                                    execution_id,
+                                ),
+                            )
+                            .await
+                            .map_err(|e| {
+                                SealSessionError::InternalError(format!(
+                                    "Failed to spawn judge child execution: {e}"
+                                ))
+                            })?;
 
                             let poll_interval_ms = JUDGE_POLL_INTERVAL_MS;
                             let timeout_ms = timeout_seconds.saturating_mul(1000);

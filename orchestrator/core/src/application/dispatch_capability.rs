@@ -23,6 +23,11 @@
 //!
 //! A live token also names the customer its execution runs for, by which
 //! the places for large request bodies are counted.
+//!
+//! Beside the token the registry keeps whether the run was started as a judge
+//! of another ([`as_judge`]), which its starter says and nothing in the run
+//! can change. The inner loop reads it to hold a judge's commands to their
+//! time.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -40,12 +45,31 @@ pub const DISPATCH_TOKEN_HEADER: &str = "x-aegis-dispatch-token";
 /// The container environment variable carrying the token.
 pub const DISPATCH_TOKEN_ENV: &str = "AEGIS_DISPATCH_TOKEN";
 
+tokio::task_local! {
+    /// Set while a judge is being started ([`as_judge`]).
+    static STARTING_A_JUDGE: ();
+}
+
+/// Run `start`, which starts one execution, as the start of a judge: the
+/// grant minted in it says so for as long as the run lives.
+pub async fn as_judge<F: std::future::Future>(start: F) -> F::Output {
+    STARTING_A_JUDGE.scope((), start).await
+}
+
+/// Whether the caller runs inside [`as_judge`]. A task spawned there does not:
+/// a start that goes on in one carries the answer along.
+pub fn starting_a_judge() -> bool {
+    STARTING_A_JUDGE.try_with(|_| ()).is_ok()
+}
+
 /// What is kept of an execution's token.
 struct Held {
     /// Its SHA-256.
     digest: [u8; 32],
     /// Whom the execution runs for.
     customer: TenantId,
+    /// Whether the execution was started as a judge.
+    judge: bool,
 }
 
 /// The tokens of the executions this process runs, by their SHA-256.
@@ -94,16 +118,31 @@ impl DispatchCapabilities {
     }
 
     /// Mint the token of `execution_id`, which runs for `customer`, replacing
-    /// any it had.
+    /// any it had, as the start it is called in was made
+    /// ([`starting_a_judge`]).
     pub fn mint(&'static self, execution_id: ExecutionId, customer: TenantId) -> DispatchGrant {
+        self.mint_for(execution_id, customer, starting_a_judge())
+    }
+
+    /// [`Self::mint`] for a start that already read whether it is a judge's.
+    pub fn mint_for(
+        &'static self,
+        execution_id: ExecutionId,
+        customer: TenantId,
+        judge: bool,
+    ) -> DispatchGrant {
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let digest = digest(&token);
-        self.held
-            .lock()
-            .expect("dispatch registry")
-            .insert(execution_id, Held { digest, customer });
+        self.held.lock().expect("dispatch registry").insert(
+            execution_id,
+            Held {
+                digest,
+                customer,
+                judge,
+            },
+        );
         DispatchGrant {
             execution_id,
             token,
@@ -135,6 +174,16 @@ impl DispatchCapabilities {
             .values()
             .find(|held| bool::from(held.digest.ct_eq(&digest)));
         holder.map(|held| held.customer.clone())
+    }
+
+    /// Whether `execution_id` was started as a judge; `None` when it holds no
+    /// grant here, and then nothing is known of how it was started.
+    pub fn started_as_judge(&self, execution_id: &ExecutionId) -> Option<bool> {
+        self.held
+            .lock()
+            .expect("dispatch registry")
+            .get(execution_id)
+            .map(|held| held.judge)
     }
 
     /// Revoke `execution_id`'s token.
@@ -205,6 +254,19 @@ mod tests {
         let held = r.held.lock().unwrap().get(&a).unwrap().digest;
         assert_eq!(held, digest(grant.token()));
         assert_ne!(&held[..], grant.token().as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_grant_minted_in_a_judges_start_is_a_judges() {
+        let r = registry();
+        let judge = ExecutionId::new();
+        let other = ExecutionId::new();
+        let grant = as_judge(async { r.mint(judge, TenantId::consumer()) }).await;
+        let _other = r.mint(other, TenantId::consumer());
+        assert_eq!(r.started_as_judge(&judge), Some(true));
+        assert_eq!(r.started_as_judge(&other), Some(false));
+        drop(grant);
+        assert_eq!(r.started_as_judge(&judge), None, "no grant, no answer");
     }
 
     #[test]

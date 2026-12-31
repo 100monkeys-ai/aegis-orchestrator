@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::application::agent::AgentLifecycleService;
+use crate::application::dispatch_capability::{as_judge, DispatchCapabilities, DispatchGrant};
 use crate::domain::agent::{Agent, AgentManifest, AgentStatus};
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{Execution, ExecutionInput, Iteration, IterationError};
@@ -61,6 +62,8 @@ const BOUND: usize = 15_000;
 struct Records(
     StdMutex<HashMap<ExecutionId, Execution>>,
     StdMutex<Vec<ExecutionEvent>>,
+    /// Whether each child run asked for was started as a judge.
+    StdMutex<Vec<Option<bool>>>,
 );
 
 impl Records {
@@ -125,7 +128,11 @@ impl ExecutionService for Records {
         _: ExecutionInput,
         _: ExecutionId,
     ) -> anyhow::Result<ExecutionId> {
-        anyhow::bail!("not exercised")
+        let id = ExecutionId::new();
+        let _grant = DispatchCapabilities::global().mint(id, TenantId::default());
+        let mark = DispatchCapabilities::global().started_as_judge(&id);
+        self.2.lock().unwrap().push(mark);
+        anyhow::bail!("no child is run here")
     }
     async fn get_execution_for_tenant(
         &self,
@@ -880,6 +887,8 @@ struct World {
     volume_records: Arc<crate::infrastructure::repositories::InMemoryVolumeRepository>,
     /// The bus the tool events are published on.
     tool_events: Arc<EventBus>,
+    /// The run's grant on the dispatch gateway, which its launch mints.
+    grant: Option<DispatchGrant>,
 }
 
 async fn world(agent: Agent, turns: Vec<Turn>) -> World {
@@ -972,6 +981,7 @@ async fn world_full(
         InnerLoopService::new(Arc::new(tools), records.clone(), Arc::new(registry))
             .with_context_source(alias_table()),
     );
+    let grant = DispatchCapabilities::global().mint(execution_id, agent.tenant_id.clone());
     World {
         records,
         inner_loop,
@@ -981,6 +991,7 @@ async fn world_full(
         volumes,
         volume_records,
         tool_events,
+        grant: Some(grant),
     }
 }
 
@@ -2522,6 +2533,164 @@ spec:
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// How long a judge's command may run (AEGIS ADR-049 D4, ADR-040)
+// ---------------------------------------------------------------------------
+
+/// The agent of a one-hour try, so its clock leaves a command its time.
+fn an_hours_agent() -> Agent {
+    agent("3600s", 30)
+}
+
+fn labelled_judge(mut agent: Agent) -> Agent {
+    agent
+        .manifest
+        .metadata
+        .labels
+        .insert("role".to_string(), "judge".to_string());
+    agent
+}
+
+/// A world whose model runs one command with `args` beside its line.
+async fn asking_for(agent: Agent, args: Value) -> World {
+    let mut call = json!({"command": "echo done", "cwd": "/tmp"});
+    call.as_object_mut()
+        .unwrap()
+        .extend(args.as_object().unwrap().clone());
+    let w = world(agent, vec![run_command(call)]).await;
+    w.records.update(w.execution_id, |e| {
+        e.start_iteration("count the ticks".to_string()).unwrap();
+    });
+    w
+}
+
+impl World {
+    /// This world's run, launched by a judge's start.
+    async fn started_as_judge(mut self) -> Self {
+        let id = self.execution_id;
+        let customer = self.agent.tenant_id.clone();
+        // The first grant goes first: dropping it revokes the run's entry.
+        drop(self.grant.take());
+        let launch = async { DispatchCapabilities::global().mint(id, customer) };
+        self.grant = Some(as_judge(launch).await);
+        self
+    }
+
+    /// The seconds the command the model asks for is given.
+    async fn seconds_given(&self) -> u32 {
+        match self.generate().await.expect("the command is dispatched") {
+            OrchestratorMessage::Dispatch {
+                action: DispatchAction::Exec { timeout_secs, .. },
+                ..
+            } => timeout_secs,
+            other => panic!("no command was dispatched: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_started_as_a_judge_is_given_at_most_300_s_for_a_command() {
+    for (asked, given) in [
+        (json!({}), 300),
+        (json!({"timeout_secs": 5000}), 300),
+        (json!({"timeout_secs": 60}), 60),
+    ] {
+        // No label says that this agent judges.
+        let w = asking_for(an_hours_agent(), asked.clone())
+            .await
+            .started_as_judge()
+            .await;
+        assert_eq!(w.seconds_given().await, given, "asked {asked}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_labelled_a_judge_is_given_at_most_300_s_for_a_command() {
+    for asked in [json!({}), json!({"timeout_secs": 5000})] {
+        let w = asking_for(labelled_judge(an_hours_agent()), asked.clone()).await;
+        assert_eq!(w.seconds_given().await, 300, "asked {asked}");
+    }
+}
+
+/// A child run that judges nothing keeps the times it had, whatever its
+/// caller wrote into its input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_child_run_is_given_the_time_it_asks_for() {
+    for (asked, given) in [(json!({}), 600), (json!({"timeout_secs": 1200}), 1200)] {
+        let w = asking_for(an_hours_agent(), asked.clone()).await;
+        w.records.update(w.execution_id, |e| {
+            let parent = crate::domain::execution::ExecutionHierarchy::root(ExecutionId::new());
+            e.hierarchy =
+                crate::domain::execution::ExecutionHierarchy::child(&parent, e.id).unwrap();
+            e.input.input = json!({"validation_context": "semantic_judge"});
+        });
+        assert_eq!(w.seconds_given().await, given, "asked {asked}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_judges_command_still_ends_inside_its_try() {
+    let w = asking_for(agent("200s", 30), json!({}))
+        .await
+        .started_as_judge()
+        .await;
+    let given = w.seconds_given().await;
+    assert!((100..=160).contains(&given), "{given} s of a 200 s try");
+}
+
+/// Without its grant the loop cannot tell what a run was started as, so its
+/// command is not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_its_grant_is_given_no_command() {
+    let mut w = asking_for(an_hours_agent(), json!({})).await;
+    drop(w.grant.take());
+    let refused = w.generate().await.expect_err("a command was dispatched");
+    assert!(
+        refused.to_string().contains("holds no dispatch token"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_judge_is_told_why_its_command_was_stopped() {
+    let asked = DispatchAction::Exec {
+        command: "make test".to_string(),
+        args: Vec::new(),
+        cwd: "/workspace".to_string(),
+        env_additions: HashMap::new(),
+        timeout_secs: 600,
+        max_output_bytes: 1024,
+        stdin: None,
+    };
+    let (_, pending) = fit_command_to_try(asked, None, 0, chrono::Utc::now(), true).unwrap();
+    let stderr = "[AEGIS] Command timed out after 300s and was ended; its output until then is above.";
+    let stopped = command_result_as_produced(-1, "", stderr, false, Some(&pending));
+    assert_eq!(
+        stopped["timeout_notice"],
+        "[AEGIS] This command was stopped at 300 s, the longest a judge's command may run."
+    );
+    let ended = command_result_as_produced(0, "ok", "", false, Some(&pending));
+    assert!(ended.get("timeout_notice").is_none(), "{ended}");
+}
+
+/// The judge the tool gate asks before a call is started as a judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tool_gates_judge_is_started_as_a_judge() {
+    let w = world(
+        agent_executing(
+            "    tool_validation:\n      - type: semantic\n        judge_agent: the-judge\n        criteria: sound",
+        ),
+        vec![
+            run_command(json!({"command": "echo done", "cwd": "/tmp"})),
+            answer("not judged"),
+        ],
+    )
+    .await;
+    // The judge does not run here, so what the try answers is not asked.
+    let _ = w.generate().await;
+    assert_eq!(*w.records.2.lock().unwrap(), vec![Some(true)]);
 }
 
 /// A search of the empty workspace for `pattern`: a distinct call per

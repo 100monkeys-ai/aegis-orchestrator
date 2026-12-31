@@ -76,6 +76,7 @@
 //! ```
 
 use crate::application::agent::AgentLifecycleService;
+use crate::application::dispatch_capability::as_judge;
 use crate::application::execution::ExecutionService;
 use crate::application::work_apart;
 use crate::domain::agent::{AgentId, AgentManifest, ValidatorSpec};
@@ -803,10 +804,12 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
             ),
         ));
     }
-    let child_refused = match run
-        .service
-        .start_child_execution(run.judge_id, input.clone(), run.parent_execution_id)
-        .await
+    let child_refused = match as_judge(run.service.start_child_execution(
+        run.judge_id,
+        input.clone(),
+        run.parent_execution_id,
+    ))
+    .await
     {
         Ok(exec_id) => return Ok(exec_id),
         Err(e) => e,
@@ -820,15 +823,14 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         tenant_id = %run.tenant_id.as_str(),
         "Judge's parent execution is stored nowhere — starting the judge as a top-level execution"
     );
-    run.service
-        .start_execution(
-            run.judge_id,
-            in_tenant(input, run.tenant_id),
-            TOP_LEVEL_JUDGE_SECURITY_CONTEXT.to_string(),
-            Some(run.caller),
-        )
-        .await
-        .map_err(|e| judge_could_not_start(run.judge_name, e))
+    as_judge(run.service.start_execution(
+        run.judge_id,
+        in_tenant(input, run.tenant_id),
+        TOP_LEVEL_JUDGE_SECURITY_CONTEXT.to_string(),
+        Some(run.caller),
+    ))
+    .await
+    .map_err(|e| judge_could_not_start(run.judge_name, e))
 }
 
 /// The tenant of the stored execution `id`, or `None` when it is stored

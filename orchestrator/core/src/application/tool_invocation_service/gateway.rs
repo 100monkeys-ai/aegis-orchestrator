@@ -362,6 +362,19 @@ impl ToolInvocationService {
         Ok(crate::domain::agent::judge_verdict_schema(&agent.manifest).cloned())
     }
 
+    /// Whether the agent is labelled a judge.
+    pub(crate) async fn agent_is_labelled_judge(
+        &self,
+        tenant_id: &TenantId,
+        agent_id: AgentId,
+    ) -> anyhow::Result<bool> {
+        let agent = self
+            .agent_lifecycle
+            .get_agent_visible(tenant_id, agent_id)
+            .await?;
+        Ok(crate::domain::agent::is_labelled_judge(&agent.manifest))
+    }
+
     pub async fn get_available_tools_for_agent_in_context(
         &self,
         tenant_id: &TenantId,

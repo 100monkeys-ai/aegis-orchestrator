@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::Instrument;
 
+use crate::application::dispatch_capability::DispatchCapabilities;
 use crate::application::execution::ExecutionService;
 use crate::application::tool_invocation_service::ToolInvocationService;
 use crate::application::work_apart;
@@ -129,6 +130,9 @@ struct ExecutionContext {
     /// A judge's declared verdict schema, asked of the provider as
     /// structured output on a call that offers no tools (zaru ITEM-666).
     answer_schema: Option<Value>,
+    /// Whether the agent is labelled a judge. A run started as a judge is one
+    /// without the label too ([`DispatchCapabilities::started_as_judge`]).
+    labelled_judge: bool,
     pending_dispatch_id: Option<DispatchId>,
     pending_tool_call_id: Option<String>,
     trajectory: Vec<TrajectoryStep>,
@@ -620,7 +624,18 @@ fn facts_answer(files: &[(String, u64, String)]) -> String {
 struct PendingCommand {
     requested_timeout_secs: u32,
     timeout_secs: u32,
+    /// What the timeout was lowered for, when it was.
+    lowered_for: Option<LoweredFor>,
     max_output_bytes: u64,
+}
+
+/// Why a command was given less time than was asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoweredFor {
+    /// It is a judge's ([`MAX_JUDGE_COMMAND_SECS`]).
+    Judge,
+    /// It has to end inside its try.
+    Try,
 }
 
 pub struct InnerLoopService {
@@ -1006,6 +1021,16 @@ impl InnerLoopService {
                     }
                     None => None,
                 };
+                let labelled_judge = self
+                    .tool_invocation_service
+                    .agent_is_labelled_judge(&tenant_id, parsed_agent_id)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "loading agent {} for its role: {e}",
+                            parsed_agent_id.0
+                        )
+                    })?;
                 let answer_schema = self
                     .tool_invocation_service
                     .agent_answer_schema(&tenant_id, parsed_agent_id)
@@ -1160,6 +1185,7 @@ impl InnerLoopService {
                         max_tool_calls,
                         done_when,
                         answer_schema,
+                        labelled_judge,
                         pending_dispatch_id: None,
                         pending_tool_call_id: None,
                         trajectory: Vec::new(),
@@ -1825,6 +1851,31 @@ impl InnerLoopService {
                                     }
                                 }
 
+                                // What the run was started as is read where its command
+                                // is sent. A run whose grant is gone has ended, or was
+                                // never launched here: its command is not run.
+                                let Some(started_as_judge) = DispatchCapabilities::global()
+                                    .started_as_judge(&ExecutionId(uuid::Uuid::parse_str(
+                                        execution_id_str,
+                                    )?))
+                                else {
+                                    let sentence = format!(
+                                        "cmd.run was not run: execution {execution_id_str} holds no dispatch token"
+                                    );
+                                    self.publish_dispatch(
+                                        execution_id_str,
+                                        &next_ctx,
+                                        next_ctx.trajectory.len(),
+                                        &tool_call,
+                                        "fatal",
+                                        Some(sentence.clone()),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    return Err(anyhow::Error::new(TrySentence(sentence)));
+                                };
+
                                 // The command ends inside the try (retry-knows-what-failed, (b)).
                                 let now = chrono::Utc::now();
                                 let (action, pending) = match fit_command_to_try(
@@ -1832,6 +1883,7 @@ impl InnerLoopService {
                                     next_ctx.deadline,
                                     next_ctx.command_margin_secs,
                                     now,
+                                    started_as_judge || next_ctx.labelled_judge,
                                 ) {
                                     Ok(fitted) => fitted,
                                     Err(refusal) => {
@@ -3020,7 +3072,12 @@ pub fn command_margin_secs(llm_timeout_seconds: u64, iteration_bound: std::time:
         .min(iteration_bound.as_secs() / 2)
 }
 
-/// The command with its timeout lowered so that it ends `margin_secs` before
+/// The longest a judge's command may run, in seconds (AEGIS ADR-049 D4; the
+/// number is ADR-040's ceiling of a dispatched command).
+const MAX_JUDGE_COMMAND_SECS: u32 = 300;
+
+/// The command with its timeout lowered to [`MAX_JUDGE_COMMAND_SECS`] when it
+/// is a `judge`'s, and so that it ends `margin_secs` before
 /// the try's `deadline`, and what was asked for; or, when less than a second
 /// would be left to it, the text the model is given instead of running it.
 fn fit_command_to_try(
@@ -3028,6 +3085,7 @@ fn fit_command_to_try(
     deadline: Option<chrono::DateTime<chrono::Utc>>,
     margin_secs: u64,
     now: chrono::DateTime<chrono::Utc>,
+    judge: bool,
 ) -> Result<(DispatchAction, PendingCommand), String> {
     let DispatchAction::Exec {
         command,
@@ -3039,6 +3097,11 @@ fn fit_command_to_try(
         stdin,
     } = action;
     let mut fitted = timeout_secs;
+    let mut lowered_for = None;
+    if judge && fitted > MAX_JUDGE_COMMAND_SECS {
+        fitted = MAX_JUDGE_COMMAND_SECS;
+        lowered_for = Some(LoweredFor::Judge);
+    }
     if let Some(deadline) = deadline {
         let left = (deadline - now).num_seconds();
         let room = left - margin_secs as i64;
@@ -3050,7 +3113,11 @@ fn fit_command_to_try(
                 left.max(0)
             ));
         }
-        fitted = fitted.min(u32::try_from(room).unwrap_or(u32::MAX));
+        let room = u32::try_from(room).unwrap_or(u32::MAX);
+        if room < fitted {
+            fitted = room;
+            lowered_for = Some(LoweredFor::Try);
+        }
     }
     Ok((
         DispatchAction::Exec {
@@ -3065,6 +3132,7 @@ fn fit_command_to_try(
         PendingCommand {
             requested_timeout_secs: timeout_secs,
             timeout_secs: fitted,
+            lowered_for,
             max_output_bytes,
         },
     ))
@@ -3095,16 +3163,23 @@ fn command_result_as_produced(
         ));
     }
     if let Some(p) = pending {
-        if p.timeout_secs < p.requested_timeout_secs
-            && exit_code == -1
-            && stderr.contains(COMMAND_TIMED_OUT)
-        {
-            result["timeout_notice"] = serde_json::json!(format!(
-                "[AEGIS] This command's timeout was lowered from {} s to {} s so that it ends \
-                 inside this try's time limit, with time left for you to read this result and \
-                 act on it; the try itself ends at its limit whatever is running.",
-                p.requested_timeout_secs, p.timeout_secs
-            ));
+        if exit_code == -1 && stderr.contains(COMMAND_TIMED_OUT) {
+            let notice = p.lowered_for.map(|why| match why {
+                LoweredFor::Judge => format!(
+                    "[AEGIS] This command was stopped at {} s, the longest a judge's command may \
+                     run.",
+                    p.timeout_secs
+                ),
+                LoweredFor::Try => format!(
+                    "[AEGIS] This command's timeout was lowered from {} s to {} s so that it ends \
+                     inside this try's time limit, with time left for you to read this result and \
+                     act on it; the try itself ends at its limit whatever is running.",
+                    p.requested_timeout_secs, p.timeout_secs
+                ),
+            });
+            if let Some(notice) = notice {
+                result["timeout_notice"] = serde_json::json!(notice);
+            }
         }
     }
     result

@@ -714,6 +714,8 @@ struct StartRest {
     program_input: Option<String>,
     max_retries: u8,
     execution: Execution,
+    /// Whether this is the start of a judge, kept with its dispatch token.
+    judge: bool,
     identity: Option<UserIdentity>,
     /// The bindings the start left out because not every profile of the
     /// run holds them, for its start event (AEGIS ADR-140 Updates,
@@ -1247,9 +1249,9 @@ impl StandardExecutionService {
     }
 
     /// Drain this node (ADR-152 D5.9): from now on no new execution starts
-    /// here ([`NodeDraining`]); the runs this process supervises or is still
-    /// starting get up to `timeout` to end; whatever is left then is ended as
-    /// failed
+    /// here ([`NodeDraining`]), but for the children and the judges of work
+    /// already begun; the runs this process supervises or is still starting
+    /// get up to `timeout` to end; whatever is left then is ended as failed
     /// with [`crate::domain::execution::NODE_DRAINED_FAILURE_REASON`] (retryable, D5.8), its events
     /// published and its supervisor stopped. Returns how many ended by
     /// themselves and how many the drain ended.
@@ -6280,6 +6282,111 @@ mod tests {
                 child.input.input
             );
         }
+    }
+
+    /// Keeps what each run was started as, read when its container starts.
+    #[derive(Default)]
+    struct StartKindRuntime {
+        kinds: Mutex<Vec<Option<bool>>>,
+    }
+
+    impl StartKindRuntime {
+        async fn nth(&self, n: usize) -> Option<bool> {
+            for _ in 0..500 {
+                if let Some(kind) = self.kinds.lock().unwrap().get(n) {
+                    return *kind;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("run {n} started no container")
+        }
+    }
+
+    #[async_trait]
+    impl AgentRuntime for StartKindRuntime {
+        async fn spawn(&self, config: WorkerRuntimeConfig) -> Result<InstanceId, RuntimeError> {
+            let kind = crate::application::dispatch_capability::DispatchCapabilities::global()
+                .started_as_judge(&config.execution_id);
+            self.kinds.lock().unwrap().push(kind);
+            Ok(InstanceId::new("start-kind-instance"))
+        }
+
+        async fn execute(
+            &self,
+            id: &InstanceId,
+            input: TaskInput,
+        ) -> Result<TaskOutput, RuntimeError> {
+            TestRuntime::default().execute(id, input).await
+        }
+
+        async fn terminate(&self, _id: &InstanceId) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        async fn status(&self, id: &InstanceId) -> Result<InstanceStatus, RuntimeError> {
+            TestRuntime::default().status(id).await
+        }
+    }
+
+    /// A launch keeps what its run was started as beside the run's token, for
+    /// a child run and for a top-level one.
+    #[tokio::test]
+    async fn a_launch_keeps_whether_its_run_was_started_as_a_judge() {
+        use crate::application::dispatch_capability::as_judge;
+        let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+        let parent_agent = make_agent("parent-worker", None, None);
+        let child_agent = make_agent("child-worker", None, None);
+        let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        let agent_repo = Arc::new(InMemoryAgentRepository::new());
+        for agent in [&parent_agent, &child_agent] {
+            agent_repo.save_for_tenant(&tenant, agent).await.unwrap();
+        }
+        let execution_repo: Arc<dyn ExecutionRepository> =
+            Arc::new(InMemoryExecutionRepository::new());
+        execution_repo
+            .save_for_tenant(&tenant, &parent_execution)
+            .await
+            .unwrap();
+        let runtime = Arc::new(StartKindRuntime::default());
+        let service = StandardExecutionService::new(
+            agent_repo,
+            Arc::new(TestVolumeService {
+                volumes: HashMap::new(),
+            }),
+            Arc::new(Supervisor::new(runtime.clone())),
+            execution_repo,
+            Arc::new(EventBus::with_default_capacity()),
+            Arc::new(crate::domain::node_config::NodeConfigManifest::default()),
+        );
+        let task = || ExecutionInput {
+            intent: Some("task".to_string()),
+            input: serde_json::json!({ "tenant_id": "u-abc123" }),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let context = || "test-ctx".to_string();
+
+        as_judge(service.start_child_execution(child_agent.id, task(), parent_execution.id))
+            .await
+            .unwrap();
+        assert_eq!(runtime.nth(0).await, Some(true), "a judge's child start");
+        service
+            .start_child_execution(child_agent.id, task(), parent_execution.id)
+            .await
+            .unwrap();
+        assert_eq!(runtime.nth(1).await, Some(false), "another child start");
+        as_judge(service.start_execution(child_agent.id, task(), context(), None))
+            .await
+            .unwrap();
+        assert_eq!(runtime.nth(2).await, Some(true), "a judge's own start");
+        service
+            .start_execution(child_agent.id, task(), context(), None)
+            .await
+            .unwrap();
+        assert_eq!(runtime.nth(3).await, Some(false), "another start");
     }
 
     #[tokio::test]
@@ -11716,6 +11823,35 @@ mod tests {
         );
     }
 
+    /// A judge belongs to work this node has begun, and its mark is this
+    /// process's, so a draining node still starts it, as it starts a child.
+    #[tokio::test]
+    async fn a_draining_node_does_not_refuse_a_judge_as_new_work() {
+        let service = drain_service(Arc::new(InMemoryExecutionRepository::new()));
+        service.drain(std::time::Duration::ZERO).await;
+        let refused =
+            crate::application::dispatch_capability::as_judge(service.start_execution(
+                AgentId::new(),
+                ExecutionInput {
+                    intent: Some("judge".to_string()),
+                    input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                "aegis-system-operator".to_string(),
+                None,
+            ))
+            .await
+            .expect_err("no such agent");
+        assert!(
+            refused.downcast_ref::<NodeDraining>().is_none(),
+            "{refused}"
+        );
+    }
+
     /// A run that ends inside the drain time ends by itself; one still
     /// running when it runs out is ended `node_drained` and stopped.
     #[tokio::test(start_paused = true)]
@@ -13476,7 +13612,9 @@ impl StandardExecutionService {
         charge: &mut StartCharge,
     ) -> Result<ExecutionId> {
         let execution_id = imported_id.unwrap_or_default();
-        let draining = || self.draining.load(std::sync::atomic::Ordering::SeqCst);
+        // A judge is part of work this node has begun, as a child run is.
+        let judge = crate::application::dispatch_capability::starting_a_judge();
+        let draining = || !judge && self.draining.load(std::sync::atomic::Ordering::SeqCst);
         if draining() {
             return Err(anyhow!(NodeDraining));
         }
@@ -13964,6 +14102,7 @@ impl StandardExecutionService {
             program_input,
             max_retries,
             execution,
+            judge,
             identity: identity.cloned(),
             connections_dropped,
         };
@@ -14139,6 +14278,7 @@ impl StandardExecutionService {
             program_input,
             max_retries,
             mut execution,
+            judge,
             identity,
             connections_dropped,
         } = rest;
@@ -14364,7 +14504,7 @@ impl StandardExecutionService {
         // the supervising task below ends (dispatch_capability).
         let dispatch_grant =
             crate::application::dispatch_capability::DispatchCapabilities::global()
-                .mint(execution_id, tenant_id.clone());
+                .mint_for(execution_id, tenant_id.clone(), judge);
         env.insert(
             crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
             dispatch_grant.token().to_string(),
@@ -15171,12 +15311,18 @@ impl ExecutionService for StandardExecutionService {
         security_context_name: String,
         identity: Option<&UserIdentity>,
     ) -> Result<ExecutionId> {
-        let imported = match self
-            .place_on_peer(agent_id, &input, &security_context_name, identity)
-            .await
-        {
-            Placed::OnPeer(id) => return Ok(id),
-            Placed::Here(imported) => imported,
+        // That a run is a judge is known to this process alone, so a judge
+        // runs here, as a judge started as a child does.
+        let imported = if crate::application::dispatch_capability::starting_a_judge() {
+            None
+        } else {
+            match self
+                .place_on_peer(agent_id, &input, &security_context_name, identity)
+                .await
+            {
+                Placed::OnPeer(id) => return Ok(id),
+                Placed::Here(imported) => imported,
+            }
         };
         self.do_start_execution(
             imported,
