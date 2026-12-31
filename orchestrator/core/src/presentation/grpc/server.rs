@@ -1178,9 +1178,10 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<ExecuteContainerRunRequest>,
     ) -> Result<Response<ExecuteContainerRunResponse>, Status> {
         let auth = self.authorize(&request, "ExecuteContainerRun").await?;
-        // The tenant the step's run is read in (AEGIS ADR-141 F6): a
+        Self::service_account_only(&auth, "ExecuteContainerRun")?;
+        // The tenant the step's run is read in (AEGIS ADR-141 F6): the
         // service account's delegation, by `x-tenant-id` or else the
-        // request's own `tenant_id`; any other caller's own tenant.
+        // request's own `tenant_id`.
         let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
         // The worker's call the step is for, the same when it is sent again
         // (zaru ITEM-1946).
@@ -1341,6 +1342,7 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<RunRepositoryActionRequest>,
     ) -> Result<Response<RunRepositoryActionResponse>, Status> {
         let auth = self.authorize(&request, "RunRepositoryAction").await?;
+        Self::service_account_only(&auth, "RunRepositoryAction")?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1376,6 +1378,7 @@ impl AegisRuntime for AegisRuntimeService {
     ) -> Result<Response<crate::infrastructure::aegis_runtime_proto::RunHostActionResponse>, Status>
     {
         let auth = self.authorize(&request, "RunHostAction").await?;
+        Self::service_account_only(&auth, "RunHostAction")?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1416,6 +1419,7 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<RunImageGenerateRequest>,
     ) -> Result<Response<RunImageGenerateResponse>, Status> {
         let auth = self.authorize(&request, "RunImageGenerate").await?;
+        Self::service_account_only(&auth, "RunImageGenerate")?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1446,6 +1450,7 @@ impl AegisRuntime for AegisRuntimeService {
     ) -> Result<Response<RunImageBuildResponse>, Status> {
         use crate::application::run_image_build::{RunImageBuildInput, NO_IMAGE_BUILDS};
         let auth = self.authorize(&request, "RunImageBuild").await?;
+        Self::service_account_only(&auth, "RunImageBuild")?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -5758,6 +5763,95 @@ mod tests {
                 }))
                 .await;
             assert_eq!(code(&result), Some(tonic::Code::PermissionDenied));
+        }
+
+        /// The five calls that carry out a step of a run, each for a run the
+        /// request names, and what `caller` is answered.
+        async fn step_calls(
+            caller: fn() -> UserIdentity,
+        ) -> Vec<(&'static str, Option<tonic::Code>)> {
+            let run = uuid::Uuid::new_v4().to_string();
+            let service = service(caller(), None);
+            vec![
+                (
+                    "ExecuteContainerRun",
+                    code(
+                        &service
+                            .execute_container_run(with_token(ExecuteContainerRunRequest {
+                                execution_id: run.clone(),
+                                state_name: "BUILD".to_string(),
+                                ..Default::default()
+                            }))
+                            .await,
+                    ),
+                ),
+                (
+                    "RunRepositoryAction",
+                    code(
+                        &service
+                            .run_repository_action(with_token(RunRepositoryActionRequest {
+                                workflow_execution_id: run.clone(),
+                                action: "land".to_string(),
+                                ..Default::default()
+                            }))
+                            .await,
+                    ),
+                ),
+                (
+                    "RunHostAction",
+                    code(
+                        &service
+                            .run_host_action(with_token(
+                                crate::infrastructure::aegis_runtime_proto::RunHostActionRequest {
+                                    workflow_execution_id: run.clone(),
+                                    action: "host_state_plan".to_string(),
+                                    args_json: "{}".to_string(),
+                                    ..Default::default()
+                                },
+                            ))
+                            .await,
+                    ),
+                ),
+                (
+                    "RunImageGenerate",
+                    code(
+                        &service
+                            .run_image_generate(with_token(RunImageGenerateRequest {
+                                workflow_execution_id: run.clone(),
+                                ..Default::default()
+                            }))
+                            .await,
+                    ),
+                ),
+                (
+                    "RunImageBuild",
+                    code(
+                        &service
+                            .run_image_build(with_token(RunImageBuildRequest {
+                                workflow_execution_id: run.clone(),
+                                state_name: "BUILD".to_string(),
+                                ..Default::default()
+                            }))
+                            .await,
+                    ),
+                ),
+            ]
+        }
+
+        /// A step is carried out by the worker, for the run it belongs to; a
+        /// person starts, answers and cancels runs, and carries out no step.
+        #[tokio::test]
+        async fn a_person_carrying_out_a_step_of_a_run_is_refused() {
+            for (call, answer) in step_calls(consumer_user).await {
+                assert_eq!(answer, Some(tonic::Code::PermissionDenied), "{call}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_worker_may_carry_out_a_step_of_a_run() {
+            for (call, answer) in step_calls(worker_service_account).await {
+                assert_ne!(answer, Some(tonic::Code::PermissionDenied), "{call}");
+            }
         }
 
         #[tokio::test]
