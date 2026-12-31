@@ -1554,6 +1554,19 @@ impl Execution {
         }
     }
 
+    /// Let the run last `seconds` more from `now`, for its output handler:
+    /// the recorded bound grows to cover them and never shrinks, so neither
+    /// the container reaper nor the sweep ends the run while the handler is
+    /// at work.
+    pub fn allow_for_output_handler(&mut self, seconds: u64, now: DateTime<Utc>) {
+        let ran = u64::try_from((now - self.started_at).num_seconds()).unwrap_or(0);
+        let bound = self
+            .timeout_seconds
+            .unwrap_or(crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS);
+        let until_handled = ran.saturating_add(seconds).min(i64::MAX as u64);
+        self.timeout_seconds = Some(bound.max(until_handled));
+    }
+
     pub fn complete(&mut self) {
         self.status = ExecutionStatus::Completed;
         self.ended_at = Some(Utc::now());

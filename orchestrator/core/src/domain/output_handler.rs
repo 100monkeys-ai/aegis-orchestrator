@@ -6,7 +6,7 @@
 //! agent execution or workflow state completes. The handler is declared on the
 //! [`crate::domain::agent::AgentSpec`] or on individual workflow [`crate::domain::workflow::StateKind`]
 //! variants and is invoked by [`crate::application::output_handler_service::OutputHandlerService`]
-//! after the `ExecutionCompleted` event is published.
+//! before the run's end is recorded and told.
 //!
 //! ## Variants
 //!
@@ -24,13 +24,19 @@ use serde::{Deserialize, Serialize};
 use crate::domain::runtime::ContainerResources;
 use crate::domain::workflow::RetryConfig;
 
+/// How long an agent handler that names no `timeout_seconds` may take.
+pub const DEFAULT_AGENT_HANDLER_SECONDS: u64 = 300;
+
+/// How long a webhook that names no `timeout_seconds` may take.
+pub const DEFAULT_WEBHOOK_SECONDS: u64 = 30;
+
 /// Generalized egress handler fired after an agent execution or workflow state completes.
 ///
 /// The handler is declared as an optional field on [`crate::domain::agent::AgentSpec`]
 /// (`output_handler`) and on the `Agent`, `ContainerRun`, and `ParallelAgents`
 /// [`crate::domain::workflow::StateKind`] variants. It is invoked by
-/// [`crate::application::output_handler_service::OutputHandlerService`] immediately
-/// after execution completes.
+/// [`crate::application::output_handler_service::OutputHandlerService`] once the
+/// agent is done; the run ends after its handler has.
 ///
 /// When `required` is `true` on any variant, a handler failure marks the
 /// execution as failed. When `required` is `false` (the default), the handler
@@ -153,6 +159,21 @@ impl OutputHandlerConfig {
             OutputHandlerConfig::Container { .. } | OutputHandlerConfig::McpTool { .. } => None,
         };
         template.and_then(crate::domain::template_shape::refusal)
+    }
+
+    /// How long the handler may take at most, in seconds: its own
+    /// `timeout_seconds`, or its kind's default.
+    pub fn longest_seconds(&self) -> u64 {
+        match self {
+            OutputHandlerConfig::Agent {
+                timeout_seconds, ..
+            } => timeout_seconds.unwrap_or(DEFAULT_AGENT_HANDLER_SECONDS),
+            OutputHandlerConfig::Webhook {
+                timeout_seconds, ..
+            } => timeout_seconds.unwrap_or(DEFAULT_WEBHOOK_SECONDS),
+            // Refused at once: neither has an executor yet.
+            OutputHandlerConfig::Container { .. } | OutputHandlerConfig::McpTool { .. } => 0,
+        }
     }
 
     /// Returns `true` when handler failure should mark the parent execution as failed.

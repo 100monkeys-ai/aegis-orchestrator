@@ -7697,6 +7697,8 @@ struct TenantScopedTaskExecutionService {
     cancel_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
     delete_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
     list_called_with: std::sync::Mutex<Option<TenantId>>,
+    /// The runs below the execution that a cancel of it leaves going.
+    left_below: std::sync::Mutex<Vec<ExecutionId>>,
 }
 
 impl TenantScopedTaskExecutionService {
@@ -7707,6 +7709,7 @@ impl TenantScopedTaskExecutionService {
             cancel_called: std::sync::Mutex::new(None),
             delete_called: std::sync::Mutex::new(None),
             list_called_with: std::sync::Mutex::new(None),
+            left_below: std::sync::Mutex::default(),
         }
     }
 }
@@ -7768,6 +7771,14 @@ impl ExecutionService for TenantScopedTaskExecutionService {
     ) -> Result<()> {
         *self.cancel_called.lock().unwrap() = Some((tenant_id.clone(), id));
         if *tenant_id == self.stored_tenant && self.execution.id == id {
+            let left = self.left_below.lock().unwrap().clone();
+            if !left.is_empty() {
+                return Err(crate::application::cluster::LeftBelow {
+                    execution_id: id,
+                    left,
+                }
+                .into());
+            }
             Ok(())
         } else {
             anyhow::bail!("execution not found")
@@ -8333,6 +8344,43 @@ async fn aegis_task_cancel_of_an_ended_execution_answers_with_its_terminal_state
     };
     assert_eq!(payload["cancelled"], false, "payload: {payload}");
     assert_eq!(payload["status"], "failed", "payload: {payload}");
+}
+
+/// `aegis.task.cancel` of an execution that has stopped while a run below it
+/// goes on says both: cancelled, and which run is left.
+#[tokio::test]
+async fn aegis_task_cancel_names_the_runs_it_left_below_a_cancelled_execution() {
+    let tenant = TenantId::for_consumer_user("cancel-left-sub").unwrap();
+    let mut exec = make_execution_with_tenant(tenant.clone());
+    exec.status = crate::domain::execution::ExecutionStatus::Cancelled;
+    let exec_id = exec.id;
+    let left = ExecutionId::new();
+    let svc = Arc::new(TenantScopedTaskExecutionService::new(tenant.clone(), exec));
+    svc.left_below.lock().unwrap().push(left);
+    let service = build_task_service_with(svc);
+
+    let scope = consumer_tenant_scope(tenant);
+    let mut args = serde_json::json!({ "execution_id": exec_id.0.to_string() });
+    let ToolInvocationResult::Direct(payload) = service
+        .invoke_aegis_task_cancel_tool(&mut args, &scope)
+        .await
+        .expect("cancel tool returns a Direct payload")
+    else {
+        panic!("expected direct payload");
+    };
+    assert_eq!(payload["cancelled"], true, "payload: {payload}");
+    assert_eq!(payload["status"], "cancelled", "payload: {payload}");
+    assert_eq!(
+        payload["left_running"],
+        serde_json::json!([left.to_string()]),
+        "payload: {payload}"
+    );
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("has stopped") && e.contains(&left.to_string())),
+        "payload: {payload}"
+    );
 }
 
 /// Bug 2 — `aegis.task.remove` regression: a caller in tenant A must not

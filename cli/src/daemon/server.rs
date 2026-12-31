@@ -3345,6 +3345,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         };
 
+    // A workflow run that is cancelled leaves none of its agents at work.
+    let cancelled_run_agents = Arc::new(
+        aegis_orchestrator_core::application::cancelled_run_agents::CancelledRunAgents::new(
+            execution_service.clone(),
+            execution_repo.clone(),
+            workflow_execution_repo.clone(),
+        ),
+    );
+    cancelled_run_agents.clone().listen(&event_bus);
+
     let mut tool_invocation_service_builder =
         aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService::new(
             seal_session_repo.clone(),
@@ -3387,6 +3397,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             temporal_client_container: temporal_client_container.clone(),
             workflow_execution_repo: workflow_execution_repo.clone(),
             event_bus: event_bus.clone(),
+            run_agents: cancelled_run_agents.clone(),
             db_pool: db_pool.clone(),
         }))
         .with_agent_activity(Arc::new(DaemonAgentActivity {
@@ -5023,6 +5034,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         start_workflow_execution_use_case,
         workflow_repo: workflow_repo.clone(),
         workflow_execution_repo: workflow_execution_repo.clone(),
+        run_agents: cancelled_run_agents.clone(),
         global_scope_audit: global_scope_audit.clone(),
         workflow_scope_service,
         agent_scope_service,
@@ -6065,7 +6077,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                         joined.membership.process(),
                         event_bus.clone(),
-                    ),
+                    )
+                    .with_canceller(execution_service.clone()),
                 );
                 duty_runner.register(
                     aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::EXECUTION_ADOPTION,
@@ -7460,6 +7473,30 @@ models:
                 1,
                 "the git repository service is not given its left-behind store once: {wiring}"
             );
+        }
+    }
+
+    /// The daemon cancels the agents of a cancelled workflow run: one
+    /// canceller hears every such end, and the tool's cancel and the route's
+    /// are given the same one. The adoption of a dead node's runs is given the
+    /// execution service, for the runs below a cancelled one. Read from
+    /// start_daemon's own source, as the wiring below is; what each does is
+    /// proved where it is written.
+    #[test]
+    fn the_daemon_wires_what_cancels_the_runs_a_cancel_leaves() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        for (wiring, times) in [
+            ("cancelled_run_agents::CancelledRunAgents::new(", 1),
+            ("cancelled_run_agents.clone().listen(&event_bus);", 1),
+            ("run_agents: cancelled_run_agents.clone(),", 2),
+            (".with_canceller(execution_service.clone()),", 1),
+        ] {
+            assert_eq!(body.matches(wiring).count(), times, "{wiring}");
         }
     }
 

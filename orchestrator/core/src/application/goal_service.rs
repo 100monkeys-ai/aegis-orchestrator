@@ -39,6 +39,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::application::cluster::LeftBelow;
 use crate::domain::events::GoalEvent;
 use crate::domain::execution::{ExecutionId, ProducedFile};
 use crate::domain::goal::{
@@ -284,8 +285,13 @@ pub trait GoalWorld: Send + Sync {
     /// Cancel one execution of the goal, as the goal's user: an agent
     /// execution (a bound one, or the round's judge) as `aegis.task.cancel`
     /// cancels one, a workflow or intent execution as `aegis.workflow.cancel`
-    /// cancels one (U33, U33a). A world that can cancel nothing says so.
-    async fn cancel_execution(&self, _goal: &Goal, bound: &BoundExecution) -> Result<(), String> {
+    /// cancels one (U33, U33a). `Some` when the execution has stopped but
+    /// not every run below it. A world that can cancel nothing says so.
+    async fn cancel_execution(
+        &self,
+        _goal: &Goal,
+        bound: &BoundExecution,
+    ) -> Result<Option<LeftBelow>, String> {
         Err(format!(
             "this orchestrator cannot cancel execution {}",
             bound.execution_id
@@ -849,7 +855,12 @@ impl GoalService {
                 kind: BoundKind::Agent,
                 started_at: evaluation.created_at,
             };
-            if let Err(e) = world.cancel_execution(&current, &target).await {
+            let failure = match world.cancel_execution(&current, &target).await {
+                Ok(None) => None,
+                Ok(Some(left)) => Some(left.to_string()),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = failure {
                 tracing::warn!(goal_id = %goal.id, judge = %judge, error = %e, "A judge started as its goal closed could not be cancelled");
                 return Ok(Attempt::Stopped(self.closed_answer(world, &current).await?));
             }
@@ -1345,6 +1356,7 @@ impl GoalService {
                 .await?;
         let mut cancelled = Vec::new();
         let mut failed = Vec::new();
+        let mut left_below = Vec::new();
         // The round's judge in flight is cancelled; its evaluation ends with
         // the reason as its fault and decides no round.
         for mut evaluation in self.repo.list_evaluations(goal.id).await? {
@@ -1365,7 +1377,14 @@ impl GoalService {
                 started_at: evaluation.created_at,
             };
             match world.cancel_execution(&goal, &target).await {
-                Ok(()) => cancelled.push(judge),
+                Ok(None) => cancelled.push(judge),
+                Ok(Some(left)) => {
+                    // Left in flight as well, so the next cancel tries what
+                    // is left below it.
+                    cancelled.push(judge);
+                    left_below.push(left);
+                    continue;
+                }
                 Err(e) => {
                     // C3, finding 6: left in flight, so the next cancel tries
                     // the judge again.
@@ -1380,15 +1399,24 @@ impl GoalService {
         }
         // Every bound execution that has not ended is cancelled, by its kind;
         // one whose row cannot be read is asked to cancel too, so no work the
-        // person stopped is left running on a failed read.
+        // person stopped is left running on a failed read. So is an agent that
+        // was cancelled before: a run below it may have been left going.
         for bound in self.repo.list_bound(goal.id).await? {
+            let mut had_stopped = false;
             if let Some(view) = world.read_execution(&goal, &bound).await {
-                if matches!(view.status.as_str(), "completed" | "failed" | "cancelled") {
-                    continue;
+                match view.status.as_str() {
+                    "cancelled" if matches!(bound.kind, BoundKind::Agent) => had_stopped = true,
+                    "completed" | "failed" | "cancelled" => continue,
+                    _ => {}
                 }
             }
             match world.cancel_execution(&goal, &bound).await {
-                Ok(()) => cancelled.push(bound.execution_id),
+                Ok(left) => {
+                    if !had_stopped {
+                        cancelled.push(bound.execution_id);
+                    }
+                    left_below.extend(left);
+                }
                 Err(e) => {
                     tracing::warn!(
                         goal_id = %goal.id,
@@ -1409,11 +1437,14 @@ impl GoalService {
         let goal = self.reload(goal.id).await?;
         let mut answer = self.closed_answer(world, &goal).await?;
         // C3, finding 3: `cancelled` only when the goal is cancelled and
-        // every cancel this call made succeeded; each that failed is listed.
-        answer["cancelled"] = json!(goal.state == GoalState::Cancelled && failed.is_empty());
+        // every cancel this call made succeeded; each that failed is listed,
+        // and so is each run left going below one that stopped.
+        let all_stopped = failed.is_empty() && left_below.is_empty();
+        answer["cancelled"] = json!(goal.state == GoalState::Cancelled && all_stopped);
         let ids = |ids: &[ExecutionId]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
         answer["cancelled_executions"] = json!(ids(&cancelled));
         answer["failed_executions"] = json!(ids(&failed));
+        name_left_below(&mut answer, &left_below);
         Ok(answer)
     }
 
@@ -1472,9 +1503,10 @@ impl GoalService {
         }
         let mut answer = self.closed_answer(world, &goal).await?;
         match world.cancel_execution(&goal, &bound).await {
-            Ok(()) => {
+            Ok(left) => {
                 tracing::info!(goal_id = %goal.id, execution_id = %bound.execution_id, "Work bound after its goal closed was cancelled");
                 answer["cancelled_executions"] = json!([bound.execution_id.to_string()]);
+                name_left_below(&mut answer, left.as_slice());
             }
             Err(e) => {
                 tracing::warn!(goal_id = %goal.id, execution_id = %bound.execution_id, error = %e, "Work bound after its goal closed could not be cancelled");
@@ -1588,6 +1620,19 @@ impl GoalService {
             evaluated_at: (self.clock)(),
         });
     }
+}
+
+/// Names in `answer` the runs that go on below executions that have stopped,
+/// as `aegis.task.cancel` names them; nothing when there are none.
+fn name_left_below(answer: &mut Value, left_below: &[LeftBelow]) {
+    if left_below.is_empty() {
+        return;
+    }
+    let runs = left_below.iter().flat_map(|below| &below.left);
+    let runs: Vec<String> = runs.map(ToString::to_string).collect();
+    let said: Vec<String> = left_below.iter().map(ToString::to_string).collect();
+    answer["left_running"] = json!(runs);
+    answer["error"] = json!(said.join(" "));
 }
 
 /// Why a cancel path did not answer success (U33a).
@@ -1921,6 +1966,9 @@ mod tests {
         close_on_read_number: Mutex<Option<(usize, Arc<InMemoryGoalRepository>, GoalId)>>,
         /// U33 (C3 findings 3, 6): a cancel of one of these fails, once.
         failing_cancels: Mutex<Vec<ExecutionId>>,
+        /// A cancel of the first stops it and leaves the second, below it,
+        /// going, once.
+        leaving: Mutex<HashMap<ExecutionId, ExecutionId>>,
     }
 
     impl World {
@@ -2082,7 +2130,11 @@ mod tests {
                 Judge::Fails => JudgeProgress::Ended("failed".to_string()),
             }
         }
-        async fn cancel_execution(&self, _: &Goal, b: &BoundExecution) -> Result<(), String> {
+        async fn cancel_execution(
+            &self,
+            _: &Goal,
+            b: &BoundExecution,
+        ) -> Result<Option<LeftBelow>, String> {
             {
                 let mut failing = self.failing_cancels.lock().unwrap();
                 if let Some(at) = failing.iter().position(|id| *id == b.execution_id) {
@@ -2104,7 +2156,11 @@ mod tests {
             {
                 judge.1 = Judge::Fails;
             }
-            Ok(())
+            let left = self.leaving.lock().unwrap().remove(&b.execution_id);
+            Ok(left.map(|left| LeftBelow {
+                execution_id: b.execution_id,
+                left: vec![left],
+            }))
         }
     }
 
@@ -4043,6 +4099,34 @@ mod tests {
         assert_eq!(h.stored(&goal).await.state, GoalState::Cancelled);
     }
 
+    /// A bound execution that has stopped while a run below it goes on is
+    /// listed as cancelled, not as failed, and the run left is named; the next
+    /// cancel tries it again.
+    #[tokio::test]
+    async fn a_run_left_below_a_stopped_execution_is_named_apart_from_the_failed_ones() {
+        let h = Harness::new();
+        let world = World::default();
+        let (goal, agent, workflow) = goal_with_running_work(&h, &world).await;
+        let left = ExecutionId::new();
+        world.leaving.lock().unwrap().insert(agent, left);
+        let cancel = || h.service.cancel(&world, &h.caller, goal.id, None);
+
+        let first = cancel().await.unwrap();
+        assert_eq!(first["cancelled"], false, "{first}");
+        assert_eq!(first["left_running"], json!([left.to_string()]), "{first}");
+        assert_eq!(first["failed_executions"], json!([]), "{first}");
+        let stopped = first["cancelled_executions"].as_array().unwrap();
+        for id in [agent, workflow] {
+            assert!(stopped.contains(&json!(id.to_string())), "{first}");
+        }
+        let error = first["error"].as_str().unwrap_or_default();
+        assert!(error.contains(&left.to_string()), "{first}");
+
+        let second = cancel().await.unwrap();
+        assert_eq!(second["cancelled"], true, "{second}");
+        assert_eq!(second.get("left_running"), None, "{second}");
+    }
+
     /// Finding 4: a cancel path whose goal cannot be closed says so, naming
     /// the goal; the execution's cancel stands.
     #[tokio::test]
@@ -4157,6 +4241,37 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| !e.is_running()));
+    }
+
+    /// A bound agent whose cancel left a run below it going has stopped
+    /// itself; the next cancel of the goal still asks again for what is left.
+    #[tokio::test]
+    async fn the_next_cancel_tries_again_what_is_left_below_a_cancelled_agent() {
+        let h = Harness::new();
+        let world = World::default();
+        let (goal, agent, workflow) = goal_with_running_work(&h, &world).await;
+        world.failing_cancels.lock().unwrap().push(agent);
+        let first = h
+            .service
+            .cancel(&world, &h.caller, goal.id, None)
+            .await
+            .unwrap();
+        assert_eq!(first["failed_executions"], json!([agent.to_string()]));
+        world.set_status(agent, "cancelled");
+
+        let second = h
+            .service
+            .cancel(&world, &h.caller, goal.id, None)
+            .await
+            .unwrap();
+
+        assert_eq!(world.cancelled(), vec![workflow, agent]);
+        assert_eq!(second["cancelled"], true, "{second}");
+        assert_eq!(
+            second["cancelled_executions"],
+            json!([]),
+            "the agent had stopped before this call"
+        );
     }
 
     /// AEGIS ADR-131 U34f: a refused, failed or fatal dispatch reaches the

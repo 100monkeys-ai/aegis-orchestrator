@@ -570,11 +570,32 @@ impl ExecutionRepository for InMemoryExecutionRepository {
         execution: &Execution,
     ) -> Result<(), RepositoryError> {
         let mut executions = self.executions.write().unwrap();
-        executions
-            .entry(tenant_id.clone())
-            .or_default()
-            .insert(execution.id, execution.clone());
+        let of_tenant = executions.entry(tenant_id.clone()).or_default();
+        let mut saved = execution.clone();
+        if let Some(ended) = of_tenant.get(&saved.id).filter(|e| e.is_completed()) {
+            saved.status = ended.status.clone();
+            saved.error = ended.error.clone();
+            saved.ended_at = ended.ended_at;
+        }
+        of_tenant.insert(saved.id, saved);
         Ok(())
+    }
+
+    async fn end_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<bool, RepositoryError> {
+        let mut executions = self.executions.write().unwrap();
+        let of_tenant = executions.entry(tenant_id.clone()).or_default();
+        if of_tenant
+            .get(&execution.id)
+            .is_some_and(|e| e.is_completed())
+        {
+            return Ok(false);
+        }
+        of_tenant.insert(execution.id, execution.clone());
+        Ok(true)
     }
 
     async fn find_by_id_for_tenant(
@@ -774,6 +795,38 @@ impl ExecutionRepository for InMemoryExecutionRepository {
             .collect();
         unfinished.sort_by_key(|e| Reverse(e.started_at));
         Ok(unfinished)
+    }
+
+    async fn unfinished_below_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let Some(tenant_execs) = executions.get(tenant_id) else {
+            return Ok(Vec::new());
+        };
+        let mut below: Vec<&Execution> = Vec::new();
+        let mut parents = vec![id];
+        while let Some(parent) = parents.pop() {
+            for execution in tenant_execs.values() {
+                if execution.hierarchy.parent_execution_id == Some(parent)
+                    && !below.iter().any(|e| e.id == execution.id)
+                {
+                    below.push(execution);
+                    parents.push(execution.id);
+                }
+            }
+        }
+        below.retain(|e| {
+            matches!(
+                e.status,
+                crate::domain::execution::ExecutionStatus::Running
+                    | crate::domain::execution::ExecutionStatus::Pending
+            )
+        });
+        below.sort_by_key(|e| (e.started_at, e.id.0));
+        Ok(below.into_iter().map(|e| e.id).collect())
     }
 
     /// Every unfinished execution: this repository has no owners.

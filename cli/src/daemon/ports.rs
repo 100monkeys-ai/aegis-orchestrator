@@ -11,6 +11,7 @@ use anyhow::Result;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::{
+    application::cancelled_run_agents::RunAgentsCanceller,
     application::complete_workflow_execution::{
         CompleteWorkflowExecutionRequest, CompleteWorkflowExecutionUseCase, CompletionStatus,
         StandardCompleteWorkflowExecutionUseCase,
@@ -44,6 +45,8 @@ pub(crate) struct DaemonWorkflowExecutionControl {
     /// The record a cancel ends when Temporal no longer runs the execution.
     pub(crate) workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
     pub(crate) event_bus: Arc<EventBus>,
+    /// What cancels the agents of a run that is cancelled again.
+    pub(crate) run_agents: Arc<dyn RunAgentsCanceller>,
     /// The daemon's own pool, the one its repositories use; `None` with no
     /// database configured (ITEM-1461).
     pub(crate) db_pool: Option<sqlx::PgPool>,
@@ -180,6 +183,7 @@ pub(crate) async fn cancel_workflow_run(
     run_control: &dyn TemporalRunControl,
     workflow_execution_repo: &Arc<dyn WorkflowExecutionRepository>,
     event_bus: &Arc<EventBus>,
+    run_agents: &Arc<dyn RunAgentsCanceller>,
     tenant_id: &TenantId,
     execution_id: ExecutionId,
     reason: &str,
@@ -198,6 +202,13 @@ pub(crate) async fn cancel_workflow_run(
         execution.status,
         ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
     ) {
+        // Its end was told once, and is not told again; an agent that could
+        // not be cancelled then is tried again here. In a task of its own, so
+        // a caller that goes away leaves none untried.
+        if execution.status == ExecutionStatus::Cancelled {
+            let run_agents = run_agents.clone();
+            tokio::spawn(async move { run_agents.cancel_agents_of(execution_id).await }).await?;
+        }
         return Ok(CancelOutcome::Ended);
     }
     StandardCompleteWorkflowExecutionUseCase::new(
@@ -239,6 +250,7 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
             },
             &self.workflow_execution_repo,
             &self.event_bus,
+            &self.run_agents,
             tenant_id,
             execution_id,
             "Cancelled via aegis.workflow.cancel tool",
@@ -377,7 +389,7 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aegis_orchestrator_core::domain::events::WorkflowEvent;
     use aegis_orchestrator_core::domain::workflow::{
@@ -389,6 +401,24 @@ mod tests {
     use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflow::v1::WorkflowExecutionInfo;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    /// The runs whose agents were asked to be cancelled, in order.
+    #[derive(Default)]
+    pub(crate) struct AskedAgents(Mutex<Vec<ExecutionId>>);
+
+    impl AskedAgents {
+        pub(crate) fn port() -> Arc<dyn RunAgentsCanceller> {
+            Arc::new(Self::default())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunAgentsCanceller for AskedAgents {
+        async fn cancel_agents_of(&self, run: ExecutionId) -> usize {
+            self.0.lock().unwrap().push(run);
+            1
+        }
+    }
 
     /// Temporal as the cancel sees it: a run that is open or gone, and every
     /// cancel request it was sent. Like Temporal, it answers a cancel of a
@@ -516,6 +546,7 @@ mod tests {
             &temporal,
             &repo,
             &event_bus,
+            &AskedAgents::port(),
             &tenant_id,
             execution_id,
             "test",
@@ -549,6 +580,7 @@ mod tests {
             &temporal,
             &repo,
             &event_bus,
+            &AskedAgents::port(),
             &tenant_id,
             execution_id,
             "test",
@@ -577,6 +609,7 @@ mod tests {
             &temporal,
             &repo,
             &event_bus,
+            &AskedAgents::port(),
             &tenant_id,
             execution_id,
             "test",
@@ -589,6 +622,43 @@ mod tests {
             ExecutionStatus::Failed
         );
         assert!(receiver.try_recv().is_err(), "no event is published");
+    }
+
+    /// A cancel of a run that already reads cancelled tries its agents again:
+    /// one may have been left at work. A run that ended in another way is left
+    /// as it is, and so are its agents.
+    #[tokio::test]
+    async fn cancelling_a_cancelled_run_again_tries_its_agents_again() {
+        let tenant_id = TenantId::consumer();
+        let event_bus = Arc::new(EventBus::new(16));
+        let mut receiver = event_bus.subscribe();
+        let temporal = FakeTemporal::new(TemporalRun::Gone);
+        for (status, tried) in [
+            (ExecutionStatus::Cancelled, true),
+            (ExecutionStatus::Failed, false),
+            (ExecutionStatus::Completed, false),
+        ] {
+            let (execution_id, repo) = record(&tenant_id, status).await;
+            let asked = Arc::new(AskedAgents::default());
+            let run_agents: Arc<dyn RunAgentsCanceller> = asked.clone();
+
+            let outcome = cancel_workflow_run(
+                &temporal,
+                &repo,
+                &event_bus,
+                &run_agents,
+                &tenant_id,
+                execution_id,
+                "test",
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(outcome, CancelOutcome::Ended);
+            let expected: Vec<_> = tried.then_some(execution_id).into_iter().collect();
+            assert_eq!(*asked.0.lock().unwrap(), expected, "{status:?}");
+        }
+        assert!(receiver.try_recv().is_err(), "no second end is told");
     }
 
     fn described(status: WorkflowExecutionStatus) -> DescribeWorkflowExecutionResponse {
@@ -656,6 +726,7 @@ mod tests {
             temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
             workflow_execution_repo: repo.clone(),
             event_bus: Arc::new(EventBus::new(16)),
+            run_agents: AskedAgents::port(),
             db_pool: None,
         };
 

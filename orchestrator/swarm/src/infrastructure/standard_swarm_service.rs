@@ -594,6 +594,20 @@ mod tests {
             Ok(())
         }
 
+        async fn end_for_tenant(
+            &self,
+            tenant_id: &TenantId,
+            execution: &Execution,
+        ) -> std::result::Result<bool, RepositoryError> {
+            let mut records = self.inner.lock().await;
+            let key = (tenant_id.clone(), execution.id);
+            if records.get(&key).is_some_and(|e| e.is_completed()) {
+                return Ok(false);
+            }
+            records.insert(key, execution.clone());
+            Ok(true)
+        }
+
         async fn find_by_id_for_tenant(
             &self,
             tenant_id: &TenantId,

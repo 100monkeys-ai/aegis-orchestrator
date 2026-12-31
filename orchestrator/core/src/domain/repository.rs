@@ -473,6 +473,18 @@ pub trait ExecutionRepository: Send + Sync {
         execution: &Execution,
     ) -> Result<(), RepositoryError>;
 
+    /// Write the end of `execution` (completed, failed or cancelled) in one
+    /// write, only when its record has none yet. `true` when this call wrote
+    /// it; `false` when the record had already ended, which it leaves as it
+    /// is. Every end of a run is written here, and only the caller answered
+    /// `true` publishes the run's end, so a run has one end and it is told
+    /// once. [`Self::save_for_tenant`] never changes an end either.
+    async fn end_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<bool, RepositoryError>;
+
     async fn find_by_id_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -695,6 +707,19 @@ pub trait ExecutionRepository: Send + Sync {
     ) -> Result<Vec<Execution>, RepositoryError> {
         Err(RepositoryError::Unknown(
             "this execution repository does not list unfinished executions".to_string(),
+        ))
+    }
+
+    /// The executions below `id` in the tenant that are still `pending` or
+    /// `running`, oldest first: those whose parent it is, and theirs, also
+    /// below one that has ended. A cancel of `id` ends them too.
+    async fn unfinished_below_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _id: ExecutionId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        Err(RepositoryError::Unknown(
+            "this execution repository does not list the executions below one".to_string(),
         ))
     }
 

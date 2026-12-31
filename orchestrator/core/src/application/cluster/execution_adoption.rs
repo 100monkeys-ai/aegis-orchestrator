@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
-use crate::application::cluster::PeerProber;
+use crate::application::cluster::{OwnedExecutionCanceller, PeerProber};
 use crate::application::execution::publish_execution_failure;
 use crate::domain::cluster_membership::{DutyFence, ExecutionAdoptionRepository, NodeProcess};
 use crate::domain::events::ExecutionEvent;
@@ -39,6 +39,7 @@ pub struct ExecutionAdoption {
     repository: Arc<dyn ExecutionAdoptionRepository>,
     me: NodeProcess,
     event_bus: Arc<EventBus>,
+    canceller: Option<Arc<dyn OwnedExecutionCanceller>>,
 }
 
 impl ExecutionAdoption {
@@ -53,13 +54,21 @@ impl ExecutionAdoption {
             repository,
             me,
             event_bus,
+            canceller: None,
         }
+    }
+
+    /// What cancels the runs below one adopted as cancelled.
+    pub fn with_canceller(mut self, canceller: Arc<dyn OwnedExecutionCanceller>) -> Self {
+        self.canceller = Some(canceller);
+        self
     }
 
     /// One tick: adopt what every dead peer left. Returns how many
     /// executions this tick ended.
     pub async fn run_once(&self, fence: DutyFence) -> usize {
         let mut ended = 0;
+        let mut cancelled = Vec::new();
         for dead in self.prober.suspects() {
             if dead == self.me.node_id {
                 continue;
@@ -88,11 +97,24 @@ impl ExecutionAdoption {
                             "Adopted an execution of a dead node and ended it (not resumed)"
                         );
                         self.publish_end(&execution, failed_iteration);
+                        if execution.status == ExecutionStatus::Cancelled {
+                            cancelled.push((execution.tenant_id.clone(), execution.id));
+                        }
                     }
                     Ok(false) => {}
                     Err(e) => {
                         tracing::warn!(execution_id = %execution.id, error = %e, "Could not adopt an execution of a dead node; next tick retries");
                     }
+                }
+            }
+        }
+        // The dead node carried the cancel out no further than its record.
+        // After every end is written: a run below may be on a live node, and
+        // asking it takes its time.
+        if let Some(canceller) = &self.canceller {
+            for (tenant_id, id) in cancelled {
+                if let Err(e) = canceller.cancel_if_owned(&tenant_id, id).await {
+                    tracing::warn!(execution_id = %id, error = %e, "The runs below an adopted, cancelled execution were not all cancelled");
                 }
             }
         }
@@ -120,5 +142,156 @@ impl ExecutionAdoption {
                 execution.error.clone().unwrap_or_default(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::cluster::membership::tests::{join_request, FakeLeases};
+    use crate::application::cluster::peer_prober::{FenceAnswer, PeerTransport, ProbeAnswer};
+    use crate::application::cluster::{LeaseTiming, NodeMembership};
+    use crate::domain::agent::AgentId;
+    use crate::domain::cluster::NodeId;
+    use crate::domain::cluster_membership::{
+        ClusterDutyName, DutyEpoch, LeaseSuperseded, NodeIncarnation, NodeJoin, NodeLease,
+        NodeLeaseRepository,
+    };
+    use crate::domain::execution::{Execution, ExecutionId, ExecutionInput};
+    use crate::domain::tenant::TenantId;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// The cluster's one other node: its lease has run out and it answers no
+    /// probe.
+    struct DeadPeer(NodeId);
+
+    #[async_trait::async_trait]
+    impl NodeLeaseRepository for DeadPeer {
+        async fn join(&self, _: &NodeJoin) -> anyhow::Result<NodeIncarnation> {
+            unreachable!()
+        }
+        async fn renew(
+            &self,
+            _: NodeProcess,
+            _: Duration,
+        ) -> anyhow::Result<Result<chrono::DateTime<Utc>, LeaseSuperseded>> {
+            unreachable!()
+        }
+        async fn leases(&self) -> anyhow::Result<Vec<NodeLease>> {
+            Ok(vec![NodeLease {
+                node_id: self.0,
+                incarnation: NodeIncarnation(1),
+                live: false,
+                lease_expires_at: None,
+                last_renewed_at: None,
+                vrack_address: None,
+                grpc_address: "b:50056".to_string(),
+            }])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerTransport for DeadPeer {
+        async fn probe(&self, _: &str, _: NodeProcess) -> anyhow::Result<ProbeAnswer> {
+            anyhow::bail!("connection refused")
+        }
+        async fn fence(&self, _: &str, _: NodeProcess, _: &str) -> anyhow::Result<FenceAnswer> {
+            unreachable!()
+        }
+    }
+
+    /// What the dead node left, each with whether a cancel was asked for.
+    struct Left(Vec<(Execution, bool)>);
+
+    #[async_trait::async_trait]
+    impl ExecutionAdoptionRepository for Left {
+        async fn unfinished_of(&self, _: NodeId) -> anyhow::Result<Vec<(Execution, bool)>> {
+            Ok(self.0.clone())
+        }
+        async fn adopt(
+            &self,
+            _: &Execution,
+            _: NodeId,
+            _: NodeProcess,
+            _: DutyFence,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[derive(Default)]
+    struct Asked(Mutex<Vec<(TenantId, ExecutionId)>>);
+
+    #[async_trait::async_trait]
+    impl OwnedExecutionCanceller for Asked {
+        async fn cancel_if_owned(
+            &self,
+            tenant_id: &TenantId,
+            execution_id: ExecutionId,
+        ) -> anyhow::Result<bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((tenant_id.clone(), execution_id));
+            Ok(true)
+        }
+    }
+
+    fn running(tenant: &TenantId) -> Execution {
+        let input = ExecutionInput {
+            intent: Some("work".to_string()),
+            input: serde_json::json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let context = "aegis-system-operator".to_string();
+        let mut run = Execution::new(AgentId::new(), input, 1, context);
+        run.tenant_id = tenant.clone();
+        run.start();
+        run
+    }
+
+    /// A cancel its dead owner no longer carried out reaches the runs below:
+    /// they are cancelled once the run is adopted as cancelled. One adopted as
+    /// failed asks for nothing.
+    #[tokio::test]
+    async fn the_runs_below_one_adopted_as_cancelled_are_cancelled() {
+        let tenant = TenantId::for_consumer_user("adopted-cancel").unwrap();
+        let (cancelled, lost) = (running(&tenant), running(&tenant));
+        let dead = Arc::new(DeadPeer(NodeId::new()));
+        let me = NodeMembership::join(
+            Arc::new(FakeLeases::default()),
+            join_request(NodeId::new()),
+            LeaseTiming::default(),
+        )
+        .await
+        .unwrap();
+        let process = me.process();
+        let prober = PeerProber::new(me, dead.clone(), dead.clone(), Duration::from_secs(1), 1);
+        prober.refresh_peers().await.unwrap();
+        prober.probe_round().await;
+        assert_eq!(prober.suspects(), vec![dead.0]);
+        let asked = Arc::new(Asked::default());
+        let adoption = ExecutionAdoption::new(
+            Arc::new(prober),
+            Arc::new(Left(vec![(cancelled.clone(), true), (lost, false)])),
+            process,
+            Arc::new(EventBus::new(16)),
+        )
+        .with_canceller(asked.clone());
+
+        let ended = adoption
+            .run_once(DutyFence::Leased {
+                duty: ClusterDutyName::EXECUTION_ADOPTION,
+                epoch: DutyEpoch(1),
+            })
+            .await;
+
+        assert_eq!(ended, 2);
+        assert_eq!(*asked.0.lock().unwrap(), vec![(tenant, cancelled.id)]);
     }
 }

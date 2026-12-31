@@ -69,6 +69,9 @@ pub(crate) struct AppState {
     pub(crate) start_workflow_execution_use_case: Arc<StandardStartWorkflowExecutionUseCase>,
     pub(crate) workflow_repo: Arc<dyn WorkflowRepository>,
     pub(crate) workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    /// What cancels the agents of a workflow run that is cancelled again.
+    pub(crate) run_agents:
+        Arc<dyn aegis_orchestrator_core::application::cancelled_run_agents::RunAgentsCanceller>,
     /// Where every global workflow or agent write is recorded:
     /// `admin_audit_log` with a database, in process without one (AEGIS
     /// security-audits/020).

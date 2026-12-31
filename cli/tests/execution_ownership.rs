@@ -23,8 +23,8 @@ use aegis_orchestrator_core::domain::execution::{Execution, ExecutionId, Executi
 use aegis_orchestrator_core::domain::repository::{ExecutionRepository, RepositoryError};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_execution::{
-    owned_save_sql, unowned_save_sql, PostgresExecutionRepository, OWN_UNFINISHED_SQL,
-    TAKE_OWN_UNFINISHED_SQL,
+    owned_end_sql, owned_save_sql, unowned_end_sql, unowned_save_sql, PostgresExecutionRepository,
+    OWN_UNFINISHED_SQL, TAKE_OWN_UNFINISHED_SQL,
 };
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -58,6 +58,8 @@ fn every_ownership_statement_and_migration_059_passes_pg_strict() {
     for (name, sql) in [
         ("owned save", owned_save_sql()),
         ("unowned save", unowned_save_sql()),
+        ("owned end", owned_end_sql()),
+        ("unowned end", unowned_end_sql()),
         ("take own unfinished", TAKE_OWN_UNFINISHED_SQL.to_string()),
         ("own unfinished", OWN_UNFINISHED_SQL.to_string()),
         ("migration 059", migration.sql.to_string()),
@@ -243,6 +245,53 @@ async fn a_cluster_node_claims_what_it_creates_and_keeps_writing_it() {
     repo.save_for_tenant(&tenant, &execution).await.unwrap();
     assert_eq!(owner_of(&db.pool, execution.id).await.3, "completed");
     assert!(fenced.lock().unwrap().is_empty());
+    db.drop().await;
+}
+
+/// Of two ends of one run the first is written and the second is told so,
+/// whether or not this process is a cluster node.
+#[tokio::test]
+async fn only_the_first_end_of_a_run_is_written() {
+    let Some(db) = Db::new().await else { return };
+    let tenant = TenantId::for_consumer_user("one-end").unwrap();
+    let (in_cluster, fenced) = owned(&db.pool, process(NodeId::new(), 1));
+    let alone = PostgresExecutionRepository::new(db.pool.clone());
+    for repo in [in_cluster, alone] {
+        let mut run = running(&db.pool, &tenant).await;
+        repo.save_for_tenant(&tenant, &run).await.unwrap();
+        let mut late = run.clone();
+        run.complete();
+        late.fail("too late".to_string());
+
+        assert!(repo.end_for_tenant(&tenant, &run).await.unwrap());
+        assert!(!repo.end_for_tenant(&tenant, &late).await.unwrap());
+        assert_eq!(owner_of(&db.pool, run.id).await.3, "completed");
+    }
+    assert!(fenced.lock().unwrap().is_empty());
+    db.drop().await;
+}
+
+/// A save of a copy read before the run ended leaves the end, whether or not
+/// this process is a cluster node.
+#[tokio::test]
+async fn a_late_save_leaves_the_end_of_a_run() {
+    let Some(db) = Db::new().await else { return };
+    let tenant = TenantId::for_consumer_user("late-save").unwrap();
+    let (in_cluster, _) = owned(&db.pool, process(NodeId::new(), 1));
+    let alone = PostgresExecutionRepository::new(db.pool.clone());
+    for repo in [in_cluster, alone] {
+        let mut run = running(&db.pool, &tenant).await;
+        repo.save_for_tenant(&tenant, &run).await.unwrap();
+        let late = run.clone();
+        run.fail("the step failed".to_string());
+        repo.save_for_tenant(&tenant, &run).await.unwrap();
+        repo.save_for_tenant(&tenant, &late).await.unwrap();
+
+        let after = repo.find_by_id_unscoped(run.id).await.unwrap().unwrap();
+        assert_eq!(after.status, run.status);
+        assert_eq!(after.error, run.error);
+        assert!(after.ended_at.is_some());
+    }
     db.drop().await;
 }
 

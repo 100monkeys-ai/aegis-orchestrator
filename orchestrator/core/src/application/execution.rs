@@ -479,14 +479,18 @@ pub async fn fail_executions_cut_by_restart(
         let reason = execution.error.clone().unwrap_or_default();
         let tenant_id = execution.tenant_id.clone();
 
-        if let Err(e) = repository.save_for_tenant(&tenant_id, &execution).await {
-            tracing::error!(
-                execution_id = %execution.id,
-                tenant_id = %tenant_id,
-                error = %e,
-                "Could not end an execution an earlier orchestrator process left unfinished; it stays as it was until the next start"
-            );
-            continue;
+        match repository.end_for_tenant(&tenant_id, &execution).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::error!(
+                    execution_id = %execution.id,
+                    tenant_id = %tenant_id,
+                    error = %e,
+                    "Could not end an execution an earlier orchestrator process left unfinished; it stays as it was until the next start"
+                );
+                continue;
+            }
         }
 
         publish_execution_failure(event_bus, &execution, failed_iteration, reason);
@@ -535,14 +539,18 @@ pub async fn fail_executions_past_their_deadline(
         let reason = execution.error.clone().unwrap_or_default();
         let tenant_id = execution.tenant_id.clone();
 
-        if let Err(e) = repository.save_for_tenant(&tenant_id, &execution).await {
-            tracing::error!(
-                execution_id = %execution.id,
-                tenant_id = %tenant_id,
-                error = %e,
-                "Could not end an execution past its deadline; it stays as it was until the next pass"
-            );
-            continue;
+        match repository.end_for_tenant(&tenant_id, &execution).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::error!(
+                    execution_id = %execution.id,
+                    tenant_id = %tenant_id,
+                    error = %e,
+                    "Could not end an execution past its deadline; it stays as it was until the next pass"
+                );
+                continue;
+            }
         }
 
         publish_execution_failure(event_bus, &execution, failed_iteration, reason.clone());
@@ -617,8 +625,8 @@ pub async fn fail_execution_outlived_bound(
     };
     let reason = execution.error.clone().unwrap_or_default();
     let tenant_id = execution.tenant_id.clone();
-    repository
-        .save_for_tenant(&tenant_id, &execution)
+    let ended = repository
+        .end_for_tenant(&tenant_id, &execution)
         .await
         .with_context(|| {
             format!(
@@ -626,6 +634,9 @@ pub async fn fail_execution_outlived_bound(
                 execution.id
             )
         })?;
+    if !ended {
+        return Ok(false);
+    }
 
     publish_execution_failure(event_bus, &execution, failed_iteration, reason.clone());
 
@@ -670,25 +681,161 @@ struct StartRest {
     connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
 }
 
+/// What the last part of a child's start is given (see
+/// `StandardExecutionService::record_and_run`).
+struct ChildStart {
+    tenant_id: TenantId,
+    child: Execution,
+    parent: ExecutionId,
+    workflow_run: Option<uuid::Uuid>,
+    connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
+    token: CancellationToken,
+}
+
+/// What the cancel of one run alone came to.
+enum CancelledOne {
+    /// Its owner has it, and cancels the runs below it too.
+    ByOwner,
+    /// It has ended; the runs below it are left to this node.
+    Here,
+    /// It was told to stop, but its end could not be written, for this
+    /// reason; the runs below it are left to this node.
+    EndNotWritten(anyhow::Error),
+}
+
+/// The most runs below a cancelled one that are cancelled at the same time:
+/// one another node owns may take seconds.
+const CANCELS_AT_ONCE: usize = 8;
+
 async fn unfinished_execution(
     repository: &dyn ExecutionRepository,
     tenant_id: &TenantId,
     execution_id: ExecutionId,
 ) -> Option<Execution> {
-    match repository
-        .find_by_id_for_tenant(tenant_id, execution_id)
-        .await
-    {
-        Ok(Some(execution)) if execution.is_completed() => {
-            tracing::info!(
-                execution_id = %execution_id,
-                status = ?execution.status,
-                "The supervisor finished an execution that had already ended; its ending stands"
-            );
-            None
-        }
-        Ok(found) => found,
-        Err(_) => None,
+    let mut pauses = END_PAUSES.iter();
+    loop {
+        let error = match repository
+            .find_by_id_for_tenant(tenant_id, execution_id)
+            .await
+        {
+            Ok(Some(execution)) if execution.is_completed() => {
+                tracing::info!(
+                    execution_id = %execution_id,
+                    status = ?execution.status,
+                    "The supervisor finished an execution that had already ended; its ending stands"
+                );
+                return None;
+            }
+            Ok(found) => return found,
+            Err(error) => error,
+        };
+        let Some(pause) = pauses.next() else {
+            tracing::error!(%execution_id, %error, "An execution's record could not be read to end it; the sweep ends it past its deadline");
+            return None;
+        };
+        tracing::warn!(%execution_id, %error, "An execution's record could not be read to end it; trying again");
+        tokio::time::sleep(*pause).await;
+    }
+}
+
+/// The waits between the tries to read or write a run's record at its end,
+/// when the database does not answer.
+const END_PAUSES: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(10),
+];
+
+/// Write the end of `ended` when its record has none yet
+/// ([`ExecutionRepository::end_for_tenant`]), and answer whether this call
+/// wrote it: only then does the caller publish the end. A write that keeps
+/// failing is logged; the sweep then ends the run past its deadline.
+async fn end_once(
+    repository: &dyn ExecutionRepository,
+    tenant_id: &TenantId,
+    ended: &Execution,
+) -> bool {
+    use crate::domain::repository::RepositoryError;
+    let execution_id = ended.id;
+    let mut tried_before = false;
+    let mut pauses = END_PAUSES.iter();
+    loop {
+        let error = match repository.end_for_tenant(tenant_id, ended).await {
+            Ok(true) => return true,
+            Ok(false) => {
+                // A try whose answer was lost may have written it.
+                let ours = tried_before && holds_this_end(repository, tenant_id, ended).await;
+                if !ours {
+                    tracing::info!(%execution_id, "An execution had already ended; its ending stands");
+                }
+                return ours;
+            }
+            Err(error) => error,
+        };
+        tried_before = true;
+        let final_answer = matches!(
+            error,
+            RepositoryError::Fenced(_) | RepositoryError::NotFound(_)
+        );
+        let Some(pause) = pauses.next().filter(|_| !final_answer) else {
+            tracing::error!(%execution_id, %error, "An execution's end could not be recorded");
+            return false;
+        };
+        tracing::warn!(%execution_id, %error, "An execution's end could not be recorded; trying again");
+        tokio::time::sleep(*pause).await;
+    }
+}
+
+/// Whether the record holds the end `ended` carries: the same status at the
+/// same time, to the microsecond the database keeps.
+async fn holds_this_end(
+    repository: &dyn ExecutionRepository,
+    tenant_id: &TenantId,
+    ended: &Execution,
+) -> bool {
+    let at = |e: &Execution| e.ended_at.map(|t| t.timestamp_micros());
+    match repository.find_by_id_for_tenant(tenant_id, ended.id).await {
+        Ok(Some(found)) => found.status == ended.status && at(&found) == at(ended),
+        _ => false,
+    }
+}
+
+/// End a run as cancelled, and tell it, unless it has already ended.
+async fn end_cancelled(
+    repository: &dyn ExecutionRepository,
+    event_bus: &EventBus,
+    tenant_id: &TenantId,
+    execution_id: ExecutionId,
+    reason: &str,
+) {
+    let Some(mut execution) = unfinished_execution(repository, tenant_id, execution_id).await
+    else {
+        return;
+    };
+    execution.status = ExecutionStatus::Cancelled;
+    execution.ended_at = Some(Utc::now());
+    if end_once(repository, tenant_id, &execution).await {
+        event_bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
+            execution_id,
+            agent_id: execution.agent_id,
+            reason: Some(reason.to_string()),
+            cancelled_at: Utc::now(),
+        });
+    }
+}
+
+/// A run's entry among the cancellation tokens, taken out when the run's task
+/// ends: until its end is written, its output handler's work included, a
+/// cancel, a drain and a fence reach it.
+struct TokenEntry {
+    tokens: Arc<dashmap::DashMap<ExecutionId, CancellationToken>>,
+    execution_id: ExecutionId,
+}
+
+impl Drop for TokenEntry {
+    fn drop(&mut self) {
+        self.tokens.remove(&self.execution_id);
     }
 }
 
@@ -1064,13 +1211,13 @@ impl StandardExecutionService {
             return false;
         }
         let tenant_id = execution.tenant_id.clone();
-        if let Err(e) = self
-            .repository
-            .save_for_tenant(&tenant_id, &execution)
-            .await
-        {
-            tracing::warn!(execution_id = %id, error = %e, "Could not end a run at the end of the drain; the restart pass ends it");
-            return false;
+        match self.repository.end_for_tenant(&tenant_id, &execution).await {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                tracing::warn!(execution_id = %id, error = %e, "Could not end a run at the end of the drain; the restart pass ends it");
+                return false;
+            }
         }
         publish_execution_failure(
             &self.event_bus,
@@ -1163,6 +1310,7 @@ impl StandardExecutionService {
         }
         let repository = self.repository.clone();
         let tokens = self.cancellation_tokens.clone();
+        let this = self.this.clone();
         tokio::spawn(async move {
             while tokens.contains_key(&id) && !token.is_cancelled() {
                 tokio::select! {
@@ -1172,20 +1320,230 @@ impl StandardExecutionService {
                 if matches!(repository.cancel_requested(id).await, Ok(true)) {
                     tracing::info!(execution_id = %id, "A cancel recorded on this run: stopping it");
                     token.cancel();
+                    if let Some(service) = this.upgrade() {
+                        if let Err(e) = service.carry_out_recorded_cancel(id).await {
+                            tracing::warn!(execution_id = %id, error = %e, "A recorded cancel was not carried out in full");
+                        }
+                    }
                     break;
                 }
             }
         });
     }
 
+    /// Cancel the run `id`, on which a cancel is recorded, as one that was
+    /// forwarded here is: its end is written and the runs below it are
+    /// cancelled.
+    async fn carry_out_recorded_cancel(&self, id: ExecutionId) -> Result<()> {
+        let Some(execution) = self.repository.find_by_id_unscoped(id).await? else {
+            return Ok(());
+        };
+        self.cancel_execution_for_tenant(&execution.tenant_id, id)
+            .await
+    }
+
+    /// Cancel every unfinished run below `id`, at whatever depth, each as any
+    /// other run is, so one another node owns is ended by its owner. Called
+    /// once `id` itself has ended. The runs below are read again until none is
+    /// new: one that is still going may start another until its own end is
+    /// written. One that cannot be cancelled keeps no other from it, and is
+    /// answered as a [`LeftBelow`](crate::application::cluster::LeftBelow).
+    async fn cancel_below(&self, tenant_id: &TenantId, id: ExecutionId) -> Result<()> {
+        use crate::application::cluster::LeftBelow;
+        use futures::StreamExt;
+        let mut tried = std::collections::HashSet::new();
+        let mut left = Vec::new();
+        loop {
+            let below = match self
+                .repository
+                .unfinished_below_for_tenant(tenant_id, id)
+                .await
+            {
+                Ok(below) => below,
+                Err(e) => {
+                    tracing::warn!(execution_id = %id, error = %e, "The runs below a cancelled one could not be read");
+                    return Err(LeftBelow {
+                        execution_id: id,
+                        left,
+                    }
+                    .into());
+                }
+            };
+            let new: Vec<_> = below.into_iter().filter(|b| tried.insert(*b)).collect();
+            if new.is_empty() {
+                break;
+            }
+            let cancels: Vec<_> = new
+                .iter()
+                .map(|child| self.cancel_child(tenant_id, id, *child))
+                .collect();
+            let cancelled: Vec<bool> = futures::stream::iter(cancels)
+                .buffered(CANCELS_AT_ONCE)
+                .collect()
+                .await;
+            left.extend(
+                new.into_iter()
+                    .zip(cancelled)
+                    .filter(|(_, cancelled)| !*cancelled)
+                    .map(|(child, _)| child),
+            );
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        Err(LeftBelow {
+            execution_id: id,
+            left,
+        }
+        .into())
+    }
+
+    /// Cancel `child`, a run below the cancelled run `id`. `false` when it
+    /// could not be.
+    async fn cancel_child(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+        child: ExecutionId,
+    ) -> bool {
+        let error = match self.cancel_one(tenant_id, child).await {
+            Ok(CancelledOne::ByOwner | CancelledOne::Here) => return true,
+            // It has stopped; what its owner left below it is below `id` too,
+            // and is tried from here.
+            Err(e) if e.is::<crate::application::cluster::LeftBelow>() => return true,
+            Ok(CancelledOne::EndNotWritten(e)) => e,
+            Err(e) => e,
+        };
+        tracing::warn!(execution_id = %id, child_execution_id = %child, error = %error, "A run below a cancelled one could not be cancelled");
+        false
+    }
+
+    /// Whether the workflow run `workflow_run`, if there is one, was
+    /// cancelled.
+    async fn workflow_run_was_cancelled(
+        &self,
+        tenant_id: &TenantId,
+        workflow_run: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        let (Some(run), Some(workflow_executions)) = (workflow_run, &self.workflow_executions)
+        else {
+            return Ok(false);
+        };
+        let run = workflow_executions
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+            .context("reading whether the workflow execution was cancelled")?;
+        Ok(run.is_some_and(|run| run.status == ExecutionStatus::Cancelled))
+    }
+
+    /// Whether the run `id` may not go to work although it was just
+    /// recorded: it has ended already, or `parent` or its workflow run was
+    /// cancelled.
+    async fn was_stopped_while_starting(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+        parent: Option<ExecutionId>,
+        workflow_run: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        let own = self.repository.find_by_id_for_tenant(tenant_id, id).await?;
+        if own.is_some_and(|run| run.is_completed()) {
+            return Ok(true);
+        }
+        if let Some(parent) = parent {
+            let parent = self
+                .repository
+                .find_by_id_for_tenant(tenant_id, parent)
+                .await?;
+            if parent.is_some_and(|run| run.status == ExecutionStatus::Cancelled) {
+                return Ok(true);
+            }
+        }
+        self.workflow_run_was_cancelled(tenant_id, workflow_run)
+            .await
+    }
+
+    /// The last step of a start, once the run is recorded and its `token` can
+    /// be found. A cancel writes its end first and reads the runs below it
+    /// after, so one that came while this run was being started either found
+    /// this run, or is found here. What cannot be read stops the start.
+    async fn stop_if_cancelled_while_starting(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+        agent_id: AgentId,
+        parent: Option<ExecutionId>,
+        workflow_run: Option<uuid::Uuid>,
+        token: &CancellationToken,
+    ) {
+        match self
+            .was_stopped_while_starting(tenant_id, id, parent, workflow_run)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                token.cancel();
+                if let Err(e) = self.cancel_execution_for_tenant(tenant_id, id).await {
+                    tracing::warn!(execution_id = %id, error = %e, "The cancel of a run that was cancelled while it started is left to its supervisor");
+                }
+            }
+            Err(e) => {
+                token.cancel();
+                let reason = anyhow!(
+                    "Not started: it could not be read whether it was cancelled meanwhile: {e}"
+                );
+                self.fail_unstarted(tenant_id, id, agent_id, &reason).await;
+            }
+        }
+    }
+
+    /// Cancel the run `id` and every unfinished run below it. The work is
+    /// done in a task of its own, on which the caller only waits: a caller
+    /// that goes away cuts nothing short. When the run has stopped and one
+    /// below it goes on, the error is a
+    /// [`LeftBelow`](crate::application::cluster::LeftBelow).
     pub async fn cancel_execution_for_tenant(
         &self,
         tenant_id: &TenantId,
         id: ExecutionId,
     ) -> Result<()> {
+        let Some(this) = self.this.upgrade() else {
+            return self.cancel_in_full(tenant_id, id).await;
+        };
+        let tenant_id = tenant_id.clone();
+        tokio::spawn(async move { this.cancel_in_full(&tenant_id, id).await })
+            .await
+            .context("the cancel's task did not finish")?
+    }
+
+    async fn cancel_in_full(&self, tenant_id: &TenantId, id: ExecutionId) -> Result<()> {
+        let error = match self.cancel_one(tenant_id, id).await? {
+            CancelledOne::ByOwner => return Ok(()),
+            CancelledOne::Here => return self.cancel_below(tenant_id, id).await,
+            CancelledOne::EndNotWritten(error) => error,
+        };
+        // The run was told to stop, so what it started is wanted no more,
+        // whatever became of its own record.
+        tracing::warn!(execution_id = %id, error = %error, "The end of a cancelled run could not be recorded");
+        let below = match self.cancel_below(tenant_id, id).await {
+            Ok(()) => "the runs below it were cancelled",
+            Err(e) => {
+                tracing::warn!(execution_id = %id, error = %e, "Not every run below a cancelled one was cancelled");
+                "not every run below it could be cancelled"
+            }
+        };
+        Err(error.context(format!(
+            "Execution {id} was told to stop, but its end could not be recorded; {below}. Cancel it again to try again."
+        )))
+    }
+
+    /// Cancel the run `id` alone. An error says that it was not told to stop,
+    /// or, as a [`LeftBelow`](crate::application::cluster::LeftBelow), that its
+    /// owner stopped it and not every run below it.
+    async fn cancel_one(&self, tenant_id: &TenantId, id: ExecutionId) -> Result<CancelledOne> {
         // The tenant is checked before the run is touched: a cancel naming a
         // tenant the execution is not in trips no other tenant's run.
-        let mut execution = self.get_execution_for_tenant(tenant_id, id).await?;
+        let execution = self.get_execution_for_tenant(tenant_id, id).await?;
         // ADR-152 D5.4: a run another node owns is cancelled by its owner.
         // The cancel is recorded first, so the owner stops it even when the
         // forward does not arrive; a run this process supervises, or one no
@@ -1199,13 +1557,17 @@ impl StandardExecutionService {
                                 tracing::info!(execution_id = %id, owner = %owner, "Cancel forwarded to the owner")
                             }
                             Ok(false) => {
-                                tracing::warn!(execution_id = %id, owner = %owner, "The owner does not run it; the recorded cancel stands")
+                                tracing::warn!(execution_id = %id, owner = %owner, "The owner does not run it; the recorded cancel stands");
+                                return Ok(CancelledOne::Here);
+                            }
+                            Err(e) if e.is::<crate::application::cluster::LeftBelow>() => {
+                                return Err(e);
                             }
                             Err(e) => {
                                 tracing::warn!(execution_id = %id, owner = %owner, error = %e, "Cancel not forwarded; the owner stops it at its next check of the record")
                             }
                         }
-                        return Ok(());
+                        return Ok(CancelledOne::ByOwner);
                     }
                 }
             }
@@ -1213,24 +1575,7 @@ impl StandardExecutionService {
         if let Some(token) = self.cancellation_tokens.get(&id) {
             token.cancel();
         }
-        // An execution that has already ended (completed, failed — by the
-        // restart pass among others — or cancelled) keeps its terminal state
-        // and reason, and a read after this cancel answers with them.
-        if !execution.is_completed() {
-            execution.status = ExecutionStatus::Cancelled;
-            execution.ended_at = Some(Utc::now());
-            self.repository
-                .save_for_tenant(tenant_id, &execution)
-                .await?;
-
-            self.event_bus
-                .publish_execution_event(ExecutionEvent::ExecutionCancelled {
-                    execution_id: id,
-                    agent_id: execution.agent_id,
-                    reason: None,
-                    cancelled_at: Utc::now(),
-                });
-        }
+        let ended = self.write_cancelled_end(tenant_id, id).await;
 
         // Cascade cancellation to any child swarm associated with this execution (BC-6).
         if let Some(ref port) = self.swarm_cancellation {
@@ -1243,8 +1588,94 @@ impl StandardExecutionService {
             }
         }
 
-        self.cancellation_tokens.remove(&id);
+        // A start that put its token there after the look above is stopped by
+        // it all the same.
+        if let Err(e) = ended {
+            // Its supervisor still has the end to write: until then the run
+            // keeps its token, and a cancel, a drain and a fence reach it.
+            if let Some(token) = self.cancellation_tokens.get(&id) {
+                token.cancel();
+            }
+            return Ok(CancelledOne::EndNotWritten(e));
+        }
+        if let Some((_, token)) = self.cancellation_tokens.remove(&id) {
+            token.cancel();
+        }
+        Ok(CancelledOne::Here)
+    }
 
+    /// Write the end of the run `id` as cancelled, and tell it, unless it has
+    /// ended.
+    async fn write_cancelled_end(&self, tenant_id: &TenantId, id: ExecutionId) -> Result<()> {
+        // An execution that has already ended (completed, failed — by the
+        // restart pass among others — or cancelled) keeps its terminal state
+        // and reason, and a read after this cancel answers with them. So does
+        // one that ends while this cancel is under way, by its supervisor
+        // above all: whoever writes the end first tells it.
+        let mut execution = self.get_execution_for_tenant(tenant_id, id).await?;
+        if !execution.is_completed() {
+            execution.status = ExecutionStatus::Cancelled;
+            execution.ended_at = Some(Utc::now());
+            if self
+                .repository
+                .end_for_tenant(tenant_id, &execution)
+                .await?
+            {
+                self.event_bus
+                    .publish_execution_event(ExecutionEvent::ExecutionCancelled {
+                        execution_id: id,
+                        agent_id: execution.agent_id,
+                        reason: None,
+                        cancelled_at: Utc::now(),
+                    });
+            }
+        }
+        Ok(())
+    }
+
+    /// The last part of a child's start: its record is saved, its token put
+    /// where a cancel finds it, whether it was cancelled meanwhile is read,
+    /// and `run`, its supervisor's work, begins.
+    async fn record_and_run(
+        &self,
+        start: ChildStart,
+        run: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let ChildStart {
+            tenant_id,
+            child,
+            parent,
+            workflow_run,
+            connections_dropped,
+            token,
+        } = start;
+        self.repository.save_for_tenant(&tenant_id, &child).await?;
+
+        self.event_bus
+            .publish_execution_event(ExecutionEvent::ExecutionStarted {
+                execution_id: child.id,
+                agent_id: child.agent_id,
+                started_at: Utc::now(),
+                connections_dropped,
+            });
+
+        metrics::counter!("aegis_executions_total", "kind" => "child", "status" => "started")
+            .increment(1);
+        metrics::gauge!("aegis_execution_active").increment(1.0);
+
+        self.cancellation_tokens.insert(child.id, token.clone());
+        self.watch_recorded_cancel(child.id, token.clone());
+        self.stop_if_cancelled_while_starting(
+            &tenant_id,
+            child.id,
+            child.agent_id,
+            Some(parent),
+            workflow_run,
+            &token,
+        )
+        .await;
+
+        tokio::spawn(run);
         Ok(())
     }
 
@@ -1883,18 +2314,24 @@ impl crate::application::cluster::OwnedExecutionCanceller for StandardExecutionS
         tenant_id: &TenantId,
         execution_id: ExecutionId,
     ) -> Result<bool> {
-        if self.cancellation_tokens.contains_key(&execution_id) {
-            // Supervised here: the local cancel stops the container.
+        // Supervised here, the local cancel stops the container. One that has
+        // ended keeps its end, and what is unfinished below it is cancelled.
+        let here = self.cancellation_tokens.contains_key(&execution_id)
+            || self
+                .get_execution_for_tenant(tenant_id, execution_id)
+                .await?
+                .is_completed();
+        if here {
             self.cancel_execution_for_tenant(tenant_id, execution_id)
                 .await?;
-            return Ok(true);
         }
-        Ok(self
-            .get_execution_for_tenant(tenant_id, execution_id)
-            .await?
-            .is_completed())
+        Ok(here)
     }
 }
+
+#[cfg(test)]
+#[path = "execution_cancel_children_tests.rs"]
+mod cancel_children_tests;
 
 #[cfg(test)]
 #[path = "execution_remote_tools_tests.rs"]
@@ -1903,6 +2340,10 @@ mod remote_tools_tests;
 #[cfg(test)]
 #[path = "execution_issued_session_tests.rs"]
 mod issued_session_tests;
+
+#[cfg(test)]
+#[path = "execution_single_end_tests.rs"]
+mod single_end_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
@@ -10413,6 +10854,8 @@ mod tests {
         inner: InMemoryExecutionRepository,
         owner: Option<crate::domain::cluster::NodeId>,
         requested: std::sync::atomic::AtomicBool,
+        /// The run completes between a cancel's read of it and its write.
+        completes_meanwhile: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -10423,6 +10866,13 @@ mod tests {
             e: &Execution,
         ) -> Result<(), RepositoryError> {
             self.inner.save_for_tenant(t, e).await
+        }
+        async fn end_for_tenant(
+            &self,
+            t: &CoreTenantId,
+            e: &Execution,
+        ) -> Result<bool, RepositoryError> {
+            self.inner.end_for_tenant(t, e).await
         }
         async fn find_by_id_for_tenant(
             &self,
@@ -10496,15 +10946,31 @@ mod tests {
         }
         async fn request_cancel(
             &self,
-            _t: &CoreTenantId,
-            _id: ExecutionId,
+            t: &CoreTenantId,
+            id: ExecutionId,
         ) -> Result<Option<Option<crate::domain::cluster::NodeId>>, RepositoryError> {
             self.requested
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .completes_meanwhile
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(mut run) = self.inner.find_by_id_unscoped(id).await? {
+                    run.complete();
+                    self.inner.save_for_tenant(t, &run).await?;
+                }
+            }
             Ok(Some(self.owner))
         }
         async fn cancel_requested(&self, _id: ExecutionId) -> Result<bool, RepositoryError> {
             Ok(self.requested.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn unfinished_below_for_tenant(
+            &self,
+            t: &CoreTenantId,
+            id: ExecutionId,
+        ) -> Result<Vec<ExecutionId>, RepositoryError> {
+            self.inner.unfinished_below_for_tenant(t, id).await
         }
     }
 
@@ -10573,6 +11039,7 @@ mod tests {
             inner: InMemoryExecutionRepository::new(),
             owner: Some(owner),
             requested: Default::default(),
+            completes_meanwhile: Default::default(),
         });
         let run = running_in(&repo, &tenant).await;
         let service = cluster_service(repo.clone());
@@ -10612,6 +11079,7 @@ mod tests {
             inner: InMemoryExecutionRepository::new(),
             owner: Some(crate::domain::cluster::NodeId::new()),
             requested: Default::default(),
+            completes_meanwhile: Default::default(),
         });
         let run = running_in(&repo, &tenant).await;
         let service = cluster_service(repo.clone());
@@ -10642,6 +11110,39 @@ mod tests {
         );
     }
 
+    /// A run that completes between a cancel's read of its record and the
+    /// cancel's write stays completed, and no cancel is told.
+    #[tokio::test]
+    async fn a_cancel_of_a_run_that_ended_meanwhile_leaves_its_end() {
+        let tenant = CoreTenantId::for_consumer_user("cancel-late").unwrap();
+        let repo = Arc::new(OwnedElsewhere {
+            inner: InMemoryExecutionRepository::new(),
+            owner: None,
+            requested: Default::default(),
+            completes_meanwhile: std::sync::atomic::AtomicBool::new(true),
+        });
+        let run = running_in(&repo, &tenant).await;
+        let service = cluster_service(repo.clone());
+        service
+            .set_cluster_cancel(
+                crate::domain::cluster::NodeId::new(),
+                Arc::new(RecordingForwarder::default()),
+            )
+            .unwrap();
+        let mut receiver = service.event_bus.subscribe();
+
+        service
+            .cancel_execution_for_tenant(&tenant, run.id)
+            .await
+            .expect("a cancel that comes too late is not an error");
+
+        let after = repo.find_by_id_unscoped(run.id).await.unwrap().unwrap();
+        assert_eq!(after.status, ExecutionStatus::Completed);
+        assert!(drain_execution_events(&mut receiver)
+            .iter()
+            .all(|e| !matches!(e, ExecutionEvent::ExecutionCancelled { .. })));
+    }
+
     /// The owner stops a live run when a cancel is recorded on it, even when
     /// no forward arrived: within one poll of the record.
     #[tokio::test(start_paused = true)]
@@ -10650,6 +11151,7 @@ mod tests {
             inner: InMemoryExecutionRepository::new(),
             owner: None,
             requested: Default::default(),
+            completes_meanwhile: Default::default(),
         });
         let service = cluster_service(repo.clone());
         service
@@ -10672,6 +11174,171 @@ mod tests {
             token.is_cancelled(),
             "stopped within one poll of the record"
         );
+    }
+
+    /// A running execution below `parent`, as its start records it.
+    async fn running_below(
+        repo: &OwnedElsewhere,
+        tenant: &CoreTenantId,
+        parent: &Execution,
+    ) -> Execution {
+        let mut child =
+            Execution::new_child(AgentId::new(), parent.input.clone(), 3, parent).unwrap();
+        child.tenant_id = tenant.clone();
+        child.start();
+        repo.inner.save_for_tenant(tenant, &child).await.unwrap();
+        child
+    }
+
+    /// A cancel of a run supervised here reaches a run below it on another
+    /// node as any cancel does: recorded, and forwarded to the owner.
+    #[tokio::test]
+    async fn a_cancel_reaches_a_run_below_that_another_node_owns() {
+        let tenant = CoreTenantId::for_consumer_user("cancel-below-elsewhere").unwrap();
+        let owner = crate::domain::cluster::NodeId::new();
+        let repo = Arc::new(OwnedElsewhere {
+            inner: InMemoryExecutionRepository::new(),
+            owner: Some(owner),
+            requested: Default::default(),
+            completes_meanwhile: Default::default(),
+        });
+        let run = running_in(&repo, &tenant).await;
+        let below = running_below(&repo, &tenant, &run).await;
+        let service = cluster_service(repo.clone());
+        let forwarder = Arc::new(RecordingForwarder::default());
+        service
+            .set_cluster_cancel(crate::domain::cluster::NodeId::new(), forwarder.clone())
+            .unwrap();
+        service
+            .cancellation_tokens
+            .insert(run.id, CancellationToken::new());
+
+        service
+            .cancel_execution_for_tenant(&tenant, run.id)
+            .await
+            .unwrap();
+
+        assert!(
+            repo.requested.load(std::sync::atomic::Ordering::SeqCst),
+            "the cancel of the run below is recorded"
+        );
+        assert_eq!(
+            *forwarder.forwarded.lock().unwrap(),
+            vec![(owner, below.id)],
+            "and forwarded to its owner"
+        );
+    }
+
+    /// A cancel the owner finds recorded on a run reaches the runs below it,
+    /// as one that was forwarded does.
+    #[tokio::test(start_paused = true)]
+    async fn a_recorded_cancel_reaches_the_runs_below() {
+        let tenant = CoreTenantId::for_consumer_user("recorded-cancel-below").unwrap();
+        let repo = Arc::new(OwnedElsewhere {
+            inner: InMemoryExecutionRepository::new(),
+            owner: None,
+            requested: std::sync::atomic::AtomicBool::new(true),
+            completes_meanwhile: Default::default(),
+        });
+        let run = running_in(&repo, &tenant).await;
+        let below = running_below(&repo, &tenant, &run).await;
+        let service = cluster_service(repo.clone()).shared();
+        service
+            .set_cluster_cancel(
+                crate::domain::cluster::NodeId::new(),
+                Arc::new(RecordingForwarder::default()),
+            )
+            .unwrap();
+        let (token, below_token) = (CancellationToken::new(), CancellationToken::new());
+        service.cancellation_tokens.insert(run.id, token.clone());
+        service
+            .cancellation_tokens
+            .insert(below.id, below_token.clone());
+        service.watch_recorded_cancel(run.id, token.clone());
+
+        tokio::time::sleep(RECORDED_CANCEL_POLL * 2).await;
+
+        assert!(token.is_cancelled(), "the run is stopped");
+        assert!(below_token.is_cancelled(), "so is the run below it");
+        for id in [run.id, below.id] {
+            let record = repo.find_by_id_unscoped(id).await.unwrap().unwrap();
+            assert_eq!(record.status, ExecutionStatus::Cancelled);
+        }
+    }
+
+    /// A forwarder that answers what the test says, in turn.
+    struct Answers {
+        answers: std::sync::Mutex<std::collections::VecDeque<anyhow::Result<bool>>>,
+        asked: std::sync::Mutex<Vec<ExecutionId>>,
+    }
+
+    #[async_trait]
+    impl crate::application::cluster::CancelForwarder for Answers {
+        async fn forward(
+            &self,
+            _owner: crate::domain::cluster::NodeId,
+            id: ExecutionId,
+            _t: &CoreTenantId,
+        ) -> anyhow::Result<bool> {
+            self.asked.lock().unwrap().push(id);
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no further cancel is forwarded")
+        }
+    }
+
+    /// Cancel a run another node owns, with a run below it, where the
+    /// forwards are answered `answers`: the two runs, those asked for and
+    /// the caller's answer.
+    async fn cancel_owned_elsewhere(
+        answers: Vec<anyhow::Result<bool>>,
+    ) -> (Execution, Execution, Vec<ExecutionId>, Result<()>) {
+        let tenant = CoreTenantId::for_consumer_user("cancel-answers").unwrap();
+        let repo = Arc::new(OwnedElsewhere {
+            inner: InMemoryExecutionRepository::new(),
+            owner: Some(crate::domain::cluster::NodeId::new()),
+            requested: Default::default(),
+            completes_meanwhile: Default::default(),
+        });
+        let run = running_in(&repo, &tenant).await;
+        let below = running_below(&repo, &tenant, &run).await;
+        let service = cluster_service(repo).shared();
+        let forwarder = Arc::new(Answers {
+            answers: std::sync::Mutex::new(answers.into()),
+            asked: Default::default(),
+        });
+        service
+            .set_cluster_cancel(crate::domain::cluster::NodeId::new(), forwarder.clone())
+            .unwrap();
+
+        let answer = service.cancel_execution_for_tenant(&tenant, run.id).await;
+
+        let asked = forwarder.asked.lock().unwrap().clone();
+        (run, below, asked, answer)
+    }
+
+    /// An owner that no longer runs the run stops nothing below it, so the
+    /// node that was asked does.
+    #[tokio::test]
+    async fn a_run_below_one_its_owner_no_longer_runs_is_cancelled_too() {
+        let (run, below, asked, answer) = cancel_owned_elsewhere(vec![Ok(false), Ok(true)]).await;
+        answer.unwrap();
+        assert_eq!(asked, vec![run.id, below.id]);
+    }
+
+    /// What the owner could not cancel below the run is the caller's answer.
+    #[tokio::test]
+    async fn what_the_owner_left_below_a_run_is_told_to_the_caller() {
+        use crate::application::cluster::LeftBelow;
+        let told = LeftBelow {
+            execution_id: ExecutionId::new(),
+            left: vec![ExecutionId::new()],
+        };
+        let (.., answer) = cancel_owned_elsewhere(vec![Err(told.clone().into())]).await;
+        let error = answer.expect_err("a run goes on");
+        assert_eq!(error.downcast_ref::<LeftBelow>(), Some(&told), "{error}");
     }
 
     fn drain_service(repo: Arc<InMemoryExecutionRepository>) -> StandardExecutionService {
@@ -12939,6 +13606,15 @@ impl StandardExecutionService {
         // Either way the record is saved before the rest of the start, so a
         // start that fails after it is ended, never left pending and counted
         // against the tenant's executions (ADR-040, Update of 2026-12-12).
+        if self
+            .workflow_run_was_cancelled(&tenant_id, workflow_execution_id)
+            .await?
+        {
+            return Err(ExecutionError::Refused(
+                "the workflow execution was cancelled; nothing more is started in it".to_string(),
+            )
+            .into());
+        }
         let prepares_repositories = workflow_execution_id.is_none()
             && !Self::requested_repositories(&rest.execution.input)?.is_empty();
         let this = if prepares_repositories {
@@ -13042,17 +13718,16 @@ impl StandardExecutionService {
             return;
         };
         execution.fail(reason.clone());
-        if let Err(e) = self.repository.save_for_tenant(tenant_id, &execution).await {
-            tracing::error!(%execution_id, error = %e, "the failed start could not be recorded");
+        if end_once(self.repository.as_ref(), tenant_id, &execution).await {
+            self.event_bus
+                .publish_execution_event(ExecutionEvent::ExecutionFailed {
+                    execution_id,
+                    agent_id,
+                    reason,
+                    total_iterations: 0,
+                    failed_at: Utc::now(),
+                });
         }
-        self.event_bus
-            .publish_execution_event(ExecutionEvent::ExecutionFailed {
-                execution_id,
-                agent_id,
-                reason,
-                total_iterations: 0,
-                failed_at: Utc::now(),
-            });
     }
 
     /// The start of an execution from its run's repositories on: prepared
@@ -13795,7 +14470,20 @@ impl StandardExecutionService {
         self.cancellation_tokens
             .insert(execution_id, cancellation_token.clone());
         self.watch_recorded_cancel(execution_id, cancellation_token.clone());
-        let tokens_map = self.cancellation_tokens.clone();
+        let token_entry = TokenEntry {
+            tokens: self.cancellation_tokens.clone(),
+            execution_id,
+        };
+        self.stop_if_cancelled_while_starting(
+            &tenant_id,
+            execution_id,
+            agent_id,
+            None,
+            workflow_execution_id,
+            &cancellation_token,
+        )
+        .await;
+        let stopped = cancellation_token.clone();
         let cortex_client = self.cortex_client.clone();
         let start_time = Utc::now();
 
@@ -13814,6 +14502,7 @@ impl StandardExecutionService {
             let _release_guard = release_guard;
             // So is the container's dispatch token.
             let _dispatch_grant = dispatch_grant;
+            let _token_entry = token_entry;
             let result = supervisor
                 .run_loop(
                     runtime_config,
@@ -13829,9 +14518,6 @@ impl StandardExecutionService {
             let duration_seconds = duration.num_milliseconds() as f64 / 1000.0;
             metrics::gauge!("aegis_execution_active").decrement(1.0);
 
-            // Clean up the token from the map now that the execution is done
-            tokens_map.remove(&execution_id);
-
             match result {
                 Ok(final_output) => {
                     metrics::counter!(
@@ -13846,34 +14532,62 @@ impl StandardExecutionService {
                         "status" => "completed"
                     )
                     .record(duration_seconds);
-                    // Update to completed
+                    // The run goes on until its output handler has ended.
                     if let Some(mut exec) =
                         unfinished_execution(repository.as_ref(), &tenant_id_for_task, execution_id)
                             .await
                     {
-                        exec.complete();
-                        let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-
-                        StandardExecutionService::store_trajectory_in_cortex(&cortex_client, &exec);
-
-                        // ADR-103: Invoke output handler BEFORE publishing ExecutionCompleted
-                        // so that the handler's formatted output is what downstream consumers see.
+                        // ADR-103: Invoke output handler BEFORE the end is recorded and told,
+                        // so that the handler's formatted output is what downstream consumers
+                        // see, and a required handler that fails is the run's one end.
                         let mut effective_output = final_output.clone();
                         if let (Some(handler), Some(svc)) =
                             (&agent_output_handler, &output_handler_service)
                         {
-                            match svc
-                                .invoke(
+                            exec.allow_for_output_handler(handler.longest_seconds(), Utc::now());
+                            if let Err(e) =
+                                repository.save_for_tenant(&tenant_id_for_task, &exec).await
+                            {
+                                tracing::warn!(
+                                    execution_id = %execution_id,
+                                    error = %e,
+                                    "the time for the run's output handler was not recorded"
+                                );
+                            }
+                            let handled = tokio::select! {
+                                handled = svc.invoke(
                                     handler,
                                     &final_output,
                                     Some(&execution_id),
                                     &tenant_id_for_output_handler,
                                     intent_for_handler.as_deref(),
                                     None,
+                                ) => Some(handled),
+                                _ = stopped.cancelled() => None,
+                            };
+                            let Some(handled) = handled else {
+                                end_cancelled(
+                                    repository.as_ref(),
+                                    &event_bus,
+                                    &tenant_id_for_task,
+                                    execution_id,
+                                    "Cancelled via cancellation token",
                                 )
-                                .await
+                                .await;
+                                return;
+                            };
+                            // The record as it is now: the handler took its time.
+                            exec = match unfinished_execution(
+                                repository.as_ref(),
+                                &tenant_id_for_task,
+                                execution_id,
+                            )
+                            .await
                             {
+                                Some(exec) => exec,
+                                None => return,
+                            };
+                            match handled {
                                 Ok(Some(formatted_output)) => {
                                     effective_output = formatted_output;
                                 }
@@ -13886,19 +14600,21 @@ impl StandardExecutionService {
                                         "Required output handler failed — marking execution failed: {}",
                                         e
                                     );
-                                    exec.fail(format!("Output handler failed: {e}"));
-                                    let _ = repository
-                                        .save_for_tenant(&tenant_id_for_task, &exec)
-                                        .await;
-                                    event_bus.publish_execution_event(
-                                        ExecutionEvent::ExecutionFailed {
-                                            execution_id,
-                                            agent_id,
-                                            reason: format!("Output handler failed: {e}"),
-                                            total_iterations,
-                                            failed_at: Utc::now(),
-                                        },
-                                    );
+                                    let reason = format!("Output handler failed: {e}");
+                                    exec.fail(reason.clone());
+                                    if end_once(repository.as_ref(), &tenant_id_for_task, &exec)
+                                        .await
+                                    {
+                                        event_bus.publish_execution_event(
+                                            ExecutionEvent::ExecutionFailed {
+                                                execution_id,
+                                                agent_id,
+                                                reason,
+                                                total_iterations: exec.iterations().len() as u8,
+                                                failed_at: Utc::now(),
+                                            },
+                                        );
+                                    }
                                     return;
                                 }
                                 Err(e) => {
@@ -13911,8 +14627,8 @@ impl StandardExecutionService {
                             }
                         }
 
-                        // Before the end is told: a workflow's workspace may be
-                        // deleted from then on.
+                        // Before the end is recorded and told: a workflow's workspace
+                        // may be deleted from then on.
                         if let Some(made_files) = &made_files {
                             let kept = made_files.keep(&exec);
                             if tokio::time::timeout(KEEP_MADE_FILES_WAIT, kept)
@@ -13926,13 +14642,20 @@ impl StandardExecutionService {
                             }
                         }
 
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionCompleted {
-                            execution_id,
-                            agent_id,
-                            final_output: effective_output,
-                            total_iterations,
-                            completed_at: Utc::now(),
-                        });
+                        exec.complete();
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            StandardExecutionService::store_trajectory_in_cortex(
+                                &cortex_client,
+                                &exec,
+                            );
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionCompleted {
+                                execution_id,
+                                agent_id,
+                                final_output: effective_output,
+                                total_iterations: exec.iterations().len() as u8,
+                                completed_at: Utc::now(),
+                            });
+                        }
                     }
                 }
                 Err(RuntimeError::TimedOut(timeout_secs)) => {
@@ -13955,15 +14678,15 @@ impl StandardExecutionService {
                     {
                         exec.fail(format!("Execution timed out after {timeout_secs} seconds"));
                         let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionTimedOut {
-                            execution_id,
-                            agent_id,
-                            timeout_seconds: timeout_secs,
-                            total_iterations,
-                            timed_out_at: Utc::now(),
-                        });
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionTimedOut {
+                                execution_id,
+                                agent_id,
+                                timeout_seconds: timeout_secs,
+                                total_iterations,
+                                timed_out_at: Utc::now(),
+                            });
+                        }
                     }
                 }
                 Err(RuntimeError::Cancelled) => {
@@ -13979,25 +14702,17 @@ impl StandardExecutionService {
                         "status" => "cancelled"
                     )
                     .record(duration_seconds);
-                    // Execution was cancelled — status already set by cancel_execution(),
-                    // but ensure we mark it if the token was triggered externally.
-                    if let Ok(Some(mut exec)) = repository
-                        .find_by_id_for_tenant(&tenant_id_for_task, execution_id)
-                        .await
-                    {
-                        if exec.status != ExecutionStatus::Cancelled {
-                            exec.status = ExecutionStatus::Cancelled;
-                            exec.ended_at = Some(Utc::now());
-                            let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-
-                            event_bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
-                                execution_id,
-                                agent_id,
-                                reason: Some("Cancelled via cancellation token".to_string()),
-                                cancelled_at: Utc::now(),
-                            });
-                        }
-                    }
+                    // Execution was cancelled — its end is usually written by
+                    // cancel_execution(); written here if the token was triggered
+                    // externally.
+                    end_cancelled(
+                        repository.as_ref(),
+                        &event_bus,
+                        &tenant_id_for_task,
+                        execution_id,
+                        "Cancelled via cancellation token",
+                    )
+                    .await;
                 }
                 Err(e) => {
                     metrics::counter!(
@@ -14019,15 +14734,15 @@ impl StandardExecutionService {
                     {
                         exec.fail(e.to_string());
                         let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionFailed {
-                            execution_id,
-                            agent_id,
-                            reason: e.to_string(),
-                            total_iterations,
-                            failed_at: Utc::now(),
-                        });
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionFailed {
+                                execution_id,
+                                agent_id,
+                                reason: e.to_string(),
+                                total_iterations,
+                                failed_at: Utc::now(),
+                            });
+                        }
                     }
                 }
             }
@@ -14297,6 +15012,12 @@ impl ExecutionService for StandardExecutionService {
         named.dedup();
         for run in named {
             self.refuse_unrecorded_run(&tenant_id, run).await?;
+        }
+
+        if parent.status == ExecutionStatus::Cancelled {
+            return Err(anyhow!(
+                "Execution {parent_execution_id} was cancelled; nothing more is started below it"
+            ));
         }
 
         // 2. Fetch judge agent.
@@ -14761,21 +15482,6 @@ impl ExecutionService for StandardExecutionService {
         // reaper can end it once it has outlived it (ADR-040).
         child_execution.timeout_seconds = Some(execution_timeout_seconds);
         child_execution.start();
-        self.repository
-            .save_for_tenant(&tenant_id, &child_execution)
-            .await?;
-
-        self.event_bus
-            .publish_execution_event(ExecutionEvent::ExecutionStarted {
-                execution_id: child_execution_id,
-                agent_id,
-                started_at: Utc::now(),
-                connections_dropped,
-            });
-
-        metrics::counter!("aegis_executions_total", "kind" => "child", "status" => "started")
-            .increment(1);
-        metrics::gauge!("aegis_execution_active").increment(1.0);
 
         // 6. Run Supervisor loop in background task.
         let supervisor = self.supervisor.clone();
@@ -14793,19 +15499,28 @@ impl ExecutionService for StandardExecutionService {
         let validation_pipeline = self.validation_pipeline(&agent, child_execution_id, &tenant_id);
 
         let cancellation_token = CancellationToken::new();
-        self.cancellation_tokens
-            .insert(child_execution_id, cancellation_token.clone());
-        self.watch_recorded_cancel(child_execution_id, cancellation_token.clone());
-        let tokens_map = self.cancellation_tokens.clone();
+        let start = ChildStart {
+            tenant_id: tenant_id.clone(),
+            child: child_execution,
+            parent: parent_execution_id,
+            workflow_run: persisted_input.workflow_execution_id,
+            connections_dropped,
+            token: cancellation_token.clone(),
+        };
+        let token_entry = TokenEntry {
+            tokens: self.cancellation_tokens.clone(),
+            execution_id: child_execution_id,
+        };
         let cortex_client = self.cortex_client.clone();
         let tenant_id_for_task = tenant_id.clone();
         let parent_execution_id_for_task = parent_execution_id;
         let parent_agent_id_for_task = parent_agent_id;
         let nfs_gateway_for_task = self.nfs_gateway.clone();
 
-        tokio::spawn(async move {
+        let run = async move {
             // The container's dispatch token is revoked when this task ends.
             let _dispatch_grant = dispatch_grant;
+            let _token_entry = token_entry;
             let result = supervisor
                 .run_loop(
                     runtime_config,
@@ -14817,7 +15532,6 @@ impl ExecutionService for StandardExecutionService {
                 )
                 .await;
 
-            tokens_map.remove(&child_execution_id);
             // The child's end takes away its own volume registrations and
             // only its own: the agent it judged keeps its registrations of
             // the same volumes (ADR-036's registry, per execution).
@@ -14836,28 +15550,31 @@ impl ExecutionService for StandardExecutionService {
                     {
                         exec.complete();
                         let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            StandardExecutionService::store_trajectory_in_cortex(
+                                &cortex_client,
+                                &exec,
+                            );
 
-                        StandardExecutionService::store_trajectory_in_cortex(&cortex_client, &exec);
-
-                        let completed_at = Utc::now();
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionCompleted {
-                            execution_id: child_execution_id,
-                            agent_id,
-                            final_output: final_output.clone(),
-                            total_iterations,
-                            completed_at,
-                        });
-
-                        event_bus.publish_execution_event(
-                            ExecutionEvent::ChildExecutionCompleted {
-                                execution_id: parent_execution_id_for_task,
-                                agent_id: parent_agent_id_for_task,
-                                child_execution_id,
-                                outcome: final_output,
+                            let completed_at = Utc::now();
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionCompleted {
+                                execution_id: child_execution_id,
+                                agent_id,
+                                final_output: final_output.clone(),
+                                total_iterations,
                                 completed_at,
-                            },
-                        );
+                            });
+
+                            event_bus.publish_execution_event(
+                                ExecutionEvent::ChildExecutionCompleted {
+                                    execution_id: parent_execution_id_for_task,
+                                    agent_id: parent_agent_id_for_task,
+                                    child_execution_id,
+                                    outcome: final_output,
+                                    completed_at,
+                                },
+                            );
+                        }
                     }
                 }
                 Err(RuntimeError::TimedOut(timeout_secs)) => {
@@ -14870,33 +15587,26 @@ impl ExecutionService for StandardExecutionService {
                     {
                         exec.fail(format!("Execution timed out after {timeout_secs} seconds"));
                         let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionTimedOut {
-                            execution_id: child_execution_id,
-                            agent_id,
-                            timeout_seconds: timeout_secs,
-                            total_iterations,
-                            timed_out_at: Utc::now(),
-                        });
-                    }
-                }
-                Err(RuntimeError::Cancelled) => {
-                    if let Ok(Some(mut exec)) = repository
-                        .find_by_id_for_tenant(&tenant_id_for_task, child_execution_id)
-                        .await
-                    {
-                        if exec.status != ExecutionStatus::Cancelled {
-                            exec.status = ExecutionStatus::Cancelled;
-                            exec.ended_at = Some(Utc::now());
-                            let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-                            event_bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionTimedOut {
                                 execution_id: child_execution_id,
                                 agent_id,
-                                reason: Some("Cancelled".to_string()),
-                                cancelled_at: Utc::now(),
+                                timeout_seconds: timeout_secs,
+                                total_iterations,
+                                timed_out_at: Utc::now(),
                             });
                         }
                     }
+                }
+                Err(RuntimeError::Cancelled) => {
+                    end_cancelled(
+                        repository.as_ref(),
+                        &event_bus,
+                        &tenant_id_for_task,
+                        child_execution_id,
+                        "Cancelled",
+                    )
+                    .await;
                 }
                 Err(e) => {
                     if let Some(mut exec) = unfinished_execution(
@@ -14908,19 +15618,29 @@ impl ExecutionService for StandardExecutionService {
                     {
                         exec.fail(e.to_string());
                         let total_iterations = exec.iterations().len() as u8;
-                        let _ = repository.save_for_tenant(&tenant_id_for_task, &exec).await;
-                        event_bus.publish_execution_event(ExecutionEvent::ExecutionFailed {
-                            execution_id: child_execution_id,
-                            agent_id,
-                            reason: e.to_string(),
-                            total_iterations,
-                            failed_at: Utc::now(),
-                        });
+                        if end_once(repository.as_ref(), &tenant_id_for_task, &exec).await {
+                            event_bus.publish_execution_event(ExecutionEvent::ExecutionFailed {
+                                execution_id: child_execution_id,
+                                agent_id,
+                                reason: e.to_string(),
+                                total_iterations,
+                                failed_at: Utc::now(),
+                            });
+                        }
                     }
                 }
             }
-        });
+        };
 
+        // In a task of its own, on which the caller only waits: a caller that
+        // goes away leaves no record that reads "running" and that nobody
+        // runs.
+        match self.this.upgrade() {
+            Some(this) => tokio::spawn(async move { this.record_and_run(start, run).await })
+                .await
+                .context("the start's task did not finish")??,
+            None => self.record_and_run(start, run).await?,
+        }
         Ok(child_execution_id)
     }
 

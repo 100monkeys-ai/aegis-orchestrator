@@ -390,7 +390,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         let accepted = canceller
             .cancel_if_owned(&tenant_id, execution_id)
             .await
-            .map_err(|e| Status::internal(format!("cancel: {e}")))?;
+            .map_err(|e| super::peer_transport::cancel_refusal(&e))?;
         tracing::info!(by = %caller, execution_id = %execution_id, accepted, "Forwarded cancel received");
         Ok(Response::new(
             crate::infrastructure::aegis_cluster_proto::CancelExecutionResponse { accepted },

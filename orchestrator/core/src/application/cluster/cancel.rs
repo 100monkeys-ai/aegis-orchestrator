@@ -16,11 +16,49 @@ use crate::domain::cluster::NodeId;
 use crate::domain::execution::ExecutionId;
 use crate::domain::tenant::TenantId;
 
+/// A cancel ended the run `execution_id`, but not every unfinished run below
+/// it: those in `left` could not be cancelled, or, when `left` is empty, the
+/// runs below could not be read. Asking for the cancel again tries the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBelow {
+    pub execution_id: ExecutionId,
+    pub left: Vec<ExecutionId>,
+}
+
+/// The most runs a [`LeftBelow`] names in its sentence.
+const MOST_NAMED: usize = 10;
+
+impl std::fmt::Display for LeftBelow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.execution_id;
+        if self.left.is_empty() {
+            return write!(
+                f,
+                "Execution {id} has stopped, but the runs below it could not be read, so some may go on. Cancel it again to try them again."
+            );
+        }
+        let named = self.left.iter().take(MOST_NAMED);
+        let mut left: Vec<String> = named.map(ToString::to_string).collect();
+        if self.left.len() > MOST_NAMED {
+            left.push(format!("and {} more", self.left.len() - MOST_NAMED));
+        }
+        write!(
+            f,
+            "Execution {id} has stopped, but these runs below it could not be cancelled: {}. Cancel it again to try them again.",
+            left.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for LeftBelow {}
+
 /// Sends a recorded cancel to the node that owns the execution.
 #[async_trait]
 pub trait CancelForwarder: Send + Sync {
     /// `Ok(true)` when the owner accepted it (it owns the run and told its
-    /// supervisor to stop, or the run had ended).
+    /// supervisor to stop, or the run had ended). An error that is a
+    /// [`LeftBelow`] is the owner's word that the run has stopped and what is
+    /// left below it.
     async fn forward(
         &self,
         owner: NodeId,
@@ -39,4 +77,29 @@ pub trait OwnedExecutionCanceller: Send + Sync {
         tenant_id: &TenantId,
         execution_id: ExecutionId,
     ) -> anyhow::Result<bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However many runs are left, the sentence names a few and says how many
+    /// more there are.
+    #[test]
+    fn a_long_list_of_runs_left_is_cut_with_its_count() {
+        let left: Vec<ExecutionId> = (0..300).map(|_| ExecutionId::new()).collect();
+        let below = |left: &[ExecutionId]| LeftBelow {
+            execution_id: ExecutionId::new(),
+            left: left.to_vec(),
+        };
+
+        let text = below(&left).to_string();
+        assert!(text.contains(&left[0].to_string()), "{text}");
+        assert!(text.contains("and 290 more"), "{text}");
+        assert!(text.len() < 1000, "{} characters", text.len());
+
+        let text = below(&left[..10]).to_string();
+        assert!(text.contains(&left[9].to_string()), "{text}");
+        assert!(!text.contains("more"), "{text}");
+    }
 }

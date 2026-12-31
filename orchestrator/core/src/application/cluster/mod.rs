@@ -19,7 +19,7 @@ pub mod route_execution;
 pub mod sync_config;
 
 pub use attest_node::*;
-pub use cancel::{CancelForwarder, OwnedExecutionCanceller};
+pub use cancel::{CancelForwarder, LeftBelow, OwnedExecutionCanceller};
 pub use challenge_node::*;
 pub use duty_runner::{ClusterDutyRunner, DutyLeasing, DutyRunnerHandle, DutySchedule};
 pub use execution_adoption::ExecutionAdoption;

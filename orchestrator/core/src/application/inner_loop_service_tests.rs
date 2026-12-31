@@ -249,6 +249,18 @@ impl crate::domain::repository::ExecutionRepository for Records {
             .insert(execution.id, execution.clone());
         Ok(())
     }
+    async fn end_for_tenant(
+        &self,
+        _: &TenantId,
+        execution: &Execution,
+    ) -> Result<bool, crate::domain::repository::RepositoryError> {
+        let mut records = self.0.lock().unwrap();
+        if records.get(&execution.id).is_some_and(|e| e.is_completed()) {
+            return Ok(false);
+        }
+        records.insert(execution.id, execution.clone());
+        Ok(true)
+    }
     async fn find_by_id_for_tenant(
         &self,
         _: &TenantId,

@@ -91,16 +91,21 @@ const SAVE_INSERT: &str = r#"
                 security_context_name, initiating_user_sub, timeout_seconds,
                 initiating_user_kind, workload_initiator"#;
 
+/// The status, the error and the time of an end already written stay: a save
+/// of a copy read before the run ended changes none of them.
 const SAVE_UPDATE: &str = r#"
             ON CONFLICT (id) DO UPDATE SET
-                status = EXCLUDED.status,
+                status = CASE WHEN executions.status IN ('pending', 'running')
+                    THEN EXCLUDED.status ELSE executions.status END,
                 iterations = EXCLUDED.iterations,
                 current_iteration = EXCLUDED.current_iteration,
                 final_output = EXCLUDED.final_output,
-                error_message = EXCLUDED.error_message,
+                error_message = CASE WHEN executions.status IN ('pending', 'running')
+                    THEN EXCLUDED.error_message ELSE executions.error_message END,
                 container_uid = EXCLUDED.container_uid,
                 container_gid = EXCLUDED.container_gid,
-                completed_at = EXCLUDED.completed_at,
+                completed_at = CASE WHEN executions.status IN ('pending', 'running')
+                    THEN EXCLUDED.completed_at ELSE executions.completed_at END,
                 parent_execution_id = EXCLUDED.parent_execution_id,
                 security_context_name = EXCLUDED.security_context_name,
                 initiating_user_sub = EXCLUDED.initiating_user_sub,
@@ -126,6 +131,20 @@ pub fn owned_save_sql() -> String {
     format!(
         "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0\n              AND executions.tenant_id = EXCLUDED.tenant_id"
     )
+}
+
+/// What makes a save the write of a run's end: it applies only to a record
+/// that has none yet.
+const UNFINISHED_ONLY: &str = "\n              AND executions.status IN ('pending', 'running')";
+
+/// The end of a run written by a process outside a cluster.
+pub fn unowned_end_sql() -> String {
+    format!("{}{UNFINISHED_ONLY}", unowned_save_sql())
+}
+
+/// The end of a run written by the cluster node that owns it.
+pub fn owned_end_sql() -> String {
+    format!("{}{UNFINISHED_ONLY}", owned_save_sql())
 }
 
 /// A cancel recorded on an unfinished execution of the tenant (ADR-152
@@ -166,6 +185,22 @@ pub const OWN_UNFINISHED_SQL: &str = r#"
             ORDER BY started_at DESC
             "#;
 
+/// The unfinished executions of the tenant below one, at every depth, also
+/// below one that has ended; `UNION` reads each once.
+pub const UNFINISHED_BELOW_SQL: &str = r#"
+            WITH RECURSIVE below AS (
+                SELECT id, status, started_at FROM executions
+                WHERE tenant_id = $1 AND parent_execution_id = $2
+                UNION
+                SELECT e.id, e.status, e.started_at FROM executions e
+                JOIN below b ON e.parent_execution_id = b.id
+                WHERE e.tenant_id = $1
+            )
+            SELECT id FROM below
+            WHERE status IN ('running', 'pending')
+            ORDER BY started_at, id
+            "#;
+
 /// The identity kind recorded with an execution's person (AEGIS
 /// security-audits/014 §5, B's caveat; migration 094). A row written before
 /// it holds none; a value that does not read as a kind is treated as none,
@@ -182,13 +217,15 @@ fn recorded_workload(
     value.and_then(|v| serde_json::from_value(v).ok())
 }
 
-#[async_trait]
-impl ExecutionRepository for PostgresExecutionRepository {
-    async fn save_for_tenant(
+impl PostgresExecutionRepository {
+    /// Write the record, or, for the `end` of a run, write it only while it
+    /// has none. Answers whether the write applied.
+    async fn write(
         &self,
         tenant_id: &TenantId,
         execution: &Execution,
-    ) -> Result<(), RepositoryError> {
+        end: bool,
+    ) -> Result<bool, RepositoryError> {
         let iterations_json = serde_json::to_value(execution.iterations())
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
 
@@ -216,10 +253,11 @@ impl ExecutionRepository for PostgresExecutionRepository {
         let parent_execution_id = execution.hierarchy.parent_execution_id.map(|id| id.0);
 
         let owner = self.owner();
-        let sql = if owner.is_some() {
-            owned_save_sql()
-        } else {
-            unowned_save_sql()
+        let sql = match (owner.is_some(), end) {
+            (true, false) => owned_save_sql(),
+            (false, false) => unowned_save_sql(),
+            (true, true) => owned_end_sql(),
+            (false, true) => unowned_end_sql(),
         };
         let mut query = sqlx::query(&sql)
             .bind(execution.id.0)
@@ -269,8 +307,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
             // update applies only to the saving tenant's own row, so an id
             // of another tenant's execution affects nothing; it is refused
             // as such, never taken for a fenced write or a silent success.
-            let holder: Option<String> =
-                sqlx::query_scalar("SELECT tenant_id FROM executions WHERE id = $1")
+            let holder: Option<(String, String)> =
+                sqlx::query_as("SELECT tenant_id, status FROM executions WHERE id = $1")
                     .bind(execution.id.0)
                     .fetch_optional(&self.pool)
                     .await
@@ -279,12 +317,20 @@ impl ExecutionRepository for PostgresExecutionRepository {
                             "Failed to read the execution's tenant: {e}"
                         ))
                     })?;
-            if holder.as_deref().is_some_and(|t| t != tenant_id.as_str()) {
+            if holder
+                .as_ref()
+                .is_some_and(|(tenant, _)| tenant != tenant_id.as_str())
+            {
                 return Err(RepositoryError::NotFound(format!(
                     "execution {} is not tenant {}'s; nothing was saved",
                     execution.id,
                     tenant_id.as_str()
                 )));
+            }
+            let ended =
+                holder.is_some_and(|(_, status)| !matches!(status.as_str(), "pending" | "running"));
+            if end && ended {
+                return Ok(false);
             }
             if owner.is_some() {
                 if let Some(ownership) = &self.ownership {
@@ -294,7 +340,26 @@ impl ExecutionRepository for PostgresExecutionRepository {
             }
         }
 
-        Ok(())
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ExecutionRepository for PostgresExecutionRepository {
+    async fn save_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<(), RepositoryError> {
+        self.write(tenant_id, execution, false).await.map(|_| ())
+    }
+
+    async fn end_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        execution: &Execution,
+    ) -> Result<bool, RepositoryError> {
+        self.write(tenant_id, execution, true).await
     }
 
     async fn find_by_id_for_tenant(
@@ -1257,6 +1322,20 @@ impl ExecutionRepository for PostgresExecutionRepository {
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
         Ok(requested.unwrap_or(false))
+    }
+
+    async fn unfinished_below_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        id: ExecutionId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(UNFINISHED_BELOW_SQL)
+            .bind(tenant_id.as_str())
+            .bind(id.0)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(ids.into_iter().map(ExecutionId).collect())
     }
 
     async fn take_unfinished_left_by_earlier_process(

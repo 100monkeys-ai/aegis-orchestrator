@@ -713,14 +713,19 @@ impl GoalWorld for GoalCallWorld<'_> {
     /// cancelled as `aegis.task.cancel` cancels one, a workflow or intent
     /// execution as `aegis.workflow.cancel` cancels one, in the goal's
     /// tenant.
-    async fn cancel_execution(&self, goal: &Goal, bound: &BoundExecution) -> Result<(), String> {
+    async fn cancel_execution(
+        &self,
+        goal: &Goal,
+        bound: &BoundExecution,
+    ) -> Result<Option<crate::application::cluster::LeftBelow>, String> {
         match bound.kind {
             BoundKind::Agent => self
                 .service
                 .execution_service
                 .cancel_execution_for_tenant(&goal.tenant_id, bound.execution_id)
                 .await
-                .map_err(|e| e.to_string()),
+                .map(|()| None)
+                .or_else(|e| e.downcast().map(Some).map_err(|e| e.to_string())),
             BoundKind::Workflow => {
                 let port = self
                     .service
@@ -729,6 +734,7 @@ impl GoalWorld for GoalCallWorld<'_> {
                     .ok_or_else(|| "workflow execution control is not configured".to_string())?;
                 port.cancel_workflow_execution(&goal.tenant_id, bound.execution_id)
                     .await
+                    .map(|()| None)
                     .map_err(|e| e.to_string())
             }
         }
@@ -992,6 +998,13 @@ mod step_facts_tests {
             _: &TenantId,
             _: &Execution,
         ) -> Result<(), RepositoryError> {
+            not_exercised()
+        }
+        async fn end_for_tenant(
+            &self,
+            _: &TenantId,
+            _: &Execution,
+        ) -> Result<bool, RepositoryError> {
             not_exercised()
         }
         async fn find_by_id_for_tenant(

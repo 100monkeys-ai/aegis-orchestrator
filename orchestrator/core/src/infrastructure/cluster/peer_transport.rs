@@ -21,6 +21,7 @@ use tonic::transport::Channel;
 
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
 use crate::application::cluster::peer_prober::{FenceAnswer, PeerTransport, ProbeAnswer};
+use crate::application::cluster::LeftBelow;
 use crate::domain::cluster::{NodeId, NodeRole, NodeTokenClaims};
 use crate::domain::cluster_membership::{MemberState, NodeIncarnation, NodeProcess};
 use crate::infrastructure::aegis_cluster_proto::{
@@ -225,10 +226,46 @@ impl GrpcPeerTransport {
                 },
             )
             .await
-            .with_context(|| format!("CancelExecution {address}"))?
+            .map_err(|status| cancel_failure(status, address, execution_id))?
             .into_inner();
         Ok(answer.accepted)
     }
+}
+
+/// The most runs named in a cancel's status: a status travels in the answer's
+/// headers, which have a limit.
+const MOST_LEFT_NAMED: usize = 50;
+
+/// The status a forwarded cancel that failed here is answered with. That the
+/// run has stopped and others below it go on is `ABORTED`, with their ids as a
+/// JSON list in its details.
+pub(crate) fn cancel_refusal(error: &anyhow::Error) -> tonic::Status {
+    let named = error.downcast_ref::<LeftBelow>().and_then(|below| {
+        let named = &below.left[..below.left.len().min(MOST_LEFT_NAMED)];
+        serde_json::to_vec(named).ok()
+    });
+    match named {
+        Some(named) => tonic::Status::with_details(
+            tonic::Code::Aborted,
+            "cancelled, but not every run below it",
+            named.into(),
+        ),
+        None => tonic::Status::internal(format!("cancel: {error}")),
+    }
+}
+
+/// The error the status of a forwarded cancel of `execution_id` stands for.
+pub(crate) fn cancel_failure(
+    status: tonic::Status,
+    address: &str,
+    execution_id: crate::domain::execution::ExecutionId,
+) -> anyhow::Error {
+    if status.code() == tonic::Code::Aborted {
+        if let Ok(left) = serde_json::from_slice(status.details()) {
+            return LeftBelow { execution_id, left }.into();
+        }
+    }
+    anyhow::Error::new(status).context(format!("CancelExecution {address}"))
 }
 
 impl GrpcPeerTransport {
@@ -556,5 +593,32 @@ impl crate::application::edge::fleet::FleetCancelForwarder for GrpcFleetCancelFo
             }
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_answer_tests {
+    use super::{cancel_failure, cancel_refusal};
+    use crate::application::cluster::LeftBelow;
+    use crate::domain::execution::ExecutionId;
+
+    /// The owner's word that a run has stopped and what is left below it
+    /// reaches the caller as it was; any other failure stays one.
+    #[test]
+    fn what_is_left_below_a_cancelled_run_crosses_the_wire() {
+        let execution_id = ExecutionId::new();
+        for left in [
+            vec![],
+            vec![ExecutionId::new()],
+            vec![ExecutionId::new(), ExecutionId::new()],
+        ] {
+            let below = LeftBelow { execution_id, left };
+            let status = cancel_refusal(&below.clone().into());
+            let error = cancel_failure(status, "b:50056", execution_id);
+            assert_eq!(error.downcast_ref::<LeftBelow>(), Some(&below), "{error}");
+        }
+        let other = cancel_refusal(&anyhow::anyhow!("Execution not found"));
+        let error = cancel_failure(other, "b:50056", execution_id);
+        assert!(error.downcast_ref::<LeftBelow>().is_none());
     }
 }

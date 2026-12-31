@@ -579,25 +579,36 @@ async fn invoke_agent_handler(
         attachments: Vec::new(),
     };
 
-    let child_exec_id = if let Some(parent_id) = parent_execution_id {
-        execution_service
-            .start_child_execution(agent.id, exec_input, parent_id)
-            .await?
-    } else {
-        execution_service
-            .start_execution(
-                agent.id,
-                exec_input,
-                OUTPUT_HANDLER_SECURITY_CONTEXT.to_string(),
-                Some(&crate::domain::iam::UserIdentity::internal_service(
-                    OUTPUT_HANDLER_SERVICE,
-                )),
-            )
-            .await?
-    };
+    // In a task of its own: a cancel of the run gives this handler up at any
+    // point, and a start cut off after its record was saved would leave a
+    // record that reads running and that nobody runs. The start finishes, and
+    // finds the cancel itself.
+    let starter = execution_service.clone();
+    let handler_agent_id = agent.id;
+    let child_exec_id = tokio::spawn(async move {
+        if let Some(parent_id) = parent_execution_id {
+            starter
+                .start_child_execution(handler_agent_id, exec_input, parent_id)
+                .await
+        } else {
+            starter
+                .start_execution(
+                    handler_agent_id,
+                    exec_input,
+                    OUTPUT_HANDLER_SECURITY_CONTEXT.to_string(),
+                    Some(&crate::domain::iam::UserIdentity::internal_service(
+                        OUTPUT_HANDLER_SERVICE,
+                    )),
+                )
+                .await
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("the start of the output handler's agent did not finish: {e}"))??;
 
     // Poll for completion with configurable timeout (default: 300 seconds).
-    let timeout_secs = timeout_seconds.unwrap_or(300);
+    let timeout_secs =
+        timeout_seconds.unwrap_or(crate::domain::output_handler::DEFAULT_AGENT_HANDLER_SECONDS);
     let poll_interval_ms = 500u64;
     let max_attempts = (timeout_secs * 1000) / poll_interval_ms;
 
@@ -661,7 +672,9 @@ async fn invoke_webhook_handler(
         final_output.to_string()
     };
 
-    let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30));
+    let timeout = Duration::from_secs(
+        timeout_seconds.unwrap_or(crate::domain::output_handler::DEFAULT_WEBHOOK_SECONDS),
+    );
 
     // ADR-103 D2 (ITEM-1473): the orchestrator delivers only to public
     // addresses. The host is resolved once, every answer is checked, and the

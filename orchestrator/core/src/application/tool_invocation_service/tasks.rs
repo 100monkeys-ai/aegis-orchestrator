@@ -553,38 +553,51 @@ impl ToolInvocationService {
         // AEGIS ADR-131 U39: the cancel ends this one execution and leaves
         // the goal it is bound to as it was, so the corrected execution can
         // start next under the same goal; `aegis.goal.cancel` ends the goal.
-        match self
+        let cancel = self
             .execution_service
             .cancel_execution_for_tenant(&tenant_id, exec_id)
+            .await;
+        // The execution has stopped also when a run below it could not be
+        // cancelled; the answer then names what is left as well.
+        let left = match cancel.map_err(|e| e.downcast::<crate::application::cluster::LeftBelow>())
+        {
+            Ok(()) => None,
+            Err(Ok(left)) => Some(left),
+            Err(Err(e)) => {
+                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": "aegis.task.cancel",
+                    "cancelled": false,
+                    "error": format!("Failed to cancel execution: {e}")
+                })));
+            }
+        };
+        // A cancel of an execution that had already ended leaves it as it
+        // was; the answer carries the state the execution is in after the
+        // cancel, so the caller sees "failed" (with the reason in
+        // aegis.task.status) rather than a cancellation that did not happen.
+        let mut answer = match self
+            .execution_service
+            .get_execution_for_tenant(&tenant_id, exec_id)
             .await
         {
-            // A cancel of an execution that had already ended leaves it as it
-            // was; the answer carries the state the execution is in after the
-            // cancel, so the caller sees "failed" (with the reason in
-            // aegis.task.status) rather than a cancellation that did not happen.
-            Ok(_) => match self
-                .execution_service
-                .get_execution_for_tenant(&tenant_id, exec_id)
-                .await
-            {
-                Ok(exec) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.task.cancel",
-                    "cancelled": exec.status == crate::domain::execution::ExecutionStatus::Cancelled,
-                    "status": format!("{:?}", exec.status).to_lowercase(),
-                    "execution_id": exec_id_str
-                }))),
-                Err(_) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.task.cancel",
-                    "cancelled": true,
-                    "execution_id": exec_id_str
-                }))),
-            },
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
+            Ok(exec) => serde_json::json!({
                 "tool": "aegis.task.cancel",
-                "cancelled": false,
-                "error": format!("Failed to cancel execution: {e}")
-            }))),
+                "cancelled": exec.status == crate::domain::execution::ExecutionStatus::Cancelled,
+                "status": format!("{:?}", exec.status).to_lowercase(),
+                "execution_id": exec_id_str
+            }),
+            Err(_) => serde_json::json!({
+                "tool": "aegis.task.cancel",
+                "cancelled": true,
+                "execution_id": exec_id_str
+            }),
+        };
+        if let Some(left) = left {
+            let ids: Vec<String> = left.left.iter().map(ToString::to_string).collect();
+            answer["left_running"] = serde_json::json!(ids);
+            answer["error"] = serde_json::json!(left.to_string());
         }
+        Ok(ToolInvocationResult::Direct(answer))
     }
 
     pub(super) async fn invoke_aegis_task_remove_tool(

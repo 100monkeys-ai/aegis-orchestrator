@@ -42,6 +42,7 @@ pub mod agent;
 pub mod agent_scope;
 pub mod attestation_service;
 pub mod billing_service;
+pub mod cancelled_run_agents;
 pub mod canvas_service;
 pub mod cluster;
 #[cfg(test)]

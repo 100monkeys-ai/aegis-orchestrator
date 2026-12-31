@@ -13,6 +13,7 @@ use axum::Json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use aegis_orchestrator_core::application::cancelled_run_agents::RunAgentsCanceller;
 use aegis_orchestrator_core::application::correlated_activity_stream::stored_repository_row;
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
@@ -2091,6 +2092,7 @@ pub(crate) async fn cancel_workflow_ending_its_goal(
     run_control: &dyn TemporalRunControl,
     workflow_execution_repo: &Arc<dyn WorkflowExecutionRepository>,
     event_bus: &Arc<EventBus>,
+    run_agents: &Arc<dyn RunAgentsCanceller>,
     goals: Option<&GoalService>,
     tenant_id: &TenantId,
     execution_id: ExecutionId,
@@ -2103,6 +2105,7 @@ pub(crate) async fn cancel_workflow_ending_its_goal(
             run_control,
             workflow_execution_repo,
             event_bus,
+            run_agents,
             tenant_id,
             execution_id,
             "Cancelled by aegis workflow cancel",
@@ -2162,6 +2165,7 @@ pub(crate) async fn cancel_workflow_execution_handler(
         },
         &state.workflow_execution_repo,
         &state.event_bus,
+        &state.run_agents,
         state
             .tool_invocation_service
             .goal_service()
@@ -2306,6 +2310,7 @@ mod cancel_ends_goal_tests {
     //! starting call is refused `goal_not_open`.
 
     use super::cancel_workflow_ending_its_goal;
+    use crate::daemon::ports::tests::AskedAgents;
     use crate::daemon::ports::{CancelOutcome, TemporalRun, TemporalRunControl};
     use aegis_orchestrator_core::application::goal_service::{GoalCaller, GoalService};
     use aegis_orchestrator_core::domain::execution::ExecutionId;
@@ -2360,10 +2365,17 @@ mod cancel_ends_goal_tests {
         let workflows: Arc<dyn WorkflowExecutionRepository> =
             Arc::new(InMemoryWorkflowExecutionRepository::new());
 
-        let outcome =
-            cancel_workflow_ending_its_goal(&run, &workflows, &bus, Some(&goals), &tenant, id)
-                .await
-                .unwrap();
+        let outcome = cancel_workflow_ending_its_goal(
+            &run,
+            &workflows,
+            &bus,
+            &AskedAgents::port(),
+            Some(&goals),
+            &tenant,
+            id,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome, CancelOutcome::CancelRequested);
         assert_eq!(

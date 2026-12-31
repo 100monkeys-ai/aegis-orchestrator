@@ -12,6 +12,7 @@ use axum::response::IntoResponse;
 use futures::StreamExt;
 use uuid::Uuid;
 
+use aegis_orchestrator_core::application::cluster::LeftBelow;
 use aegis_orchestrator_core::application::execution::ExecutionService;
 use aegis_orchestrator_core::application::file_operations_service::{
     FileContent, FileOperationsError, FileOperationsService,
@@ -504,20 +505,53 @@ pub(crate) async fn execution_or_workflow_status(
 /// `POST /v1/executions/{id}/cancel`'s cancel (AEGIS ADR-131 U33a): the
 /// execution is cancelled, and when it is bound to an open goal the goal is
 /// closed `cancelled` before the route answers, so no round re-dispatches
-/// the work the person stopped.
+/// the work the person stopped. So it is when the execution has stopped but a
+/// run below it could not be cancelled; that is answered as an error after.
 pub(crate) async fn cancel_execution_ending_its_goal(
     executions: &dyn ExecutionService,
     goals: Option<&GoalService>,
     tenant_id: &TenantId,
     execution_id: ExecutionId,
 ) -> Result<(), CancelPathError<anyhow::Error>> {
-    cancel_ending_its_goal(
-        goals,
-        tenant_id,
-        execution_id,
-        executions.cancel_execution_for_tenant(tenant_id, execution_id),
-    )
-    .await
+    let mut left_below = None;
+    let cancel = async {
+        match executions
+            .cancel_execution_for_tenant(tenant_id, execution_id)
+            .await
+        {
+            Err(e) if e.is::<LeftBelow>() => {
+                left_below = Some(e);
+                Ok(())
+            }
+            answer => answer,
+        }
+    };
+    let ended = cancel_ending_its_goal(goals, tenant_id, execution_id, cancel).await;
+    with_left_below(ended, left_below)
+}
+
+/// The answer of a cancel that `ended` so, when `left_below` says that runs
+/// below the stopped execution go on.
+fn with_left_below(
+    ended: Result<(), CancelPathError<anyhow::Error>>,
+    left_below: Option<anyhow::Error>,
+) -> Result<(), CancelPathError<anyhow::Error>> {
+    let Some(left) = left_below else {
+        return ended;
+    };
+    Err(match ended {
+        Ok(()) => CancelPathError::Cancel(left),
+        Err(CancelPathError::GoalStillOpen {
+            execution_id,
+            goal_id,
+            reason,
+        }) => CancelPathError::GoalStillOpen {
+            execution_id,
+            goal_id,
+            reason: format!("{reason}. {left}"),
+        },
+        Err(e) => e,
+    })
 }
 
 pub(crate) async fn cancel_execution_handler(
@@ -1836,7 +1870,11 @@ mod cancel_ends_goal_tests {
 
     /// One running execution per id; a cancel ends it as the real service does.
     #[derive(Default)]
-    pub(super) struct Executions(pub(super) Mutex<HashMap<ExecutionId, Execution>>);
+    pub(super) struct Executions(
+        pub(super) Mutex<HashMap<ExecutionId, Execution>>,
+        /// The runs below that a cancel leaves going.
+        Mutex<Vec<ExecutionId>>,
+    );
 
     #[async_trait::async_trait]
     impl ExecutionService for Executions {
@@ -1895,6 +1933,14 @@ mod cancel_ends_goal_tests {
                 .filter(|e| &e.tenant_id == tenant)
                 .ok_or_else(|| anyhow::anyhow!("Execution not found"))?;
             e.status = ExecutionStatus::Cancelled;
+            let left = self.1.lock().unwrap().clone();
+            if !left.is_empty() {
+                return Err(aegis_orchestrator_core::application::cluster::LeftBelow {
+                    execution_id: id,
+                    left,
+                }
+                .into());
+            }
             Ok(())
         }
         async fn stream_execution(
@@ -2012,6 +2058,76 @@ mod cancel_ends_goal_tests {
             "goal_not_open",
             "a following starting call is refused"
         );
+    }
+
+    /// When the goal could not be closed and a run below goes on as well, the
+    /// answer tells both.
+    #[test]
+    fn a_goal_still_open_hides_no_run_left_below() {
+        use aegis_orchestrator_core::application::cluster::LeftBelow;
+        use aegis_orchestrator_core::application::goal_service::CancelPathError;
+        let (execution_id, left) = (ExecutionId::new(), ExecutionId::new());
+        let still_open = CancelPathError::GoalStillOpen {
+            execution_id,
+            goal_id: None,
+            reason: "no answer".to_string(),
+        };
+        let below = LeftBelow {
+            execution_id,
+            left: vec![left],
+        };
+
+        let error = super::with_left_below(Err(still_open), Some(below.into()))
+            .expect_err("neither is a success");
+
+        let text = error.to_string();
+        assert!(text.contains("may still be open: no answer"), "{text}");
+        assert!(text.contains(&left.to_string()), "{text}");
+    }
+
+    /// A run that has stopped ends its goal also when a run below it could
+    /// not be cancelled, so no round starts the work again; the answer is an
+    /// error that names what is left.
+    #[tokio::test]
+    async fn a_cancel_that_leaves_a_run_below_closes_the_goal_and_names_it() {
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let caller = GoalCaller {
+            tenant_id: tenant.clone(),
+            user_sub: "owner-sub".to_string(),
+        };
+        let repo = Arc::new(InMemoryGoalRepository::new());
+        let bus = Arc::new(EventBus::new(16));
+        let goals = GoalService::new(repo.clone(), bus, GoalsConfig::default());
+        let goal = goals
+            .create(&caller, "Solve it.", "conversation-1", GoalChannel::Web)
+            .await
+            .unwrap();
+        let input = ExecutionInput {
+            intent: Some("solve".to_string()),
+            input: serde_json::json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: None,
+            attachments: Vec::new(),
+        };
+        let mut execution = Execution::new(AgentId::new(), input, 5, "zaru-free".to_string());
+        execution.tenant_id = tenant.clone();
+        execution.start();
+        let id = execution.id;
+        goals.bind(goal.id, id, BoundKind::Agent).await.unwrap();
+        let executions = Executions::default();
+        executions.0.lock().unwrap().insert(id, execution);
+        let left = ExecutionId::new();
+        executions.1.lock().unwrap().push(left);
+
+        let error = cancel_execution_ending_its_goal(&executions, Some(&goals), &tenant, id)
+            .await
+            .expect_err("a run goes on");
+
+        assert!(error.to_string().contains(&left.to_string()), "{error}");
+        let stored = repo.find_goal(goal.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, GoalState::Cancelled);
     }
 }
 
