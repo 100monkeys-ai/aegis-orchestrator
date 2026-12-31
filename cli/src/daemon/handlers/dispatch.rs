@@ -222,7 +222,7 @@ pub(crate) async fn dispatch_gateway_handler(
         }
         Ok(OrchestratorMessage::Dispatch { .. }) => {}
         Err(e) => {
-            tracing::error!("Inner loop generation failed: {}", e);
+            tracing::error!("Inner loop generation failed: {:#}", e);
 
             // If the underlying error is a typed `LLMError`, surface its
             // class as a structured `LlmCallFailed` execution event (so
@@ -268,12 +268,32 @@ pub(crate) async fn dispatch_gateway_handler(
     .await
 }
 
+/// What the gateway answers for an error that is neither a failed model call
+/// nor a sentence written for the run. The error itself is in the log.
+const GATEWAY_INTERNAL_ERROR_SENTENCE: &str =
+    "dispatch_failed: the orchestrator could not complete this call; the cause is in its log.";
+
+/// The sentence of an error that was written for the run: the inner loop's
+/// own, a used-up rate limit, or a limit that could not be checked. `None`
+/// for any other error.
+fn sentence_for_the_run(e: &anyhow::Error) -> Option<String> {
+    use aegis_orchestrator_core::application::inner_loop_service::TrySentence;
+    use aegis_orchestrator_core::domain::rate_limit::{RateLimitExceeded, RateLimitUnchecked};
+    e.chain().find_map(|cause| {
+        (cause.is::<TrySentence>()
+            || cause.is::<RateLimitExceeded>()
+            || cause.is::<RateLimitUnchecked>())
+        .then(|| cause.to_string())
+    })
+}
+
 /// The gateway's answer to the agent's bootstrap for the inner loop's
 /// result: a final answer, including one the loop wrote itself when it ended
 /// the try (AEGIS ADR-141, Update of 2026-10-15,
 /// `try-end-answers-from-facts`), is 200 with its content; a dispatch is 200
 /// with the action; a typed model-call failure carries its class as the
-/// status; any other error is 500.
+/// status; any other error is 500, with its sentence where it was written for
+/// the run and with one fixed sentence otherwise (aegis-architecture ITEM-348).
 fn gateway_answer(
     result: &anyhow::Result<aegis_orchestrator_core::domain::dispatch::OrchestratorMessage>,
 ) -> (StatusCode, serde_json::Value) {
@@ -308,7 +328,10 @@ fn gateway_answer(
             }
             None => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({"error": e.to_string()}),
+                serde_json::json!({
+                    "error": sentence_for_the_run(e)
+                        .unwrap_or_else(|| GATEWAY_INTERNAL_ERROR_SENTENCE.to_string())
+                }),
             ),
         },
     }
@@ -510,6 +533,63 @@ mod tests {
             gateway_answer(&untyped).0,
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// aegis-architecture ITEM-348: an error that is no sentence for the run
+    /// is answered 500 with one fixed sentence; its own text is the log's.
+    #[test]
+    fn an_error_of_the_loops_own_is_answered_with_one_sentence() {
+        use aegis_orchestrator_core::domain::dispatch::OrchestratorMessage;
+        let internal: anyhow::Result<OrchestratorMessage> =
+            Err(anyhow::anyhow!("the inner cause").context("loading an agent"));
+        assert_eq!(
+            gateway_answer(&internal),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": GATEWAY_INTERNAL_ERROR_SENTENCE })
+            )
+        );
+    }
+
+    /// The sentences the inner loop writes for the run still reach it as
+    /// written: its own (AEGIS ADR-135 D5), a used-up rate limit with the
+    /// time to come back, and a limit that could not be checked.
+    #[test]
+    fn a_sentence_the_loop_wrote_for_the_run_is_answered_as_written() {
+        use aegis_orchestrator_core::application::inner_loop_service::TrySentence;
+        use aegis_orchestrator_core::domain::dispatch::OrchestratorMessage;
+        use aegis_orchestrator_core::domain::rate_limit::{
+            RateLimitBucket, RateLimitExceeded, RateLimitResourceType, RateLimitScope,
+            RateLimitUnchecked,
+        };
+        use aegis_orchestrator_core::domain::shared_kernel::TenantId;
+        let scope = RateLimitScope::Tenant {
+            tenant_id: TenantId::consumer(),
+        };
+        let own = TrySentence("The agent answered with text where it had to call a tool.".into());
+        let limited = RateLimitExceeded {
+            resource_type: RateLimitResourceType::LlmCall,
+            scope: scope.clone(),
+            bucket: Some(RateLimitBucket::PerMinute),
+            limit: 10,
+            remaining: 0,
+            retry_after_seconds: 42,
+        };
+        let unchecked = RateLimitUnchecked::new(RateLimitResourceType::LlmCall, scope);
+        for (sentence, error) in [
+            (own.to_string(), anyhow::Error::new(own)),
+            (limited.to_string(), anyhow::Error::new(limited)),
+            (unchecked.to_string(), anyhow::Error::new(unchecked)),
+        ] {
+            let ended: anyhow::Result<OrchestratorMessage> = Err(error);
+            assert_eq!(
+                gateway_answer(&ended),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": sentence })
+                )
+            );
+        }
     }
 
     fn generate(execution_id: &str) -> aegis_orchestrator_core::domain::dispatch::AgentMessage {

@@ -225,6 +225,22 @@ pub fn turn_attachment_parts(
 pub(crate) const TEXT_WHERE_A_TOOL_CALL_WAS_REQUIRED: &str =
     "The agent answered with text where it had to call a tool.";
 
+/// A sentence the inner loop wrote for the run itself, as the error a try
+/// ends with: a text answer where a tool call was required (AEGIS ADR-135
+/// D5), or more commands at once than the policy allows. The dispatch
+/// gateway answers it to the agent's bootstrap as written
+/// (aegis-architecture ITEM-348).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrySentence(pub String);
+
+impl std::fmt::Display for TrySentence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TrySentence {}
+
 /// The refinement the next try is given when the provider ended this try's
 /// model call at its time limit: the limit, and how to answer within it. The
 /// same prompt would meet the same limit again. A run whose call offered
@@ -1441,7 +1457,9 @@ impl InnerLoopService {
                             .write()
                             .await
                             .remove(execution_id_str);
-                        anyhow::bail!(TEXT_WHERE_A_TOOL_CALL_WAS_REQUIRED);
+                        return Err(anyhow::Error::new(TrySentence(
+                            TEXT_WHERE_A_TOOL_CALL_WAS_REQUIRED.to_string(),
+                        )));
                     }
                     tracing::debug!(
                         execution_id = %execution_id_str,
@@ -1803,7 +1821,7 @@ impl InnerLoopService {
                                             None,
                                         )
                                         .await;
-                                        anyhow::bail!(sentence);
+                                        return Err(anyhow::Error::new(TrySentence(sentence)));
                                     }
                                 }
 
