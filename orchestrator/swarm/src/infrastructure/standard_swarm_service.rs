@@ -19,14 +19,19 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+/// A lock's key: its swarm and the resource name.
+type LockKey = (SwarmId, String);
+
 #[derive(Default)]
 struct SwarmState {
     swarms: HashMap<SwarmId, Swarm>,
     execution_to_swarm: HashMap<ExecutionId, SwarmId>,
-    locks: HashMap<String, ResourceLock>,
-    /// Token -> (tenant_id, resource) so `release_lock` can verify the
+    /// Keyed by the holding swarm and the resource name: a lock is held
+    /// "within a swarm" (ADR-039).
+    locks: HashMap<LockKey, ResourceLock>,
+    /// Token -> (tenant_id, lock key) so `release_lock` can verify the
     /// caller's tenant matches the lock's owning swarm before deletion.
-    tokens: HashMap<String, (TenantId, String)>,
+    tokens: HashMap<String, (TenantId, LockKey)>,
     messages: HashMap<SwarmId, Vec<MessageEnvelope>>,
 }
 
@@ -109,15 +114,14 @@ impl StandardSwarmService {
     /// not exist.
     pub async fn locks_for_swarm_unscoped(&self, swarm_id: SwarmId) -> Vec<ResourceLock> {
         let state = self.state.read().await;
-        let Some(swarm) = state.swarms.get(&swarm_id) else {
+        if !state.swarms.contains_key(&swarm_id) {
             return Vec::new();
-        };
-        let member_ids = swarm.member_ids();
+        }
         state
             .locks
-            .values()
-            .filter(|lock| member_ids.contains(&lock.held_by))
-            .cloned()
+            .iter()
+            .filter(|((held_in, _), _)| held_in == &swarm_id)
+            .map(|(_, lock)| lock.clone())
             .collect()
     }
 
@@ -150,28 +154,25 @@ impl StandardSwarmService {
             return Vec::new();
         }
 
-        let member_ids = swarm.member_ids();
         state
             .locks
-            .values()
-            .filter(|lock| member_ids.contains(&lock.held_by))
-            .cloned()
+            .iter()
+            .filter(|((held_in, _), _)| held_in == &swarm_id)
+            .map(|(_, lock)| lock.clone())
             .collect()
     }
 
     fn cleanup_expired_locks(state: &mut SwarmState) {
         let now = Utc::now();
-        let expired_resources: Vec<String> = state
+        let expired: Vec<LockKey> = state
             .locks
             .iter()
-            .filter_map(|(resource, lock)| (lock.expires_at <= now).then_some(resource.clone()))
+            .filter_map(|(key, lock)| (lock.expires_at <= now).then_some(key.clone()))
             .collect();
-        let expired_count = expired_resources.len() as u64;
-        for resource in expired_resources {
-            state.locks.remove(&resource);
-            state
-                .tokens
-                .retain(|_, (_, held_resource)| held_resource != &resource);
+        let expired_count = expired.len() as u64;
+        for key in expired {
+            state.locks.remove(&key);
+            state.tokens.retain(|_, (_, held)| held != &key);
         }
         if expired_count > 0 {
             metrics::counter!("aegis_swarm_lock_expirations_total").increment(expired_count);
@@ -359,7 +360,8 @@ impl SwarmService for StandardSwarmService {
             bail!("agent {holder:?} is not a member of swarm {swarm_id:?}");
         }
 
-        if state.locks.contains_key(resource) {
+        let key: LockKey = (swarm_id, resource.to_string());
+        if state.locks.contains_key(&key) {
             metrics::counter!("aegis_swarm_lock_contentions_total").increment(1);
             bail!("resource lock already held: {resource}");
         }
@@ -375,10 +377,10 @@ impl SwarmService for StandardSwarmService {
             expires_at: Utc::now() + ttl_chrono,
         };
 
-        state.locks.insert(resource.to_string(), lock);
+        state.locks.insert(key.clone(), lock);
         state
             .tokens
-            .insert(token.0.clone(), (tenant_id.clone(), resource.to_string()));
+            .insert(token.0.clone(), (tenant_id.clone(), key));
         Ok(token)
     }
 
@@ -387,14 +389,14 @@ impl SwarmService for StandardSwarmService {
         // Tenant-scoped: a token issued to tenant-A cannot be released by
         // tenant-B even if they somehow learned the token string.
         let entry = state.tokens.get(&token.0).cloned();
-        let Some((token_tenant, resource)) = entry else {
+        let Some((token_tenant, key)) = entry else {
             bail!("unknown swarm lock token");
         };
         if &token_tenant != tenant_id {
             bail!("unknown swarm lock token");
         }
         state.tokens.remove(&token.0);
-        state.locks.remove(&resource);
+        state.locks.remove(&key);
         Ok(())
     }
 
@@ -409,12 +411,12 @@ impl SwarmService for StandardSwarmService {
             let swarm = swarm_for_tenant_mut(&mut state, tenant_id, swarm_id)?;
             swarm.status = SwarmStatus::Dissolving;
             let exec_ids = swarm.member_execution_ids();
-            let member_agent_ids = swarm.member_ids();
             swarm.dissolve();
-            // Release all locks held by member agents
+            // Release this swarm's locks and their tokens.
+            state.locks.retain(|(held_in, _), _| held_in != &swarm_id);
             state
-                .locks
-                .retain(|_, lock| !member_agent_ids.contains(&lock.held_by));
+                .tokens
+                .retain(|_, (_, (held_in, _))| held_in != &swarm_id);
             exec_ids
         };
         // Clean up execution_to_swarm entries
@@ -1134,5 +1136,105 @@ mod tests {
         // list_swarms is partitioned by tenant.
         assert!(service.list_swarms(&tenant_b()).await.is_empty());
         assert_eq!(service.list_swarms(&tenant_a()).await.len(), 1);
+    }
+
+    /// ADR-039, `acquire_lock` ("within a swarm"): each swarm has its own
+    /// lock names. Two swarms hold the same name at once, and releasing or
+    /// cancelling one leaves the other's lock.
+    #[tokio::test]
+    async fn a_lock_name_is_held_within_its_swarm() {
+        let repo = Arc::new(StubExecutionRepository::new());
+        let (parent_a, parent_a2, parent_b) =
+            (ExecutionId::new(), ExecutionId::new(), ExecutionId::new());
+        repo.insert(tenant_a(), parent_a).await;
+        repo.insert(tenant_a(), parent_a2).await;
+        repo.insert(tenant_b(), parent_b).await;
+        let service = StandardSwarmService::new()
+            .with_execution_repository(repo as Arc<dyn ExecutionRepository>);
+        let swarm_a = service.create_swarm(parent_a, tenant_a()).await.unwrap();
+        let swarm_a2 = service.create_swarm(parent_a2, tenant_a()).await.unwrap();
+        let swarm_b = service.create_swarm(parent_b, tenant_b()).await.unwrap();
+        let child_a = service
+            .spawn_child(&tenant_a(), swarm_a, test_child_spec_for(tenant_a()), None)
+            .await
+            .unwrap();
+        let child_a2 = service
+            .spawn_child(&tenant_a(), swarm_a2, test_child_spec_for(tenant_a()), None)
+            .await
+            .unwrap();
+        let child_b = service
+            .spawn_child(&tenant_b(), swarm_b, test_child_spec_for(tenant_b()), None)
+            .await
+            .unwrap();
+
+        let ttl = Duration::from_secs(300);
+        let token_a = service
+            .acquire_lock(
+                &tenant_a(),
+                swarm_a,
+                "shared-file",
+                child_a.agent_id,
+                child_a.execution_id,
+                ttl,
+            )
+            .await
+            .unwrap();
+        service
+            .acquire_lock(
+                &tenant_b(),
+                swarm_b,
+                "shared-file",
+                child_b.agent_id,
+                child_b.execution_id,
+                ttl,
+            )
+            .await
+            .expect("another tenant's swarm locks the same name");
+        service
+            .acquire_lock(
+                &tenant_a(),
+                swarm_a2,
+                "shared-file",
+                child_a2.agent_id,
+                child_a2.execution_id,
+                ttl,
+            )
+            .await
+            .expect("another swarm of the same tenant locks the same name");
+        assert!(
+            service
+                .acquire_lock(
+                    &tenant_a(),
+                    swarm_a,
+                    "shared-file",
+                    child_a.agent_id,
+                    child_a.execution_id,
+                    ttl,
+                )
+                .await
+                .is_err(),
+            "within a swarm the lock stays exclusive"
+        );
+
+        service.release_lock(&tenant_a(), token_a).await.unwrap();
+        assert!(service
+            .locks_for_swarm(&tenant_a(), swarm_a)
+            .await
+            .is_empty());
+        assert_eq!(
+            service.locks_for_swarm(&tenant_a(), swarm_a2).await.len(),
+            1
+        );
+        assert_eq!(service.locks_for_swarm(&tenant_b(), swarm_b).await.len(), 1);
+
+        service
+            .cancel_swarm(&tenant_a(), swarm_a2, CancellationReason::Manual)
+            .await
+            .unwrap();
+        assert!(service
+            .locks_for_swarm(&tenant_a(), swarm_a2)
+            .await
+            .is_empty());
+        assert_eq!(service.locks_for_swarm(&tenant_b(), swarm_b).await.len(), 1);
     }
 }
