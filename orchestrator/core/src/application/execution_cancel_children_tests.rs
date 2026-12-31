@@ -146,6 +146,9 @@ struct Records {
     /// whoever asked for it has gone meanwhile: a database finishes the
     /// statement it was sent.
     held_start: Mutex<Option<Arc<Semaphore>>>,
+    /// A run with no other above it is recorded with this status once the gate
+    /// is open.
+    held_record: Mutex<Option<(ExecutionStatus, Arc<Semaphore>)>>,
     /// This run cannot be read once a run below another is being recorded.
     unreadable: Mutex<Option<ExecutionId>>,
     recording_below: AtomicBool,
@@ -163,6 +166,12 @@ impl ExecutionRepository for Records {
         execution: &Execution,
     ) -> Result<(), RepositoryError> {
         if execution.hierarchy.parent_execution_id.is_none() {
+            let held = self.held_record.lock().unwrap().clone();
+            if let Some((status, gate)) = held {
+                if status == execution.status {
+                    opened(&gate).await;
+                }
+            }
             return self.inner.save_for_tenant(tenant_id, execution).await;
         }
         let gate = self.held_start.lock().unwrap().clone();
@@ -1001,4 +1010,137 @@ async fn nothing_starts_in_a_cancelled_workflow_run() {
         .expect_err("the start is refused");
     assert!(refused.to_string().contains("was cancelled"), "{refused}");
     assert!(node.containers.at_work.lock().unwrap().is_empty());
+}
+
+impl Node {
+    /// Holds each record of a run with `status` until the gate this answers
+    /// is open.
+    fn hold_record(&self, status: ExecutionStatus) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *self.records.held_record.lock().unwrap() = Some((status, gate.clone()));
+        gate
+    }
+
+    /// Starts `id` in a task of its own, and waits until it is under way.
+    async fn starting(
+        &self,
+        id: ExecutionId,
+        agent: &Agent,
+    ) -> tokio::task::JoinHandle<Result<ExecutionId>> {
+        let (service, agent, input) = (self.service.clone(), agent.id, self.work());
+        let start = tokio::spawn(async move {
+            let context = "test-ctx".to_string();
+            service
+                .start_execution_with_id(id, agent, input, context, None)
+                .await
+        });
+        timeout(SOON, async {
+            while !self.service.starting.iter().any(|s| s.value().0 == id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run is being started");
+        start
+    }
+}
+
+/// A run that was accepted just before the node stops is on no list of
+/// running runs yet. The stop waits for it, and starts no other
+/// (aegis-architecture ITEM-501).
+#[tokio::test]
+async fn a_stopping_node_waits_for_a_run_it_is_still_starting() {
+    let quick = make_agent("quick", None, None);
+    let node = node(&[&quick], &[]).await;
+    let gate = node.hold_record(ExecutionStatus::Pending);
+    let id = ExecutionId::new();
+    let start = node.starting(id, &quick).await;
+
+    let service = node.service.clone();
+    let stop = tokio::spawn(async move { service.drain(SOON).await });
+    timeout(SOON, async {
+        while !node.service.draining.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stop begins");
+    let context = "test-ctx".to_string();
+    let refused = node
+        .service
+        .start_execution(quick.id, node.work(), context, None)
+        .await
+        .expect_err("a stopping node starts no other run");
+    assert!(refused.downcast_ref::<NodeDraining>().is_some());
+    tokio::time::sleep(QUIET).await;
+    assert!(!stop.is_finished(), "the stop left a run it had accepted");
+
+    gate.add_permits(1);
+    assert_eq!(start.await.unwrap().unwrap(), id);
+    let outcome = timeout(SOON, stop).await.expect("the stop ends").unwrap();
+    assert_eq!(
+        outcome,
+        DrainOutcome {
+            ended_by_themselves: 1,
+            ended_by_drain: 0
+        }
+    );
+    node.completed(id).await;
+    assert!(node.service.starting.is_empty());
+}
+
+/// A start that outlasts the time of the stop is ended as the runs at work
+/// are, for another node to take, and goes no further.
+#[tokio::test]
+async fn a_start_that_outlasts_the_stop_is_ended_and_goes_no_further() {
+    let quick = make_agent("quick", None, None);
+    let node = node(&[&quick], &[]).await;
+    // Recorded, and not yet with its supervisor.
+    let gate = node.hold_record(ExecutionStatus::Running);
+    let id = ExecutionId::new();
+    let start = node.starting(id, &quick).await;
+    timeout(SOON, async {
+        let recorded = || node.records.find_by_id_unscoped(id);
+        while recorded().await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run is on record");
+
+    let outcome = node.service.drain(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        outcome,
+        DrainOutcome {
+            ended_by_themselves: 0,
+            ended_by_drain: 1
+        }
+    );
+    gate.add_permits(1);
+    let _ = start.await.unwrap();
+    tokio::time::sleep(QUIET).await;
+    let record = node.records.find_by_id_unscoped(id).await.unwrap().unwrap();
+    assert_eq!(record.status, ExecutionStatus::Failed);
+    assert_eq!(
+        record.error.as_deref(),
+        Some(crate::domain::execution::NODE_DRAINED_FAILURE_REASON)
+    );
+    assert!(node.containers.at_work.lock().unwrap().is_empty());
+}
+
+/// A start that had recorded nothing when the time of the stop was up is told
+/// to stop, and is not counted as a run the stop ended.
+#[tokio::test]
+async fn a_start_with_no_record_at_the_end_of_the_stop_is_told_to_stop() {
+    let quick = make_agent("quick", None, None);
+    let node = node(&[&quick], &[]).await;
+    let starting = Starting::begin(&node.service.starting, ExecutionId::new());
+
+    let outcome = node.service.drain(Duration::from_millis(300)).await;
+
+    assert_eq!(outcome.ended_by_drain, 0);
+    assert!(starting.token.is_cancelled());
+    drop(starting);
+    assert!(node.service.starting.is_empty());
 }

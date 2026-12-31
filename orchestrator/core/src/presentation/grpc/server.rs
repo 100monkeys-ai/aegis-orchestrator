@@ -817,7 +817,7 @@ impl AegisRuntime for AegisRuntimeService {
                     }
                 }
                 Err(e) => {
-                    if let Some(status) = unchecked_start(&e) {
+                    if let Some(status) = start_to_try_again(&e) {
                         let _ = tx_clone.send(Err(status)).await;
                         return;
                     }
@@ -2343,13 +2343,16 @@ fn persisted_execution_to_proto(execution: &Execution) -> Option<ExecutionEvent>
     }
 }
 
-/// A start refused because its rate limit could not be checked, as ABORTED:
-/// no run was made, and the worker tries again (aegis-architecture ITEM-297;
-/// Jeshua, Q-23). No transport failure carries that code, so the worker does
-/// not take one for it. `None` for any other error, which ends the step.
-fn unchecked_start(e: &anyhow::Error) -> Option<Status> {
+/// A start refused because its rate limit could not be checked, or because
+/// this node is stopping, as ABORTED: no run was made, and the worker tries
+/// again (aegis-architecture ITEM-297, ITEM-501; Jeshua, Q-23). No transport
+/// failure carries that code, so the worker does not take one for it. `None`
+/// for any other error, which ends the step.
+fn start_to_try_again(e: &anyhow::Error) -> Option<Status> {
+    use crate::application::execution::NodeDraining;
+    use crate::domain::rate_limit::RateLimitUnchecked;
     e.chain()
-        .find_map(|cause| cause.downcast_ref::<crate::domain::rate_limit::RateLimitUnchecked>())
+        .find(|cause| cause.is::<RateLimitUnchecked>() || cause.is::<NodeDraining>())
         .map(|refused| Status::aborted(refused.to_string()))
 }
 
@@ -3248,13 +3251,23 @@ mod tests {
             },
         )
         .into();
-        let status = unchecked_start(&unchecked.context("starting")).expect("a status");
+        let status = start_to_try_again(&unchecked.context("starting")).expect("a status");
         assert_eq!(status.code(), tonic::Code::Aborted);
         assert_eq!(
             status.message(),
             "This could not be started just now. Try again in a moment."
         );
-        assert!(unchecked_start(&anyhow!("the agent is paused")).is_none());
+        assert!(start_to_try_again(&anyhow!("the agent is paused")).is_none());
+    }
+
+    /// A step that a stopping node refuses is started again, on another node
+    /// (aegis-architecture ITEM-501).
+    #[test]
+    fn a_start_that_a_stopping_node_refuses_is_aborted() {
+        let refused = anyhow!(crate::application::execution::NodeDraining);
+        let status = start_to_try_again(&refused.context("starting")).expect("a status");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(status.message().contains("try again"), "{status}");
     }
 
     /// The agent and security context of every `start_execution` of

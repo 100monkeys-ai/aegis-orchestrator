@@ -490,6 +490,18 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_jso
     if let Some(limited) = rate_limit_refusal(e) {
         return limited;
     }
+    // This node is stopping: the caller tries again and reaches another
+    // (aegis-architecture ITEM-501).
+    if let Some(draining) = e.chain().find_map(|cause| {
+        cause.downcast_ref::<aegis_orchestrator_core::application::execution::NodeDraining>()
+    }) {
+        let retry_after = axum::http::HeaderValue::from_static("1");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            HeaderMap::from_iter([(axum::http::header::RETRY_AFTER, retry_after)]),
+            serde_json::json!({"error": draining.to_string()}),
+        );
+    }
     // AEGIS ADR-005 O6: an agent O4 or O5 refuses is refused at start, 422.
     if let Some(refused @ ExecutionError::Refused(_)) = e.downcast_ref::<ExecutionError>() {
         return (
@@ -1635,6 +1647,21 @@ mod tests {
                 &serde_json::json!(0)
             ),
             "{body}"
+        );
+    }
+
+    /// An execution that a stopping node refuses answers 503 and when to try
+    /// again, so the caller reaches another node (aegis-architecture
+    /// ITEM-501).
+    #[test]
+    fn an_execute_that_a_stopping_node_refuses_answers_503_to_try_again() {
+        use aegis_orchestrator_core::application::execution::NodeDraining;
+        let (status, headers, body) = execute_start_failure(&anyhow::anyhow!(NodeDraining));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(headers["retry-after"], "1");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": NodeDraining.to_string() })
         );
     }
 

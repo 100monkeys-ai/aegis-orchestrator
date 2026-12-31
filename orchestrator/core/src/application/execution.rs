@@ -878,6 +878,37 @@ impl Drop for TokenEntry {
     }
 }
 
+/// The starts under way on this node, each with its run and the token that
+/// stops it. A start has a key of its own: a run's id may be sent twice.
+type Starts = Arc<dashmap::DashMap<uuid::Uuid, (ExecutionId, CancellationToken)>>;
+
+/// A start on the list of [`Starts`], until this is dropped: once the run has
+/// its place among the running ones, or its start failed.
+struct Starting {
+    starts: Starts,
+    key: uuid::Uuid,
+    /// The run's own token, from its start on.
+    token: CancellationToken,
+}
+
+impl Starting {
+    fn begin(starts: &Starts, execution_id: ExecutionId) -> Self {
+        let (key, token) = (uuid::Uuid::new_v4(), CancellationToken::new());
+        starts.insert(key, (execution_id, token.clone()));
+        Self {
+            starts: starts.clone(),
+            key,
+            token,
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.starts.remove(&self.key);
+    }
+}
+
 pub struct StandardExecutionService {
     agent_service: Arc<dyn AgentLifecycleService>,
     volume_service: Arc<dyn VolumeService>,
@@ -894,6 +925,10 @@ pub struct StandardExecutionService {
     /// Inserting a token on `start_execution` and calling `cancel()` on
     /// `cancel_execution` lets the Supervisor cooperatively terminate.
     cancellation_tokens: Arc<dashmap::DashMap<ExecutionId, CancellationToken>>,
+    /// The runs this node accepted whose supervisor does not have them yet.
+    /// Only a stop reads it: limits and cancels take none of them for a
+    /// running one (aegis-architecture ITEM-501).
+    starting: Starts,
     /// On a cluster node: this node, and how a cancel reaches another owner
     /// (ADR-152 D5.4). Set once the node has joined.
     cluster_cancel: Arc<std::sync::OnceLock<ClusterCancel>>,
@@ -1198,36 +1233,44 @@ impl StandardExecutionService {
         }
     }
 
+    /// The runs this node has at work or is still starting, with the token
+    /// that stops each. The starts are read first: one that ends meanwhile has
+    /// its run among the others by then.
+    fn runs_here(&self) -> std::collections::HashMap<ExecutionId, CancellationToken> {
+        let mut runs: std::collections::HashMap<_, _> =
+            self.starting.iter().map(|s| s.value().clone()).collect();
+        let at_work = self.cancellation_tokens.iter();
+        runs.extend(at_work.map(|run| (*run.key(), run.value().clone())));
+        runs
+    }
+
     /// Drain this node (ADR-152 D5.9): from now on no new execution starts
-    /// here ([`NodeDraining`]); the runs this process supervises get up to
-    /// `timeout` to end; whatever is still running then is ended as failed
+    /// here ([`NodeDraining`]); the runs this process supervises or is still
+    /// starting get up to `timeout` to end; whatever is left then is ended as
+    /// failed
     /// with [`crate::domain::execution::NODE_DRAINED_FAILURE_REASON`] (retryable, D5.8), its events
     /// published and its supervisor stopped. Returns how many ended by
     /// themselves and how many the drain ended.
     pub async fn drain(&self, timeout: std::time::Duration) -> DrainOutcome {
         self.draining
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let at_start = self.cancellation_tokens.len();
+        let at_start = self.runs_here().len();
         tracing::info!(
             running = at_start,
             timeout_secs = timeout.as_secs(),
             "Draining: no new executions start here"
         );
         let deadline = tokio::time::Instant::now() + timeout;
-        while !self.cancellation_tokens.is_empty() && tokio::time::Instant::now() < deadline {
+        while !self.runs_here().is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        let left: Vec<(ExecutionId, CancellationToken)> = self
-            .cancellation_tokens
-            .iter()
-            .map(|e| (*e.key(), e.value().clone()))
-            .collect();
+        let left = self.runs_here();
         let ended = ended_within(
             crate::domain::node_config::END_LEFT_WITHIN,
-            left.iter().map(|(id, _)| self.end_node_drained(*id)),
+            left.keys().map(|id| self.end_node_drained(*id)),
         )
         .await;
-        for (_, token) in &left {
+        for token in left.values() {
             token.cancel();
         }
         let outcome = DrainOutcome {
@@ -1781,6 +1824,7 @@ impl StandardExecutionService {
             nfs_gateway: None,
             runtime_registry: None,
             cancellation_tokens: Arc::new(dashmap::DashMap::new()),
+            starting: Starts::default(),
             cluster_cancel: Arc::new(std::sync::OnceLock::new()),
             cluster_placement: Arc::new(std::sync::OnceLock::new()),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -13202,7 +13246,14 @@ impl StandardExecutionService {
         workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     ) -> Result<ExecutionId> {
         let execution_id = imported_id.unwrap_or_default();
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
+        let draining = || self.draining.load(std::sync::atomic::Ordering::SeqCst);
+        if draining() {
+            return Err(anyhow!(NodeDraining));
+        }
+        // On the list first, and then the look: a stop that begins meanwhile
+        // either waits for this start or is seen here.
+        let starting = Starting::begin(&self.starting, execution_id);
+        if draining() {
             return Err(anyhow!(NodeDraining));
         }
         let tenant_id = Self::resolve_tenant_from_input(&input)?;
@@ -13720,11 +13771,16 @@ impl StandardExecutionService {
         } else {
             None
         };
+        // The time of a stop was up before anything was recorded.
+        if starting.token.is_cancelled() {
+            return Err(anyhow!(NodeDraining));
+        }
         self.repository
             .save_for_tenant(&tenant_id, &rest.execution)
             .await?;
+        let token = starting.token.clone();
         let Some(this) = this else {
-            if let Err(e) = self.finish_start(rest).await {
+            if let Err(e) = self.finish_start(rest, token).await {
                 self.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
                     .await;
                 return Err(e);
@@ -13732,7 +13788,8 @@ impl StandardExecutionService {
             return Ok(execution_id);
         };
         tokio::spawn(async move {
-            if let Err(e) = this.finish_start(rest).await {
+            let _starting = starting;
+            if let Err(e) = this.finish_start(rest, token).await {
                 this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
                     .await;
             }
@@ -13828,7 +13885,12 @@ impl StandardExecutionService {
     /// The start of an execution from its run's repositories on: prepared
     /// (or mounted, for a workflow's agent state), recorded, its SEAL
     /// session made and its container handed to the supervisor's task.
-    async fn finish_start(&self, rest: StartRest) -> Result<()> {
+    /// `cancellation_token` stops the run from its start on.
+    async fn finish_start(
+        &self,
+        rest: StartRest,
+        cancellation_token: CancellationToken,
+    ) -> Result<()> {
         let StartRest {
             tenant_id,
             agent,
@@ -14559,9 +14621,8 @@ impl StandardExecutionService {
         // Build gradient validation pipeline from manifest config (ADR-017).
         let validation_pipeline = self.validation_pipeline(&agent, execution_id, &tenant_id);
 
-        // Create a cancellation token for this execution so cancel_execution() can
+        // The run's token is on the list from here on, so cancel_execution() can
         // signal the Supervisor loop to stop cooperatively.
-        let cancellation_token = CancellationToken::new();
         self.cancellation_tokens
             .insert(execution_id, cancellation_token.clone());
         self.watch_recorded_cancel(execution_id, cancellation_token.clone());
