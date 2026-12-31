@@ -228,3 +228,111 @@ async fn a_host_with_no_entry_or_a_secret_that_cannot_be_read_sends_nothing_to_a
     }
     assert!(sent.lock().is_empty(), "no host was sent anything");
 }
+
+/// Two servers with values of their own, the second away.
+async fn one_away() -> (World, TenantId, [NodeId; 2], Sent, Vec<crate::infrastructure::edge::EdgeConnectionGuard>) {
+    let (w, tenant, [a, b], sent, mut guards) = two(false).await;
+    store_role(&w, &tenant, "one").await;
+    store_role(&w, &tenant, "two").await;
+    let yaml = state(&[(a, "one"), (b, "two")]);
+    w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+    drop(guards.pop());
+    (w, tenant, [a, b], sent, guards)
+}
+
+/// A state that names its servers changes none of them while one stays away
+/// (aegis-architecture Q-24).
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_names_its_servers_waits_for_one_that_is_away_and_then_changes_none() {
+    let (w, tenant, [a, b], sent, _guards) = one_away().await;
+
+    for service in both(&w) {
+        let began = tokio::time::Instant::now();
+        let refused = service.run(&tenant, "core", false, &principal()).await;
+        let waited = began.elapsed();
+
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains("nothing was applied"), "{said}");
+        assert!(said.contains(&b.to_string()), "{said}");
+        assert!(!said.contains(&a.to_string()), "{said}");
+        let limit = Duration::from_secs(300);
+        assert!(waited >= limit && waited < limit * 2, "{waited:?}");
+    }
+    assert!(sent.lock().is_empty(), "no server was sent anything");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_goes_on_to_every_server_once_the_one_that_was_away_is_back() {
+    let (w, tenant, [_, b], sent, _guards) = one_away().await;
+    let by = principal();
+
+    for service in both(&w) {
+        sent.lock().clear();
+        let comes_back = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            host(&w, b, false, &sent)
+        };
+        let (_guard, run) = tokio::join!(comes_back, service.run(&tenant, "core", false, &by));
+
+        let run = run.unwrap();
+        assert_eq!((run.hosts.len(), run.failed_hosts), (2, 0), "{run:?}");
+        assert!(run.skipped.is_empty(), "{run:?}");
+        assert_eq!(sent.lock().len(), 2);
+    }
+}
+
+/// What a person approved is the version from before the wait.
+#[tokio::test(start_paused = true)]
+async fn an_apply_whose_state_changed_while_it_waited_sends_nothing() {
+    let (w, tenant, [a, b], sent, _guards) = one_away().await;
+    let service = &both(&w)[1];
+    let by = principal();
+    let other = state(&[(a, "one"), (b, "three")]);
+    let changes = async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        w.service.register(&tenant, &other, "user-1").await.unwrap();
+        host(&w, b, false, &sent)
+    };
+
+    let (_guard, run) = tokio::join!(changes, service.run(&tenant, "core", false, &by));
+
+    let refused = run.unwrap_err();
+    assert!(matches!(refused, HostStateError::Moved(_)), "{refused}");
+    assert!(sent.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_to_one_server_by_its_id_waits_for_it_and_says_what_would_reach_it() {
+    let (w, tenant, [_, b], sent, _guards) = one_away().await;
+    let yaml = manifest(&format!("{{ Node: {b} }}"));
+    w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+    let began = tokio::time::Instant::now();
+
+    let refused = w.service.run(&tenant, "motd", false, &principal()).await;
+
+    let said = refused.unwrap_err().to_string();
+    assert!(began.elapsed() >= Duration::from_secs(300));
+    assert!(said.contains(&b.to_string()), "{said}");
+    assert!(said.contains("no spoke entry on another hub"), "{said}");
+    assert!(sent.lock().is_empty());
+}
+
+/// A machine that is switched off holds up neither an apply to all machines
+/// nor a plan.
+#[tokio::test(start_paused = true)]
+async fn an_apply_to_all_machines_and_a_plan_wait_for_none() {
+    let (w, tenant, [_, b], _sent, _guards) = one_away().await;
+    let yaml = manifest("All");
+    w.service.register(&tenant, &yaml, "user-1").await.unwrap();
+
+    for service in both(&w) {
+        for (name, check) in [("motd", false), ("core", true)] {
+            let began = tokio::time::Instant::now();
+            let run = service.run(&tenant, name, check, &principal()).await;
+            let run = run.unwrap();
+            assert!(began.elapsed() < Duration::from_secs(5), "{name}");
+            assert_eq!(run.hosts.len(), 1, "{run:?}");
+            assert_eq!(run.skipped[0].0, b.to_string(), "{run:?}");
+        }
+    }
+}

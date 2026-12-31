@@ -21,7 +21,7 @@ pub(super) fn vars_key(host: &ResolvedHost) -> String {
 /// What one host is sent, and the secrets in it.
 pub(super) type Prepared = (Value, BTreeMap<String, String>);
 
-fn no_values(host: &str) -> HostStateError {
+pub(super) fn no_values(host: &str) -> HostStateError {
     HostStateError::Invalid(vec![format!(
         "spec.host_vars has no entry for {host}, which the state targets; nothing was sent"
     )])

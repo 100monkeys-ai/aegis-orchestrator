@@ -44,6 +44,7 @@ mod compare;
 pub use compare::Comparison;
 mod errors_told;
 mod facts_reads;
+mod named_servers;
 mod per_host;
 mod taken_up;
 use taken_up::ApplyAs;
@@ -719,7 +720,11 @@ impl HostStateService {
         proposed: Option<BTreeMap<String, String>>,
     ) -> Result<HostStateRun, HostStateError> {
         let target = &state.manifest.spec.target;
-        let targets = self.targets_of(tenant, target).await?;
+        let targets = if check {
+            self.targets_of(tenant, target).await?
+        } else {
+            self.targets_of_apply(tenant, &state).await?
+        };
         let mut skipped = self.unreached(tenant, target, &targets).await?;
         let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
         skipped.extend(not_approved);
@@ -986,7 +991,13 @@ impl HostStateService {
         let unavailable = |e: anyhow::Error| HostStateError::Unavailable(e.to_string());
         let state = self.active(tenant, name, pin).await?;
         let spec = &state.manifest.spec;
-        let targets = self.targets_of(tenant, &spec.target).await?;
+        // An apply taken up has changed servers already, and has waited.
+        let taken_up = matches!(&this, ApplyAs::Approved(approved) if approved.rest.is_some());
+        let targets = if taken_up {
+            self.targets_of(tenant, &spec.target).await?
+        } else {
+            self.targets_of_apply(tenant, &state).await?
+        };
         let mut skipped = self.unreached(tenant, &spec.target, &targets).await?;
         let (targets, not_approved) = self.only_approved(tenant, targets, card).await?;
         skipped.extend(not_approved);
