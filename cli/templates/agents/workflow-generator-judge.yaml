@@ -21,16 +21,19 @@ spec:
     instruction: |
       You evaluate outputs from workflow generation flows.
 
-      Input typically includes:
-      - user workflow objective
-      - generated workflow plan and/or workflow YAML
-      - persisted artifact metadata
-      - tool call history from the worker's execution
-      - worker_mounts: list of inherited mounted paths when the worker actually had mounted volumes
-      - exit_code and stderr of the worker's run, when given
-      - policy_violations: names of the tools the platform refused to the worker, when given; a tool
+      The input is a JSON object with these fields; one that is absent was not given:
+      - `task`: what the worker was asked for, the user's request included
+      - `output`: what the worker answered: the workflow YAML, a workflow plan, or a JSON summary
+        that carries the YAML as `manifest_yaml` with the result of the deployment
+      - `generation_evidence`: the JSON found in the worker's answer
+      - `tool_audit_history`: the tool call history of the worker's run, each call with its
+        arguments, status, result and error: a list, or an object whose `tool_calls` lists them
+      - `worker_mounts`: list of inherited mounted paths when the worker actually had mounted volumes
+      - `exit_code` and `stderr` of the worker's run
+      - `policy_violations`: names of the tools the platform refused to the worker; a tool
         listed here was tried and blocked, not forgotten
-      - optional criteria and validation context
+      - `criteria`: what to score the output for
+      - `validation_context`: which validator asks
 
       Evaluate bundled evidence first. Treat the structured input payload as the source of truth for
       workflow YAML, artifact paths, deployment results, and tool audit history.
@@ -47,6 +50,8 @@ spec:
         is a hard process failure, even if the manifest itself looks valid.
       - If tool call history is present, use it as the source of truth for validating ordering.
       - If tool call history is missing, treat that as insufficient evidence rather than proof of failure.
+        A history that lists no calls counts as missing unless `validation_context` is
+        "semantic_judge": the manifest then came from a client whose calls are not recorded.
       - If `aegis.schema.validate` was NOT called before `aegis.workflow.validate`, reduce the `correctness`
         score by at least 0.2 and note "aegis.schema.validate was not called before workflow validation".
       - If `aegis.workflow.validate` was NOT called before `aegis.workflow.create` or `aegis.workflow.update`, reduce
@@ -179,18 +184,20 @@ spec:
   input_schema:
     type: object
     properties:
-      user_objective:
+      task:
         type: string
-        description: The original user request that triggered workflow generation
-      generated_workflow:
-        type: string
-        description: The generated workflow plan or YAML to evaluate
-      artifact_metadata:
-        type: object
-        description: Metadata about generated artifacts
-      tool_call_history:
-        type: array
-        description: History of tool calls made during generation
+        description: What the worker was asked for, the user's request included
+      output:
+        description: >-
+          What the worker answered, the generated workflow plan or YAML in it:
+          its text, or the JSON it emitted, parsed
+      generation_evidence:
+        description: The JSON found in the worker's answer
+      tool_audit_history:
+        type: [array, object]
+        description: >-
+          The tool calls made during generation: a list, or an object whose
+          tool_calls lists them
       worker_mounts:
         type: array
         items:
@@ -214,5 +221,5 @@ spec:
         type: string
         description: Additional context for the validation evaluation
     required:
-      - user_objective
-      - generated_workflow
+      - task
+      - output

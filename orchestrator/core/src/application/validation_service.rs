@@ -2701,10 +2701,7 @@ mod judge_input_contract_tests {
     fn workflow_creates_judges_are_told_the_authors_task_apart_from_their_criteria() {
         let judges = built_in_judges();
         let manifest = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\n";
-        for (judge, task_property) in [
-            ("code-quality-judge", "task"),
-            ("workflow-generator-judge", "user_objective"),
-        ] {
+        for judge in ["code-quality-judge", "workflow-generator-judge"] {
             let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
             for (task_context, authors_task) in [
                 ("", "Write an AEGIS workflow manifest."),
@@ -2719,13 +2716,13 @@ mod judge_input_contract_tests {
                     json!({ "task_context": task_context }),
                 );
                 let payload = judge_input_payload(&properties(schema), &request, judge);
-                assert_eq!(payload[task_property], json!(authors_task), "{judge}");
+                assert_eq!(payload.get("task"), Some(&json!(authors_task)), "{judge}");
                 assert_eq!(
                     payload["criteria"],
                     json!(super::WORKFLOW_MANIFEST_CRITERIA),
                     "{judge}"
                 );
-                assert_ne!(payload[task_property], payload["criteria"], "{judge}");
+                assert_ne!(payload["task"], payload["criteria"], "{judge}");
                 let errors = complaints(schema, &Value::Object(payload));
                 assert!(errors.is_empty(), "{judge}: {}", errors.join("; "));
             }
@@ -2854,6 +2851,159 @@ mod judge_input_contract_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The judges of generated agents and workflows.
+    const GENERATOR_JUDGES: [&str; 2] = ["agent-generator-judge", "workflow-generator-judge"];
+
+    /// The instruction of a built-in judge's template.
+    fn instruction_of(judge: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../cli/templates/agents")
+            .join(format!("{judge}.yaml"));
+        let text = std::fs::read_to_string(path).expect("a judge template");
+        let manifest: Value = serde_yaml::from_str(&text).expect("a judge template parses");
+        manifest["spec"]["task"]["instruction"]
+            .as_str()
+            .expect("a judge has an instruction")
+            .to_string()
+    }
+
+    /// The judges of generated agents and workflows ask for what the semantic
+    /// and multi-judge validators send: both inputs fit their schemas, and
+    /// carry no null.
+    #[test]
+    fn the_semantic_and_multi_judge_inputs_fit_the_generator_judges() {
+        let judges = built_in_judges();
+        let steps = [crate::domain::execution::TrajectoryStep {
+            tool_name: "aegis.schema.validate".to_string(),
+            arguments_json: "{}".to_string(),
+            status: "completed".to_string(),
+            result_json: Some(r#"{"valid": true}"#.to_string()),
+            error: None,
+        }];
+        let mut failures = Vec::new();
+        for judge in GENERATOR_JUDGES {
+            let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
+            for output in ["Done: it is registered.", r#"{"created": []}"#] {
+                let ctx = context(output, vec!["/workspace".to_string()]);
+                let evidence = serde_json::from_str(output).ok();
+                for (which, input) in [
+                    (
+                        "semantic",
+                        semantic_judge_input(
+                            &ctx,
+                            "Is it deployable?",
+                            evidence,
+                            &steps,
+                            &[],
+                            Some(schema),
+                        ),
+                    ),
+                    (
+                        "multi",
+                        multi_judge_input(&ctx, "Is it deployable?", &[], Some(schema)),
+                    ),
+                ] {
+                    let nulls = nulls(&input.as_object().cloned().unwrap_or_default());
+                    if !nulls.is_empty() {
+                        failures.push(format!("{judge}, {which} ({output}): null for {nulls:?}"));
+                    }
+                    let errors = complaints(schema, &input);
+                    if !errors.is_empty() {
+                        failures.push(format!(
+                            "{judge}, {which} ({output}): {}",
+                            errors.join("; ")
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A generator judge declares no field the semantic validator never
+    /// sends, and its instruction names each field it declares, so it looks
+    /// for what its input has.
+    #[test]
+    fn the_generator_judges_name_only_fields_they_are_sent() {
+        let judges = built_in_judges();
+        let mut failures = Vec::new();
+        for judge in GENERATOR_JUDGES {
+            let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
+            let instruction = instruction_of(judge);
+            let sent = semantic_judge_input(
+                &context(r#"{"created": []}"#, Vec::new()),
+                "Is it deployable?",
+                Some(json!({ "created": [] })),
+                &[],
+                &[],
+                Some(schema),
+            );
+            for field in properties(schema).keys() {
+                if sent.get(field).is_none() {
+                    failures.push(format!("{judge} declares {field}, which is never sent"));
+                }
+                if !instruction.contains(&format!("`{field}`")) {
+                    failures.push(format!("{judge}'s instruction does not name `{field}`"));
+                }
+            }
+            for field in ["task", "output", "tool_audit_history"] {
+                if schema["properties"].get(field).is_none() {
+                    failures.push(format!("{judge} does not declare {field}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `aegis.workflow.create` hands its judges the tool history as an object
+    /// whose `tool_calls` lists the calls, where the semantic validator sends
+    /// a list. Its judges start at the top level, where the input is checked
+    /// against the schema, so the schema takes both.
+    #[test]
+    fn workflow_creates_tool_history_reaches_the_workflow_generator_judge() {
+        let judges = built_in_judges();
+        let judge = "workflow-generator-judge";
+        let (_, schema) = judges.iter().find(|(n, _)| n == judge).expect(judge);
+        let history = json!({
+            "available": true,
+            "iteration_number": 1,
+            "tool_calls": [{ "tool_name": "aegis.workflow.validate", "status": "completed" }],
+        });
+        let request = super::workflow_manifest_judging(
+            "apiVersion: 100monkeys.ai/v1\nkind: Workflow\n",
+            "Back up the database.",
+            json!({ "tool_audit_history": history }),
+        );
+        let payload = judge_input_payload(&properties(schema), &request, judge);
+        assert_eq!(payload.get("tool_audit_history"), Some(&history));
+        let errors = complaints(schema, &Value::Object(payload));
+        assert!(errors.is_empty(), "{}", errors.join("; "));
+    }
+
+    /// A judge of a customer's own that names the generated content or the
+    /// author's objective is handed them under those names.
+    #[test]
+    fn a_judge_naming_the_generated_content_and_the_objective_gets_them() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "generated_manifest": { "type": "string" },
+                "generated_workflow": { "type": "string" },
+                "user_objective": { "type": "string" }
+            }
+        });
+        let request = request(Some(json!({ "authors_task": "Write it." })));
+        let payload = judge_input_payload(&properties(&schema), &request, "my-judge");
+        assert_eq!(
+            Value::Object(payload),
+            json!({
+                "generated_manifest": request.content,
+                "generated_workflow": request.content,
+                "user_objective": "Write it."
+            })
+        );
     }
 
     /// The built-in judges of the outer loop name what the judged try left:
