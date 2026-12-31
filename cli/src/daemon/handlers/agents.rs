@@ -244,12 +244,31 @@ pub(crate) async fn deploy_agent_handler(
                 )
                 .await;
             }
-            Ok((StatusCode::OK, Json(serde_json::json!({"agent_id": id.0}))))
+            Ok((StatusCode::OK, Json(serde_json::json!({"agent_id": id.0}))).into_response())
         }
-        Err(e) => Ok((
-            agent_write_refusal_status(&e),
-            Json(serde_json::json!({"error": e.to_string()})),
+        Err(e) => Ok(failure_answer(
+            &e,
+            (
+                agent_write_refusal_status(&e),
+                Json(serde_json::json!({"error": e.to_string()})),
+            ),
         )),
+    }
+}
+
+/// `answer`, made of the failure `e`, marked where the sentence of `e` is for
+/// people.
+fn failure_answer(e: &anyhow::Error, answer: impl IntoResponse) -> axum::response::Response {
+    use aegis_orchestrator_core::domain::for_people::ForPeople;
+    use aegis_orchestrator_core::domain::supervisor::LaterTryRefusal;
+    use aegis_orchestrator_core::domain::tool_requirement::ToolRequirementRefusal;
+    let is_for_people = e.downcast_ref::<ForPeople>().is_some()
+        || e.downcast_ref::<LaterTryRefusal>().is_some()
+        || e.downcast_ref::<ToolRequirementRefusal>().is_some();
+    if is_for_people {
+        crate::daemon::fault_answer::for_people(answer)
+    } else {
+        answer.into_response()
     }
 }
 
@@ -388,7 +407,7 @@ pub(crate) async fn execute_agent_handler(
             .into_response()),
         Err(e) => {
             let (status, headers, body) = execute_start_failure(&e);
-            Ok((status, headers, Json(body)).into_response())
+            Ok(failure_answer(&e, (status, headers, Json(body))))
         }
     }
 }
@@ -1068,11 +1087,13 @@ pub(crate) async fn update_agent_handler(
                             .into_response(),
                     )
                 }
-                Err(e) => Ok((
-                    agent_write_refusal_status(&e),
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response()),
+                Err(e) => Ok(failure_answer(
+                    &e,
+                    (
+                        agent_write_refusal_status(&e),
+                        Json(serde_json::json!({"error": e.to_string()})),
+                    ),
+                )),
             }
         }
         Err(_) => Ok((
@@ -1712,6 +1733,48 @@ mod tests {
             agent_write_refusal_status(&reached(TenantQuotaKind::TotalAgents)),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    /// What the caller can change is told; a fault's own words are not.
+    #[tokio::test]
+    async fn a_failure_is_marked_when_its_sentence_is_for_people() {
+        use crate::daemon::fault_answer::is_for_people;
+        use aegis_orchestrator_core::application::lifecycle::StandardAgentLifecycleService;
+        use aegis_orchestrator_core::application::tenant_quota::QuotaError;
+        let marked = |e: &anyhow::Error| {
+            is_for_people(&failure_answer(e, StatusCode::INTERNAL_SERVER_ERROR))
+        };
+        assert!(!marked(&anyhow::anyhow!("pool-7f timed out")));
+        let unread = QuotaError::Repository("pool-7f".to_string());
+        assert!(!marked(&anyhow::Error::new(unread)));
+        let unread = QuotaError::Repository("pool-7f".to_string()).into_refusal();
+        assert!(!unread.to_string().contains("pool-7f"), "{unread}");
+        assert!(marked(&unread), "{unread}");
+
+        let svc = StandardAgentLifecycleService::new(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::InMemoryAgentRepository::new(),
+            ),
+            Arc::new(aegis_orchestrator_core::infrastructure::event_bus::EventBus::new(64)),
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+            ),
+        );
+        let tenant = TenantId::consumer();
+        let deploy = || {
+            svc.deploy_agent_for_tenant(
+                &tenant,
+                pinned_manifest("twice", "1.0.0"),
+                false,
+                AgentScope::Tenant,
+                None,
+            )
+        };
+        deploy().await.expect("the first is deployed");
+        let refused = deploy().await.expect_err("the same version twice");
+        let sentence = refused.to_string();
+        assert!(sentence.contains("is already deployed"), "{sentence}");
+        assert!(marked(&refused), "{refused}");
     }
 
     /// AEGIS ADR-005 O6: an execution the start path refuses answers 422 with

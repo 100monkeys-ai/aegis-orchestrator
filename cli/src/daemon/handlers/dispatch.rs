@@ -260,12 +260,20 @@ pub(crate) async fn dispatch_gateway_handler(
         }
     }
 
-    let (status, body) = gateway_answer(&result);
-    (status, Json(body)).into_response()
+    gateway_response(&result)
 
     }
     .instrument(span)
     .await
+}
+
+/// [`gateway_answer`] as a response. Its sentences are the gateway's own
+/// choice and hold no fault's words, so they are answered as written.
+fn gateway_response(
+    result: &anyhow::Result<aegis_orchestrator_core::domain::dispatch::OrchestratorMessage>,
+) -> axum::response::Response {
+    let (status, body) = gateway_answer(result);
+    crate::daemon::fault_answer::for_people((status, Json(body)))
 }
 
 /// What the gateway answers for an error that is neither a failed model call
@@ -589,6 +597,23 @@ mod tests {
                     serde_json::json!({ "error": sentence })
                 )
             );
+        }
+    }
+
+    /// The gateway chooses its own sentences, so the layer that replaces the
+    /// text of a 500 leaves them: the run's as written, and a fault's fixed one.
+    #[test]
+    fn the_gateways_own_sentences_are_marked_as_written_for_people() {
+        use crate::daemon::fault_answer::is_for_people;
+        use aegis_orchestrator_core::application::inner_loop_service::TrySentence;
+        let own = TrySentence("The agent answered with text where it had to call a tool.".into());
+        for error in [
+            anyhow::Error::new(own),
+            anyhow::anyhow!("pool-7f timed out"),
+        ] {
+            let answer = gateway_response(&Err(error));
+            assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(is_for_people(&answer));
         }
     }
 

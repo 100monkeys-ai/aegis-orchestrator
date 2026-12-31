@@ -287,6 +287,7 @@ impl IntoRefusal for GitRepoError {
             }
             GitRepoError::Repository(_)
             | GitRepoError::SecretResolutionFailed(_)
+            | GitRepoError::NotForGit(_)
             | GitRepoError::Internal(_)
             | GitRepoError::VolumeProvisioningFailed(_)
             | GitRepoError::WebhookRejected(_) => return internal(&self),

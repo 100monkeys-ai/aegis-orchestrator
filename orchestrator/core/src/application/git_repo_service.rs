@@ -244,6 +244,11 @@ pub enum GitRepoError {
     #[error("secret resolution failed: {0}")]
     SecretResolutionFailed(String),
 
+    /// The credential named for the repository is of a kind git cannot use.
+    /// The sentence is for its person, who can name another.
+    #[error("secret resolution failed: {0}")]
+    NotForGit(&'static str),
+
     /// The service could not do the work at all: a fault of the
     /// orchestrator's own, not of the request. Maps to HTTP `500`.
     #[error("internal error: {0}")]
@@ -2526,14 +2531,14 @@ impl GitRepoService {
                     token: pat,
                 }))
             }
-            CredentialType::Variable => Err(GitRepoError::SecretResolutionFailed(
-                "non-secret credentials cannot be used for git authentication".into(),
+            CredentialType::Variable => Err(GitRepoError::NotForGit(
+                "non-secret credentials cannot be used for git authentication",
             )),
-            CredentialType::Mailbox => Err(GitRepoError::SecretResolutionFailed(
-                "mailbox credentials cannot be used for git authentication".into(),
+            CredentialType::Mailbox => Err(GitRepoError::NotForGit(
+                "mailbox credentials cannot be used for git authentication",
             )),
-            CredentialType::Calendar => Err(GitRepoError::SecretResolutionFailed(
-                "calendar credentials cannot be used for git authentication".into(),
+            CredentialType::Calendar => Err(GitRepoError::NotForGit(
+                "calendar credentials cannot be used for git authentication",
             )),
             CredentialType::App => Err(GitRepoError::CredentialNotYours),
         }
@@ -3700,6 +3705,7 @@ fn refusal_of(e: GitRepoError) -> RunRepositoryError {
     match e {
         GitRepoError::Repository(_)
         | GitRepoError::SecretResolutionFailed(_)
+        | GitRepoError::NotForGit(_)
         | GitRepoError::Internal(_) => RunRepositoryError::Failed(e),
         other => RunRepositoryError::Refused(other.to_string()),
     }

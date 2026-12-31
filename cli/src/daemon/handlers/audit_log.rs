@@ -165,13 +165,12 @@ pub(crate) async fn read_audit_log_handler(
         Ok(entries) => ([(header::CACHE_CONTROL, "no-store")], Json(entries)).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "Reading the audit log failed");
-            (
+            crate::daemon::fault_answer::for_people((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": "The audit log could not be read. A search over fewer days may succeed.",
                 })),
-            )
-                .into_response()
+            ))
         }
     }
 }

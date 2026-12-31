@@ -231,9 +231,9 @@ pub(crate) const TEXT_WHERE_A_TOOL_CALL_WAS_REQUIRED: &str =
 
 /// A sentence the inner loop wrote for the run itself, as the error a try
 /// ends with: a text answer where a tool call was required (AEGIS ADR-135
-/// D5), or more commands at once than the policy allows. The dispatch
-/// gateway answers it to the agent's bootstrap as written
-/// (aegis-architecture ITEM-348).
+/// D5), more commands at once than the policy allows, or a refused tool call
+/// that ends the run. The dispatch gateway answers it to the agent's bootstrap
+/// as written (aegis-architecture ITEM-348).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrySentence(pub String);
 
@@ -2049,11 +2049,26 @@ impl InnerLoopService {
                                         .await;
                                         self.persist_trajectory(execution_id_str, &failed_ctx).await;
                                     }
-                                    anyhow::bail!(
+                                    let refusal = e.refusal();
+                                    // A refusal is the agent's to read, in the words meant
+                                    // for it; a fault of ours is not.
+                                    if refusal.internal {
+                                        anyhow::bail!(
+                                            "Tool '{}' terminated with fatal error: {}",
+                                            tool_call.name,
+                                            e
+                                        );
+                                    }
+                                    let told = match &e {
+                                        crate::domain::seal_session::SealSessionError::Answered { .. } => {
+                                            refusal.message
+                                        }
+                                        _ => e.to_string(),
+                                    };
+                                    return Err(anyhow::Error::new(TrySentence(format!(
                                         "Tool '{}' terminated with fatal error: {}",
-                                        tool_call.name,
-                                        e
-                                    );
+                                        tool_call.name, told
+                                    ))));
                                 }
 
                                 // Policy violations and not-found errors are fed back with

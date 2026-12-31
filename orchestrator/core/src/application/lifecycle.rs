@@ -27,6 +27,7 @@ use crate::domain::agent::{
     Agent, AgentId, AgentManifest, AgentScope, ContextRefusal, TenantHostPaths,
 };
 use crate::domain::events::AgentLifecycleEvent;
+use crate::domain::for_people::ForPeople;
 use crate::domain::iam::{IdentityKind, UserIdentity};
 use crate::domain::repository::AgentRepository;
 use crate::domain::security_context::repository::SecurityContextRepository;
@@ -389,13 +390,12 @@ impl AgentLifecycleService for StandardAgentLifecycleService {
         {
             let existing_version = existing.manifest.metadata.version.clone();
             if !force {
-                anyhow::bail!(
+                return Err(ForPeople(format!(
                     "Agent '{}' version '{}' is already deployed (ID: {}). \
                      Use --force to overwrite it.",
-                    existing.name,
-                    existing_version,
-                    existing.id.0
-                );
+                    existing.name, existing_version, existing.id.0
+                ))
+                .into());
             }
             // Preserve the existing scope on force-overwrite.
             // An archived row deployed again is one more active agent.

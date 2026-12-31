@@ -741,6 +741,12 @@ pub(crate) fn create_router(
         crate::daemon::body_places::hold_large_bodies,
     ));
 
+    // The text of a 500 is one sentence with a request id. Around every route
+    // and the authentication stack, so that a new route is covered as well.
+    let router = router.layer(middleware::from_fn(
+        crate::daemon::fault_answer::no_inner_words,
+    ));
+
     // AEGIS ADR-058: count and time every request under its route template.
     // Applied last, so it is outermost on every route and on the fallback:
     // requests the authentication stack refuses, and requests no route
@@ -1180,6 +1186,29 @@ mod tests {
             .expect("create_router limits no request body");
         let metrics = body.rfind("metrics_middleware").unwrap();
         assert!(auth < bodies && bodies < metrics);
+    }
+
+    /// A route added later is answered as the others are: the layer that
+    /// replaces the text of a 500 stands after the last route and around the
+    /// authentication stack.
+    #[test]
+    fn no_route_stands_outside_the_layer_that_answers_a_500() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let start = src.find("pub(crate) fn create_router(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        let layer = body
+            .rfind("no_inner_words")
+            .expect("create_router mounts no layer that answers a 500");
+        let auth = body.rfind("apply_request_auth_layers(").unwrap();
+        assert!(layer > auth, "the layer sits inside the authentication stack");
+        for added in [".route(", ".merge(", ".nest(", ".fallback"] {
+            assert!(
+                !body[layer..].contains(added),
+                "{added} stands after the layer, so what it adds is not covered"
+            );
+        }
     }
 
     /// A person signed in with a token whose `zaru_tier` claim says Free,

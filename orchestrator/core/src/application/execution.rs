@@ -50,6 +50,7 @@ use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{
     Execution, ExecutionError, ExecutionId, ExecutionInput, ExecutionStatus, Iteration,
 };
+use crate::domain::for_people::ForPeople;
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::{ExecutionListRow, ExecutionRepository, ExecutionsOf};
@@ -7363,6 +7364,11 @@ mod tests {
         };
         let told = reached.to_string();
         assert_eq!(sentence(&reached.into()), Some(told));
+        let image = crate::domain::for_people::ForPeople("name another image".to_string());
+        assert_eq!(
+            sentence(&image.into()).as_deref(),
+            Some("name another image")
+        );
         assert_eq!(sentence(&anyhow!("pool-7f timed out")), None);
         let database = crate::application::tenant_quota::QuotaError::Repository("pool-7f".into());
         assert_eq!(sentence(&anyhow::Error::new(database).context("quota")), None);
@@ -14256,7 +14262,7 @@ impl StandardExecutionService {
                 manifest_context,
                 acting_kind.as_ref(),
             )
-            .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
+            .map_err(|refusal| ForPeople(format!("Forbidden: {refusal}")))?;
         }
 
         // ADR-102: Use manifest-declared security_context if present; otherwise use caller's context.
@@ -14540,7 +14546,8 @@ impl StandardExecutionService {
 
     /// What a start that failed says of itself, when the person can act on it:
     /// a refusal, an input that does not fit, an archived agent, a limit that
-    /// was reached, or one that could not be checked just now.
+    /// was reached, or one that could not be checked just now, and any other
+    /// sentence made for people.
     /// None: a fault of the platform, whose words no one is told.
     pub(crate) fn own_sentence(error: &anyhow::Error) -> Option<String> {
         use crate::domain::rate_limit::{RateLimitExceeded, RateLimitUnchecked};
@@ -14562,6 +14569,9 @@ impl StandardExecutionService {
         }
         if let Some(archived) = error.downcast_ref::<ArchivedTarget>() {
             return Some(archived.to_string());
+        }
+        if let Some(ForPeople(sentence)) = error.downcast_ref::<ForPeople>() {
+            return Some(sentence.clone());
         }
         if let Some(unchecked) = error.downcast_ref::<RateLimitUnchecked>() {
             return Some(unchecked.to_string());
@@ -14589,7 +14599,7 @@ impl StandardExecutionService {
             Some(sentence) => (sentence, error),
             None => {
                 let told = platform_fault_of_a_run(execution_id, &format!("{error:#}"));
-                (told.clone(), error.context(told))
+                (told.clone(), error.context(ForPeople(told)))
             }
         };
         tracing::warn!(%execution_id, %reason, "an execution's start failed after its record was saved");
@@ -15275,7 +15285,7 @@ impl StandardExecutionService {
                 tracing::info!("CustomRuntime image: {}", custom_image);
                 crate::domain::step_image::of_this_node()
                     .admit(custom_image, &tenant_id)
-                    .map_err(anyhow::Error::msg)?
+                    .map_err(ForPeople)?
             } else {
                 let language = agent
                     .manifest
@@ -15298,9 +15308,10 @@ impl StandardExecutionService {
                         }
                         Err(e) => {
                             tracing::error!("StandardRuntime validation failed: {}", e);
-                            return Err(anyhow!(
+                            return Err(ForPeople(format!(
                                 "Unsupported Standard Runtime: {language} {version}. {e}"
-                            ));
+                            ))
+                            .into());
                         }
                     }
                 } else {

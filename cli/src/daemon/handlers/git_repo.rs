@@ -33,7 +33,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
@@ -51,6 +51,7 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 use aegis_orchestrator_core::presentation::webhook_guard::MAX_WEBHOOK_BODY_BYTES;
 
+use crate::daemon::fault_answer::for_people;
 use crate::daemon::handlers::{owner_of, require_identity, tenant_for_request, zaru_tier_of};
 
 // ============================================================================
@@ -165,9 +166,9 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::VolumeProvisioningFailed(_) => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
-        GitRepoError::SecretResolutionFailed(_) | GitRepoError::Internal(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
+        GitRepoError::SecretResolutionFailed(_)
+        | GitRepoError::NotForGit(_)
+        | GitRepoError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         GitRepoError::WebhookRejected(_) => (StatusCode::UNAUTHORIZED, e.to_string()),
         GitRepoError::Repository(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         // B2 — Canvas git-write
@@ -191,6 +192,17 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         }
     };
     (status, Json(json!({ "error": message })))
+}
+
+/// [`git_repo_error_response`], marked where the sentence is for its person.
+fn git_repo_failure(e: GitRepoError) -> Response {
+    let is_for_people = matches!(e, GitRepoError::NotForGit(_));
+    let answer = git_repo_error_response(e);
+    if is_for_people {
+        for_people(answer)
+    } else {
+        answer.into_response()
+    }
 }
 
 // ============================================================================
@@ -461,11 +473,13 @@ pub(crate) async fn refresh_git_repo(
     let owner = owner_of(identity);
     let svc = git_repo_service(&state)?;
 
-    svc.refresh_repo(&GitRepoBindingId(id), &tenant_id, &owner)
-        .await
-        .map_err(git_repo_error_response)?;
-
-    Ok(Json(json!({ "success": true })))
+    let refreshed = svc
+        .refresh_repo(&GitRepoBindingId(id), &tenant_id, &owner)
+        .await;
+    Ok(match refreshed {
+        Ok(_) => Json(json!({ "success": true })).into_response(),
+        Err(e) => git_repo_failure(e),
+    })
 }
 
 // ============================================================================
@@ -703,17 +717,19 @@ pub(crate) async fn push_git_repo(
         None => (None, None),
     };
 
-    svc.push(
-        &GitRepoBindingId(id),
-        &tenant_id,
-        &owner,
-        remote.as_deref(),
-        ref_name.as_deref(),
-    )
-    .await
-    .map_err(git_repo_error_response)?;
-
-    Ok(StatusCode::NO_CONTENT)
+    let pushed = svc
+        .push(
+            &GitRepoBindingId(id),
+            &tenant_id,
+            &owner,
+            remote.as_deref(),
+            ref_name.as_deref(),
+        )
+        .await;
+    Ok(match pushed {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => git_repo_failure(e),
+    })
 }
 
 /// `GET /v1/storage/git/:id/diff?staged=bool` — unified diff.
@@ -841,6 +857,21 @@ mod request_tests {
         let (status, Json(body)) = git_repo_error_response(held);
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body, serde_json::json!({ "error": "it is held by a step" }));
+    }
+
+    /// The person can name another credential, so they are told; a fault's
+    /// own words are not.
+    #[test]
+    fn a_credential_git_cannot_use_is_told_to_its_person() {
+        use crate::daemon::fault_answer::is_for_people;
+        let told = git_repo_failure(GitRepoError::NotForGit(
+            "mailbox credentials cannot be used for git authentication",
+        ));
+        assert_eq!(told.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(is_for_people(&told));
+        let fault = git_repo_failure(GitRepoError::SecretResolutionFailed("pool-7f".into()));
+        assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!is_for_people(&fault));
     }
 
     /// A label that cannot be mounted is refused at create with 422 and

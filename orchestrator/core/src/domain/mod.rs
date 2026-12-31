@@ -78,6 +78,7 @@ pub mod events;
 pub mod execution;
 pub mod execution_event_receipt;
 pub mod execution_token;
+pub mod for_people;
 pub mod fsal;
 pub mod gate_answer;
 pub mod git_host_keys;

@@ -138,11 +138,11 @@ fn authorize(
 
 fn failed(e: RepositoryError) -> Response {
     tracing::error!(error = %e, "reading or writing a team's given plan failed");
-    refused(
+    crate::daemon::fault_answer::for_people(refused(
         StatusCode::INTERNAL_SERVER_ERROR,
         "plan_store_failed",
         "The team's plan could not be read or written; nothing was changed.",
-    )
+    ))
 }
 
 fn no_database() -> Response {

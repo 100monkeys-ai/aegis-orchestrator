@@ -118,11 +118,10 @@ fn stripe_answer(event_type: &str, event_id: &str, outcome: Result<(), Unfinishe
                 "A Stripe event was not finished; it is to be sent again"
             );
             let again = "Not processed. Please send the event again.";
-            (
+            crate::daemon::fault_answer::for_people((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": again })),
-            )
-                .into_response()
+            ))
         }
     }
 }

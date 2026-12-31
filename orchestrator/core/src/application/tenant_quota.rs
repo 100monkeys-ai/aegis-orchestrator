@@ -25,6 +25,7 @@ use chrono::Utc;
 
 use crate::application::person_tier::{tier_of_personal_tenant, PersonTiers};
 use crate::domain::events::TenantEvent;
+use crate::domain::for_people::ForPeople;
 use crate::domain::iam::ZaruTier;
 use crate::domain::repository::{
     AgentRepository, ExecutionRepository, RepositoryError, TenantRepository,
@@ -54,9 +55,11 @@ impl QuotaError {
             Self::Exceeded(reached) => reached.into(),
             failed => {
                 tracing::warn!(error = %failed, "a plan's quota could not be checked");
-                anyhow::anyhow!(
+                ForPeople(
                     "This workspace's plan could not be checked just now. Please try again."
+                        .to_string(),
                 )
+                .into()
             }
         }
     }
@@ -465,6 +468,17 @@ mod tests {
     use crate::domain::billing::SubscriptionStatus;
 
     use super::test_support::{mk_tenant, FakeBillingRepo, FakeTenantRepo};
+
+    /// A plan that could not be checked is told in a sentence of our own,
+    /// without the store's words.
+    #[test]
+    fn a_plan_that_could_not_be_checked_is_told_without_the_stores_words() {
+        let failed = QuotaError::Repository("pool-7f".to_string()).into_refusal();
+        let told = failed
+            .downcast_ref::<crate::domain::for_people::ForPeople>()
+            .expect("a sentence for people");
+        assert!(!told.to_string().contains("pool-7f"), "{told}");
+    }
 
     /// Business subscription → tier is Business → max_agents = 200.
     /// Exercises the production tier-resolution helper `resolve_tier_from_subscription`,
