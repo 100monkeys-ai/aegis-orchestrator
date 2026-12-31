@@ -78,7 +78,7 @@ const ASKED_FROM: &str = "asked_from";
 const MAX_LANE_SHOWN: usize = 120;
 
 /// Where the files of a run come from that have not landed, or do not count.
-enum Unlanded {
+pub(super) enum Unlanded {
     Proposed,
     Shadow,
     Lane,
@@ -108,6 +108,24 @@ impl Unlanded {
         } else {
             None
         }
+    }
+
+    /// The same for a step of `run`.
+    pub(super) fn of_run(run: &WorkflowExecution) -> Option<Self> {
+        Self::of(&run.input, run.workload_initiator.as_ref())
+    }
+}
+
+/// Write into `shown`, what the card of a step of `run` shows, that the run is
+/// a lane's; nothing for any other. What the step wrote there is removed.
+pub(super) fn say_lane_on_step_card(run: &WorkflowExecution, shown: &mut Value) {
+    let Some(shown) = shown.as_object_mut() else {
+        return;
+    };
+    shown.remove(ASKED_FROM);
+    if let Some(Unlanded::Lane) = Unlanded::of_run(run) {
+        let from = as_a_card_names(&run.input);
+        shown.insert(ASKED_FROM.to_string(), Value::String(from));
     }
 }
 

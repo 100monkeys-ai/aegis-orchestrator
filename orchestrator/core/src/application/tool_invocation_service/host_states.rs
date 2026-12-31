@@ -955,7 +955,7 @@ impl ToolInvocationService {
         };
         self.host_action_at_gate(
             tenant,
-            crate::domain::execution::ExecutionId(run),
+            &execution,
             &person,
             tool,
             action,
@@ -977,21 +977,20 @@ impl ToolInvocationService {
         args: &serde_json::Map<String, Value>,
         execution: &crate::domain::workflow::WorkflowExecution,
     ) -> Option<HostActionAnswer> {
-        use crate::domain::proposed_run::{carries_lane_code, is_proposed};
+        use super::unlanded_runs::Unlanded;
         if action != "host_state_apply" {
             return None;
         }
-        let workload = execution.workload_initiator.as_ref();
-        if is_proposed(&execution.input) {
-            return Some(HostActionAnswer::refused(
-                PROPOSED_RUN_APPLIES_NO_HOST_STATE,
-            ));
-        }
-        if workload.is_some_and(|workload| workload.shadows()) {
-            return Some(HostActionAnswer::refused(SHADOW_RUN_APPLIES_NO_HOST_STATE));
-        }
-        if !carries_lane_code(&execution.input, workload) {
-            return None;
+        match Unlanded::of_run(execution)? {
+            Unlanded::Proposed => {
+                return Some(HostActionAnswer::refused(
+                    PROPOSED_RUN_APPLIES_NO_HOST_STATE,
+                ))
+            }
+            Unlanded::Shadow => {
+                return Some(HostActionAnswer::refused(SHADOW_RUN_APPLIES_NO_HOST_STATE))
+            }
+            Unlanded::Lane => {}
         }
         let refused = Some(HostActionAnswer::refused(LANE_RUN_KEEPS_TO_SAVED_STATES));
         if args.contains_key("path") || args.contains_key("vars") {
@@ -1091,7 +1090,7 @@ impl ToolInvocationService {
     async fn host_action_at_gate(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
-        execution: crate::domain::execution::ExecutionId,
+        run: &crate::domain::workflow::WorkflowExecution,
         person: &str,
         tool: &str,
         action: &str,
@@ -1101,6 +1100,7 @@ impl ToolInvocationService {
         use crate::application::tool_approval_service::{GateOutcome, GatedCall};
         use crate::domain::tool_approval::ToolApprovalStatus;
 
+        let execution = run.id;
         let managers = self
             .is_team_host_admin_step(tenant, execution, action, args)
             .await;
@@ -1108,6 +1108,7 @@ impl ToolInvocationService {
         let outcome = match &self.tool_approval_service {
             Some(approvals) if gated => {
                 let mut arguments = Value::Object(args.clone());
+                super::unlanded_runs::say_lane_on_step_card(run, &mut arguments);
                 // Its card names the context, given or not.
                 if managers {
                     arguments["security_context"] = json!(fleet_step_context(args));

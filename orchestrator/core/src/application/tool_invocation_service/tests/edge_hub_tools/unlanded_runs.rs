@@ -160,6 +160,24 @@ impl AnAgent {
         }
     }
 
+    /// What a step of the agent's run is answered for `action`.
+    async fn step(
+        &self,
+        action: &str,
+        args: Value,
+    ) -> super::super::super::host_states::HostActionAnswer {
+        self.w
+            .service
+            .run_host_action(
+                &tenant(ALICE),
+                self.run.id.0,
+                None,
+                action,
+                &args.to_string(),
+            )
+            .await
+    }
+
     async fn is_refused(&self, tool: &str, args: Value) -> bool {
         let refused = format!("{tool} is refused: ");
         match self.calls(tool, args).await {
@@ -587,6 +605,124 @@ async fn the_card_says_which_lane_the_call_comes_from() {
         let card = agent.cards().await.remove(0);
         let shown = card.arguments.get("asked_from").and_then(Value::as_str);
         assert_eq!(shown, said, "{case}");
+    }
+}
+
+/// The claims of a run that follows its lane's own version of the pipeline
+/// file.
+fn on_its_lanes_own_file() -> Value {
+    let mut src = pipeline_on("lane");
+    src["iss"] = json!(crate::domain::workload_identity::CARBON_FORGE_ISSUER);
+    src["sub"] = json!("carbon-forge:instance:i:workspace:w:tree:app:pipeline:ci");
+    src["pipeline_from"] = json!("lane");
+    src
+}
+
+/// A step that applies a host state is held as the agents of its run are: by
+/// the run's token alone, and by the run that started it.
+#[tokio::test]
+async fn an_apply_step_is_held_as_an_agent_of_its_run_is() {
+    let shadow = json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } });
+    for (input, src, said) in [
+        (
+            json!({}),
+            on_its_lanes_own_file(),
+            "This run is a proposed change",
+        ),
+        (
+            shadow,
+            pipeline_on("trunk"),
+            "This run shadows its tree's old CI",
+        ),
+    ] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        let args = json!({ "name": "motd" });
+        let refused = agent.step("host_state_apply", args).await;
+        assert!(!refused.ok, "{case}");
+        let sentence = refused.sentence.unwrap_or_default();
+        assert!(sentence.starts_with(said), "{case}: {sentence}");
+        assert!(agent.cards().await.is_empty(), "{case}");
+    }
+}
+
+/// The same rule is asked again when the step runs on its approval.
+#[tokio::test]
+async fn an_approved_apply_step_is_held_as_an_agent_of_its_run_is() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let (guard, seen) = hub(&agent.w, agent.host, installed);
+    let args = json!({ "name": "motd" });
+    agent.step("host_state_apply", args).await;
+    let card = agent.cards().await.remove(0);
+    agent.run.workload_initiator = Some(workload(on_its_lanes_own_file()));
+    agent
+        .w
+        .runs
+        .save_for_tenant(&tenant(ALICE), &agent.run)
+        .await
+        .unwrap();
+
+    let answer = agent
+        .w
+        .service
+        .workflow_host_action_on_approval(&card)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("proposed change"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
+/// The card of a step says when its run is a lane's, and which, as the card
+/// of an agent's call does, and never what the step wrote there itself.
+#[tokio::test]
+async fn the_card_of_a_step_says_which_lane_its_run_is_on() {
+    let named = "the lane \"feat/x\", whose files nobody has reviewed";
+    let unnamed = "a run that is not known to run landed files";
+    let trees = json!({ "trees": [{ "workspace": "w", "path": "app", "lane": "feat/x" }] });
+    for (input, src, said) in [
+        (on_a_lane(), pipeline_on("lane"), Some(named)),
+        (trees, pipeline_on("trunk"), Some(named)),
+        (json!({}), pipeline_on("lane"), Some(unnamed)),
+        (json!({}), pipeline_on("trunk"), None),
+    ] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        let target = format!("{{\"Node\":\"{}\"}}", agent.host);
+        for (action, tool, mut args) in [
+            (
+                "host_state_apply",
+                "aegis.host_state.apply",
+                json!({ "name": "motd" }),
+            ),
+            (
+                "edge_fleet_invoke",
+                "aegis.edge.fleet.invoke",
+                json!({ "target": target, "tool": "host.facts" }),
+            ),
+            (
+                "edge_daemon_release",
+                "aegis.edge.daemon.release",
+                json!({
+                    "target": target,
+                    "url": "https://releases.example/aegis-x86_64",
+                    "sha256": SHA,
+                }),
+            ),
+        ] {
+            args["asked_from"] = json!("the trunk");
+            let answer = agent.step(action, args).await;
+            let cards = agent.cards().await;
+            let card = cards
+                .iter()
+                .find(|card| card.tool_name == tool)
+                .unwrap_or_else(|| panic!("{case} {action}: {:?}", answer.sentence));
+            let shown = card.arguments.get("asked_from").and_then(Value::as_str);
+            assert_eq!(shown, said, "{case} {action}");
+        }
     }
 }
 
