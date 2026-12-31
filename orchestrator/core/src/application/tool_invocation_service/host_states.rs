@@ -763,13 +763,14 @@ const TEAM_HOST_STATE_STEP_REFUSED: &str =
 const PROPOSED_RUN_APPLIES_NO_HOST_STATE: &str =
     "This run is a proposed change, and a proposed run applies no host state: land it first.";
 
-/// Why a step is refused that makes a version of a host state, or applies one
-/// that names a secret, in a run that carries a lane's code or whose token does
-/// not say where its files come from (Carbon Forge ADR-0217, Update of
-/// 2026-12-23, C1, C4).
+/// Why a step is refused that makes a version of a host state, or plans or
+/// applies one that names a secret, in a run that carries a lane's code or
+/// whose token does not say where its files come from (Carbon Forge ADR-0217,
+/// Update of 2026-12-23, C1, C4).
 const LANE_RUN_KEEPS_TO_SAVED_STATES: &str =
     "This run is not known to run landed files. Such a run makes no version of a host state, \
-     and applies none that names a secret: land the lane, then run it from the trunk or a cut.";
+     and plans and applies none that names a secret: land the lane, then run it from the trunk \
+     or a cut.";
 
 /// Why a shadow run's step applying a host state is refused (Carbon Forge
 /// ADR-0229 D1.3).
@@ -1152,7 +1153,7 @@ impl ToolInvocationService {
             return self.host_action_outcome(tenant, run, &person, &args).await;
         }
         if let Some(refused) = self
-            .refuse_apply_by_origin(tenant, action, &args, &execution)
+            .refuse_step_by_origin(tenant, action, &args, &execution)
             .await
         {
             return refused;
@@ -1189,21 +1190,28 @@ impl ToolInvocationService {
             .await
     }
 
-    /// The refusal of `action` when it applies a host state its run may not, by
-    /// where the run's files come from; `None` when it may go on. A proposed
-    /// run and a shadow run apply none. A run that carries a lane's code makes
-    /// no version of one, by a file of its tree or by `vars`, and applies none
-    /// that names a secret or that cannot be read.
-    async fn refuse_apply_by_origin(
+    /// The refusal of `action` when its run may not do it, by where the run's
+    /// files come from; `None` when it may go on. A proposed run and a shadow
+    /// run act on no host and plan and apply no host state. A run that carries
+    /// a lane's code makes no version of a host state, by a file of its tree or
+    /// by `vars`, and plans and applies none that names a secret or that cannot
+    /// be read.
+    async fn refuse_step_by_origin(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         action: &str,
         args: &serde_json::Map<String, Value>,
         execution: &crate::domain::workflow::WorkflowExecution,
     ) -> Option<HostActionAnswer> {
-        use super::unlanded_runs::Unlanded;
-        if action != "host_state_apply" {
-            return None;
+        use super::unlanded_runs::{step_refusal, Unlanded};
+        let applies = action == "host_state_apply";
+        if !applies {
+            if let Some(refused) = step_refusal(execution, action) {
+                return Some(HostActionAnswer::refused(refused));
+            }
+            if action != "host_state_plan" {
+                return None;
+            }
         }
         match Unlanded::of_run(execution)? {
             Unlanded::Proposed => {
@@ -1217,7 +1225,7 @@ impl ToolInvocationService {
             Unlanded::Lane => {}
         }
         let refused = Some(HostActionAnswer::refused(LANE_RUN_KEEPS_TO_SAVED_STATES));
-        if args.contains_key("path") || args.contains_key("vars") {
+        if applies && (args.contains_key("path") || args.contains_key("vars")) {
             return refused;
         }
         let name = args.get("name").and_then(Value::as_str)?;
@@ -1685,7 +1693,7 @@ impl ToolInvocationService {
             return Some(HostActionAnswer::refused(HOST_ADMIN_STEP_ASKS_A_MANAGER));
         }
         if let Some(refused) = self
-            .refuse_apply_by_origin(tenant, action, args, execution)
+            .refuse_step_by_origin(tenant, action, args, execution)
             .await
         {
             return Some(refused);
@@ -3176,7 +3184,8 @@ impl ToolInvocationService {
     /// [`WORKFLOW_CREATE_WORKFLOW_NAME`](super::workflows::WORKFLOW_CREATE_WORKFLOW_NAME),
     /// the run `aegis.workflow.create` starts once its caller passed the
     /// tool's admission and its checks. Any other run, a tenant's own
-    /// workflow of that name among them, may not register a workflow by it.
+    /// workflow of that name among them, may not register a workflow by it,
+    /// and neither may one that a proposed or a shadow run started.
     async fn the_platforms_create_run(
         &self,
         tenant: &TenantId,
@@ -3196,6 +3205,9 @@ impl ToolInvocationService {
             Ok(None) => return Err(HostActionAnswer::refused(format!("no workflow run {run}"))),
             Err(e) => return Err(HostActionAnswer::refused(e.to_string())),
         };
+        if let Some(refused) = super::unlanded_runs::step_refusal(&execution, "workflow_create") {
+            return Err(HostActionAnswer::refused(refused));
+        }
         let Some(workflows) = self.workflow_repository.as_ref() else {
             return Err(HostActionAnswer::refused(
                 "the workflow registry is not configured",
@@ -3388,7 +3400,8 @@ impl ToolInvocationService {
     /// person, through `aegis.agent.create`'s own path. It waits at the
     /// approval gate as that tool, gated exactly as the tool is; on the
     /// person's approval the gate runs the stored call. A manifest the tool
-    /// does not deploy fails the step with the tool's own reason.
+    /// does not deploy fails the step with the tool's own reason. A proposed
+    /// or a shadow run registers none.
     async fn agent_create_run(
         &self,
         tenant: &TenantId,
@@ -3405,14 +3418,18 @@ impl ToolInvocationService {
         let Some(executions) = self.workflow_execution_repo.as_ref() else {
             return HostActionAnswer::refused("the workflow execution store is not configured");
         };
-        let person = match executions
+        let execution = match executions
             .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
             .await
         {
-            Ok(Some(execution)) => execution.initiating_user_sub.clone().unwrap_or_default(),
+            Ok(Some(execution)) => execution,
             Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
+        if let Some(refused) = super::unlanded_runs::step_refusal(&execution, "agent_create") {
+            return HostActionAnswer::refused(refused);
+        }
+        let person = execution.initiating_user_sub.clone().unwrap_or_default();
         let arguments = json!({ "manifest_yaml": manifest });
         let register = || async {
             let scope = TenantScope::new(

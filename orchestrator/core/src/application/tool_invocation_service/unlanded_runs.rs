@@ -129,8 +129,9 @@ pub(super) fn say_lane_on_step_card(run: &WorkflowExecution, shown: &mut Value) 
     }
 }
 
-/// Why a step of `run` does not plan or apply a state by `tool_name`, as an
-/// agent of the same run does not; `None` when it may go on.
+/// Why a step of `run` does not act on a host, change a state or register
+/// anything by `tool_name`, the tool or the action it is; `None` when it may go
+/// on.
 pub(super) fn step_refusal(run: &WorkflowExecution, tool_name: &str) -> Option<String> {
     let why = match Unlanded::of_run(run)? {
         Unlanded::Proposed => PROPOSED_RUN,

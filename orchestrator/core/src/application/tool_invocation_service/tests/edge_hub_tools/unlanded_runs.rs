@@ -643,6 +643,121 @@ async fn an_apply_step_is_held_as_an_agent_of_its_run_is() {
     }
 }
 
+/// A step of a proposed or a shadow run acts on no host and registers nothing,
+/// and nobody is asked about it.
+#[tokio::test]
+async fn a_step_of_a_proposed_or_a_shadow_run_changes_nothing() {
+    let proposed = json!({ "carbon_pipeline": { "proposed": true } });
+    let from_a_shadow = json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } });
+    let shadow = json!({
+        "run_event": "content.landed",
+        "run_on": "trunk",
+        "deploy_environment": false,
+    });
+    for (input, src, said) in [
+        (
+            proposed,
+            pipeline_on("trunk"),
+            "this run is a proposed change",
+        ),
+        (
+            json!({}),
+            on_its_lanes_own_file(),
+            "this run is a proposed change",
+        ),
+        (json!({}), shadow, "this run shadows its tree's old CI"),
+        (
+            from_a_shadow,
+            pipeline_on("trunk"),
+            "this run shadows its tree's old CI",
+        ),
+    ] {
+        let case = format!("{input} {src}");
+        let agent = agent_of(input, src).await;
+        let (guard, seen) = hub(&agent.w, agent.host, installed);
+        let target = format!("{{\"Node\":\"{}\"}}", agent.host);
+        for (action, args) in [
+            (
+                "edge_fleet_invoke",
+                json!({ "target": target, "tool": "host.facts" }),
+            ),
+            (
+                "edge_daemon_release",
+                json!({
+                    "target": target,
+                    "url": "https://releases.example/aegis-x86_64",
+                    "sha256": SHA,
+                }),
+            ),
+            ("host_state_plan", json!({ "name": "motd" })),
+            ("agent_create", json!({ "manifest": "kind: Agent" })),
+            ("workflow_create", json!({ "request": {} })),
+        ] {
+            let refused = agent.step(action, args).await;
+            assert!(!refused.ok, "{case} {action}");
+            let sentence = refused.sentence.unwrap_or_default();
+            let expected = format!("{action} is refused: {said}");
+            assert!(sentence.starts_with(&expected), "{case}: {sentence}");
+        }
+        assert!(agent.cards().await.is_empty(), "{case}");
+        drop(guard);
+        assert!(seen.await.unwrap().is_empty(), "{case}: reached the host");
+    }
+}
+
+/// A step of a run on a lane plans no host state that names a secret, as an
+/// agent of the run plans none.
+#[tokio::test]
+async fn a_step_of_a_run_on_a_lane_plans_no_state_that_names_a_secret() {
+    for (run_on, name, held) in [
+        ("lane", "conf", true),
+        ("lane", "motd", false),
+        ("trunk", "conf", false),
+    ] {
+        let agent = agent_of(json!({}), pipeline_on(run_on)).await;
+        let args = json!({ "name": name });
+        let answer = agent.step("host_state_plan", args).await;
+        let sentence = answer.sentence.unwrap_or_default();
+        assert_eq!(
+            sentence.starts_with("This run is not known to run landed files"),
+            held,
+            "{run_on} {name}: {sentence}"
+        );
+    }
+}
+
+/// Where the run's files come from is asked again when a step that acts on
+/// hosts runs on its approval.
+#[tokio::test]
+async fn an_approved_fleet_step_is_held_as_an_agent_of_its_run_is() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let (guard, seen) = hub(&agent.w, agent.host, installed);
+    let target = format!("{{\"Node\":\"{}\"}}", agent.host);
+    let args = json!({ "target": target, "tool": "host.facts" });
+    agent.step("edge_fleet_invoke", args).await;
+    let card = agent.cards().await.remove(0);
+    agent.run.workload_initiator = Some(workload(on_its_lanes_own_file()));
+    agent
+        .w
+        .runs
+        .save_for_tenant(&tenant(ALICE), &agent.run)
+        .await
+        .unwrap();
+
+    let answer = agent
+        .w
+        .service
+        .workflow_host_action_on_approval(&card)
+        .await
+        .expect("a workflow's own step")
+        .expect("an answer");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let sentence = answer["sentence"].as_str().unwrap_or_default();
+    assert!(sentence.contains("proposed change"), "{answer}");
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
+}
+
 /// The same rule is asked again when the step runs on its approval.
 #[tokio::test]
 async fn an_approved_apply_step_is_held_as_an_agent_of_its_run_is() {
