@@ -1137,9 +1137,10 @@ pub trait WorkflowRepository: Send + Sync {
         self.find_by_id_for_tenant(&TenantId::system(), id).await
     }
 
-    /// The names of those of `ids` that `tenant_id` sees, as
-    /// [`Self::find_by_id_visible`] finds each; an id it does not find has
-    /// none.
+    /// What a run names each of `ids` by that `tenant_id` sees, as
+    /// [`Self::find_by_id_visible`] finds each: an ephemeral version as
+    /// `<name>@<version>`, any other workflow by its name (ADR-173 D6). An id
+    /// it does not find has none.
     ///
     /// The default implementation reads each workflow whole; the Postgres
     /// repository reads the names in one query.
@@ -1153,11 +1154,33 @@ pub trait WorkflowRepository: Send + Sync {
             if names.contains_key(id) {
                 continue;
             }
-            if let Some(workflow) = self.find_by_id_visible(tenant_id, *id).await? {
-                names.insert(*id, workflow.metadata.name);
-            }
+            let Some(workflow) = self.find_by_id_visible(tenant_id, *id).await? else {
+                continue;
+            };
+            let name = workflow.metadata.name;
+            let version = workflow.metadata.version.unwrap_or_default();
+            let ephemeral = self
+                .find_ephemeral_for_tenant(tenant_id, &name, &version)
+                .await?
+                .is_some_and(|held| held.workflow.id == *id);
+            let name = if ephemeral {
+                format!("{name}@{version}")
+            } else {
+                name
+            };
+            names.insert(*id, name);
         }
         Ok(names)
+    }
+
+    /// What a run names the workflow `id` by, as [`Self::names_visible`]
+    /// answers it.
+    async fn name_visible(
+        &self,
+        tenant_id: &TenantId,
+        id: WorkflowId,
+    ) -> Result<Option<String>, RepositoryError> {
+        Ok(self.names_visible(tenant_id, &[id]).await?.remove(&id))
     }
 
     /// Fetch a workflow by ID, checking the requesting tenant first then falling through to the
@@ -1751,8 +1774,9 @@ pub struct GatedRunsPage {
 #[derive(Debug, Clone)]
 pub struct GatedRun {
     pub execution: crate::domain::workflow::WorkflowExecution,
-    /// The run's workflow's name, when the repository read it; none: look
-    /// it up.
+    /// What the run names its workflow by, as
+    /// [`WorkflowRepository::names_visible`] answers it, when the repository
+    /// read it; none: look it up.
     pub workflow_name: Option<String>,
     /// The time of its newest gate counted by the page.
     pub newest_gate_at: chrono::DateTime<chrono::Utc>,

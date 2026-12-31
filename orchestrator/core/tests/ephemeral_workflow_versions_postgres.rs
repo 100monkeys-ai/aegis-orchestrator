@@ -9,12 +9,18 @@
 //! It covers: the version holds the spec's exact bytes, their sha256 and its
 //! sender, under the route's name and sha256 version; the worker's
 //! definition is stored under the same name; named reads never see it and a
-//! read by id does; the first bytes stored under a version win; and a named
-//! workflow is still held to a DNS-label name.
+//! read by id does; the first bytes stored under a version win; a run of one
+//! names it `<name>@<version>`; and a named workflow is still held to a
+//! DNS-label name.
 
-use aegis_orchestrator_core::domain::repository::{EphemeralWorkflowVersion, WorkflowRepository};
+use aegis_orchestrator_core::domain::execution::ExecutionId;
+use aegis_orchestrator_core::domain::repository::{
+    EphemeralWorkflowVersion, GatedRunsPage, WorkflowExecutionRepository, WorkflowRepository,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::domain::workflow::WorkflowExecution;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -161,6 +167,58 @@ async fn the_first_bytes_stored_under_a_version_win() {
     assert_eq!(answered.source, SPEC);
     assert_eq!(answered.content_sha256, sha256_hex(SPEC));
     assert_eq!(answered.registered_by, "person-1");
+    db.drop().await;
+}
+
+/// ADR-173 D6: the list of runs and the list of gates name a run's ephemeral
+/// version, and a named workflow by its name alone.
+#[tokio::test]
+async fn a_run_names_its_ephemeral_version() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let workflows = PostgresWorkflowRepository::new_with_pool(db.pool.clone());
+    let runs = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let tenant = TenantId::consumer();
+    let version = sha256_hex(SPEC);
+    let inline = workflows
+        .save_ephemeral_for_tenant(&tenant, &ephemeral(SPEC, &version, "person-1"))
+        .await
+        .unwrap()
+        .workflow;
+    let mut named = WorkflowParser::parse_yaml(SPEC).unwrap();
+    named.tenant_id = tenant.clone();
+    workflows.save_for_tenant(&tenant, &named).await.unwrap();
+
+    let full_name = format!("{NAME}@{version}");
+    let names = workflows
+        .names_visible(&tenant, &[inline.id, named.id])
+        .await
+        .unwrap();
+    assert_eq!(names.get(&inline.id), Some(&full_name));
+    assert_eq!(names.get(&named.id).map(String::as_str), Some("ci"));
+
+    for (workflow, name) in [(&inline, full_name.as_str()), (&named, "ci")] {
+        let mut run = WorkflowExecution::new(
+            workflow,
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "aegis-system-operator".to_string(),
+        );
+        run.tenant_id = tenant.clone();
+        run.initiating_user_sub = Some(name.to_string());
+        runs.save_for_tenant(&tenant, &run).await.unwrap();
+        let gate = serde_json::json!({"state_name": "END", "prompt": "Go on?"});
+        runs.append_event(run.id, 1, "HumanInputRequested".to_string(), gate, None)
+            .await
+            .unwrap();
+        let gated = runs
+            .find_gated_runs_for_initiator(&tenant, name, &GatedRunsPage::default())
+            .await
+            .unwrap();
+        assert_eq!(gated.len(), 1, "{name}");
+        assert_eq!(gated[0].workflow_name.as_deref(), Some(name));
+    }
     db.drop().await;
 }
 

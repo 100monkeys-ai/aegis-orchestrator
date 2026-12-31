@@ -383,8 +383,8 @@ impl ToolInvocationService {
         let Some(repo) = self.workflow_repository.as_ref() else {
             return id.0.to_string();
         };
-        if let Ok(Some(workflow)) = repo.find_by_id_for_tenant(tenant, id).await {
-            return workflow.metadata.name;
+        if let Ok(Some(name)) = repo.name_visible(tenant, id).await {
+            return name;
         }
         // A built-in workflow is the platform's, not the tenant's: it is
         // found by its name, as the tools that start it find it.

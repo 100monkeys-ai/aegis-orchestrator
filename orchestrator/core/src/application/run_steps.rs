@@ -102,7 +102,13 @@ impl RunStepsReader {
             .await?;
         let events = self.runs.find_step_events(run).await?;
         let tries = self.logs.tries_of(tenant, run.0).await?;
-        let steps = steps_view(&execution, workflow.as_ref(), &events, &tries);
+        let mut steps = steps_view(&execution, workflow.as_ref(), &events, &tries);
+        // The store knows an inline spec's version; the workflow does not say.
+        let name = self
+            .workflows
+            .name_visible(tenant, execution.workflow_id)
+            .await?;
+        steps["workflow_name"] = json!(name);
         Ok(Some((steps, workflow)))
     }
 

@@ -525,7 +525,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         row.as_ref().map(workflow_of_row).transpose()
     }
 
-    /// The rows [`Self::find_by_id_visible`] finds, by name alone.
+    /// The rows [`Self::find_by_id_visible`] finds, by what a run names each.
     async fn names_visible(
         &self,
         tenant_id: &TenantId,
@@ -533,7 +533,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
     ) -> Result<std::collections::HashMap<WorkflowId, String>, RepositoryError> {
         let rows = sqlx::query(
             r#"
-            SELECT id, name
+            SELECT id, CASE WHEN ephemeral THEN name || '@' || version ELSE name END AS name
             FROM workflows
             WHERE id = ANY($2) AND tenant_id IN ($1, 'aegis-system')
             "#,

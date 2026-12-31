@@ -11,7 +11,7 @@ use std::sync::Arc;
 use aegis_orchestrator_core::application::run_steps::RunStepsReader;
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::repository::{
-    RepositoryError, WorkflowExecutionRepository, WorkflowRepository,
+    EphemeralWorkflowVersion, RepositoryError, WorkflowExecutionRepository, WorkflowRepository,
 };
 use aegis_orchestrator_core::domain::step_log::{LogBatch, NewTry, Server, StepEnd, StepLogs};
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -33,6 +33,11 @@ use super::{
 use crate::daemon::handlers::test_support::{consumer, identity_provider, send, serve};
 
 const OWNER: &str = "run-owner";
+/// The name and the version of an inline spec, as a dispatch gives them.
+const INLINE: (&str, &str) = (
+    "repos/app/ci",
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+);
 /// What the run's step printed.
 const PRINTED: &str = "printed by the step";
 
@@ -365,9 +370,19 @@ impl Served {
     /// One whose workflow is stored with `state` as its TEST, and whose run
     /// holds `held`. Where [`OTHER_KINDS`] follow, the run has been in them.
     async fn of(state: &str, held: Held) -> Self {
+        Self::stored(state, held, None).await
+    }
+
+    /// As [`Self::of`]. The workflow is the ephemeral version `inline` names,
+    /// where it names one.
+    async fn stored(state: &str, held: Held, inline: Option<(&str, &str)>) -> Self {
         let tenant = TenantId::for_consumer_user(OWNER).expect("the owner's tenant");
-        let workflow =
-            WorkflowParser::parse_yaml(&format!("{WORKFLOW}{state}")).expect("the fixture parses");
+        let source = format!("{WORKFLOW}{state}");
+        let mut workflow = WorkflowParser::parse_yaml(&source).expect("the fixture parses");
+        if let Some((name, version)) = inline {
+            workflow.metadata.name = name.to_string();
+            workflow.metadata.version = Some(version.to_string());
+        }
         let mut run = WorkflowExecution::new(
             &workflow,
             ExecutionId::new(),
@@ -422,7 +437,20 @@ impl Served {
         logs.write(begun.log, &end).await.unwrap();
 
         let workflows = Arc::new(InMemoryWorkflowRepository::new());
-        workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+        if let Some((_, version)) = inline {
+            let version = EphemeralWorkflowVersion {
+                workflow,
+                source,
+                content_sha256: version.to_string(),
+                registered_by: OWNER.to_string(),
+            };
+            workflows
+                .save_ephemeral_for_tenant(&tenant, &version)
+                .await
+                .unwrap();
+        } else {
+            workflows.save_for_tenant(&tenant, &workflow).await.unwrap();
+        }
         let runs = Arc::new(OneRun {
             tenant,
             run,
@@ -536,6 +564,23 @@ async fn a_reader_without_the_logs_scope_is_told_how_the_run_went() {
     let visit = &answer["steps"][0]["visits"][0];
     assert_eq!(visit["state"], "failed");
     assert_eq!(visit["attempts"][0]["exit_code"], 1);
+}
+
+/// AEGIS ADR-173 D6: a run of an inline spec names the version it ran, and a
+/// run of a named workflow the name alone.
+#[tokio::test]
+async fn a_run_of_an_inline_spec_names_its_version() {
+    let inline = format!("{}@{}", INLINE.0, INLINE.1);
+    for (stored, name) in [(Some(INLINE), inline.as_str()), (None, "ci")] {
+        let served = Served::stored(WRITTEN, AS_WRITTEN, stored).await;
+        let [run, logs, steps] = served.reads();
+        let (_, answer) = served.get(&run, Some("reads")).await;
+        assert_eq!(answer["workflow_name"], name, "{answer}");
+        let (_, answer) = served.get(&logs, Some("reads")).await;
+        assert_eq!(answer["events"][0]["workflow_name"], name, "{answer}");
+        let (_, answer) = served.get(&steps, Some("reads")).await;
+        assert_eq!(answer["workflow_name"], name, "{answer}");
+    }
 }
 
 #[tokio::test]

@@ -472,13 +472,11 @@ pub(crate) async fn execution_or_workflow_status(
             return agent_answer;
         }
     };
-    let workflow_name = match workflow_repo
-        .find_by_id_visible(&tenant_id, run.workflow_id)
+    let workflow_name = workflow_repo
+        .name_visible(&tenant_id, run.workflow_id)
         .await
-    {
-        Ok(Some(workflow)) => Some(workflow.metadata.name),
-        _ => None,
-    };
+        .ok()
+        .flatten();
     use aegis_orchestrator_core::domain::execution::ExecutionStatus;
     let mut body = serde_json::json!({
         "kind": "workflow",

@@ -708,14 +708,12 @@ pub(crate) async fn get_workflow_execution_handler(
         }
     };
 
-    let workflow_name = match state
+    let workflow_name = state
         .workflow_repo
-        .find_by_id_visible(&tenant_id, execution.workflow_id)
+        .name_visible(&tenant_id, execution.workflow_id)
         .await
-    {
-        Ok(Some(workflow)) => Some(workflow.metadata.name),
-        _ => None,
-    };
+        .ok()
+        .flatten();
 
     let temporal_linkage =
         match workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution_id).await {
@@ -1585,14 +1583,16 @@ pub(crate) async fn read_workflow_log_page(
 }
 
 /// What `GET /v1/workflows/executions/{id}/logs` answers a caller with
-/// `scopes` of one page of the events of a run of `workflow`. Without
-/// [`OUTPUT_SCOPE`] each event is read without its output, so its message
-/// holds none either, and `left_out` says so.
+/// `scopes` of one page of the events of a run of `workflow`, which each
+/// event names as `workflow_name`. Without [`OUTPUT_SCOPE`] each event is
+/// read without its output, so its message holds none either, and `left_out`
+/// says so.
 fn logs_answer(
     scopes: &ScopeGuard,
     execution_id: ExecutionId,
     workflow_id: WorkflowId,
     workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+    workflow_name: Option<&str>,
     temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
     page: WorkflowLogPage,
 ) -> serde_json::Value {
@@ -1618,7 +1618,7 @@ fn logs_answer(
                 record,
                 execution_id,
                 workflow_id,
-                workflow.map(|workflow| workflow.metadata.name.clone()),
+                workflow_name.map(str::to_string),
                 temporal_linkage,
             );
             if !holds_output {
@@ -1690,6 +1690,12 @@ pub(crate) async fn get_workflow_logs_handler(
         .await
         .ok()
         .flatten();
+    let workflow_name = state
+        .workflow_repo
+        .name_visible(&tenant_id, execution.workflow_id)
+        .await
+        .ok()
+        .flatten();
     let temporal_linkage =
         workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution.id.0)
             .await
@@ -1709,6 +1715,7 @@ pub(crate) async fn get_workflow_logs_handler(
                 execution.id,
                 execution.workflow_id,
                 workflow.as_ref(),
+                workflow_name.as_deref(),
                 temporal_linkage.as_ref(),
                 page,
             )),
@@ -2181,14 +2188,12 @@ pub(crate) async fn stream_workflow_logs_handler(
         }
     };
 
-    let workflow_name = match state
+    let workflow_name = state
         .workflow_repo
-        .find_by_id_visible(&tenant_id, execution.workflow_id)
+        .name_visible(&tenant_id, execution.workflow_id)
         .await
-    {
-        Ok(Some(workflow)) => Some(workflow.metadata.name),
-        _ => None,
-    };
+        .ok()
+        .flatten();
     let temporal_linkage =
         workflow_execution_temporal_linkage(state.db_pool.as_ref(), execution.id.0)
             .await

@@ -141,7 +141,15 @@ fn logs_read_by(scopes: &ScopeGuard) -> Value {
         has_more: false,
     };
     let workflow = workflow();
-    logs_answer(scopes, run, workflow.id, Some(&workflow), None, page)
+    logs_answer(
+        scopes,
+        run,
+        workflow.id,
+        Some(&workflow),
+        Some("ci"),
+        None,
+        page,
+    )
 }
 
 #[test]
@@ -314,7 +322,15 @@ fn every_field_of_an_event_is_told_or_is_output() {
         has_more: false,
     };
     let workflow = workflow();
-    let answer = logs_answer(&reads(), run, workflow.id, Some(&workflow), None, page);
+    let answer = logs_answer(
+        &reads(),
+        run,
+        workflow.id,
+        Some(&workflow),
+        Some("ci"),
+        None,
+        page,
+    );
     assert!(!answer.to_string().contains(PRINTED), "{answer}");
     let details = &answer["events"][0]["details"];
     for field in TOLD.into_iter().chain(WRITTEN_OUT) {
@@ -341,7 +357,15 @@ fn event_read_by(scopes: &ScopeGuard, payload: Value) -> (Value, Vec<String>) {
     };
     let workflow = workflow();
     let run = ExecutionId::new();
-    let answer = logs_answer(scopes, run, workflow.id, Some(&workflow), None, page);
+    let answer = logs_answer(
+        scopes,
+        run,
+        workflow.id,
+        Some(&workflow),
+        Some("ci"),
+        None,
+        page,
+    );
     let left_out = match answer.get("left_out") {
         Some(left_out) => serde_json::from_value(left_out["fields"].clone()).unwrap(),
         None => Vec::new(),

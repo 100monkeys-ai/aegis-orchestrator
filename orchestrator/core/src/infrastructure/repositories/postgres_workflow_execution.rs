@@ -1053,7 +1053,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 w.initiating_identity_kind, w.workload_initiator, w.seal_attestation,
                 w.security_context_name, w.edge_id,
                 p.newest_gate_at,
-                (SELECT f.name FROM workflows f
+                (SELECT CASE WHEN f.ephemeral THEN f.name || '@' || f.version ELSE f.name END
+                 FROM workflows f
                  WHERE f.id = w.workflow_id AND f.tenant_id IN ($1, 'aegis-system')
                  ORDER BY (f.tenant_id = $1) DESC
                  LIMIT 1) AS workflow_name

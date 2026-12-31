@@ -471,14 +471,12 @@ impl WorkflowNames<'_> {
         if let Some(name) = self.names.get(&workflow_id) {
             return name.clone();
         }
-        let name = match self
+        let name = self
             .workflows
-            .find_by_id_visible(self.tenant_id, workflow_id)
+            .name_visible(self.tenant_id, workflow_id)
             .await
-        {
-            Ok(Some(workflow)) => Some(workflow.metadata.name),
-            _ => None,
-        };
+            .ok()
+            .flatten();
         self.names.insert(workflow_id, name.clone());
         name
     }
