@@ -481,11 +481,17 @@ async fn start_with_links(
     answer: Result<&'static str, LinkFailure>,
     listing: Answer,
 ) -> Started {
-    let links = TreeLinks::new(
-        &["store.example.com".to_string()],
-        Arc::new(Store { asked, answer }),
-    )
-    .unwrap();
+    start_reading(store_links(Arc::new(Store { asked, answer })), listing).await
+}
+
+/// The links to `store.example.com`, read by `reader`.
+fn store_links(reader: Arc<dyn LinkedBlobReader>) -> TreeLinks {
+    TreeLinks::new(&["store.example.com".to_string()], reader).unwrap()
+}
+
+/// Start a run whose listing is `listing`'s, on a node that reads its links
+/// through `links`.
+async fn start_reading(links: TreeLinks, listing: Answer) -> Started {
     start_naming_as(
         workflow(),
         json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }),
@@ -581,11 +587,130 @@ async fn a_file_whose_link_does_not_serve_is_read_with_blobs_get() {
     }
 }
 
-/// The same, S5: a page's links are read before the next page is asked for,
-/// so none has expired. The tree is listed once before that, to size its
-/// volume, so its files go to the volume and are not held.
+/// A listing of the files `names`, each holding its own name, with a link to
+/// it in the store.
+fn listed_many(names: &[String]) -> Value {
+    let mut tree = materialized();
+    let entry = tree["entries"][0].clone();
+    tree["entries"] = names
+        .iter()
+        .map(|name| {
+            let mut entry = entry.clone();
+            entry["path"] = json!(name);
+            entry["size"] = json!(name.len());
+            entry["sha256"] = json!(sha256_hex(name.as_bytes()));
+            entry["url"] = json!(format!("https://store.example.com/{name}"));
+            entry
+        })
+        .collect();
+    tree
+}
+
+/// A store that answers each link with the name it ends in, and counts how
+/// many it is asked for at once. With a `meeting`, none is answered until so
+/// many are asked for together.
+#[derive(Default)]
+struct Named {
+    meeting: Option<tokio::sync::Barrier>,
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl LinkedBlobReader for Named {
+    async fn read(&self, link: &url::Url, _size: u64) -> Result<Vec<u8>, LinkFailure> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        let met = match &self.meeting {
+            Some(meeting) => {
+                let all = tokio::time::timeout(std::time::Duration::from_secs(5), meeting.wait());
+                all.await.is_ok()
+            }
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                true
+            }
+        };
+        self.now.fetch_sub(1, SeqCst);
+        if !met {
+            return Err(LinkFailure::NoAnswer);
+        }
+        Ok(link.path().trim_start_matches('/').as_bytes().to_vec())
+    }
+}
+
+/// zaru ITEM-1781: a tree of thousands of files is copied many files at a
+/// time.
 #[tokio::test]
-async fn a_pages_links_are_read_before_the_next_page_is_listed() {
+async fn a_trees_links_are_read_many_at_once() {
+    let names: Vec<String> = (0..32).map(|n| format!("file-{n:02}.md")).collect();
+    let store = Arc::new(Named {
+        meeting: Some(tokio::sync::Barrier::new(32)),
+        ..Named::default()
+    });
+    let listing = Answer::Result(listed_many(&names));
+    let started = start_reading(store_links(store.clone()), listing).await;
+    let run = run_of(&started);
+    assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 32);
+    assert_eq!(read_by_call(&started), 0);
+    let recorded = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run is recorded");
+    let written: Vec<&str> = recorded.input["trees"][0]["blobs"]
+        .as_array()
+        .expect("the tree names its files")
+        .iter()
+        .filter_map(|blob| blob["path"].as_str())
+        .collect();
+    assert_eq!(written, names, "the record keeps the tree's order");
+}
+
+/// The same: the files read at once never hold more bytes than the node
+/// gives them, and a file larger than that is read alone.
+#[tokio::test]
+async fn the_files_read_at_once_hold_only_so_many_bytes() {
+    let names: Vec<String> = ["a.md", "b.md", "longer.md", "c.md", "d.md"]
+        .map(str::to_string)
+        .to_vec();
+    let store = Arc::new(Named::default());
+    let links = store_links(store.clone()).at_once(32, 4);
+    let started = start_reading(links, Answer::Result(listed_many(&names))).await;
+    run_of(&started);
+    assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(read_by_call(&started), 0);
+}
+
+/// The same: a link whose time has passed is not asked for. The tree is
+/// listed again, and its new link is read.
+#[tokio::test]
+async fn a_link_past_its_time_is_replaced_by_a_new_listings() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let listed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = listed.clone();
+    let listing = Answer::by(move |_| {
+        let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        let (link, until) = match first {
+            true => ("https://store.example.com/old", "2020-01-01T00:00:00.000Z"),
+            false => ("https://store.example.com/new", "2999-01-01T00:00:00.000Z"),
+        };
+        let mut tree = listed_at(link);
+        tree["url_expires_at"] = json!(until);
+        Answer::Result(tree)
+    });
+    let started = start_with_links(asked.clone(), Ok(README_BEFORE), listing).await;
+    run_of(&started);
+    assert_eq!(*asked.lock().unwrap(), ["https://store.example.com/new"]);
+    assert_eq!(listed.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(read_by_call(&started), 0);
+}
+
+/// The same: a tree whose links are fresh is listed once.
+#[tokio::test]
+async fn a_tree_with_fresh_links_is_listed_once() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let order = asked.clone();
     let listing = Answer::by(move |args| {
@@ -608,9 +733,7 @@ async fn a_pages_links_are_read_before_the_next_page_is_listed() {
         [
             "page 0",
             "page 1",
-            "page 0",
             "https://store.example.com/0",
-            "page 1",
             "https://store.example.com/1",
         ]
     );

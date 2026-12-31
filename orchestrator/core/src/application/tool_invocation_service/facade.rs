@@ -808,6 +808,10 @@ impl ToolInvocationService {
                 super::tree_links::HttpLinkedBlobReader::new().map_err(anyhow::Error::msg)?;
             let links = super::tree_links::TreeLinks::new(blob_hosts, Arc::new(reader))
                 .map_err(anyhow::Error::msg)?;
+            let links = match trees.and_then(|trees| trees.files_at_once) {
+                Some(files) => links.at_once(files.get(), super::tree_links::TREE_BYTES_AT_ONCE),
+                None => links,
+            };
             self.set_tree_links(links);
         }
         self.run_tree_server =

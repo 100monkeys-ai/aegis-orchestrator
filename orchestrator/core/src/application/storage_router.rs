@@ -133,6 +133,17 @@ impl StorageProvider for StorageRouter {
         self.provider_for_path(path)?.create_file(path, mode).await
     }
 
+    async fn write_new_file(
+        &self,
+        path: &str,
+        mode: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<(), StorageError> {
+        self.provider_for_path(path)?
+            .write_new_file(path, mode, bytes)
+            .await
+    }
+
     async fn truncate(&self, path: &str, size: u64) -> Result<(), StorageError> {
         self.provider_for_path(path)?.truncate(path, size).await
     }
@@ -196,6 +207,35 @@ mod tests {
             &router.provider_for_path("/opt/data/some/path.txt").unwrap(),
             &(local_provider.clone() as Arc<dyn StorageProvider>)
         ));
+    }
+
+    /// zaru ITEM-1781: a new file reaches the provider that holds the path as
+    /// that provider's own one write.
+    #[tokio::test]
+    async fn a_new_file_reaches_its_provider_as_one_write() {
+        let path = "/aegis/volumes/tenant/volume/README.md";
+        let mut filer = mockito::Server::new_async().await;
+        let written = filer
+            .mock("PUT", path)
+            .match_query(mockito::Matcher::Exact("mode=644".into()))
+            .match_body(mockito::Matcher::Exact("read me".into()))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+        let router = StorageRouter::new(
+            Arc::new(crate::infrastructure::storage::SeaweedFSAdapter::new(
+                filer.url(),
+            )),
+            Arc::new(LocalHostStorageProvider::new("/tmp").unwrap()),
+            Arc::new(SealStorageProvider::new()),
+        );
+
+        router
+            .write_new_file(path, 0o644, bytes::Bytes::from_static(b"read me"))
+            .await
+            .expect("write README.md");
+        written.assert_async().await;
     }
 
     /// ITEM-1418: a `chmod` reaches the provider that holds the path

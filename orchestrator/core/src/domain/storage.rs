@@ -309,6 +309,48 @@ pub trait StorageProvider: Send + Sync {
     /// * `Err(StorageError)` if create failed
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError>;
 
+    /// Write a file that is new, whole, with its mode, making its parent
+    /// directories
+    ///
+    /// A file is at `path` only with all of `bytes`: a write that fails
+    /// leaves none there. A backend that can do it in one call does.
+    ///
+    /// # Arguments
+    /// * `path` - Remote file path
+    /// * `mode` - The mode asked for, kept as [`Self::create_file`] keeps it
+    /// * `bytes` - The file's whole content
+    ///
+    /// # Returns
+    /// * `Ok(())` if the file holds all of `bytes`
+    /// * `Err(StorageError)` if it could not be written
+    async fn write_new_file(
+        &self,
+        path: &str,
+        mode: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<(), StorageError> {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            // A directory that already exists is answered as an error by some
+            // providers; the file's creation says whether the path is usable.
+            let _ = self.create_directory(parent).await;
+        }
+        let handle = self.create_file(path, mode).await?;
+        let written = self.write_at(&handle, 0, &bytes).await;
+        let _ = self.close_file(&handle).await;
+        let whole = match written {
+            Ok(written) if written == bytes.len() => Ok(()),
+            Ok(written) => Err(StorageError::IoError(format!(
+                "{written} of {} bytes were written",
+                bytes.len()
+            ))),
+            Err(error) => Err(error),
+        };
+        if whole.is_err() {
+            let _ = self.delete_file(path).await;
+        }
+        whole
+    }
+
     /// Delete a file
     ///
     /// # Arguments

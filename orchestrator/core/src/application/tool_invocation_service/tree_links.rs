@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Why a link's bytes were not read. It never holds the link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +21,17 @@ pub enum LinkFailure {
     NoAnswer,
     /// It answered something other than the file, as an expired link does.
     NotTheFile(String),
+    /// Its time had passed, or nearly, before its turn: it was not asked for.
+    Expired,
 }
+
+/// How many files of one tree are read from their links and written at once,
+/// where `spec.trees.files_at_once` names no other number.
+pub const TREE_FILES_AT_ONCE: usize = 32;
+
+/// The most bytes the files read at once hold, over all the copies on this
+/// node. A file larger than this is read alone.
+pub const TREE_BYTES_AT_ONCE: u32 = 256 * 1024 * 1024;
 
 /// Reads one link's bytes: a plain GET, no redirect followed.
 #[async_trait]
@@ -34,6 +45,10 @@ pub trait LinkedBlobReader: Send + Sync {
 pub struct TreeLinks {
     hosts: Vec<String>,
     reader: Arc<dyn LinkedBlobReader>,
+    files_at_once: usize,
+    bytes_at_once: u32,
+    /// What is left of `bytes_at_once`, for every copy on the node.
+    room: Arc<Semaphore>,
 }
 
 impl TreeLinks {
@@ -53,7 +68,34 @@ impl TreeLinks {
         Ok(Self {
             hosts: hosts.to_vec(),
             reader,
+            files_at_once: TREE_FILES_AT_ONCE,
+            bytes_at_once: TREE_BYTES_AT_ONCE,
+            room: Arc::new(Semaphore::new(TREE_BYTES_AT_ONCE as usize)),
         })
+    }
+
+    /// These links, `files` of one tree read at once and `bytes` held at once
+    /// by all of them.
+    pub fn at_once(self, files: usize, bytes: u32) -> Self {
+        Self {
+            files_at_once: files.max(1),
+            bytes_at_once: bytes,
+            room: Arc::new(Semaphore::new(bytes as usize)),
+            ..self
+        }
+    }
+
+    pub(super) fn files_at_once(&self) -> usize {
+        self.files_at_once
+    }
+
+    /// Room for a file of `size` bytes, held until the answer is dropped. A
+    /// file larger than all of it takes all of it.
+    pub(super) async fn room_for(&self, size: u64) -> Option<SemaphorePermit<'_>> {
+        let all = self.bytes_at_once;
+        let bytes = u32::try_from(size).map_or(all, |size| size.min(all));
+        // The room is never closed, so it always comes.
+        self.room.acquire_many(bytes).await.ok()
     }
 
     /// `link` as a URL when it may be read: `https`, to a named host at its

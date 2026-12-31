@@ -259,6 +259,17 @@ impl StorageProvider for OpenDalStorageProvider {
         Ok(FileHandle(path_bytes))
     }
 
+    /// An object is written whole.
+    async fn write_new_file(
+        &self,
+        path: &str,
+        mode: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<(), StorageError> {
+        crate::domain::storage::check_plain_storage_path(path)?;
+        self.write_whole(path, bytes.to_vec(), mode).await
+    }
+
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
         crate::domain::storage::check_plain_storage_path(path)?;
         self.operator.delete(path).await.map_err(Into::into)

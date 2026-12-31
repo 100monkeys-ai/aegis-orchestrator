@@ -446,8 +446,17 @@ impl SeaweedFSAdapter {
     /// raced another change to the entry and asks for it again; it is sent
     /// again, with the same bytes at the same offset.
     async fn put_at(&self, path: &str, at: PutAt, body: Vec<u8>) -> Result<(), StorageError> {
+        self.put_bytes(path, at, body.into()).await
+    }
+
+    /// [`Self::put_at`] of shared bytes.
+    async fn put_bytes(
+        &self,
+        path: &str,
+        at: PutAt,
+        body: bytes::Bytes,
+    ) -> Result<(), StorageError> {
         let url = self.build_url(path)?;
-        let body = bytes::Bytes::from(body);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1069,6 +1078,21 @@ impl StorageProvider for SeaweedFSAdapter {
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
         let _changes = self.changes(vec![path], vec![]);
         self.filer_create_file(path, volume_file_mode(mode)).await
+    }
+
+    /// One `PUT` of the bytes with their mode: the filer makes the missing
+    /// parent directories, and its entry once it has every byte.
+    async fn write_new_file(
+        &self,
+        path: &str,
+        mode: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<(), StorageError> {
+        let _changes = self.changes(vec![path], vec![]);
+        let whole = PutAt::Whole {
+            mode: volume_file_mode(mode),
+        };
+        self.put_bytes(path, whole, bytes).await
     }
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
@@ -2070,6 +2094,47 @@ mod tests {
             .expect("create run.sh");
 
         created.assert_async().await;
+    }
+
+    /// zaru ITEM-1781: a new file goes to the filer as one `PUT` of its bytes
+    /// with its mode. The filer makes the parent directories itself, and
+    /// nothing is looked up first.
+    #[tokio::test]
+    async fn a_new_file_is_one_put_of_its_bytes_and_mode() {
+        let mut server = mockito::Server::new_async().await;
+        let mut others = Vec::new();
+        for method in ["GET", "HEAD", "POST"] {
+            others.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .with_status(599)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        let written = server
+            .mock("PUT", "/tenant/vol/bin/run.sh")
+            .match_query(mockito::Matcher::Exact("mode=755".into()))
+            .match_body(mockito::Matcher::Exact("echo hi\n".into()))
+            .with_status(201)
+            .expect(1)
+            .create_async()
+            .await;
+
+        SeaweedFSAdapter::new(server.url())
+            .write_new_file(
+                "/tenant/vol/bin/run.sh",
+                0o100755,
+                bytes::Bytes::from_static(b"echo hi\n"),
+            )
+            .await
+            .expect("write run.sh");
+
+        written.assert_async().await;
+        for other in others {
+            other.assert_async().await;
+        }
     }
 
     /// A path the filer does not hold is not found.

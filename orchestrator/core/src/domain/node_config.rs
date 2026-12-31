@@ -2456,6 +2456,10 @@ pub struct TreesConfig {
     /// `blobs.get`, under the run's token's call limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blob_hosts: Vec<String>,
+    /// How many files of one tree are copied from those links at once.
+    /// `None`: 32 (`TREE_FILES_AT_ONCE` of the tool invocation service).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_at_once: Option<std::num::NonZeroUsize>,
 }
 
 /// One remote server as `seal_gateway.remote_servers` names it (AEGIS
@@ -4062,6 +4066,17 @@ fn default_isolation_mode() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// zaru ITEM-1781: how many files of a tree are copied at once is a
+    /// setting with a default, and none at once is refused.
+    #[test]
+    fn how_many_tree_files_are_copied_at_once_is_a_setting() {
+        let unset: TreesConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(unset.files_at_once, None);
+        let set: TreesConfig = serde_yaml::from_str("files_at_once: 12").unwrap();
+        assert_eq!(set.files_at_once.map(|files| files.get()), Some(12));
+        assert!(serde_yaml::from_str::<TreesConfig>("files_at_once: 0").is_err());
+    }
 
     /// The deploy stops a node with 30 s to end in, then kills it.
     #[test]

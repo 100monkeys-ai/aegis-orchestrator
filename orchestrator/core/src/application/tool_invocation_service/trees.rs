@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 
 use super::gateway::{CallCredential, GatewayActing};
 use super::storage::GatedLanding;
-use super::tree_links::LinkFailure;
+use super::tree_links::{LinkFailure, TreeLinks};
 use super::ToolInvocationService;
 use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryActionError};
 use crate::application::nfs_gateway::VolumeRegistration;
@@ -64,9 +64,13 @@ use crate::domain::tenant::TenantId;
 use crate::domain::volume::{AccessMode, StorageClass, Volume, VolumeBackend, VolumeMount};
 use crate::infrastructure::tool_router::{ARCHIVE_PUSH_TOOL, TREE_LAND_TOOL};
 
-/// How many of a tree's files are read at once, as `carbon materialize`
-/// reads them.
+/// How many of a tree's files are read with `blobs.get` at once. These calls
+/// count against the run's token, so more would only wait for its limit. The
+/// files read from their links are not among them ([`TreeLinks::at_once`]).
 const TREE_READERS: usize = 8;
+
+/// A link with no more than this many seconds left is not asked for.
+const LINK_SECONDS_LEFT: i64 = 30;
 
 /// The turn the reads of one copy take to wait for Carbon Forge's call
 /// limit: while one waits, none starts. Without it each would spend the few
@@ -483,6 +487,10 @@ struct ManifestEntry {
     /// `tree-by-signed-links-2026-12-23`), when the store gives one.
     #[serde(default)]
     url: Option<SignedLink>,
+    /// When that link stops serving, as its page names it for all of its
+    /// links; `None` when the page names no time.
+    #[serde(skip)]
+    url_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A signed link: a secret while it lives, so its `Debug` does not show it.
@@ -1091,25 +1099,17 @@ async fn read_file(storage: &dyn StorageProvider, path: &str) -> Result<Vec<u8>,
     read.map(|()| bytes)
 }
 
-/// Write `bytes` as the file `path` with `mode`, its parent directories
-/// made first.
+/// Write `bytes` as the new file `path` with `mode`.
 async fn write_file(
     storage: &dyn StorageProvider,
     path: &str,
-    bytes: &[u8],
+    bytes: bytes::Bytes,
     mode: u32,
 ) -> Result<(), String> {
-    if let Some((parent, _)) = path.rsplit_once('/') {
-        // A directory that already exists is answered as an error by some
-        // providers; the file's creation says whether the path is usable.
-        let _ = storage.create_directory(parent).await;
-    }
-    let failed =
-        |e: crate::domain::storage::StorageError| format!("'{path}' could not be written: {e}");
-    let handle = storage.create_file(path, mode).await.map_err(failed)?;
-    let written = storage.write_at(&handle, 0, bytes).await;
-    let _ = storage.close_file(&handle).await;
-    written.map(|_| ()).map_err(failed)
+    storage
+        .write_new_file(path, mode, bytes)
+        .await
+        .map_err(|e| format!("'{path}' could not be written: {e}"))
 }
 
 impl ToolInvocationService {
@@ -1381,7 +1381,7 @@ impl ToolInvocationService {
                 }
             }
         }
-        let listed: Vec<ManifestEntry> = serde_json::from_value(
+        let mut listed: Vec<ManifestEntry> = serde_json::from_value(
             page.get("entries").cloned().unwrap_or(json!([])),
         )
         .map_err(|e| {
@@ -1389,6 +1389,14 @@ impl ToolInvocationService {
                 "trees.materialize answered entries that do not read: {e}"
             ))
         })?;
+        let url_expires_at = page
+            .get("url_expires_at")
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc));
+        for entry in &mut listed {
+            entry.url_expires_at = url_expires_at;
+        }
         let next = page
             .get("next_offset")
             .and_then(Value::as_u64)
@@ -1414,10 +1422,11 @@ impl ToolInvocationService {
 
     /// Copy those of `files` whose signed link serves into the run's tree
     /// volume at `root`, and answer their paths (AEGIS ADR-147 Update
-    /// `tree-by-signed-links-2026-12-23`, S2 to S5). The tree is listed
-    /// again for this, and each page's links are read before the next page
-    /// is asked for. No more than [`TREE_READERS`] files are held at once.
-    /// Bytes that are not their entry's refuse the run.
+    /// `tree-by-signed-links-2026-12-23`, S2 to S5). The links are those of
+    /// `manifest`, the listing the volume was sized by. Where some of them had
+    /// a time and did not serve, the tree is listed once more for the files
+    /// still missing, and each page's links are read before the next page is
+    /// asked for. Bytes that are not their entry's refuse the run.
     #[allow(clippy::too_many_arguments)]
     async fn copy_from_links(
         &self,
@@ -1427,12 +1436,12 @@ impl ToolInvocationService {
         storage: &dyn StorageProvider,
         root: &str,
         tree: &RunTree,
+        manifest: &[ManifestEntry],
         files: &[FileCopy],
         turn: &LimitedTurn,
     ) -> Result<BTreeSet<String>, RunTreeError> {
-        let mut copied = BTreeSet::new();
         let Some(links) = self.tree_links.get() else {
-            return Ok(copied);
+            return Ok(BTreeSet::new());
         };
         let mut wanted: BTreeMap<&str, Vec<&FileCopy>> = BTreeMap::new();
         for file in files {
@@ -1441,96 +1450,158 @@ impl ToolInvocationService {
         // A store that does not answer once is asked for nothing more: each
         // file would wait as long.
         let silent = std::sync::atomic::AtomicBool::new(false);
-        let silent = &silent;
-        let mut unserved = 0_usize;
-        let mut why = None;
-        let mut from = Some(0);
-        while let Some(offset) = from {
-            if wanted.is_empty() || silent.load(Relaxed) {
-                break;
-            }
-            let (listed, next) = self
-                .tree_page(run, tenant_id, acting, tree, true, offset, turn)
-                .await
-                .map_err(refused_or_failed)?;
-            let mut page = Vec::new();
-            for entry in listed {
-                let (Some(sha256), Some(size), Some(link)) = (entry.sha256, entry.size, entry.url)
-                else {
-                    continue;
-                };
-                let Some(url) = links.admitted(&link.0) else {
-                    continue;
-                };
-                if let Some(files) = wanted.remove(sha256.as_str()) {
-                    page.push((url, size, files));
+        let (mut copied, mut failures) = self
+            .read_links(
+                run,
+                storage,
+                root,
+                links,
+                manifest,
+                false,
+                &mut wanted,
+                &silent,
+            )
+            .await?;
+        let had_a_time = manifest.iter().any(|entry| entry.url_expires_at.is_some());
+        if had_a_time && !failures.is_empty() && !silent.load(Relaxed) {
+            failures.clear();
+            let mut from = Some(0);
+            while let Some(offset) = from {
+                if wanted.is_empty() || silent.load(Relaxed) {
+                    break;
                 }
+                let (listed, next) = self
+                    .tree_page(run, tenant_id, acting, tree, true, offset, turn)
+                    .await
+                    .map_err(refused_or_failed)?;
+                let (more, failed) = self
+                    .read_links(
+                        run,
+                        storage,
+                        root,
+                        links,
+                        &listed,
+                        true,
+                        &mut wanted,
+                        &silent,
+                    )
+                    .await?;
+                copied.extend(more);
+                failures.extend(failed);
+                from = next;
             }
-            // Each read is made before any is awaited: a closure over borrowed
-            // files, held across an await, is not general enough for `Send`.
-            let reads: Vec<_> = page
-                .into_iter()
-                .map(|(url, size, files)| async move {
-                    if silent.load(Relaxed) {
-                        return Ok(Err(LinkFailure::NoAnswer));
-                    }
-                    let bytes = match links.reader().read(&url, size).await {
-                        Ok(bytes) => bytes,
-                        Err(failure) => {
-                            if failure == LinkFailure::NoAnswer {
-                                silent.store(true, Relaxed);
-                            }
-                            return Ok(Err(failure));
-                        }
-                    };
-                    let actual = sha256_hex(&bytes);
-                    let mut paths = Vec::new();
-                    for file in files {
-                        if actual != file.sha256 {
-                            return Err(RunTreeError::Refused(blob_mismatch(
-                                &file.entry,
-                                &file.sha256,
-                                &actual,
-                            )));
-                        }
-                        write_file(
-                            storage,
-                            &format!("{root}/{}", file.path),
-                            &bytes,
-                            file_mode_of(&file.mode),
-                        )
-                        .await
-                        .map_err(RunTreeError::Failed)?;
-                        self.count_copied(run);
-                        paths.push(file.path.clone());
-                    }
-                    Ok(Ok(paths))
-                })
-                .collect();
-            let read: Vec<Result<Vec<String>, LinkFailure>> = futures::stream::iter(reads)
-                .buffer_unordered(TREE_READERS)
-                .try_collect()
-                .await?;
-            for answer in read {
-                match answer {
-                    Ok(paths) => copied.extend(paths),
-                    Err(failure) => {
-                        unserved += 1;
-                        why.get_or_insert(failure);
-                    }
-                }
-            }
-            from = next;
         }
-        if let Some(why) = why {
+        if let Some(first) = failures.first() {
             tracing::warn!(
                 workflow_execution_id = %run,
-                files = unserved,
-                first = ?why,
+                files = failures.len(),
+                first = ?first,
                 "Files of a run's tree were not read from their links; each is read with blobs.get"
             );
         }
         Ok(copied)
+    }
+
+    /// Read the links of `entries` that hold one of the `wanted` files, by
+    /// its SHA-256, and write each file at its path under `root`. Answers the
+    /// paths written, which are no longer wanted, and why each other link did
+    /// not serve. A link near the end of its time is not asked for, unless it
+    /// was `just_listed`: then this node's clock is not asked.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_links<'a>(
+        &self,
+        run: uuid::Uuid,
+        storage: &dyn StorageProvider,
+        root: &str,
+        links: &TreeLinks,
+        entries: &[ManifestEntry],
+        just_listed: bool,
+        wanted: &mut BTreeMap<&'a str, Vec<&'a FileCopy>>,
+        silent: &std::sync::atomic::AtomicBool,
+    ) -> Result<(BTreeSet<String>, Vec<LinkFailure>), RunTreeError> {
+        let mut asked: BTreeSet<&'a str> = BTreeSet::new();
+        let mut page = Vec::new();
+        for entry in entries {
+            let (Some(sha256), Some(size), Some(link)) =
+                (entry.sha256.as_deref(), entry.size, &entry.url)
+            else {
+                continue;
+            };
+            let Some(url) = links.admitted(&link.0) else {
+                continue;
+            };
+            let Some((&held, files)) = wanted.get_key_value(sha256) else {
+                continue;
+            };
+            if asked.insert(held) {
+                let until = entry.url_expires_at.filter(|_| !just_listed);
+                page.push((held, url, size, until, files.clone()));
+            }
+        }
+        // Each read is made before any is awaited: a closure over borrowed
+        // files, held across an await, is not general enough for `Send`.
+        let reads: Vec<_> = page
+            .into_iter()
+            .map(|(held, url, size, until, files)| async move {
+                // Held until the file is written: its bytes are in memory.
+                let _room = links.room_for(size).await;
+                if silent.load(Relaxed) {
+                    return Ok((held, Err(LinkFailure::NoAnswer)));
+                }
+                let soon = chrono::Utc::now() + chrono::Duration::seconds(LINK_SECONDS_LEFT);
+                if until.is_some_and(|until| until <= soon) {
+                    return Ok((held, Err(LinkFailure::Expired)));
+                }
+                let read = match links.reader().read(&url, size).await {
+                    Ok(read) => read,
+                    Err(failure) => {
+                        if failure == LinkFailure::NoAnswer {
+                            silent.store(true, Relaxed);
+                        }
+                        return Ok((held, Err(failure)));
+                    }
+                };
+                let actual = sha256_hex(&read);
+                let content = bytes::Bytes::from(read);
+                let mut paths = Vec::new();
+                for file in files {
+                    if actual != file.sha256 {
+                        return Err(RunTreeError::Refused(blob_mismatch(
+                            &file.entry,
+                            &file.sha256,
+                            &actual,
+                        )));
+                    }
+                    write_file(
+                        storage,
+                        &format!("{root}/{}", file.path),
+                        content.clone(),
+                        file_mode_of(&file.mode),
+                    )
+                    .await
+                    .map_err(RunTreeError::Failed)?;
+                    self.count_copied(run);
+                    paths.push(file.path.clone());
+                }
+                Ok((held, Ok(paths)))
+            })
+            .collect();
+        let read: Vec<(&'a str, Result<Vec<String>, LinkFailure>)> = futures::stream::iter(reads)
+            .buffer_unordered(links.files_at_once())
+            .try_collect()
+            .await?;
+        let mut copied = BTreeSet::new();
+        let mut failures = Vec::new();
+        for (held, answer) in read {
+            match answer {
+                Ok(paths) => {
+                    wanted.remove(held);
+                    copied.extend(paths);
+                }
+                Err(failure) => failures.push(failure),
+            }
+        }
+        Ok((copied, failures))
     }
 
     /// The composition hash of the lane `lane` now, refused unless the lane is
@@ -1814,8 +1885,10 @@ impl ToolInvocationService {
             }
             self.tree_copies().insert(run, (0, files.len() as u64));
             let from_links = if manifest.iter().any(|entry| self.has_usable_link(entry)) {
-                self.copy_from_links(run, tenant_id, acting, storage, &root, &tree, &files, &turn)
-                    .await?
+                self.copy_from_links(
+                    run, tenant_id, acting, storage, &root, &tree, &manifest, &files, &turn,
+                )
+                .await?
             } else {
                 BTreeSet::new()
             };
@@ -1893,7 +1966,7 @@ impl ToolInvocationService {
         write_file(
             storage,
             &format!("{root}/{}", file.path),
-            &bytes,
+            bytes.into(),
             file_mode_of(&file.mode),
         )
         .await

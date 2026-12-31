@@ -299,6 +299,39 @@ impl StorageProvider for LocalHostStorageProvider {
         Ok(FileHandle(path.as_bytes().to_vec()))
     }
 
+    /// Written beside its place under a name of its own and moved there once
+    /// it is whole.
+    async fn write_new_file(
+        &self,
+        path: &str,
+        mode: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<(), StorageError> {
+        let fs_path = self.resolve_path(path)?;
+        let Some(dir) = fs_path.parent() else {
+            return Err(StorageError::InvalidPath(path.to_string()));
+        };
+        let part = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&part, &bytes)?;
+            // The mode as `create_file` keeps it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let permissions = std::fs::Permissions::from_mode(volume_file_mode(mode));
+                std::fs::set_permissions(&part, permissions)?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            std::fs::rename(&part, &fs_path)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            StorageError::IoError(e.to_string())
+        })
+    }
+
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
         let fs_path = self.resolve_path(path)?;
         std::fs::remove_file(&fs_path).map_err(|e| StorageError::IoError(e.to_string()))
@@ -458,6 +491,40 @@ mod tests {
         .unwrap();
         assert_eq!(provider.stat("/README").await.unwrap().mode, 0o644);
         assert_eq!(provider.stat("/").await.unwrap().mode, 0o755);
+    }
+
+    /// zaru ITEM-1781: a new file is on the host whole, with its mode and its
+    /// parent directories, or not at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_file_is_there_whole_or_not_at_all() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(root.path()).expect("provider");
+        let echo = bytes::Bytes::from_static(b"echo hi\n");
+
+        provider
+            .write_new_file("/bin/run.sh", 0o100755, echo.clone())
+            .await
+            .expect("write run.sh");
+        assert_eq!(
+            std::fs::read(root.path().join("bin/run.sh")).unwrap(),
+            b"echo hi\n"
+        );
+        assert_eq!(provider.stat("/bin/run.sh").await.unwrap().mode, 0o755);
+
+        // A directory stands where the file would go: it is refused, and
+        // nothing of it is left beside.
+        std::fs::create_dir_all(root.path().join("taken/inside")).unwrap();
+        provider
+            .write_new_file("/taken", 0o644, echo)
+            .await
+            .expect_err("a file over a directory");
+        let mut left: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["bin", "taken"]);
     }
 
     /// ITEM-1418: `set_mode` keeps a file's new mode on the host, held to
