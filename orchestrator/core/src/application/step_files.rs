@@ -6,7 +6,7 @@
 //!
 //! Both are paths read out of a step's stopped container and kept for its
 //! tenant beyond the run. A cache entry is restored into a later step's
-//! container before it starts. Each kept path is one archive in a tenant's
+//! container before it starts, at the paths that step names itself. Each kept path is one archive in a tenant's
 //! persistent AEGIS volume (`ci-cache` or `run-artifacts`), and an index in
 //! PostgreSQL says what is kept where. A run saves its cache in its own pool
 //! and restores from that and the trusted one (E10). A cache never fails a
@@ -176,6 +176,9 @@ pub struct StepFilePlan {
     pub collect: Vec<CollectRequest>,
     /// The cache key restored, if any.
     pub restored_key: Option<String>,
+    /// What the step's log is told: each path of the entry found that was
+    /// not restored, and why (E7 item 3).
+    pub notes: Vec<String>,
     cache_save: Option<(usize, CachePool, String)>,
     artifacts: Option<(usize, StepArtifacts)>,
     work: WorkDir,
@@ -269,6 +272,7 @@ impl StepFilesUseCase {
             restore: Vec::new(),
             collect: Vec::new(),
             restored_key: None,
+            notes: Vec::new(),
             cache_save: None,
             artifacts: None,
             work,
@@ -299,10 +303,20 @@ impl StepFilesUseCase {
                 }
             };
             if let Some(entry) = found {
-                match self.fetch(step.tenant, &entry, plan.work.path()).await {
-                    Ok(restore) => {
+                match self
+                    .fetch(step.tenant, &entry, &cache.paths, plan.work.path())
+                    .await
+                {
+                    Ok((restore, notes)) => {
+                        for note in &notes {
+                            warn!(step = %step.step_name, key = %entry.key, note = %note, "a path of a cache entry is not restored");
+                        }
+                        // An entry that puts nothing back is not restored.
+                        if !restore.is_empty() {
+                            plan.restored_key = Some(entry.key.clone());
+                        }
                         plan.restore = restore;
-                        plan.restored_key = Some(entry.key.clone());
+                        plan.notes = notes;
                     }
                     Err(e) => {
                         warn!(step = %step.step_name, key = %entry.key, error = %e, "a cache entry could not be read; the step runs without it")
@@ -367,18 +381,33 @@ impl StepFilesUseCase {
         None
     }
 
+    /// The archives of `entry` that go into a step whose cache names `named`,
+    /// and what the step's log is told of the others. A path of the entry is
+    /// put back only when the step names it too (E7 item 3), at the place the
+    /// step's own name gives, and only from an archive whose every entry lies
+    /// under that path's name. An entry is counted as used when it puts
+    /// something back.
     async fn fetch(
         &self,
         tenant: &TenantId,
         entry: &CacheEntry,
+        named: &[String],
         work: &Path,
-    ) -> Result<Vec<RestoreArchive>, String> {
+    ) -> Result<(Vec<RestoreArchive>, Vec<String>), String> {
         let dir = work.join("restore");
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| e.to_string())?;
         let mut restore = Vec::new();
+        let mut notes = Vec::new();
         for kept in &entry.paths {
+            let Some(path) = named.iter().find(|path| same_path(path, &kept.path)) else {
+                notes.push(format!(
+                    "[aegis] The cache entry '{}' holds '{}', which this step's cache does not name, so that path was not restored.",
+                    entry.key, kept.path
+                ));
+                continue;
+            };
             let local = dir.join(&kept.file);
             self.store
                 .get(
@@ -388,10 +417,25 @@ impl StepFilesUseCase {
                     &local,
                 )
                 .await?;
+            let (archive, name) = (local.clone(), base_of(path).to_string());
+            let held = tokio::task::spawn_blocking(move || holds_only(&archive, &name))
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Err(why) = held {
+                let _ = tokio::fs::remove_file(&local).await;
+                notes.push(format!(
+                    "[aegis] The cache entry '{}' holds an archive for '{}' that is not of that path alone ({why}), so that path was not restored.",
+                    entry.key, kept.path
+                ));
+                continue;
+            }
             restore.push(RestoreArchive {
-                parent: parent_of(&kept.path),
+                parent: parent_of(path),
                 tar: local,
             });
+        }
+        if restore.is_empty() {
+            return Ok((restore, notes));
         }
         if let Err(e) = self
             .index
@@ -400,7 +444,7 @@ impl StepFilesUseCase {
         {
             warn!(key = %entry.key, error = %e, "a restored cache entry's use was not recorded");
         }
-        Ok(restore)
+        Ok((restore, notes))
     }
 
     /// Keep what the step left, as its plan says; nothing here fails it.
@@ -739,6 +783,52 @@ fn parent_of(path: &str) -> String {
         Some(0) | None => "/".to_string(),
         Some(i) => trimmed[..i].to_string(),
     }
+}
+
+/// A path's own name: its last component, which is the top entry of the
+/// archive read from it.
+fn base_of(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
+    }
+}
+
+/// Whether two names of a path in a container are one: a '/' at the end
+/// changes nothing.
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// Ok when `archive` holds an entry and each of its entries is `name` or lies
+/// under it, as an archive read from a path of that name does. Put back at
+/// the path's parent, such an archive writes at the path and below it, and
+/// nowhere beside it. Otherwise the first reason why not.
+fn holds_only(archive: &Path, name: &str) -> Result<(), String> {
+    use std::path::Component;
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut reader = tar::Archive::new(file);
+    let mut entries = 0usize;
+    for entry in reader.entries().map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        let mut parts = path
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir));
+        let top_is_the_name = matches!(
+            parts.next(),
+            Some(Component::Normal(top)) if top == std::ffi::OsStr::new(name)
+        );
+        if !top_is_the_name || !parts.all(|part| matches!(part, Component::Normal(_))) {
+            return Err(format!("it holds '{}'", path.display()));
+        }
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err("it holds nothing".to_string());
+    }
+    Ok(())
 }
 
 /// One tar of every part, each part's entries under its path's parent, so the
@@ -1922,10 +2012,207 @@ mod tests {
         assert_eq!(left, vec!["old", "mid"]);
     }
 
+    /// A cache of `paths` under exactly `key`.
+    fn cache_of(key: &str, paths: &[&str]) -> StepCache {
+        StepCache {
+            key: key.to_string(),
+            restore_keys: Vec::new(),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        }
+    }
+
+    /// Run a step that saves `paths` under `key`.
+    async fn save(files: &StepFilesUseCase, tenant: &TenantId, key: &str, paths: &[&str]) {
+        let run = uuid::Uuid::new_v4();
+        let plan = files
+            .plan(&step(tenant, run), Some(&cache_of(key, paths)), None)
+            .await
+            .unwrap();
+        let left = leave(&plan, 0, "kept");
+        assert!(files.keep(&step(tenant, run), plan, &left).await.cache_saved);
+    }
+
+    /// AEGIS ADR-050 E7 item 3: of an entry's paths, those the restoring step
+    /// names are put back, and no other.
+    #[tokio::test]
+    async fn an_entrys_path_that_the_step_does_not_name_is_not_restored() {
+        let files = use_case(
+            Arc::new(DirStore::new()),
+            Arc::new(InMemoryStepFileIndex::default()),
+        );
+        let t = tenant();
+        save(&files, &t, "npm-a", &["/root/.npm", "/etc/profile.d"]).await;
+
+        let plan = files
+            .plan(
+                &step(&t, uuid::Uuid::new_v4()),
+                Some(&cache_of("npm-a", &["/root/.npm/"])),
+                None,
+            )
+            .await
+            .unwrap();
+        let parents: Vec<&str> = plan.restore.iter().map(|r| r.parent.as_str()).collect();
+        assert_eq!(parents, vec!["/root"]);
+        assert_eq!(plan.restored_key.as_deref(), Some("npm-a"));
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+        assert_eq!(
+            plan.notes[0],
+            "[aegis] The cache entry 'npm-a' holds '/etc/profile.d', which this step's cache does not name, so that path was not restored."
+        );
+    }
+
+    /// An entry that holds none of the step's paths restores nothing and is
+    /// not counted as used. It stands for its key all the same (E7 item 4).
+    #[tokio::test]
+    async fn an_entry_of_other_paths_alone_restores_nothing() {
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = use_case(Arc::new(DirStore::new()), index.clone());
+        let t = tenant();
+        save(&files, &t, "npm-a", &["/etc/profile.d"]).await;
+
+        let plan = files
+            .plan(
+                &step(&t, uuid::Uuid::new_v4()),
+                Some(&cache_of("npm-a", &["/root/.npm"])),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(plan.restore.is_empty(), "{:?}", plan.restore);
+        assert_eq!(plan.restored_key, None);
+        assert!(plan.collect.is_empty(), "an entry never changes once saved");
+        let entry = index
+            .cache_entry(&t, &CachePool::trusted(), "npm-a")
+            .await
+            .unwrap()
+            .expect("the entry stays");
+        assert_eq!(entry.last_used_at, entry.saved_at);
+        assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+    }
+
+    /// An archive whose entries are named exactly as `names` are. A name that
+    /// ends in '/' is a directory.
+    fn archive_of(dir: &Path, names: &[&str]) -> PathBuf {
+        let tar = dir.join("made.tar");
+        let mut builder = tar::Builder::new(std::fs::File::create(&tar).unwrap());
+        for name in names {
+            let directory = name.ends_with('/');
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(if directory {
+                tar::EntryType::Directory
+            } else {
+                tar::EntryType::Regular
+            });
+            header.set_size(if directory { 0 } else { 1 });
+            header.set_mode(0o644);
+            // Written as it is: the builder's own ways refuse some names.
+            let bytes = name.as_bytes();
+            header.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+            header.set_cksum();
+            let data: &[u8] = if directory { b"" } else { b"x" };
+            builder.append(&header, data).unwrap();
+        }
+        builder.finish().unwrap();
+        tar
+    }
+
+    /// Keep an entry under `key` whose one archive, kept for `path`, holds
+    /// `names`.
+    async fn hold(
+        store: &DirStore,
+        index: &InMemoryStepFileIndex,
+        tenant: &TenantId,
+        key: &str,
+        path: &str,
+        names: &[&str],
+    ) {
+        let made = tempfile::tempdir().unwrap();
+        let tar = archive_of(made.path(), names);
+        let location = format!("entries/{key}");
+        store
+            .put(tenant, CACHE_VOLUME, &format!("{location}/0.tar"), &tar)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let added = index
+            .add_cache_entry(&CacheEntry {
+                tenant_id: tenant.clone(),
+                pool: CachePool::trusted(),
+                key: key.to_string(),
+                location,
+                paths: vec![KeptPath {
+                    path: path.to_string(),
+                    file: "0.tar".to_string(),
+                }],
+                size_bytes: 1,
+                saved_at: now,
+                last_used_at: now,
+            })
+            .await
+            .unwrap();
+        assert!(added, "{key}");
+    }
+
+    /// An archive is put back at its path's parent, so every entry of it lies
+    /// under the path's own name, or the archive is not put back at all.
+    #[tokio::test]
+    async fn an_archive_that_is_not_of_its_path_is_not_restored() {
+        let store = Arc::new(DirStore::new());
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        let files = use_case(store.clone(), index.clone());
+        let t = tenant();
+        let cases: [(&str, &[&str]); 5] = [
+            ("another-name", &["profile.d/content"]),
+            ("a-second-name", &[".npm/content", "profile.d/content"]),
+            ("up-and-out", &[".npm/../profile.d/content"]),
+            ("from-the-root", &["/root/.npm/content"]),
+            ("nothing", &[]),
+        ];
+        for (key, names) in cases {
+            hold(&store, &index, &t, key, "/root/.npm", names).await;
+            let plan = files
+                .plan(
+                    &step(&t, uuid::Uuid::new_v4()),
+                    Some(&cache_of(key, &["/root/.npm"])),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(plan.restore.is_empty(), "{key}");
+            assert_eq!(plan.restored_key, None, "{key}");
+            assert_eq!(plan.notes.len(), 1, "{key}: {:?}", plan.notes);
+            assert!(
+                plan.notes[0].contains("an archive for '/root/.npm' that is not of that path alone"),
+                "{key}: {}",
+                plan.notes[0]
+            );
+        }
+
+        let own = [".npm/", ".npm/content", "./.npm/more"];
+        hold(&store, &index, &t, "its-own", "/root/.npm", &own).await;
+        let plan = files
+            .plan(
+                &step(&t, uuid::Uuid::new_v4()),
+                Some(&cache_of("its-own", &["/root/.npm"])),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.restore.len(), 1);
+        assert_eq!(plan.restore[0].parent, "/root");
+        assert_eq!(plan.restored_key.as_deref(), Some("its-own"));
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+    }
+
     #[test]
     fn a_paths_parent_is_where_its_archive_goes_back() {
         assert_eq!(parent_of("/root/.npm"), "/root");
         assert_eq!(parent_of("/cache/target/"), "/cache");
         assert_eq!(parent_of("/out"), "/");
+        assert_eq!(base_of("/root/.npm"), ".npm");
+        assert_eq!(base_of("/cache/target/"), "target");
+        assert_eq!(base_of("/out"), "out");
+        assert!(same_path("/cache/target/", "/cache/target"));
+        assert!(!same_path("/cache/target", "/cache/targets"));
     }
 }

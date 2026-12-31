@@ -2074,6 +2074,10 @@ impl RunContainerStepUseCase {
             Some(plan) => (plan.restore.clone(), plan.collect.clone()),
             None => (Vec::new(), Vec::new()),
         };
+        let cache_notes = plan
+            .as_ref()
+            .map(|plan| plan.notes.clone())
+            .unwrap_or_default();
         let result = self
             .execute_with(input, start, endpoint, restore, collect, run_ca)
             .await;
@@ -2115,6 +2119,11 @@ impl RunContainerStepUseCase {
                     &collected,
                 )
                 .await;
+        }
+        // What of a cache entry was not put back is said where the step's
+        // author reads it (AEGIS ADR-050 E7 item 3).
+        for note in &cache_notes {
+            add_line(&mut output.stderr, note);
         }
         if !secrets.is_empty() {
             use crate::domain::workspace_secrets::scrub;
