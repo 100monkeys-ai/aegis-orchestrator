@@ -16,7 +16,8 @@ use aegis_orchestrator_core::domain::iam::{
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::domain::team::{
-    Membership, MembershipRepository, MembershipStatus, Team, TeamId, TeamRepository, TeamSlug,
+    Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
+    TeamRepository, TeamSlug,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
@@ -391,6 +392,83 @@ impl MembershipRepository for Memberships {
     }
     async fn count_active(&self, team: &TeamId) -> Result<u32, RepositoryError> {
         Ok(self.find_by_team(team).await?.len() as u32)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+/// A membership repository that a test changes while it is asked.
+pub(crate) struct ChangingMemberships {
+    members: parking_lot::Mutex<Vec<Membership>>,
+    unreadable: std::sync::atomic::AtomicBool,
+}
+
+impl ChangingMemberships {
+    pub(crate) fn new(memberships: Vec<Membership>) -> Self {
+        Self {
+            members: parking_lot::Mutex::new(memberships),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn now(&self) -> Memberships {
+        Memberships(self.members.lock().clone())
+    }
+
+    /// Whether somebody is a member is answered with an error from now on.
+    pub(crate) fn stop_answering(&self) {
+        self.unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `user` has `role` in each of their teams from now on.
+    pub(crate) fn change_role(&self, user: &str, role: MembershipRole) {
+        for membership in self.members.lock().iter_mut() {
+            if membership.user_id == user {
+                membership.role = role;
+            }
+        }
+    }
+
+    /// `user` is a member of no team from now on.
+    pub(crate) fn leave(&self, user: &str) {
+        self.members
+            .lock()
+            .retain(|membership| membership.user_id != user);
+    }
+}
+
+#[async_trait]
+impl MembershipRepository for ChangingMemberships {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, team: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        self.now().find_by_team(team).await
+    }
+    async fn find_by_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
+        self.now().find_by_user(user).await
+    }
+    async fn find_active_for_user(&self, user: &str) -> Result<Vec<Membership>, RepositoryError> {
+        self.now().find_active_for_user(user).await
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        user: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        self.now().find_active_team_tenants_for_user(user).await
+    }
+    async fn is_active_member(&self, user: &str, team: &TeamId) -> Result<bool, RepositoryError> {
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError::Database(
+                "the store does not answer".to_string(),
+            ));
+        }
+        self.now().is_active_member(user, team).await
+    }
+    async fn count_active(&self, team: &TeamId) -> Result<u32, RepositoryError> {
+        self.now().count_active(team).await
     }
     async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
         Ok(())

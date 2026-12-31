@@ -557,6 +557,28 @@ pub trait ExecutionRepository: Send + Sync {
         offset: usize,
     ) -> Result<Vec<Execution>, RepositoryError>;
 
+    /// The executions of `tenant_id` that `person` started, newest first: the
+    /// `limit` rows after the first `offset`, of `agent_id` when one is
+    /// given, and of any of `workflow_ids` when there are some. What a person
+    /// is shown in a company's own tenant.
+    ///
+    /// A store that does not override it answers an error, never the rows of
+    /// somebody else.
+    async fn find_started_by_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        person: &str,
+        agent_id: Option<AgentId>,
+        workflow_ids: &[WorkflowId],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let _ = (tenant_id, person, agent_id, workflow_ids, limit, offset);
+        Err(RepositoryError::Unknown(
+            "this execution store does not list by who started a run".to_string(),
+        ))
+    }
+
     /// List recent executions across every tenant, newest first.
     ///
     /// Used by `list_executions_handler` and `dashboard_summary_handler`

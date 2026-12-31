@@ -636,6 +636,32 @@ impl ExecutionRepository for InMemoryExecutionRepository {
         Ok(steps)
     }
 
+    async fn find_started_by_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        person: &str,
+        agent_id: Option<AgentId>,
+        workflow_ids: &[crate::domain::workflow::WorkflowId],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        if !workflow_ids.is_empty() {
+            // In-memory repo does not track workflow-to-execution relationships
+            return Ok(Vec::new());
+        }
+        let executions = self.executions.read().unwrap();
+        let mut started: Vec<Execution> = executions
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| e.initiating_user_sub.as_deref() == Some(person))
+            .filter(|e| agent_id.is_none_or(|agent_id| e.agent_id == agent_id))
+            .cloned()
+            .collect();
+        started.sort_by_key(|e| Reverse((e.started_at, e.id.0)));
+        Ok(started.into_iter().skip(offset).take(limit).collect())
+    }
+
     async fn find_recent_for_tenant(
         &self,
         tenant_id: &TenantId,

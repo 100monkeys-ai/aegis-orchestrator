@@ -1310,6 +1310,16 @@ impl Execution {
         })
     }
 
+    /// Who started the execution, or the run it belongs to: the same answer a
+    /// workflow run gives (aegis-architecture ITEM-616).
+    pub fn started_by(&self) -> crate::domain::workload_identity_exchange::RunStarter {
+        crate::domain::workload_identity_exchange::RunStarter::of_record(
+            self.workload_initiator.as_ref(),
+            self.initiating_user_sub.as_deref(),
+            self.initiating_user_kind.as_ref(),
+        )
+    }
+
     /// Check if this execution can spawn a child agent (for recursive calls)
     pub fn can_spawn_child(&self) -> bool {
         self.hierarchy.can_spawn_child()

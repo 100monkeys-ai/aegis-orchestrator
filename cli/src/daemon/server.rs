@@ -8011,6 +8011,7 @@ models:
                 &repo,
                 Some(&service_account()),
                 Some(tenant.as_str()),
+                None,
                 worker.id.0,
             )
             .await;

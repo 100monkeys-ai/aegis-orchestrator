@@ -810,6 +810,23 @@ impl FileOperationsService {
         })
     }
 
+    /// Whose the volume `volume_id` of `tenant_id` is; `None` when the
+    /// tenant has no such volume.
+    pub async fn ownership_of_volume(
+        &self,
+        volume_id: &VolumeId,
+        tenant_id: &TenantId,
+    ) -> Result<Option<crate::domain::volume::VolumeOwnership>, FileOperationsError> {
+        Ok(self
+            .fsal
+            .volume_repository()
+            .find_by_id(*volume_id)
+            .await
+            .map_err(|e| FileOperationsError::Repository(e.to_string()))?
+            .filter(|volume| &volume.tenant_id == tenant_id)
+            .map(|volume| volume.ownership))
+    }
+
     /// Read a file of an execution post-mortem: the route
     /// `GET /v1/executions/:id/files/*path` and `aegis.execution.file`
     /// (AEGIS ADR-005 I8, choices P2 and P3).

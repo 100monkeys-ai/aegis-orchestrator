@@ -3829,29 +3829,13 @@ impl WorkflowExecution {
         self.workload_initiator.as_ref()?.cut()
     }
 
-    /// Who started the run (aa ITEM-299): what its workload's token said, or
-    /// the person who started it directly, whose sign-in names no seat.
+    /// Who started the run (aa ITEM-299).
     pub fn started_by(&self) -> crate::domain::workload_identity_exchange::RunStarter {
-        use crate::domain::iam::IdentityKind;
-        use crate::domain::workload_identity_exchange::{RunStarter, StarterKind};
-        if let Some(workload) = &self.workload_initiator {
-            return workload.starter();
-        }
-        let by_workload = matches!(
-            self.initiating_identity_kind,
-            Some(IdentityKind::Workload { .. })
-        );
-        let (kind, person) = match &self.initiating_user_sub {
-            Some(_) if by_workload => (StarterKind::Workload, None),
-            Some(sub) => (StarterKind::Person, Some(sub.clone())),
-            None => (StarterKind::Unrecorded, None),
-        };
-        RunStarter {
-            kind,
-            person,
-            carbon_user: None,
-            seat: None,
-        }
+        crate::domain::workload_identity_exchange::RunStarter::of_record(
+            self.workload_initiator.as_ref(),
+            self.initiating_user_sub.as_deref(),
+            self.initiating_identity_kind.as_ref(),
+        )
     }
 
     /// Transition to a new state

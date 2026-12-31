@@ -679,6 +679,38 @@ pub struct RunStarter {
     pub seat: Option<StarterSeat>,
 }
 
+impl RunStarter {
+    /// The starter a run's record names: what its workload's token said, or
+    /// the person who started it directly, whose sign-in names no seat. A
+    /// record that holds a workload's subject alone names no person.
+    pub fn of_record(
+        workload: Option<&WorkloadInitiator>,
+        subject: Option<&str>,
+        identity_kind: Option<&crate::domain::iam::IdentityKind>,
+    ) -> Self {
+        if let Some(workload) = workload {
+            return workload.starter();
+        }
+        let by_workload = matches!(
+            identity_kind,
+            Some(crate::domain::iam::IdentityKind::Workload { .. })
+        );
+        let (kind, person) = match subject {
+            Some(sub) if by_workload || sub.starts_with(MACHINE_SUBJECT_PREFIX) => {
+                (StarterKind::Workload, None)
+            }
+            Some(sub) => (StarterKind::Person, Some(sub.to_string())),
+            None => (StarterKind::Unrecorded, None),
+        };
+        Self {
+            kind,
+            person,
+            carbon_user: None,
+            seat: None,
+        }
+    }
+}
+
 impl std::fmt::Display for RunStarter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let person = match (&self.person, &self.carbon_user) {
@@ -724,9 +756,12 @@ pub struct MachineTokenClaims {
     pub src_fp: String,
 }
 
+/// What every workload identity's subject begins with, and no person's.
+const MACHINE_SUBJECT_PREFIX: &str = "wi:";
+
 /// A workload identity's subject: `wi:<tenant>:<issuer id>`.
 pub fn machine_subject(tenant: &TenantId, issuer_id: Uuid) -> String {
-    format!("wi:{}:{issuer_id}", tenant.as_str())
+    format!("{MACHINE_SUBJECT_PREFIX}{}:{issuer_id}", tenant.as_str())
 }
 
 /// Whether `sub` is the subject of a workload of `tenant`

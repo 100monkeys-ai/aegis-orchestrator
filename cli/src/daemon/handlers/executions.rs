@@ -3,8 +3,9 @@
 //! Execution handlers: get, cancel, list, delete, stream events, file retrieval.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, FromRef, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::IntoResponse;
@@ -18,14 +19,20 @@ use aegis_orchestrator_core::application::file_operations_service::{
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
+use aegis_orchestrator_core::application::run_access::{
+    is_member_now, may_act_on_run, sees_run, who_asks, Asker, RunAct, RunAnswer,
+};
+use aegis_orchestrator_core::application::CorrelatedActivityStreamService;
 use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
-use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::{
-    ExecutionRepository, OperatorRead, WorkflowExecutionRepository, WorkflowRepository,
+    ExecutionRepository, OperatorRead, RepositoryError, WorkflowExecutionRepository,
+    WorkflowRepository,
 };
+use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
-use aegis_orchestrator_core::domain::volume::VolumeId;
+use aegis_orchestrator_core::domain::volume::{VolumeId, VolumeOwnership};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::handlers::{
@@ -34,6 +41,253 @@ use crate::daemon::handlers::{
 use crate::daemon::state::AppState;
 
 pub(crate) use crate::daemon::handlers::DEFAULT_MAX_EXECUTION_LIST_LIMIT;
+
+/// What the routes of agent runs read of the daemon's state. A state of
+/// their own, so that a test serves the routes themselves.
+#[derive(Clone)]
+pub(crate) struct RunRoutes {
+    execution_service: Arc<dyn ExecutionService>,
+    execution_repo: Arc<dyn ExecutionRepository>,
+    workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    workflow_repo: Arc<dyn WorkflowRepository>,
+    activity: Arc<CorrelatedActivityStreamService>,
+    files: Arc<FileOperationsService>,
+    goals: Option<Arc<GoalService>>,
+    teams: Option<Arc<dyn TeamRepository>>,
+    memberships: Option<Arc<dyn MembershipRepository>>,
+    /// The most executions one list answers.
+    max_list_limit: usize,
+}
+
+impl FromRef<Arc<AppState>> for RunRoutes {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            execution_service: state.execution_service.clone(),
+            execution_repo: state.execution_repo.clone(),
+            workflow_execution_repo: state.workflow_execution_repo.clone(),
+            workflow_repo: state.workflow_repo.clone(),
+            activity: state.correlated_activity_stream_service.clone(),
+            files: state.file_operations_service.clone(),
+            goals: state.tool_invocation_service.goal_service().cloned(),
+            teams: state.team_repo.clone(),
+            memberships: state.membership_repo.clone(),
+            max_list_limit: state
+                .config
+                .spec
+                .max_execution_list_limit
+                .unwrap_or(DEFAULT_MAX_EXECUTION_LIST_LIMIT),
+        }
+    }
+}
+
+/// A refusal as these routes answer it.
+type Refusal = (StatusCode, axum::Json<serde_json::Value>);
+
+/// Whether `identity` is a person. A service account, an operator and a
+/// workload are not: what they reach is decided by their kind.
+fn is_person(identity: Option<&UserIdentity>) -> bool {
+    matches!(
+        identity.map(|identity| &identity.identity_kind),
+        Some(IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. })
+    )
+}
+
+/// The tenant a request about runs acts in: the team a person named
+/// (`workspace`, which the tenant middleware admits only for an active
+/// member of it, AEGIS ADR-111), and in every other case `otherwise`, the
+/// tenant the route takes from the caller alone.
+fn run_tenant(
+    identity: Option<&UserIdentity>,
+    workspace: Option<&TenantId>,
+    otherwise: TenantId,
+) -> TenantId {
+    match workspace {
+        Some(team) if team.is_team() && is_person(identity) => team.clone(),
+        _ => otherwise,
+    }
+}
+
+/// How often a followed stream of a team asks whether its reader is still a
+/// member: as long as the tenant middleware remembers a membership. Shorter
+/// in this crate's tests, which wait for it.
+pub(crate) const MEMBERSHIP_ASKED_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
+};
+
+impl RunRoutes {
+    /// Whether `asker` may do `act` with a run `started_by` started in
+    /// `tenant` ([`may_act_on_run`]).
+    async fn answer(
+        &self,
+        tenant: &TenantId,
+        asker: Asker<'_>,
+        started_by: Option<&str>,
+        act: RunAct,
+    ) -> RunAnswer {
+        may_act_on_run(
+            self.teams.as_deref(),
+            self.memberships.as_deref(),
+            asker,
+            tenant,
+            started_by,
+            act,
+        )
+        .await
+    }
+
+    /// Refuses `person` unless they are a member of the team `tenant` is,
+    /// asked of the stores now ([`is_member_now`]). When that cannot be read,
+    /// the refusal says so.
+    async fn refuse_non_member(&self, person: &str, tenant: &TenantId) -> Result<(), Refusal> {
+        let member = is_member_now(
+            self.teams.as_deref(),
+            self.memberships.as_deref(),
+            person,
+            tenant,
+        )
+        .await;
+        match member {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(not_a_member()),
+            Err(error) => {
+                tracing::error!(%error, %tenant, "a team membership could not be read");
+                Err(membership_not_read())
+            }
+        }
+    }
+
+    /// Refuses a person whose own tenant is the team `tenant` unless they are
+    /// a member of it. The tenant middleware asks that only of a person who
+    /// names the team.
+    async fn refuse_outsider(
+        &self,
+        tenant: &TenantId,
+        identity: Option<&UserIdentity>,
+    ) -> Result<(), Refusal> {
+        let Asker::Person(person) = who_asks(identity, tenant) else {
+            return Ok(());
+        };
+        if tenant.is_team() && tenant_id_from_identity(identity) == *tenant {
+            self.refuse_non_member(person, tenant).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses the run `execution_id` unless `tenant` holds it and the caller
+    /// may do `act` with it. An operator and a service account are not asked
+    /// here.
+    async fn refuse_run(
+        &self,
+        tenant: &TenantId,
+        identity: Option<&UserIdentity>,
+        execution_id: Uuid,
+        act: RunAct,
+    ) -> Result<(), Refusal> {
+        let asker = who_asks(identity, tenant);
+        if asker == Asker::TrustedService {
+            return Ok(());
+        }
+        let run = self
+            .execution_repo
+            .find_by_id_for_tenant(tenant, ExecutionId(execution_id))
+            .await
+            .map_err(lookup_failed)?
+            .ok_or_else(execution_not_found)?;
+        let started_by = run.initiating_user_sub.as_deref();
+        match self.answer(tenant, asker, started_by, act).await {
+            RunAnswer::Allowed => Ok(()),
+            RunAnswer::NotFound => Err(execution_not_found()),
+            RunAnswer::Refused(why) => Err((
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"error": why})),
+            )),
+        }
+    }
+
+    /// Refuses `asker` the file `path` of a run's volume in a tenant that
+    /// several people share, unless they may read that run's files. The
+    /// answer is the one for a volume that does not exist. A person's own
+    /// volume is held to its owner where the file is read.
+    async fn refuse_volume(
+        &self,
+        tenant: &TenantId,
+        asker: Asker<'_>,
+        volume_id: VolumeId,
+        path: &str,
+    ) -> Result<(), Refusal> {
+        let ownership = self
+            .files
+            .ownership_of_volume(&volume_id, tenant)
+            .await
+            .map_err(execution_file_error)?;
+        let started_by = match ownership {
+            None | Some(VolumeOwnership::Persistent { .. }) => return Ok(()),
+            Some(VolumeOwnership::Execution { execution_id }) => self
+                .execution_repo
+                .find_by_id_for_tenant(tenant, execution_id)
+                .await
+                .map_err(lookup_failed)?
+                .and_then(|run| run.initiating_user_sub),
+            Some(VolumeOwnership::WorkflowExecution {
+                workflow_execution_id,
+            }) => self
+                .workflow_execution_repo
+                .find_by_id_for_tenant(tenant, ExecutionId(workflow_execution_id))
+                .await
+                .map_err(lookup_failed)?
+                .and_then(|run| run.initiating_user_sub),
+        };
+        let answer = self
+            .answer(tenant, asker, started_by.as_deref(), RunAct::ReadFiles)
+            .await;
+        if answer == RunAnswer::Allowed {
+            Ok(())
+        } else {
+            let unknown = format!("no file {path} in volume {}", volume_id.0);
+            Err(execution_file_error(FileOperationsError::NotFound(unknown)))
+        }
+    }
+}
+
+fn execution_not_found() -> Refusal {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"error": "Execution not found"})),
+    )
+}
+
+/// The tenant middleware's answer to a person who names a team they are not
+/// a member of.
+fn not_a_member() -> Refusal {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "not_a_team_member",
+            "message": "You are not an active member of this team.",
+        })),
+    )
+}
+
+/// The answer to a person of whom nobody can say just now whether they are a
+/// member of the team.
+fn membership_not_read() -> Refusal {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "error": "membership_unavailable",
+            "message": "Your membership in this team could not be read just now, so nothing was done. Try again in a moment.",
+        })),
+    )
+}
+
+fn lookup_failed(error: RepositoryError) -> Refusal {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({"error": error.to_string()})),
+    )
+}
 
 #[derive(serde::Deserialize)]
 pub(crate) struct ListExecutionsQuery {
@@ -45,9 +299,10 @@ pub(crate) struct ListExecutionsQuery {
 }
 
 pub(crate) async fn get_execution_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(execution_id): Path<Uuid>,
 ) -> Result<
@@ -58,12 +313,21 @@ pub(crate) async fn get_execution_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let workspace = workspace.as_ref().map(|workspace| &workspace.0);
+    let tenant_id = run_tenant(
+        identity,
+        workspace,
+        tenant_id_from_request(identity, delegation),
+    );
+    state.refuse_outsider(&tenant_id, identity).await?;
     Ok(execution_or_workflow_status(
         state.execution_repo.as_ref(),
         state.workflow_execution_repo.as_ref(),
         state.workflow_repo.as_ref(),
-        identity.as_ref().map(|identity| &identity.0),
+        identity,
         delegation,
+        workspace,
         execution_id,
     )
     .await)
@@ -75,10 +339,13 @@ pub(crate) async fn get_execution_handler(
 /// reads only executions of the tenant its request resolves to, resolved as
 /// on every delegated route (ADR-100, [`tenant_id_from_request`]): a service
 /// account takes the tenant it names in `X-Tenant-Id` — the Temporal
-/// worker's status poll of a user's agent execution — and every other
-/// identity keeps its own tenant whatever the header says.
+/// worker's status poll of a user's agent execution. A person who named a
+/// team they are a member of (`workspace`) reads the team's executions
+/// ([`run_tenant`], [`sees_run`]); without one they keep their own tenant,
+/// whatever `delegation` says.
 ///
-/// The answer is `{kind: "agent", id, agent_id, status, tenant_id}`. Once
+/// The answer is `{kind: "agent", id, agent_id, status, tenant_id,
+/// started_by}`, the last the object a workflow run's `started_by` is. Once
 /// the execution has ended (Completed, Failed or Cancelled) it also carries
 /// `final_output`, the output of the last iteration that has one, and
 /// `error`, the execution's error, each `null` when there is none, so a
@@ -89,9 +356,14 @@ pub(crate) async fn execution_status(
     execution_repo: &dyn ExecutionRepository,
     identity: Option<&UserIdentity>,
     delegation: Option<&str>,
+    workspace: Option<&TenantId>,
     execution_id: Uuid,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let tenant_id = tenant_id_from_request(identity, delegation);
+    let tenant_id = run_tenant(
+        identity,
+        workspace,
+        tenant_id_from_request(identity, delegation),
+    );
     let exec_result = if let Some(operator) = OperatorRead::of_identity(identity) {
         // Operator cross-tenant read (ADR-097) of the path's id: the explicit,
         // audited operator lookup, never `find_by_id_unscoped` (AEGIS DEC-83
@@ -104,6 +376,10 @@ pub(crate) async fn execution_status(
             .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
             .await
     };
+    let asker = who_asks(identity, &tenant_id);
+    let exec_result = exec_result.map(|found| {
+        found.filter(|run| sees_run(asker, &tenant_id, run.initiating_user_sub.as_deref()))
+    });
     match exec_result {
         Ok(Some(exec)) => {
             use aegis_orchestrator_core::domain::execution::ExecutionStatus;
@@ -113,6 +389,7 @@ pub(crate) async fn execution_status(
                 "agent_id": exec.agent_id.0,
                 "status": format!("{:?}", exec.status),
                 "tenant_id": exec.tenant_id.as_str(),
+                "started_by": exec.started_by(),
             });
             if matches!(
                 exec.status,
@@ -149,7 +426,7 @@ pub(crate) async fn execution_status(
 /// An agent execution answers as [`execution_status`] gives it, with
 /// `"kind": "agent"`. When no agent execution has the id, a workflow run of
 /// the tenant the request resolves to (the same resolution as the agent
-/// read, [`tenant_id_from_request`]) answers with `"kind": "workflow"` and
+/// read, and shown to the same people) answers with `"kind": "workflow"` and
 /// the fields `GET /v1/workflows/executions/{id}` gives: `execution_id`,
 /// `workflow_id`, `workflow_name`, `status` (lower case, as that route
 /// gives it), `current_state`, `started_at`, `last_transition_at` and
@@ -162,19 +439,32 @@ pub(crate) async fn execution_or_workflow_status(
     workflow_repo: &dyn WorkflowRepository,
     identity: Option<&UserIdentity>,
     delegation: Option<&str>,
+    workspace: Option<&TenantId>,
     execution_id: Uuid,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let agent_answer = execution_status(execution_repo, identity, delegation, execution_id).await;
+    let agent_answer = execution_status(
+        execution_repo,
+        identity,
+        delegation,
+        workspace,
+        execution_id,
+    )
+    .await;
     if agent_answer.0 != StatusCode::NOT_FOUND {
         return agent_answer;
     }
-    let tenant_id = tenant_id_from_request(identity, delegation);
+    let tenant_id = run_tenant(
+        identity,
+        workspace,
+        tenant_id_from_request(identity, delegation),
+    );
+    let asker = who_asks(identity, &tenant_id);
     let run = match workflow_execution_repo
         .find_by_id_for_tenant(&tenant_id, ExecutionId(execution_id))
         .await
     {
-        Ok(Some(run)) => run,
-        Ok(None) => return agent_answer,
+        Ok(Some(run)) if sees_run(asker, &tenant_id, run.initiating_user_sub.as_deref()) => run,
+        Ok(_) => return agent_answer,
         Err(e) => {
             tracing::debug!(error = %e, %execution_id, "workflow execution lookup failed");
             return agent_answer;
@@ -231,9 +521,10 @@ pub(crate) async fn cancel_execution_ending_its_goal(
 }
 
 pub(crate) async fn cancel_execution_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(execution_id): Path<Uuid>,
 ) -> Result<
@@ -244,14 +535,25 @@ pub(crate) async fn cancel_execution_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let workspace = workspace.as_ref().map(|workspace| &workspace.0);
+    let tenant_id = run_tenant(
+        identity,
+        workspace,
+        tenant_id_from_request(identity, delegation),
+    );
+    state.refuse_outsider(&tenant_id, identity).await?;
+    // A person's run that is not in this workspace answers 404: Zaru Web
+    // asks the next workspace after that answer, and after no other.
+    state
+        .refuse_run(&tenant_id, identity, execution_id, RunAct::Stop)
+        .await?;
     Ok(execution_cancel(
         state.execution_service.as_ref(),
-        state
-            .tool_invocation_service
-            .goal_service()
-            .map(|goals| goals.as_ref()),
-        identity.as_ref().map(|identity| &identity.0),
+        state.goals.as_deref(),
+        identity,
         delegation,
+        workspace,
         execution_id,
     )
     .await)
@@ -261,17 +563,24 @@ pub(crate) async fn cancel_execution_handler(
 ///
 /// The tenant is resolved as on the status route ([`tenant_id_from_request`],
 /// ADR-100): a service account takes the tenant it names in `X-Tenant-Id` —
-/// the Temporal worker's cancel of a user's agent execution — and every other
-/// identity keeps its own tenant whatever the header says. An execution
-/// outside that tenant is not cancelled.
+/// the Temporal worker's cancel of a user's agent execution. A person who
+/// named a team they are a member of (`workspace`) acts there
+/// ([`run_tenant`]), and otherwise in their own tenant. An execution outside
+/// that tenant is not cancelled. Whether a person may stop it is asked before
+/// ([`RunRoutes::refuse_run`]).
 pub(crate) async fn execution_cancel(
     executions: &dyn ExecutionService,
     goals: Option<&GoalService>,
     identity: Option<&UserIdentity>,
     delegation: Option<&str>,
+    workspace: Option<&TenantId>,
     execution_id: Uuid,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
-    let tenant_id = tenant_id_from_request(identity, delegation);
+    let tenant_id = run_tenant(
+        identity,
+        workspace,
+        tenant_id_from_request(identity, delegation),
+    );
     match cancel_execution_ending_its_goal(executions, goals, &tenant_id, ExecutionId(execution_id))
         .await
     {
@@ -287,10 +596,17 @@ pub(crate) async fn execution_cancel(
     }
 }
 
+/// `GET /v1/executions/{id}/events`: what the run has done, and with `follow`
+/// (the default) what it goes on to do. A person is answered 404 for a run
+/// that is not in the workspace the request names or that they are not shown
+/// ([`sees_run`]). A team's are opened only for somebody who is a member at
+/// that moment, and a followed stream ends once its reader is none any more
+/// or nobody can say.
 pub(crate) async fn stream_events_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(execution_id): Path<Uuid>,
     headers: axum::http::HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -301,8 +617,30 @@ pub(crate) async fn stream_events_handler(
     let follow = params.get("follow").map(|v| v != "false").unwrap_or(true);
     let verbose = params.get("verbose").map(|v| v == "true").unwrap_or(false);
     let exec_id = aegis_orchestrator_core::domain::execution::ExecutionId(execution_id);
-    let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
-    let activity_service = state.correlated_activity_stream_service.clone();
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let tenant_id = run_tenant(
+        identity,
+        workspace.as_ref().map(|workspace| &workspace.0),
+        tenant_id_from_identity(identity),
+    );
+    // The reader whose membership is asked for now, and again while the
+    // stream is followed.
+    let member = match who_asks(identity, &tenant_id) {
+        Asker::Person(person) if tenant_id.is_team() => Some(person.to_string()),
+        _ => None,
+    };
+    if let Some(member) = &member {
+        if let Err(refusal) = state.refuse_non_member(member, &tenant_id).await {
+            return refusal.into_response();
+        }
+    }
+    if let Err(refusal) = state
+        .refuse_run(&tenant_id, identity, execution_id, RunAct::See)
+        .await
+    {
+        return refusal.into_response();
+    }
+    let activity_service = state.activity.clone();
     // ADR-152 D3.5: each event's id is its time; a client reconnecting with
     // Last-Event-ID, to this node or any other, resumes after it.
     let after = last_event_id(&headers);
@@ -310,7 +648,34 @@ pub(crate) async fn stream_events_handler(
     let stream = async_stream::stream! {
         if follow {
             let mut activity_stream = activity_service.stream_execution_activity(&tenant_id, exec_id, verbose, after).await?;
-            while let Some(activity) = activity_stream.next().await {
+            let mut ask_again = tokio::time::interval_at(
+                tokio::time::Instant::now() + MEMBERSHIP_ASKED_EVERY,
+                MEMBERSHIP_ASKED_EVERY,
+            );
+            ask_again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // `None`: it is time to ask for the membership again.
+                let next = tokio::select! {
+                    biased;
+                    _ = ask_again.tick(), if member.is_some() => None,
+                    activity = activity_stream.next() => Some(activity),
+                };
+                let Some(activity) = next else {
+                    let still_a_member = match &member {
+                        Some(member) => state
+                            .refuse_non_member(member, &tenant_id)
+                            .await
+                            .is_ok(),
+                        None => true,
+                    };
+                    if still_a_member {
+                        continue;
+                    }
+                    break;
+                };
+                let Some(activity) = activity else {
+                    break;
+                };
                 let activity = activity?;
                 let id = event_id(&activity);
                 let payload = serde_json::to_string(&activity)?;
@@ -349,16 +714,26 @@ pub(crate) fn last_event_id(
 }
 
 pub(crate) async fn delete_execution_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(execution_id): Path<Uuid>,
 ) -> Result<
     impl axum::response::IntoResponse,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
     scope_guard.require("execution:remove")?;
-    let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let tenant_id = run_tenant(
+        identity,
+        workspace.as_ref().map(|workspace| &workspace.0),
+        tenant_id_from_identity(identity),
+    );
+    state.refuse_outsider(&tenant_id, identity).await?;
+    state
+        .refuse_run(&tenant_id, identity, execution_id, RunAct::Delete)
+        .await?;
     match state
         .execution_service
         .delete_execution_for_tenant(&tenant_id, ExecutionId(execution_id))
@@ -383,31 +758,29 @@ pub(crate) async fn delete_execution_handler(
 /// allow tuning based on deployment capacity and client requirements. If
 /// not explicitly configured, a safe default of 1000 is used.
 pub(crate) async fn list_executions_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     axum::extract::Query(query): axum::extract::Query<ListExecutionsQuery>,
 ) -> Result<
     impl axum::response::IntoResponse,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
     scope_guard.require("execution:list")?;
-
-    // Determine the maximum allowed page size from configuration, with a
-    // backward-compatible default of 1000 if not set.
-    let max_limit = state
-        .config
-        .spec
-        .max_execution_list_limit
-        .unwrap_or(DEFAULT_MAX_EXECUTION_LIST_LIMIT);
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let workspace = workspace.as_ref().map(|workspace| &workspace.0);
+    let tenant_id = run_tenant(identity, workspace, tenant_id_from_identity(identity));
+    state.refuse_outsider(&tenant_id, identity).await?;
 
     Ok(axum::Json(
         list_executions(
             state.execution_repo.as_ref(),
             state.execution_service.as_ref(),
             state.workflow_repo.as_ref(),
-            max_limit,
-            identity.as_ref().map(|identity| &identity.0),
+            state.max_list_limit,
+            identity,
+            workspace,
             &query,
         )
         .await,
@@ -418,18 +791,29 @@ pub(crate) async fn list_executions_handler(
 /// array of executions, newest first, the `limit` (20 when absent, capped
 /// at `max_limit`) after the first `offset` (0 when absent), or
 /// `{"error": …}`. A page shorter than `limit` is the last.
+///
+/// A person who named a team (`workspace`) is listed that team's executions
+/// ([`run_tenant`]), whoever started them. In a company's own tenant the list
+/// holds the executions the person started and nobody else's ([`sees_run`]).
+/// Each says who started it (`started_by`). A caller nobody can name
+/// ([`Asker::Unknown`]) is listed none.
 pub(crate) async fn list_executions(
     execution_repo: &dyn ExecutionRepository,
     execution_service: &dyn ExecutionService,
     workflow_repo: &dyn WorkflowRepository,
     max_limit: usize,
     identity: Option<&UserIdentity>,
+    workspace: Option<&TenantId>,
     query: &ListExecutionsQuery,
 ) -> serde_json::Value {
     let agent_id = query.agent_id.map(AgentId);
     let limit = query.limit.unwrap_or(20).min(max_limit);
     let offset = query.offset.unwrap_or(0);
-    let tenant_id = tenant_id_from_identity(identity);
+    let tenant_id = run_tenant(identity, workspace, tenant_id_from_identity(identity));
+    let asker = who_asks(identity, &tenant_id);
+    if asker == Asker::Unknown {
+        return serde_json::json!([]);
+    }
 
     // Resolve workflow_name to a WorkflowId if provided
     let workflow_id = if let Some(ref wf_name) = query.workflow_name {
@@ -469,8 +853,16 @@ pub(crate) async fn list_executions(
     // filters are present, fall through to the tenant-scoped path —
     // operators wanting to filter cross-tenant by agent/workflow can use
     // the future `?tenant=<slug>` pivot.
-    let executions_result = if is_operator(identity) && agent_id.is_none() && workflow_id.is_none()
-    {
+    let own_alone = match asker {
+        Asker::Person(person) if !tenant_id.is_team() => Some(person),
+        _ => None,
+    };
+    let executions_result = if let Some(person) = own_alone {
+        execution_repo
+            .find_started_by_for_tenant(&tenant_id, person, agent_id, &workflow_ids, limit, offset)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    } else if is_operator(identity) && agent_id.is_none() && workflow_id.is_none() {
         execution_repo
             .list_recent_all_paginated(limit, offset)
             .await
@@ -497,6 +889,7 @@ pub(crate) async fn list_executions(
                         "started_at": exec.started_at,
                         "ended_at": exec.ended_at,
                         "tenant_id": exec.tenant_id.as_str(),
+                        "started_by": exec.started_by(),
                     })
                 })
                 .collect();
@@ -525,28 +918,55 @@ pub(crate) struct ExecutionFileQuery {
 /// prefix is stripped if present. With `?place=true` the answer is where the
 /// caller can fetch the execution's file from: `kept` in their own files, when
 /// they started it, `temporary` until its run's volume is deleted, or `gone`.
+///
+/// A person who named a team they are a member of is answered from that team.
+/// Where several people share the tenant, a run's files are read by its
+/// starter and, in a team, by its owners and admins (AEGIS ADR-087, Update of
+/// 2026-12-25); anybody else is answered as if the run did not exist.
 pub(crate) async fn get_execution_file_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RunRoutes>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path((execution_id, file_path)): Path<(Uuid, String)>,
     Query(query): Query<ExecutionFileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, axum::Json<serde_json::Value>)> {
     scope_guard.require("execution:read")?;
     let identity = identity.as_ref().map(|identity| &identity.0);
-    let tenant_id = tenant_id_from_identity(identity);
+    let tenant_id = run_tenant(
+        identity,
+        workspace.as_ref().map(|workspace| &workspace.0),
+        tenant_id_from_identity(identity),
+    );
+    state.refuse_outsider(&tenant_id, identity).await?;
+    let asker = who_asks(identity, &tenant_id);
+    match (asker, query.volume_id) {
+        (Asker::OwnWorkspace | Asker::TrustedService, _) => {}
+        (Asker::Unknown, _) => return Err(execution_not_found()),
+        (Asker::Person(_), Some(volume_id)) if !query.place => {
+            let path = below_workspace(&file_path);
+            state
+                .refuse_volume(&tenant_id, asker, VolumeId(volume_id), path)
+                .await?;
+        }
+        (Asker::Person(_), _) => {
+            state
+                .refuse_run(&tenant_id, identity, execution_id, RunAct::ReadFiles)
+                .await?;
+        }
+    }
     let person = identity.map(|identity| identity.sub.as_str());
     if query.place {
         let path = below_workspace(&file_path);
         return state
-            .file_operations_service
+            .files
             .place_of_made_file(ExecutionId(execution_id), &tenant_id, person, path)
             .await
             .map(|place| axum::Json(place).into_response())
             .map_err(execution_file_error);
     }
     execution_file(
-        state.file_operations_service.as_ref(),
+        state.files.as_ref(),
         &tenant_id,
         person,
         ExecutionId(execution_id),
@@ -620,6 +1040,10 @@ fn execution_file_response(content: FileContent) -> axum::response::Response {
     )
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "executions_workspace_tests.rs"]
+mod workspace_tests;
 
 #[cfg(test)]
 mod file_response_tests {
@@ -909,6 +1333,7 @@ mod tests {
             repo.as_ref(),
             identity.as_ref().map(|identity| &identity.0),
             delegation,
+            None,
             execution_id,
         )
         .await
@@ -1019,6 +1444,7 @@ mod tests {
             &repo,
             Some(&consumer("intruder-sub")),
             Some(tenant.as_str()),
+            None,
             id.0,
         )
         .await;
@@ -1052,10 +1478,22 @@ mod tests {
             .expect("the owner's execution");
         end(&mut execution);
         repo.save_for_tenant(&tenant, &execution).await.unwrap();
-        let worker =
-            execution_status(&repo, Some(&service_account()), Some(tenant.as_str()), id.0).await;
-        let operator_read =
-            execution_status(&repo, Some(&operator(AegisRole::Operator)), None, id.0).await;
+        let worker = execution_status(
+            &repo,
+            Some(&service_account()),
+            Some(tenant.as_str()),
+            None,
+            id.0,
+        )
+        .await;
+        let operator_read = execution_status(
+            &repo,
+            Some(&operator(AegisRole::Operator)),
+            None,
+            None,
+            id.0,
+        )
+        .await;
         [
             (worker.0.as_u16(), worker.1 .0),
             (operator_read.0.as_u16(), operator_read.1 .0),
@@ -1117,7 +1555,7 @@ mod tests {
         let (tenant, id) = owner_execution(&repo).await;
         for identity in [service_account(), operator(AegisRole::Operator)] {
             let (status, body) =
-                execution_status(&repo, Some(&identity), Some(tenant.as_str()), id.0).await;
+                execution_status(&repo, Some(&identity), Some(tenant.as_str()), None, id.0).await;
             assert_eq!(status.as_u16(), 200, "body: {:?}", body.0);
             assert_eq!(body.0["status"], "Running");
             assert!(body.0.get("final_output").is_none(), "body: {:?}", body.0);
@@ -1178,6 +1616,7 @@ mod tests {
             repos.workflows.as_ref(),
             identity.as_ref().map(|identity| &identity.0),
             delegation,
+            None,
             execution_id,
         )
         .await
@@ -1210,7 +1649,7 @@ mod tests {
         (status, body)
     }
 
-    fn two_state_workflow() -> Workflow {
+    pub(super) fn two_state_workflow() -> Workflow {
         let mut states = HashMap::new();
         for name in ["ANALYZE", "BUILD"] {
             states.insert(
@@ -1619,6 +2058,7 @@ mod cancel_tenant_tests {
             None,
             identity.as_ref().map(|identity| &identity.0),
             delegation,
+            None,
             execution_id,
         )
         .await
@@ -1743,6 +2183,7 @@ mod cancel_tenant_tests {
             None,
             Some(&consumer("intruder-sub")),
             Some(tenant.as_str()),
+            None,
             id.0,
         )
         .await;
@@ -1790,9 +2231,9 @@ mod list_offset_tests {
     /// all of the tenant's, newest first, the `limit` after the first
     /// `offset`.
     #[derive(Default)]
-    struct StoreListed {
-        repo: Arc<InMemoryExecutionRepository>,
-        workflows: HashMap<WorkflowId, Vec<ExecutionId>>,
+    pub(super) struct StoreListed {
+        pub(super) repo: Arc<InMemoryExecutionRepository>,
+        pub(super) workflows: HashMap<WorkflowId, Vec<ExecutionId>>,
     }
 
     #[async_trait::async_trait]
@@ -1841,8 +2282,19 @@ mod list_offset_tests {
         ) -> Result<Vec<Iteration>> {
             anyhow::bail!("not exercised")
         }
-        async fn cancel_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-            anyhow::bail!("not exercised")
+        async fn cancel_execution_for_tenant(
+            &self,
+            tenant: &TenantId,
+            id: ExecutionId,
+        ) -> Result<()> {
+            let mut run = self
+                .repo
+                .find_by_id_for_tenant(tenant, id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Execution not found"))?;
+            run.status = aegis_orchestrator_core::domain::execution::ExecutionStatus::Cancelled;
+            self.repo.save_for_tenant(tenant, &run).await?;
+            Ok(())
         }
         async fn stream_execution(
             &self,
@@ -1893,8 +2345,13 @@ mod list_offset_tests {
                 }
             })
         }
-        async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-            anyhow::bail!("not exercised")
+        async fn delete_execution_for_tenant(
+            &self,
+            tenant: &TenantId,
+            id: ExecutionId,
+        ) -> Result<()> {
+            self.repo.delete_for_tenant(tenant, id).await?;
+            Ok(())
         }
         async fn record_llm_interaction(
             &self,
@@ -1932,6 +2389,7 @@ mod list_offset_tests {
                 state.workflows.as_ref(),
                 DEFAULT_MAX_EXECUTION_LIST_LIMIT,
                 identity.as_ref().map(|identity| &identity.0),
+                None,
                 &query,
             )
             .await,

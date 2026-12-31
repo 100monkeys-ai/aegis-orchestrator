@@ -7970,6 +7970,48 @@ async fn aegis_task_status_rejects_cross_tenant_execution_id() {
     );
 }
 
+/// aegis-architecture ITEM-616: `aegis.task.list` and `aegis.task.status` say
+/// who started an execution, as the workflow tools do, and say so when its
+/// record names nobody.
+#[tokio::test]
+async fn aegis_task_list_and_status_say_who_started_an_execution() {
+    let tenant = TenantId::for_consumer_user("user-a-sub").unwrap();
+    let mut a_persons = make_execution_with_tenant(tenant.clone());
+    a_persons.initiating_user_sub = Some("user-a-sub".to_string());
+    let nobodys = make_execution_with_tenant(tenant.clone());
+    for (exec, kind, person) in [
+        (a_persons, "person", Some("user-a-sub")),
+        (nobodys, "unrecorded", None),
+    ] {
+        let starter = serde_json::json!({
+            "kind": kind, "person": person, "carbon_user": null, "seat": null
+        });
+        let exec_id = exec.id;
+        let svc = Arc::new(TenantScopedTaskExecutionService::new(tenant.clone(), exec));
+        let service = build_task_service_with(svc);
+        let scope = consumer_tenant_scope(tenant.clone());
+
+        let listed = service
+            .invoke_aegis_task_list_tool(&mut serde_json::json!({}), &scope)
+            .await
+            .expect("the list answers");
+        let ToolInvocationResult::Direct(listed) = listed else {
+            panic!("expected direct payload");
+        };
+        assert_eq!(listed["executions"][0]["started_by"], starter, "{listed}");
+
+        let mut args = serde_json::json!({ "execution_id": exec_id.0.to_string() });
+        let status = service
+            .invoke_aegis_task_status_tool(&mut args, &scope)
+            .await
+            .expect("the status answers");
+        let ToolInvocationResult::Direct(status) = status else {
+            panic!("expected direct payload");
+        };
+        assert_eq!(status["started_by"], starter, "{status}");
+    }
+}
+
 /// T11: `aegis.task.status` answers an undeclared produced file with
 /// `declared: false`, beside a declared one answered without the key.
 #[tokio::test]

@@ -759,6 +759,52 @@ impl ExecutionRepository for PostgresExecutionRepository {
         Ok(steps)
     }
 
+    async fn find_started_by_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        person: &str,
+        agent_id: Option<AgentId>,
+        workflow_ids: &[crate::domain::workflow::WorkflowId],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        let workflow_ids: Option<Vec<uuid::Uuid>> =
+            (!workflow_ids.is_empty()).then(|| workflow_ids.iter().map(|id| id.0).collect());
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT e.id FROM executions e
+            WHERE e.tenant_id = $1 AND e.initiating_user_sub = $2
+              AND ($3::uuid IS NULL OR e.agent_id = $3)
+              AND ($4::uuid[] IS NULL OR EXISTS (
+                  SELECT 1 FROM workflow_executions we
+                  WHERE we.id = e.workflow_execution_id AND we.workflow_id = ANY($4)
+              ))
+            ORDER BY e.started_at DESC, e.id DESC
+            LIMIT $5 OFFSET $6
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .bind(person)
+        .bind(agent_id.map(|id| id.0))
+        .bind(workflow_ids)
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        let mut executions = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(execution) = self
+                .find_by_id_for_tenant(tenant_id, ExecutionId(id))
+                .await?
+            {
+                executions.push(execution);
+            }
+        }
+        Ok(executions)
+    }
+
     async fn find_recent_for_tenant(
         &self,
         tenant_id: &TenantId,
