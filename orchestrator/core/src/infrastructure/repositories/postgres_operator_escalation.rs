@@ -170,19 +170,55 @@ impl OperatorEscalationRepository for PostgresOperatorEscalationRepository {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn record_failure(
+    async fn reserve_attempts(
         &self,
         consumer_sub: &str,
         now: DateTime<Utc>,
         max_failed_attempts: u32,
-    ) -> Result<Vec<OperatorEscalationCode>, RepositoryError> {
-        let rows = sqlx::query(&format!(
-            "UPDATE operator_escalation_codes SET failed_attempts = failed_attempts + 1, \
-             invalidated_at = CASE WHEN failed_attempts + 1 >= $3 THEN $2 ELSE NULL END \
+    ) -> Result<Vec<Uuid>, RepositoryError> {
+        let rows = sqlx::query(
+            "UPDATE operator_escalation_codes SET failed_attempts = failed_attempts + 1 \
              WHERE consumer_sub = $1 AND consumed_at IS NULL AND invalidated_at IS NULL \
-             AND expires_at > $2 RETURNING {CODE_COLUMNS}"
-        ))
+             AND expires_at > $2 AND failed_attempts < $3 RETURNING id",
+        )
         .bind(consumer_sub)
+        .bind(now)
+        .bind(i32::try_from(max_failed_attempts).unwrap_or(i32::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|row| column(row, "id")).collect()
+    }
+
+    async fn refund_attempts(&self, ids: &[Uuid]) -> Result<(), RepositoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE operator_escalation_codes SET failed_attempts = failed_attempts - 1 \
+             WHERE id = ANY($1) AND failed_attempts > 0",
+        )
+        .bind(ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn settle_failure(
+        &self,
+        ids: &[Uuid],
+        now: DateTime<Utc>,
+        max_failed_attempts: u32,
+    ) -> Result<Vec<OperatorEscalationCode>, RepositoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(&format!(
+            "UPDATE operator_escalation_codes SET invalidated_at = CASE \
+             WHEN invalidated_at IS NULL AND failed_attempts >= $3 THEN $2 \
+             ELSE invalidated_at END \
+             WHERE id = ANY($1) AND consumed_at IS NULL RETURNING {CODE_COLUMNS}"
+        ))
+        .bind(ids)
         .bind(now)
         .bind(i32::try_from(max_failed_attempts).unwrap_or(i32::MAX))
         .fetch_all(&self.pool)
@@ -488,18 +524,47 @@ impl OperatorEscalationRepository for InMemoryOperatorEscalationRepository {
         }
     }
 
-    async fn record_failure(
+    async fn reserve_attempts(
         &self,
         consumer_sub: &str,
+        now: DateTime<Utc>,
+        max_failed_attempts: u32,
+    ) -> Result<Vec<Uuid>, RepositoryError> {
+        let mut codes = self.codes.write().await;
+        let mut reserved = Vec::new();
+        for c in codes.values_mut() {
+            if c.consumer_sub == consumer_sub
+                && c.is_live(now)
+                && c.failed_attempts < max_failed_attempts
+            {
+                c.failed_attempts += 1;
+                reserved.push(c.id);
+            }
+        }
+        Ok(reserved)
+    }
+
+    async fn refund_attempts(&self, ids: &[Uuid]) -> Result<(), RepositoryError> {
+        let mut codes = self.codes.write().await;
+        for id in ids {
+            if let Some(c) = codes.get_mut(id) {
+                c.failed_attempts = c.failed_attempts.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+
+    async fn settle_failure(
+        &self,
+        ids: &[Uuid],
         now: DateTime<Utc>,
         max_failed_attempts: u32,
     ) -> Result<Vec<OperatorEscalationCode>, RepositoryError> {
         let mut codes = self.codes.write().await;
         let mut counted = Vec::new();
-        for c in codes.values_mut() {
-            if c.consumer_sub == consumer_sub && c.is_live(now) {
-                c.failed_attempts += 1;
-                if c.failed_attempts >= max_failed_attempts {
+        for id in ids {
+            if let Some(c) = codes.get_mut(id).filter(|c| c.consumed_at.is_none()) {
+                if c.invalidated_at.is_none() && c.failed_attempts >= max_failed_attempts {
                     c.invalidated_at = Some(now);
                 }
                 counted.push(c.clone());

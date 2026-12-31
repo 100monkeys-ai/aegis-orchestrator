@@ -214,21 +214,38 @@ impl OperatorEscalationService {
     /// Redeem `code` for `key` (D8, D10, D14). Success consumes the code and
     /// writes an escalation held by that key alone; any failure counts
     /// against every live code of the key's user (the Update's U3).
+    ///
+    /// The attempt is reserved on those codes before the guess is matched,
+    /// and only a code reserved may be consumed, so redemptions sent at once
+    /// test no more guesses against a code than its attempts (D8). A
+    /// success, or a refusal that counts no failure (V3, V5), gives the
+    /// reservations back; a failure keeps them.
     pub async fn redeem(
         &self,
         key: &RedeemingKey,
         code: &str,
     ) -> Result<OperatorEscalation, OperatorEscalationError> {
         let now = self.now();
+        let reserved = if key.has_stored_role {
+            Vec::new()
+        } else {
+            self.repo
+                .reserve_attempts(&key.user_id, now, self.config.code_max_failed_attempts)
+                .await?
+        };
         let matched = if !key.has_stored_role && is_code_shaped(code) {
             self.repo.find_code(&key.user_id, &hash_code(code)).await?
         } else {
             None
         };
         let failure = match matched {
-            Some(found) if found.is_live(now) => {
-                self.confirm_role_at_redemption(key, &found, now).await?;
+            Some(found) if found.is_live(now) && reserved.contains(&found.id) => {
+                if let Err(refused) = self.confirm_role_at_redemption(key, &found, now).await {
+                    self.repo.refund_attempts(&reserved).await?;
+                    return Err(refused);
+                }
                 if self.repo.consume_code(found.id, now).await? {
+                    self.repo.refund_attempts(&reserved).await?;
                     return self.start_escalation(key, &found, now).await;
                 }
                 OperatorEscalationError::InvalidCode
@@ -242,7 +259,7 @@ impl OperatorEscalationService {
             }
             _ => OperatorEscalationError::InvalidCode,
         };
-        self.record_failure(key, &failure, now).await?;
+        self.record_failure(key, &failure, &reserved, now).await?;
         Err(failure)
     }
 
@@ -330,17 +347,20 @@ impl OperatorEscalationService {
         Ok(escalation)
     }
 
+    /// Settle a failed redemption's reservations as failures (U3), and audit
+    /// it against each code counted.
     async fn record_failure(
         &self,
         key: &RedeemingKey,
         failure: &OperatorEscalationError,
+        reserved: &[Uuid],
         now: DateTime<Utc>,
     ) -> Result<(), OperatorEscalationError> {
-        let counted = if key.has_stored_role {
+        let counted = if reserved.is_empty() {
             Vec::new()
         } else {
             self.repo
-                .record_failure(&key.user_id, now, self.config.code_max_failed_attempts)
+                .settle_failure(reserved, now, self.config.code_max_failed_attempts)
                 .await?
         };
         let target = key.api_key_id.to_string();
@@ -699,6 +719,205 @@ mod tests {
         format!("{:06}", (n + 1) % 1_000_000)
     }
 
+    /// How many redemptions [`GatedRepo`] holds at `find_code` until all are
+    /// inside it.
+    const GATED: usize = 11;
+
+    /// A repository that holds every `find_code` until [`GATED`] redemptions
+    /// are inside it, so they all match before any of them is settled.
+    struct GatedRepo {
+        inner: InMemoryOperatorEscalationRepository,
+        entered: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Barrier,
+    }
+
+    #[async_trait::async_trait]
+    impl OperatorEscalationRepository for GatedRepo {
+        async fn insert_code(&self, code: &OperatorEscalationCode) -> Result<(), RepositoryError> {
+            self.inner.insert_code(code).await
+        }
+        async fn find_code(
+            &self,
+            consumer_sub: &str,
+            code_hash: &str,
+        ) -> Result<Option<OperatorEscalationCode>, RepositoryError> {
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.wait().await;
+            self.inner.find_code(consumer_sub, code_hash).await
+        }
+        async fn consume_code(
+            &self,
+            id: Uuid,
+            now: DateTime<Utc>,
+        ) -> Result<bool, RepositoryError> {
+            self.inner.consume_code(id, now).await
+        }
+        async fn invalidate_code(
+            &self,
+            id: Uuid,
+            now: DateTime<Utc>,
+        ) -> Result<bool, RepositoryError> {
+            self.inner.invalidate_code(id, now).await
+        }
+        async fn reserve_attempts(
+            &self,
+            consumer_sub: &str,
+            now: DateTime<Utc>,
+            max_failed_attempts: u32,
+        ) -> Result<Vec<Uuid>, RepositoryError> {
+            self.inner
+                .reserve_attempts(consumer_sub, now, max_failed_attempts)
+                .await
+        }
+        async fn refund_attempts(&self, ids: &[Uuid]) -> Result<(), RepositoryError> {
+            self.inner.refund_attempts(ids).await
+        }
+        async fn settle_failure(
+            &self,
+            ids: &[Uuid],
+            now: DateTime<Utc>,
+            max_failed_attempts: u32,
+        ) -> Result<Vec<OperatorEscalationCode>, RepositoryError> {
+            self.inner
+                .settle_failure(ids, now, max_failed_attempts)
+                .await
+        }
+        async fn insert_escalation(
+            &self,
+            escalation: &OperatorEscalation,
+        ) -> Result<(), RepositoryError> {
+            self.inner.insert_escalation(escalation).await
+        }
+        async fn find_escalation(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<OperatorEscalation>, RepositoryError> {
+            self.inner.find_escalation(id).await
+        }
+        async fn active_for_api_key(
+            &self,
+            api_key_id: Uuid,
+            now: DateTime<Utc>,
+        ) -> Result<Option<OperatorEscalation>, RepositoryError> {
+            self.inner.active_for_api_key(api_key_id, now).await
+        }
+        async fn active_for_system_sub(
+            &self,
+            system_sub: &str,
+            now: DateTime<Utc>,
+        ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+            self.inner.active_for_system_sub(system_sub, now).await
+        }
+        async fn active_system_subs(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<Vec<String>, RepositoryError> {
+            self.inner.active_system_subs(now).await
+        }
+        async fn end_escalation(
+            &self,
+            id: Uuid,
+            now: DateTime<Utc>,
+            reason: EscalationEndReason,
+            ended_by: &str,
+        ) -> Result<Option<OperatorEscalation>, RepositoryError> {
+            self.inner.end_escalation(id, now, reason, ended_by).await
+        }
+        async fn end_active_for_system_sub_by(
+            &self,
+            system_sub: &str,
+            now: DateTime<Utc>,
+            reason: EscalationEndReason,
+            ended_by: &str,
+        ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+            self.inner
+                .end_active_for_system_sub_by(system_sub, now, reason, ended_by)
+                .await
+        }
+        async fn end_active_for_api_key(
+            &self,
+            api_key_id: Uuid,
+            now: DateTime<Utc>,
+            reason: EscalationEndReason,
+        ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+            self.inner
+                .end_active_for_api_key(api_key_id, now, reason)
+                .await
+        }
+        async fn end_active_for_system_sub(
+            &self,
+            system_sub: &str,
+            now: DateTime<Utc>,
+            reason: EscalationEndReason,
+        ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+            self.inner
+                .end_active_for_system_sub(system_sub, now, reason)
+                .await
+        }
+        async fn end_expired(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<Vec<OperatorEscalation>, RepositoryError> {
+            self.inner.end_expired(now).await
+        }
+        async fn append_audit(&self, entry: &AdminAuditEntry) -> Result<(), RepositoryError> {
+            self.inner.append_audit(entry).await
+        }
+    }
+
+    /// ADR-129 D8, U3: redemptions sent at once test no more guesses against
+    /// a code than its five attempts. Ten wrong guesses are in flight when
+    /// the right code is sent: it is refused, and the code ends with five
+    /// failures counted and invalidated.
+    #[tokio::test]
+    async fn parallel_wrong_guesses_spend_at_most_the_codes_attempts() {
+        let repo = Arc::new(GatedRepo {
+            inner: InMemoryOperatorEscalationRepository::new(),
+            entered: std::sync::atomic::AtomicUsize::new(0),
+            gate: tokio::sync::Barrier::new(GATED),
+        });
+        let service = Arc::new(OperatorEscalationService::new(
+            repo.clone(),
+            OperatorEscalationConfig::default(),
+        ));
+        let minted = service
+            .mint(SYSTEM, CONSUMER, AegisRole::Operator)
+            .await
+            .unwrap();
+        let mut wrong_guesses = Vec::new();
+        for _ in 1..GATED {
+            let service = service.clone();
+            let guess = wrong(&minted.code);
+            wrong_guesses.push(tokio::spawn(async move {
+                service.redeem(&consumer_key(), &guess).await
+            }));
+        }
+        while repo.entered.load(std::sync::atomic::Ordering::SeqCst) < GATED - 1 {
+            tokio::task::yield_now().await;
+        }
+        let right = service.redeem(&consumer_key(), &minted.code).await;
+        for guess in wrong_guesses {
+            assert_eq!(
+                guess.await.unwrap(),
+                Err(OperatorEscalationError::InvalidCode)
+            );
+        }
+        assert_eq!(
+            right,
+            Err(OperatorEscalationError::InvalidCode),
+            "a guess sent behind five in flight must not redeem the code"
+        );
+        let stored = repo
+            .inner
+            .find_code(CONSUMER, &hash_code(&minted.code))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.failed_attempts, 5);
+        assert!(stored.invalidated_at.is_some());
+    }
+
     #[tokio::test]
     async fn redeem_starts_escalation_for_ttl_seconds() {
         let f = Fixture::new();
@@ -806,6 +1025,31 @@ mod tests {
             let _ = f.service.redeem(&key, &wrong(&minted.code)).await;
         }
         assert!(f.service.redeem(&key, &minted.code).await.is_ok());
+    }
+
+    /// A success counts nothing against the person's other live code (U3).
+    #[tokio::test]
+    async fn a_success_leaves_the_count_of_the_other_code() {
+        let f = Fixture::new();
+        let used = f
+            .service
+            .mint(SYSTEM, CONSUMER, AegisRole::Operator)
+            .await
+            .unwrap();
+        let other = f
+            .service
+            .mint(SYSTEM, CONSUMER, AegisRole::Operator)
+            .await
+            .unwrap();
+        assert!(f.service.redeem(&consumer_key(), &used.code).await.is_ok());
+        let stored = f
+            .repo
+            .find_code(CONSUMER, &hash_code(&other.code))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.failed_attempts, 0);
+        assert!(stored.invalidated_at.is_none());
     }
 
     #[tokio::test]

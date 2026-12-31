@@ -274,12 +274,29 @@ pub trait OperatorEscalationRepository: Send + Sync {
     /// code); `false` when it was no longer live.
     async fn invalidate_code(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, RepositoryError>;
 
-    /// Count one failure against every live code of `consumer_sub`; a code
-    /// reaching `max_failed_attempts` is invalidated. Returns the codes
-    /// counted, as they stand after the update (the Update's U3).
-    async fn record_failure(
+    /// Reserve one attempt on every live code of `consumer_sub` that has
+    /// fewer than `max_failed_attempts` counted, in one write, and answer
+    /// the codes reserved. A redemption reserves before it matches, and may
+    /// consume only a code it reserved, so redemptions sent at once test no
+    /// more guesses against a code than its attempts (D8 and the Update's
+    /// U3).
+    async fn reserve_attempts(
         &self,
         consumer_sub: &str,
+        now: DateTime<Utc>,
+        max_failed_attempts: u32,
+    ) -> Result<Vec<Uuid>, RepositoryError>;
+
+    /// Give back the attempt reserved on each of `ids`: the redemption
+    /// succeeded, or was refused without a failure counted (V3, V5).
+    async fn refund_attempts(&self, ids: &[Uuid]) -> Result<(), RepositoryError>;
+
+    /// Keep the attempts reserved on `ids` as one failure each (U3): each
+    /// code not consumed that has reached `max_failed_attempts` is
+    /// invalidated. Returns those codes as they stand after the update.
+    async fn settle_failure(
+        &self,
+        ids: &[Uuid],
         now: DateTime<Utc>,
         max_failed_attempts: u32,
     ) -> Result<Vec<OperatorEscalationCode>, RepositoryError>;
