@@ -3880,6 +3880,135 @@ mod tests {
         }
     }
 
+    /// A Docker Engine API stand-in whose container starts and whose image
+    /// already holds a file at the bootstrap's path: every exec exits 0, as
+    /// `test -f` does on a file that exists. It keeps the path and the body of
+    /// every archive put into the container.
+    async fn starting_engine(
+        socket: std::path::PathBuf,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        let archives = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = archives.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    if path.ends_with("/version") {
+                        (StatusCode::OK, "{}".to_string())
+                    } else if method == Method::GET && path.contains("/images/") {
+                        (
+                            StatusCode::OK,
+                            r#"{"Id":"sha256:0","Config":{"User":""}}"#.to_string(),
+                        )
+                    } else if path.ends_with("/containers/create") {
+                        (
+                            StatusCode::CREATED,
+                            r#"{"Id":"fake-container","Warnings":[]}"#.to_string(),
+                        )
+                    } else if path.ends_with("/containers/fake-container/start") {
+                        (StatusCode::NO_CONTENT, String::new())
+                    } else if path.ends_with("/containers/fake-container/exec") {
+                        (StatusCode::CREATED, r#"{"Id":"fake-exec"}"#.to_string())
+                    } else if path.ends_with("/exec/fake-exec/json") {
+                        (StatusCode::OK, r#"{"ExitCode":0}"#.to_string())
+                    } else if method == Method::PUT && path.ends_with("/archive") {
+                        seen.lock()
+                            .unwrap()
+                            .push((uri.query().unwrap_or("").to_string(), body.to_vec()));
+                        (StatusCode::OK, String::new())
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            r#"{"message":"not in the stand-in"}"#.to_string(),
+                        )
+                    }
+                }
+            },
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        archives
+    }
+
+    /// The archives put into a container spawned with `bootstrap_path`, when
+    /// the orchestrator's own bootstrap holds `script`.
+    async fn archives_of_a_spawn(
+        script: &str,
+        bootstrap_path: Option<String>,
+    ) -> Vec<(String, Vec<u8>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let archives = starting_engine(socket.clone()).await;
+        let bootstrap = dir.path().join("bootstrap.py");
+        std::fs::write(&bootstrap, script).unwrap();
+        let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            network_mode: None,
+            orchestrator_url: "http://127.0.0.1:9".to_string(),
+            nfs_server_host: None,
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        })
+        .await
+        .unwrap();
+        let mut config = sample_runtime_config();
+        config.bootstrap_path = bootstrap_path;
+        crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
+            .await
+            .expect("the container spawns");
+        let put = archives.lock().unwrap().clone();
+        put
+    }
+
+    /// ADR-027 D2 and ADR-044 (bootstrap options): every container runs the
+    /// orchestrator's bootstrap. A file the image already has at the default
+    /// path is replaced, never run in its place.
+    #[tokio::test]
+    async fn a_container_gets_the_orchestrators_bootstrap_whatever_its_image_holds() {
+        let script = "print('the orchestrator\'s own')\n";
+        let put = archives_of_a_spawn(script, None).await;
+
+        assert_eq!(put.len(), 1, "one archive is put: the bootstrap");
+        let (query, body) = &put[0];
+        assert!(
+            query.contains("bin"),
+            "it goes to the default path's directory: {query}"
+        );
+        let mut archive = tar::Archive::new(body.as_slice());
+        let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            entry.path().unwrap().to_string_lossy(),
+            "aegis-bootstrap",
+            "the archive holds the bootstrap"
+        );
+        assert_eq!(entry.header().mode().unwrap(), 0o755);
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        assert_eq!(content, script);
+    }
+
+    /// ADR-044 (bootstrap options): with `spec.advanced.bootstrap_path` the
+    /// image's own script runs, and nothing is put into the container.
+    #[tokio::test]
+    async fn a_container_with_its_own_bootstrap_path_is_given_none() {
+        let put = archives_of_a_spawn(
+            "print('never placed')\n",
+            Some("/opt/agent/bootstrap.py".to_string()),
+        )
+        .await;
+        assert!(put.is_empty(), "nothing is put: {} archives", put.len());
+    }
+
     fn sample_agent_container_body() -> bollard::models::ContainerCreateBody {
         super::agent_container_body(
             "python:3.11-slim".to_string(),
@@ -4303,67 +4432,10 @@ impl ContainerRuntime {
             })
     }
 
-    /// Copy bootstrap.py into a running container (if not already present)
+    /// Copy the orchestrator's bootstrap.py into a running container. Every
+    /// container without its own `bootstrap_path` runs this one (ADR-027 D2,
+    /// ADR-044), so a file its image has at that path is replaced.
     async fn copy_bootstrap_to_container(&self, container_id: &str) -> Result<(), RuntimeError> {
-        // First, check if bootstrap script already exists in the container
-        // (useful if using pre-built images with bootstrap baked in)
-        let check_exists = CreateExecOptions {
-            attach_stdout: Some(false),
-            attach_stderr: Some(false),
-            cmd: Some(vec![
-                "test".to_string(),
-                "-f".to_string(),
-                "/usr/local/bin/aegis-bootstrap".to_string(),
-            ]),
-            ..Default::default()
-        };
-
-        info!(target: "runtime_spawn", sub_step = "create_exec", container_id = %container_id);
-        let check_exec = self
-            .docker
-            .create_exec(container_id, check_exists)
-            .await
-            .map_err(|e| {
-                RuntimeError::SpawnFailed(format!("Failed to check for bootstrap script: {e}"))
-            })?;
-
-        let start_opts = StartExecOptions {
-            detach: false,
-            ..Default::default()
-        };
-
-        // Execute the test command
-        info!(target: "runtime_spawn", sub_step = "start_exec", container_id = %container_id);
-        let _ = self
-            .docker
-            .start_exec(&check_exec.id, Some(start_opts))
-            .await;
-
-        // Check exit code - 0 means file exists, non-zero means it doesn't
-        info!(target: "runtime_spawn", sub_step = "inspect_exec", container_id = %container_id);
-        let check_inspect = self
-            .docker
-            .inspect_exec(&check_exec.id)
-            .await
-            .map_err(|e| {
-                RuntimeError::SpawnFailed(format!("Failed to inspect bootstrap check: {e}"))
-            })?;
-
-        let exit_code = check_inspect.exit_code.unwrap_or(1);
-
-        if exit_code == 0 {
-            debug!(
-                container_id = container_id,
-                "Bootstrap script already exists in container, skipping copy"
-            );
-            return Ok(());
-        }
-
-        debug!(
-            container_id = container_id,
-            "Bootstrap script not found in container, copying from host"
-        );
-
         // Read bootstrap script content
         let bootstrap_content = std::fs::read(&self.bootstrap_script_path).map_err(|e| {
             RuntimeError::SpawnFailed(format!(
