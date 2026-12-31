@@ -323,8 +323,14 @@ async fn a_token_is_kept_for_the_rights_it_was_asked_for() {
     store(&vault, "The App", "11", "22").await.unwrap();
     let app = only_app(&vault).await;
     for _ in 0..2 {
-        assert_eq!(token(&vault, &app, "write").await.unwrap(), "a-writing-token");
-        assert_eq!(token(&vault, &app, "read").await.unwrap(), "a-reading-token");
+        assert_eq!(
+            token(&vault, &app, "write").await.unwrap(),
+            "a-writing-token"
+        );
+        assert_eq!(
+            token(&vault, &app, "read").await.unwrap(),
+            "a-reading-token"
+        );
     }
     write.assert_async().await;
     read.assert_async().await;
@@ -444,12 +450,10 @@ async fn answers_for(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_is_planned_with_a_token_for_no_other() {
     let one = STATE.replace("site: web", "repo: web");
-    let of = |owner: &str, name: &str| {
-        json!({ "name": name, "full_name": format!("{owner}/{name}") })
-    };
-    let selected = |all: Vec<Value>| {
-        json!({ "repository_selection": "selected", "repositories": all })
-    };
+    let of =
+        |owner: &str, name: &str| json!({ "name": name, "full_name": format!("{owner}/{name}") });
+    let selected =
+        |all: Vec<Value>| json!({ "repository_selection": "selected", "repositories": all });
     let alone = |name: &str| selected(vec![of("acme", name)]);
     for (given, used) in [
         (alone("web"), true),
@@ -514,10 +518,18 @@ async fn a_card_says_when_a_token_is_for_every_repository() {
         "repositories": [{ "name": "web", "full_name": "acme/web" }],
     });
     answers_for(&mut server, "web", "a-token", &alone).await;
-    let t = repositories(&server.url(), &STATE.replace("site: web", "repo: web"), "repo").await;
+    let t = repositories(
+        &server.url(),
+        &STATE.replace("site: web", "repo: web"),
+        "repo",
+    )
+    .await;
     let app = store(&t.vault, "The App", "11", "22").await.unwrap();
     let card = t.card_of(naming(&app)).await.unwrap();
-    assert!(!card["plan"].to_string().contains("every repository"), "{card}");
+    assert!(
+        !card["plan"].to_string().contains("every repository"),
+        "{card}"
+    );
 }
 
 /// A person's own apply, outside of any run, uses the key too.
@@ -650,7 +662,9 @@ impl CredentialBindingRepository for Changing {
     ) -> anyhow::Result<Option<UserCredentialBinding>> {
         let found = self.all.find_by_id(id).await?;
         let first = !self.read.swap(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(mut other) = found.clone().filter(|_| first && self.what == Meanwhile::Replaced)
+        if let Some(mut other) = found
+            .clone()
+            .filter(|_| first && self.what == Meanwhile::Replaced)
         {
             other.metadata.app = Some(AppSettings::checked("11", "44").unwrap());
             other.updated_at += chrono::Duration::milliseconds(1);
@@ -753,7 +767,12 @@ async fn a_replacement_is_stored_only_over_the_connection_it_read() {
         ),
         "{refused}"
     );
-    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.metadata.app.unwrap().installation_id, "44");
 }
 
@@ -769,7 +788,12 @@ async fn a_connection_renamed_while_its_key_is_replaced_keeps_both() {
         .await
         .expect("only its name changed")
         .expect("it is still there");
-    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .unwrap();
     for binding in [&replaced, &kept] {
         assert_eq!(binding.metadata.label, "Renamed");
         let app = binding.metadata.app.as_ref().unwrap();
@@ -794,7 +818,12 @@ async fn a_new_key_without_its_installation_is_told_and_audited() {
         told.to_string().starts_with("The new key is in the vault"),
         "{told}"
     );
-    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.metadata.app.unwrap().installation_id, "44");
     assert_eq!(changing.replaced_keys().await, 1);
 }
@@ -968,7 +997,12 @@ async fn a_replacement_without_an_answer_ends_the_standing_choices_too() {
         .replace_app_connection(USER, &tenant(), &stored.id, the_key("11", "33"))
         .await
         .expect_err("the last save was not answered");
-    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.metadata.app.unwrap().installation_id, "33");
     assert!(changing.always.lock().unwrap().is_none(), "none was made");
     let standing = choices.list_active_policies(&tenant(), USER).await.unwrap();
@@ -990,7 +1024,12 @@ async fn a_second_try_ends_the_standing_choices_that_the_first_could_not() {
         .replace_app_connection(USER, &tenant(), &stored.id, the_key("11", "33"))
         .await
         .expect_err("the choices could not be ended");
-    let kept = vault.bindings.find_by_id(&stored.id).await.unwrap().unwrap();
+    let kept = vault
+        .bindings
+        .find_by_id(&stored.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.metadata.app.unwrap().installation_id, "33");
     let standing = choices.list_active_policies(&tenant(), USER).await.unwrap();
     assert_eq!(standing.len(), 1, "{standing:?}");
@@ -1022,7 +1061,10 @@ async fn a_replaced_key_ends_the_standing_choices_of_its_connection() {
             .replace_app_connection(USER, &tenant(), &id, the_key("11", installation))
             .await
             .unwrap();
-        let standing = policies.list_active_policies(&tenant(), USER).await.unwrap();
+        let standing = policies
+            .list_active_policies(&tenant(), USER)
+            .await
+            .unwrap();
         assert_eq!(standing.len(), 1, "{installation}: {standing:?}");
         assert_eq!(standing[0].binding_id, Some(other.0.to_string()));
     }
@@ -1046,7 +1088,9 @@ async fn an_id_is_digits_and_a_redirect_is_not_followed() {
     let vault = Shared::new().member(&server.url());
     for bad in ["1/../2", "", "12a", " 1", "123456789012345678901"] {
         for (app, installation) in [("11", bad), (bad, "22")] {
-            let refused = store(&vault, "The App", app, installation).await.unwrap_err();
+            let refused = store(&vault, "The App", app, installation)
+                .await
+                .unwrap_err();
             assert!(
                 matches!(
                     refused.downcast_ref::<CredentialError>(),
@@ -1112,7 +1156,12 @@ async fn no_general_way_stores_replaces_shares_or_reads_an_apps_key() {
             api_key_value: SensitiveString::new("a value"),
             credential_type,
         };
-        only(service.store_api_key(by_the_general_route).await.unwrap_err());
+        only(
+            service
+                .store_api_key(by_the_general_route)
+                .await
+                .unwrap_err(),
+        );
     }
 
     let app = store(&vault, "The App", "11", "22").await.unwrap();

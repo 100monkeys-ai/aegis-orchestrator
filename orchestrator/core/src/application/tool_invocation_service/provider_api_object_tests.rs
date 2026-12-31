@@ -123,7 +123,11 @@ impl Kept {
                 (200, Some(group.clone()))
             }
             "groups/projects" => {
-                let all = if page == 1 { self.projects.clone() } else { vec![] };
+                let all = if page == 1 {
+                    self.projects.clone()
+                } else {
+                    vec![]
+                };
                 let count = self.counted.unwrap_or(self.projects.len() as u64);
                 (200, Some(json!({ "projects": all, "total_count": count })))
             }
@@ -211,7 +215,13 @@ async fn an_object_is_found_by_its_name_and_written_by_its_number() {
     let (t, _) = group_node(Kept::drifted()).await;
     let plan = t.act("plan", json!({})).await;
     let diff = said(&plan);
-    for part in ["id 2", "add docs (id 6)", "remove old (id 7)", "add b", "remove c"] {
+    for part in [
+        "id 2",
+        "add docs (id 6)",
+        "remove old (id 7)",
+        "add b",
+        "remove c",
+    ] {
         assert!(diff.contains(part), "{part}: {plan}");
     }
     assert!(writes(&t).is_empty());
@@ -246,10 +256,36 @@ async fn a_list_that_is_not_whole_or_not_clear_creates_nothing() {
     ];
     let one = vec![json!({ "id": 1, "name": "other" })];
     for (kept, why) in [
-        (Kept { groups: two, ..Kept::default() }, "2, 3"),
-        (Kept { groups: one, down: Some("groups/list"), ..Kept::default() }, "500"),
-        (Kept { endless: true, ..Kept::default() }, "50 pages"),
-        (Kept { endless: true, long_names: true, ..Kept::default() }, "longer list"),
+        (
+            Kept {
+                groups: two,
+                ..Kept::default()
+            },
+            "2, 3",
+        ),
+        (
+            Kept {
+                groups: one,
+                down: Some("groups/list"),
+                ..Kept::default()
+            },
+            "500",
+        ),
+        (
+            Kept {
+                endless: true,
+                ..Kept::default()
+            },
+            "50 pages",
+        ),
+        (
+            Kept {
+                endless: true,
+                long_names: true,
+                ..Kept::default()
+            },
+            "longer list",
+        ),
     ] {
         let (t, _) = group_node(kept).await;
         let apply = t.act("apply", json!({})).await;
@@ -452,7 +488,10 @@ fn guarded() -> (Kept, Value, String) {
 /// The plan on `card`, line by line.
 fn shown_plan(card: &Value) -> String {
     let lines = card["plan"].as_array().unwrap().iter();
-    lines.map(|line| line.as_str().unwrap()).collect::<Vec<_>>().join("\n")
+    lines
+        .map(|line| line.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A yes covers the values its card showed, not only the names of their fields.
@@ -485,7 +524,11 @@ async fn no_name_pushes_what_a_write_leaves_out_off_the_card() {
     kept.groups[0]["rules"][0]["a".repeat(3_000)] = json!(true);
     let (t, kept) = node(kept, registration, &state).await;
     let plan = shown_plan(&t.card().await);
-    for part in ["leaves out 2 fields", "rules.0.parameters", "{\"reviews\":1}"] {
+    for part in [
+        "leaves out 2 fields",
+        "rules.0.parameters",
+        "{\"reviews\":1}",
+    ] {
         assert!(plan.contains(part), "{part}: {plan}");
     }
 
@@ -567,7 +610,10 @@ async fn an_apply_that_finds_another_object_than_its_card_changes_nothing() {
         let (t, kept) = group_node(Kept::drifted()).await;
         let card = t.card().await;
         let plan = card["plan"].to_string();
-        assert!(plan.contains("id 2") && plan.contains("docs (id 6)"), "{plan}");
+        assert!(
+            plan.contains("id 2") && plan.contains("docs (id 6)"),
+            "{plan}"
+        );
         change(&mut kept.lock().unwrap());
         let apply = t.act("apply", card).await;
         if what == "nothing" {
@@ -594,7 +640,10 @@ async fn an_apply_tells_the_value_of_a_field_its_plan_did_not_see() {
     kept.groups[1].as_object_mut().unwrap().remove("visible");
     let (t, kept) = group_node(kept).await;
     let card = t.card().await;
-    assert!(card["plan"].to_string().contains("not checked: visible"), "{card}");
+    assert!(
+        card["plan"].to_string().contains("not checked: visible"),
+        "{card}"
+    );
     kept.lock().unwrap().groups[1]["visible"] = json!("everyone");
     let apply = t.act("apply", card).await;
     assert_eq!(apply["changed"], 1, "{apply}");
@@ -628,7 +677,10 @@ async fn a_field_the_answer_lacks_is_not_checked_and_never_in_place() {
     assert_eq!(plan["resources"][0]["status"], "changed", "{plan}");
     let diff = said(&plan);
     assert!(diff.contains("not checked: visible"), "{diff}");
-    assert!(diff.contains("selected") && !diff.contains("would set"), "{diff}");
+    assert!(
+        diff.contains("selected") && !diff.contains("would set"),
+        "{diff}"
+    );
     let apply = t.act("apply", json!({})).await;
     assert_eq!(apply["changed"], 1, "{apply}");
     assert_eq!(writes(&t)[0].1["visible"], "selected");

@@ -87,12 +87,7 @@ impl Hosting {
         Self::with_vault(stub, registration, state, vault).await
     }
 
-    async fn with_vault(
-        stub: StubGateway,
-        registration: Value,
-        state: &str,
-        vault: Vault,
-    ) -> Self {
+    async fn with_vault(stub: StubGateway, registration: Value, state: &str, vault: Vault) -> Self {
         let (url, tls, shutdown) = serve_tls(stub.clone()).await;
         std::mem::forget(shutdown);
         let mut h = harness(Setup {
@@ -255,11 +250,7 @@ async fn a_kind_of_an_api_is_read_and_written_with_the_chosen_connection() {
 /// The newest is never taken: a refusal names what would fit instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_no_connection_of_the_persons_own_chosen_nothing_is_sent() {
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     let mine = t.connect(USER, "mine-value").await;
     let plan = t.act("plan", json!({})).await;
     let why = plan["resources"][0]["diff"].as_str().unwrap();
@@ -337,11 +328,7 @@ async fn a_registration_is_checked_at_each_call_too() {
     assert!(t.calls().is_empty());
 
     // An API of another provider than the registration's.
-    let t = Hosting::new(
-        hosting("another", 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting("another", 404, None), registration(Some(PROVIDER))).await;
     let chosen = t.connect(USER, "chosen-value").await;
     t.h.choose(PROVIDER, chosen);
     let plan = t.act("plan", json!({})).await;
@@ -375,11 +362,7 @@ async fn a_card_names_each_resource_it_has_no_plan_for() {
 /// A yes is to the calls its card was made for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approved_apply_makes_only_the_calls_it_was_approved_for() {
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     let chosen = t.connect(USER, "chosen-value").await;
     t.h.choose(PROVIDER, chosen);
     let card = t.card().await;

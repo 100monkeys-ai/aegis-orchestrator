@@ -211,7 +211,8 @@ impl ToolInvocationService {
             Ok(grant) => grant,
             Err(e) => return refused(e),
         };
-        if !self.belongs_to(person, tenant).await || self.denies_a_read(tenant, person, &grant).await
+        if !self.belongs_to(person, tenant).await
+            || self.denies_a_read(tenant, person, &grant).await
         {
             return refused(why);
         }
@@ -233,7 +234,14 @@ impl ToolInvocationService {
         }) {
             return pending(json!(same.id.to_string()));
         }
-        let summary = ["provider", "server", "address", "credential", "reads", "warning"];
+        let summary = [
+            "provider",
+            "server",
+            "address",
+            "credential",
+            "reads",
+            "warning",
+        ];
         let outcome = approvals
             .gate(GatedCall {
                 tenant_id: tenant,

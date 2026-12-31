@@ -3096,7 +3096,8 @@ async fn workflow_execution_tools_list_and_get() {
             workflow_execution_repo,
             workflow_repo,
             Arc::new(
-                crate::infrastructure::repositories::postgres_step_logs::InMemoryStepLogs::default(),
+                crate::infrastructure::repositories::postgres_step_logs::InMemoryStepLogs::default(
+                ),
             ),
         ),
     ));
@@ -5869,11 +5870,10 @@ async fn an_attachment_in_a_team_is_read_by_its_owner() {
         let (team, files) = (team.clone(), files.clone());
         async move {
             let args = serde_json::json!({ "volume_id": id.to_string(), "path": "upload.txt" });
-            let answered = super::attachments::invoke_aegis_attachment_read_tool(
-                &files, &team, person, &args,
-            )
-            .await
-            .expect("answered");
+            let answered =
+                super::attachments::invoke_aegis_attachment_read_tool(&files, &team, person, &args)
+                    .await
+                    .expect("answered");
             let ToolInvocationResult::Direct(answer) = answered else {
                 panic!("expected a direct answer");
             };
@@ -9950,7 +9950,9 @@ async fn runtime_list_answers_only_the_language_asked_for() {
             complaints.push(format!("{language} answers {pairs:?}"));
         }
         if answer["custom_runtime_supported"] != true {
-            complaints.push(format!("{language}: a custom runtime is not said to be allowed"));
+            complaints.push(format!(
+                "{language}: a custom runtime is not said to be allowed"
+            ));
         }
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));

@@ -310,10 +310,7 @@ async fn an_agent_of_a_proposed_or_a_shadow_run_opens_only_its_runs_files() {
                 json!({ "volume_id": kept, "path": "/notes.txt", "content": "second" }),
             ),
             ("aegis.file.read", notes.clone()),
-            (
-                "aegis.file.list",
-                json!({ "volume_id": kept, "path": "/" }),
-            ),
+            ("aegis.file.list", json!({ "volume_id": kept, "path": "/" })),
             (
                 "aegis.file.mkdir",
                 json!({ "volume_id": kept, "path": "/new" }),

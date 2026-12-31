@@ -246,14 +246,12 @@ impl ToolInvocationService {
             policy: None,
         });
         self.authorize_gateway_request(&mut request).await?;
-        let answer = tokio::time::timeout(
-            GATEWAY_INVOKE_TIMEOUT,
-            client.call_api_operation(request),
-        )
-        .await
-        .map_err(|_| timed_out("call_api_operation"))?
-        .map_err(|status| gateway_refusal("call_api_operation", operation, &status))?
-        .into_inner();
+        let answer =
+            tokio::time::timeout(GATEWAY_INVOKE_TIMEOUT, client.call_api_operation(request))
+                .await
+                .map_err(|_| timed_out("call_api_operation"))?
+                .map_err(|status| gateway_refusal("call_api_operation", operation, &status))?
+                .into_inner();
         let body = answer
             .body_json
             .map(|body| serde_json::from_str(&body))

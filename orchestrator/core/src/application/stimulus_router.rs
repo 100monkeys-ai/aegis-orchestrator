@@ -588,8 +588,7 @@ impl StartHold {
     }
 }
 
-const TAKEN_OVER: &str =
-    "its idempotency key was taken over by a later call while it was starting";
+const TAKEN_OVER: &str = "its idempotency key was taken over by a later call while it was starting";
 
 /// Runs `work` to its end though its caller stops waiting for it.
 ///
@@ -936,9 +935,7 @@ impl InMemoryStimulusReceipts {
         change: impl FnOnce(&mut HeldReceipt) + Send,
     ) -> bool {
         match self.held.lock().await.get_mut(key) {
-            Some(entry)
-                if entry.holder.stimulus_id == stimulus_id && entry.execution.is_none() =>
-            {
+            Some(entry) if entry.holder.stimulus_id == stimulus_id && entry.execution.is_none() => {
                 change(entry);
                 true
             }

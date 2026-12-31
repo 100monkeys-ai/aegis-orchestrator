@@ -299,7 +299,11 @@ fn says_fork(input: &serde_json::Value) -> bool {
 
 /// Write into `input` that `member` holds the run, whose steps go there.
 fn held_by(member: NodeId, input: &mut serde_json::Value) {
-    write_own(EDGE_RUN_MEMBER_INPUT_KEY, serde_json::json!(member.0), input);
+    write_own(
+        EDGE_RUN_MEMBER_INPUT_KEY,
+        serde_json::json!(member.0),
+        input,
+    );
 }
 
 /// Write `value` into a run's `input` under `key`, which is core's own.
@@ -2924,7 +2928,10 @@ mod tests {
             ("a shadow by its token", json!({}), shadow, true),
             ("of the trunk", json!({}), trunk, false),
         ] {
-            for (key, value) in [("repositories", &repositories), ("attachments", &attachments)] {
+            for (key, value) in [
+                ("repositories", &repositories),
+                ("attachments", &attachments),
+            ] {
                 // A trunk's repositories need a repository service.
                 if !held && key == "repositories" {
                     continue;

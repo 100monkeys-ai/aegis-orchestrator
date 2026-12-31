@@ -678,10 +678,9 @@ async fn a_card_says_no_connection_only_of_a_run_that_was_read() {
     of_no_run.execution_id = ExecutionId::new();
     assert_eq!(w.h.service.connections_of(&of_no_run).await, None);
 
-    w.h.service = w
-        .h
-        .service
-        .with_workflow_execution_repo(Arc::new(UnreadRuns));
+    w.h.service =
+        w.h.service
+            .with_workflow_execution_repo(Arc::new(UnreadRuns));
     assert_eq!(w.h.service.connections_of(&card).await, None);
     let answer = w.h.service.run_approved_call(&card).await;
     assert!(answer.is_err(), "{answer:?}");

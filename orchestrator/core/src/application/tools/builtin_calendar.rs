@@ -963,7 +963,11 @@ impl<T> Earliest<T> {
         let key = (time, self.given);
         self.given += 1;
         if self.held.len() > self.limit {
-            if self.held.last_key_value().is_some_and(|(last, _)| key > *last) {
+            if self
+                .held
+                .last_key_value()
+                .is_some_and(|(last, _)| key > *last)
+            {
                 return;
             }
             self.held.pop_last();
@@ -1707,14 +1711,7 @@ mod tests {
     fn a_list_keeps_only_the_earliest_events() {
         let mut earliest = Earliest::new(2);
         let mut made = Vec::new();
-        let coming = [
-            ("e", 5),
-            ("a", 1),
-            ("d", 4),
-            ("a2", 1),
-            ("z", 9),
-            ("b", 2),
-        ];
+        let coming = [("e", 5), ("a", 1), ("d", 4), ("a2", 1), ("z", 9), ("b", 2)];
         for (name, hour) in coming {
             earliest.give(now() + ChronoDuration::hours(hour), || {
                 made.push(name);

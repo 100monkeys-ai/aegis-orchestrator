@@ -288,7 +288,10 @@ async fn an_agent_of_a_schedule_is_held_as_the_run_that_changed_it() {
         let of_another = agent.beside(Some(another), json!({}));
         agent.on_record_with(&[&of_the_run, &of_another]);
 
-        assert!(agent.is_refused("aegis.git.list", json!({})).await, "{sent}");
+        assert!(
+            agent.is_refused("aegis.git.list", json!({})).await,
+            "{sent}"
+        );
         for (other, refused) in [(&of_the_run, false), (&of_another, true)] {
             let args = json!({ "execution_id": other.id.to_string(), "path": "notes.txt" });
             assert_eq!(agent.is_refused(FILE, args).await, refused, "{sent}");

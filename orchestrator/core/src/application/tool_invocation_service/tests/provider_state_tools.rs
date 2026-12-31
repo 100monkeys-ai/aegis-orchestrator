@@ -811,7 +811,14 @@ async fn an_apply_one_person_approved_is_not_anothers() {
         async move { call_in_team(svc, sub, team, &tool, state).await }
     };
     let args = json!({ "registration": labels() });
-    let put = call_in_team(&svc, ALICE, &team, "aegis.provider_state.provider.put", args).await;
+    let put = call_in_team(
+        &svc,
+        ALICE,
+        &team,
+        "aegis.provider_state.provider.put",
+        args,
+    )
+    .await;
     assert_eq!(put["provider"]["scope"], "workspace", "{put}");
     let args = json!({ "manifest_yaml": LABELS });
     let saved = call_in_team(&svc, ALICE, &team, "aegis.provider_state.create", args).await;
@@ -1692,7 +1699,10 @@ async fn a_machines_apply_nobody_answered_is_refused_when_the_role_cannot_be_rea
             )
             .await,
     );
-    assert!(sentence_of(&answer).contains("could not be read"), "{answer}");
+    assert!(
+        sentence_of(&answer).contains("could not be read"),
+        "{answer}"
+    );
     assert!(answer.get("resources").is_none(), "{answer}");
 }
 

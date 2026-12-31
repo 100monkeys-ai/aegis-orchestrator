@@ -3827,16 +3827,31 @@ mod tests {
             std::env::temp_dir().join(format!("aegis-hung-step-{}.sock", uuid::Uuid::new_v4()));
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind the engine socket");
         let engine = tokio::spawn(async move {
-            let (mut conn, _) = listener.accept().await.expect("the attach");
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(conn.read_u8().await.expect("the attach's head"));
-            }
-            let reply = "HTTP/1.1 101 UPGRADED\r\nContent-Type: tcp\r\nConnection: Upgrade\r\nUpgrade: application/vnd.docker.multiplexed-stream\r\n\r\n";
-            conn.write_all(reply.as_bytes()).await.expect("the reply");
-            conn.write_all(&frame(b"test 1 ok\n")).await.expect("output");
             // The step hangs: its output stays open and nothing more comes.
-            std::future::pending::<()>().await;
+            let mut hung = Vec::new();
+            loop {
+                let (mut conn, _) = listener.accept().await.expect("a request");
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(conn.read_u8().await.expect("the request's head"));
+                }
+                if String::from_utf8_lossy(&head).contains("/attach") {
+                    let reply = "HTTP/1.1 101 UPGRADED\r\nContent-Type: tcp\r\nConnection: Upgrade\r\nUpgrade: application/vnd.docker.multiplexed-stream\r\n\r\n";
+                    conn.write_all(reply.as_bytes()).await.expect("the reply");
+                    conn.write_all(&frame(b"test 1 ok\n"))
+                        .await
+                        .expect("output");
+                    hung.push(conn);
+                    continue;
+                }
+                // The client asks for the container's TTY setting too.
+                let body = r#"{"Config":{"Tty":false}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(reply.as_bytes()).await.expect("the answer");
+            }
         });
         let docker = bollard::Docker::connect_with_unix(
             socket.to_str().expect("a UTF-8 socket path"),

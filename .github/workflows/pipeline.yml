@@ -59,6 +59,13 @@ jobs:
         # annotations of its job.
         run: scripts/ci/say-why.sh formatter "Check formatting" cargo fmt --all -- --check
 
+      - name: Formatting that had no room above
+        if: failure()
+        working-directory: aegis-orchestrator
+        env:
+          SAY_WHY_SKIP: '8'
+        run: scripts/ci/say-why.sh formatter "Check formatting" cargo fmt --all -- --check
+
   clippy:
     name: Clippy
     runs-on: ubuntu-22.04

@@ -110,10 +110,7 @@ fn code(answer: &Result<Value, SealSessionError>) -> Option<&'static str> {
 
 /// True when `answer` is one of the two answers of the team read.
 fn refused_by_the_team(answer: &Result<Value, SealSessionError>) -> bool {
-    matches!(
-        code(answer),
-        Some("COLONY_SUSPENDED" | "NOT_A_TEAM_MEMBER")
-    )
+    matches!(code(answer), Some("COLONY_SUSPENDED" | "NOT_A_TEAM_MEMBER"))
 }
 
 /// What the log is shown for a call the team read refused: the session as

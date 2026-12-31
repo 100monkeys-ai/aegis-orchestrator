@@ -178,6 +178,27 @@ TXT
   [ $((shown + left)) -eq 900 ]
 }
 
+@test "a later step tells what the first had no room for" {
+  line="$(printf 'x%.0s' {1..500})"
+  for i in {1..80}; do
+    printf 'Diff in src/file%s.rs:1:\n-%s\n+y\n' "$i" "$line"
+  done >"$dir/text"
+
+  CODE=1 run "$why" formatter 'Check formatting' "$dir/command"
+  said="$(grep '^::error' <<<"$output")"
+  [ "$(wc -l <<<"$said")" -eq 8 ]
+  grep -q 'src/file1\.rs' <<<"$said"
+  grep -q 'left out here' <<<"$said"
+  ! grep -q 'src/file80\.rs' <<<"$said" || false
+
+  SAY_WHY_SKIP=8 CODE=1 run "$why" formatter 'Check formatting' "$dir/command"
+  [ "$status" -eq 1 ]
+  said="$(grep '^::error' <<<"$output")"
+  grep -q 'src/file80\.rs' <<<"$said"
+  ! grep -q 'src/file1\.rs' <<<"$said" || false
+  ! grep -q 'left out here' <<<"$said" || false
+}
+
 @test "the pipeline runs with it what a red run has to explain" {
   file="$root/.github/workflows/pipeline.yml"
   grep -qF 'say-why.sh formatter "Check formatting" cargo fmt --all -- --check' "$file"

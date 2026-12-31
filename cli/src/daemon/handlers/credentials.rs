@@ -5795,6 +5795,8 @@ mod own_mcp_route_tests {
     const ADMIN: &str = "own-mcp-route-admin";
     const MEMBER: &str = "own-mcp-route-member";
     const OUTSIDER: &str = "own-mcp-route-outsider";
+    /// Another administrator of the team, who sends no request.
+    const KEY_OWNER: &str = "tenant-key-owner-sub";
     const SCOPES: &str =
         "credential:read credential:create credential:delete credential:rotate credential:grant";
     const URL: &str = "https://mcp.example.com/mcp";
@@ -5876,6 +5878,7 @@ mod own_mcp_route_tests {
         let memberships = Arc::new(InMemoryMemberships::default());
         for (user, role) in [
             (ADMIN, MembershipRole::Admin),
+            (KEY_OWNER, MembershipRole::Admin),
             (MEMBER, MembershipRole::Member),
         ] {
             memberships
@@ -6312,7 +6315,7 @@ mod own_mcp_route_tests {
         let id = vault
             .service
             .store_api_key(StoreApiKeyCommand {
-                owner_user_id: "tenant-key-owner-sub".into(),
+                owner_user_id: KEY_OWNER.into(),
                 tenant_id: vault.team.tenant_id.clone(),
                 provider: CredentialProvider::new("openai"),
                 label: "the tenant's key".into(),

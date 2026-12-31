@@ -324,8 +324,7 @@ impl<'a> ApiCalls<'a> {
         let count = total
             .and_then(|total| answer.body.as_ref()?.get(total))
             .and_then(Value::as_u64);
-        let page =
-            entries(answer.body, items).map_err(|why| format!("{}: {why}", operation.id))?;
+        let page = entries(answer.body, items).map_err(|why| format!("{}: {why}", operation.id))?;
         Ok((page, count))
     }
 

@@ -28,7 +28,8 @@ use crate::infrastructure::seal_gateway_proto::gateway_invocation_service_server
 use crate::infrastructure::seal_gateway_proto::{
     ApiOperation, CallApiOperationRequest as PbCallApiOperationRequest, CallApiOperationResponse,
     CredentialKind, DescribeApiRequest, DescribeApiResponse, ExploreApiRequest, ExploreApiResponse,
-    InvokeCliRequest as PbInvokeCliRequest, InvokeCliResponse, InvokeToolRequest as PbInvokeToolRequest, InvokeToolResponse,
+    InvokeCliRequest as PbInvokeCliRequest, InvokeCliResponse,
+    InvokeToolRequest as PbInvokeToolRequest, InvokeToolResponse,
     InvokeWorkflowRequest as PbInvokeWorkflowRequest, InvokeWorkflowResponse,
     ListToolsRequest as PbListToolsRequest, ListToolsResponse, ToolSummary,
 };
@@ -4621,7 +4622,11 @@ async fn a_refusal_names_connections_only_while_the_person_is_in_the_team() {
         told.push(refusal.message);
     }
     for label in ["first label", "second label"] {
-        assert!(told[0].contains(label), "a member was not told: {}", told[0]);
+        assert!(
+            told[0].contains(label),
+            "a member was not told: {}",
+            told[0]
+        );
         assert!(!told[1].contains(label), "told after: {}", told[1]);
     }
     assert!(stub.received.lock().unwrap().tools.is_empty());
@@ -7532,11 +7537,11 @@ enum Yes {
 async fn own_server_state_runs(h: Harness, acts: &[&str], yes: Yes) -> Vec<Value> {
     use crate::application::provider_state_service::ProviderStateService;
     use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity, ZaruTier};
-    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
-    use crate::domain::provider_state::InMemoryProviderStateRepository;
     use crate::domain::provider_read_confirmation::{
         InMemoryReadConfirmationRepository, ReadGrant, READ_CALLED_ACTION,
     };
+    use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+    use crate::domain::provider_state::InMemoryProviderStateRepository;
     let confirmations = Arc::new(InMemoryReadConfirmationRepository::default());
     let states = Arc::new(
         ProviderStateService::new(
@@ -8683,10 +8688,7 @@ impl crate::application::profile_service::RunProfiles for AcmeWithoutConnection 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile_with_no_connection_of_the_server_calls_none_of_its_name() {
     let mut two = two_servers_of_one_name().await;
-    two.h.service = two
-        .h
-        .service
-        .with_profiles(Arc::new(AcmeWithoutConnection));
+    two.h.service = two.h.service.with_profiles(Arc::new(AcmeWithoutConnection));
     let refused = two
         .call(
             json!({ "query": "q" }),
@@ -8852,7 +8854,8 @@ impl ReadingProfile {
         &self,
         person: Option<&str>,
         id: uuid::Uuid,
-    ) -> Result<Option<CredentialBindingId>, crate::application::profile_service::ProfileError> {
+    ) -> Result<Option<CredentialBindingId>, crate::application::profile_service::ProfileError>
+    {
         if id != self.id || person != Some(USER) {
             return Err(crate::application::profile_service::ProfileError::NotFound);
         }

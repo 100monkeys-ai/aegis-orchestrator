@@ -103,7 +103,9 @@ impl VaultDeleteQueue for Queue {
     async fn complete(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
         let mut rows = self.rows.lock().unwrap();
         let before = rows.len();
-        rows.retain(|r| r.pending.id != id || r.pending.late_until.is_some_and(|until| until > now));
+        rows.retain(|r| {
+            r.pending.id != id || r.pending.late_until.is_some_and(|until| until > now)
+        });
         Ok(rows.len() < before)
     }
     async fn retry_later(&self, id: Uuid, error: &str, next: DateTime<Utc>) -> anyhow::Result<()> {

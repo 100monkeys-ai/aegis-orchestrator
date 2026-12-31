@@ -33,10 +33,7 @@ const BINDING: Uuid = Uuid::from_u128(2);
 
 /// The person's own server as the vault holds it, and one that can change.
 /// With the flag, its secret is replaced while a call is being made out.
-struct Vault(
-    parking_lot::Mutex<OwnServer>,
-    std::sync::atomic::AtomicBool,
-);
+struct Vault(parking_lot::Mutex<OwnServer>, std::sync::atomic::AtomicBool);
 
 #[async_trait::async_trait]
 impl ToolCredentialSource for Vault {
@@ -283,7 +280,11 @@ async fn storing_a_provider_on_an_own_server_asks_its_person_once() {
     assert_eq!(card.arguments["address"], "https://mcp.example.com/");
     assert_eq!(card.arguments["credential"], "Work");
     assert_eq!(card.arguments["reads"][0]["tool"], "get_label");
-    assert!(card.summary.contains("without asking you again"), "{}", card.summary);
+    assert!(
+        card.summary.contains("without asking you again"),
+        "{}",
+        card.summary
+    );
 
     assert!(f.refused(Some(ALICE)).await.is_some(), "no yes yet");
     // The same question again is the same card.
@@ -338,8 +339,12 @@ async fn a_changed_server_or_tool_asks_again() {
     type Change = fn(&mut OwnServer);
     let changes: [(&str, Change); 4] = [
         // The same connection, with another secret in it.
-        ("secret", |o| o.secret_replaced_at = Some(chrono::Utc::now())),
-        ("address", |o| o.address = "https://other.example.com/".into()),
+        ("secret", |o| {
+            o.secret_replaced_at = Some(chrono::Utc::now())
+        }),
+        ("address", |o| {
+            o.address = "https://other.example.com/".into()
+        }),
         ("name", |o| o.label = "Home".into()),
         ("credential", |o| o.binding_id = Uuid::from_u128(3)),
     ];
@@ -352,7 +357,9 @@ async fn a_changed_server_or_tool_asks_again() {
     let f = Fixture::stored_and_confirmed().await;
     let put = f.put(labels("read_label")).await;
     assert!(f.refused(Some(ALICE)).await.is_some());
-    f.yes(&put["reads"]).await.expect("the new tool is confirmed");
+    f.yes(&put["reads"])
+        .await
+        .expect("the new tool is confirmed");
     assert_eq!(f.refused(Some(ALICE)).await, None);
 }
 
@@ -529,7 +536,10 @@ async fn in_a_team_a_yes_is_its_members_own() {
         Arc::new(InMemoryMembershipRepo::default()),
     );
     teams.insert(team.clone());
-    for (sub, role) in [(ALICE, MembershipRole::Owner), (BOB, MembershipRole::Member)] {
+    for (sub, role) in [
+        (ALICE, MembershipRole::Owner),
+        (BOB, MembershipRole::Member),
+    ] {
         members.insert(Membership::new_active(team.id, sub.into(), role));
     }
     let mut f = fixture();

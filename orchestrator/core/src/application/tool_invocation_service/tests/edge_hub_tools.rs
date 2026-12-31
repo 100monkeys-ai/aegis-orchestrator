@@ -1788,8 +1788,7 @@ spec:
         let refused = RUN_STEP
             .scope(
                 named,
-                w.service
-                    .refuse_undeclared_edge_env(&team, run.id.0, &args),
+                w.service.refuse_undeclared_edge_env(&team, run.id.0, &args),
             )
             .await;
         assert_eq!(refused.is_none(), held, "{state:?} {env}");
@@ -1872,8 +1871,7 @@ spec:
         match &mut workflow.spec.states.get_mut(&push).unwrap().kind {
             StateKind::Action { args, .. } => {
                 let reference = format!("((secret.{inside}))");
-                let step =
-                    json!({ "command": "make", "env_additions": { "TOKEN": reference } });
+                let step = json!({ "command": "make", "env_additions": { "TOKEN": reference } });
                 args.insert("args".to_string(), step.to_string());
             }
             _ => unreachable!("PUSH is an Action"),
@@ -1974,8 +1972,7 @@ spec:
         let parsed = WorkflowParser::parse_yaml(&manifest(&args));
         assert_eq!(parsed.is_ok(), held, "{args} at registration");
 
-        let mut workflow =
-            WorkflowParser::parse_yaml(&manifest(r#"{"command":"make"}"#)).unwrap();
+        let mut workflow = WorkflowParser::parse_yaml(&manifest(r#"{"command":"make"}"#)).unwrap();
         let push = StateName::new("PUSH").unwrap();
         match &mut workflow.spec.states.get_mut(&push).unwrap().kind {
             StateKind::Action { args: stored, .. } => {

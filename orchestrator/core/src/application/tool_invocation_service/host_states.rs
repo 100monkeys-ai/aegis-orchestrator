@@ -281,7 +281,9 @@ impl ToolInvocationService {
         };
         let state = service.get(tenant, name).await.map_err(|e| e.to_string())?;
         if args.get("version") != Some(&json!(state.version)) {
-            return Err("the state changed while its plan was made; ask for the apply again".into());
+            return Err(
+                "the state changed while its plan was made; ask for the apply again".into(),
+            );
         }
         let app = self
             .named_app(tenant, acting.user_id.as_deref(), &state, named_in(args))
@@ -1165,16 +1167,8 @@ impl ToolInvocationService {
                 .host_action_now(tenant, run, action, &args, &principal, None)
                 .await;
         };
-        self.host_action_at_gate(
-            tenant,
-            &execution,
-            &person,
-            tool,
-            action,
-            &args,
-            &principal,
-        )
-        .await
+        self.host_action_at_gate(tenant, &execution, &person, tool, action, &args, &principal)
+            .await
     }
 
     /// The refusal of `action` when it applies a host state its run may not, by
@@ -1635,9 +1629,8 @@ impl ToolInvocationService {
         let found = executions
             .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
             .await?;
-        let own = found.filter(|run| {
-            run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str())
-        });
+        let own = found
+            .filter(|run| run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str()));
         let (Some(execution), Some(args)) = (own, request.arguments.as_object()) else {
             return Ok(None);
         };

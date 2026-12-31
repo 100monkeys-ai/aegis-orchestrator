@@ -1025,9 +1025,8 @@ mod tests {
             let id = made["schedule"]["id"].as_str();
             ids.push(id.unwrap_or_else(|| panic!("{made}")).to_string());
         }
-        let lane = |schedule: Schedule| {
-            schedule.start_input()[STARTED_FROM_INPUT_KEY]["lane"].clone()
-        };
+        let lane =
+            |schedule: Schedule| schedule.start_input()[STARTED_FROM_INPUT_KEY]["lane"].clone();
         assert_eq!(lane(stored(&schedules, &ids[0]).await), "feat/x");
         assert_eq!(lane(stored(&schedules, &ids[1]).await), Value::Null);
         let args = json!({ "schedule_id": ids[1], "input": { "folder": "inbox" } });
@@ -1088,8 +1087,14 @@ mod tests {
         let on_a_lane = json!({ "carbon_pipeline": { "lane": "feat/x" } });
         for (made_with, held_as) in [
             (json!({}), "lane"),
-            (json!({ "carbon_pipeline": { "proposed": true } }), "proposed"),
-            (json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }), "shadow"),
+            (
+                json!({ "carbon_pipeline": { "proposed": true } }),
+                "proposed",
+            ),
+            (
+                json!({ STARTED_FROM_INPUT_KEY: { "as": "shadow" } }),
+                "shadow",
+            ),
         ] {
             for sent in [
                 json!({ "folder": "inbox" }),

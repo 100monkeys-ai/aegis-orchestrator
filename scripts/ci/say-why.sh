@@ -21,7 +21,8 @@
 # GitHub shows ten error annotations of a step at most, one of them its own on
 # the exit code, and cuts off a long one. These limits are from memory, nothing
 # in this repository states them. So several errors share an annotation, there
-# are eight at most, and each says how many errors were left out.
+# are eight at most, and each says how many errors were left out. A later step
+# that runs the same command with SAY_WHY_SKIP=8 tells the next eight.
 set -euo pipefail
 
 kind="${1:-}"
@@ -45,9 +46,10 @@ trap 'rm -f "$log"' EXIT
 # The errors in $log, as annotations. Colours are taken out first.
 annotate() {
   sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//' "$log" |
-    awk -v kind="$kind" -v title="$title" -v code="$code" -v root="$PWD/" '
+    awk -v kind="$kind" -v title="$title" -v code="$code" -v root="$PWD/" \
+      -v skip="${SAY_WHY_SKIP:-0}" '
       BEGIN {
-        most_parts = 8
+        most_parts = skip + 8
         part_size = 3500
         entry_size = 1000
         source_lines = 12
@@ -149,7 +151,7 @@ annotate() {
         if (found) head = head ": " found " found"
         else text[1] = "\nNo line of its output says why; the log of the step has all of it."
         if (left) head = head ", " left " left out here"
-        for (i = 1; i <= part; i++) {
+        for (i = skip + 1; i <= part; i++) {
           of = part > 1 ? ", part " i " of " part : ""
           print "::error title=" name "::" escaped(head of "." text[i])
         }

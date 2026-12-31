@@ -6362,7 +6362,10 @@ spec:
         refuses: bool,
         (stored_at, breaks_at): (u32, u32),
         allowed: u32,
-    ) -> (Result<RunContainerStepOutput, RunContainerStepError>, Vec<u32>) {
+    ) -> (
+        Result<RunContainerStepOutput, RunContainerStepError>,
+        Vec<u32>,
+    ) {
         let store = Arc::new(Unsteady::default());
         let filer = Arc::new(FakeFiler::default());
         let leases = Arc::new(VolumeLeases::new(store, start_of(1, 1)));

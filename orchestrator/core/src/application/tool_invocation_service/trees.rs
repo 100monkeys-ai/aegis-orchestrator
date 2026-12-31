@@ -937,8 +937,7 @@ fn tree_files<'a>(
         if entry.is_file() {
             files.push((entry.path.clone(), entry));
         } else if entry.is_symlink() {
-            for (under, file) in
-                follow_link(&entries, targets, entry, &mut Vec::new(), &mut room)?
+            for (under, file) in follow_link(&entries, targets, entry, &mut Vec::new(), &mut room)?
             {
                 files.push((room.path(&entry.path, &under)?, file));
             }

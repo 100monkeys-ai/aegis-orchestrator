@@ -68,11 +68,10 @@ impl Run {
                 Arc::new(EventBus::new(64)),
             ),
         );
-        t.h.service = t
-            .h
-            .service
-            .with_workflow_execution_repo(runs.clone())
-            .with_tool_approvals(approvals.clone());
+        t.h.service =
+            t.h.service
+                .with_workflow_execution_repo(runs.clone())
+                .with_tool_approvals(approvals.clone());
         Self {
             t,
             id: run.id.0,
@@ -105,9 +104,8 @@ impl Run {
     /// The same run, of the workflow `yaml`, which its own tenant registered.
     async fn of_workflow(mut self, yaml: &str) -> Self {
         let tenant = self.t.h.tenant.clone();
-        let mut workflow =
-            crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
-                .expect("the manifest parses");
+        let mut workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+            .expect("the manifest parses");
         workflow.id = WorkflowId::from_uuid(self.workflow);
         workflow.tenant_id = tenant.clone();
         let workflows = crate::infrastructure::repositories::InMemoryWorkflowRepository::new();
@@ -190,11 +188,7 @@ async fn a_workflows_approved_apply_keeps_the_connection_its_run_chose() {
     .await;
     let chosen = t.connect(USER, "chosen-value").await;
     t.connect(USER, "newer-value").await;
-    let run = Run::of(
-        t,
-        json!({ "contexts": { PROVIDER: chosen.0.to_string() } }),
-    )
-    .await;
+    let run = Run::of(t, json!({ "contexts": { PROVIDER: chosen.0.to_string() } })).await;
 
     let answer = run.apply(json!({ "name": "sites" })).await;
     assert_eq!(answer["ok"], true, "{answer}");
@@ -217,11 +211,7 @@ async fn a_workflows_approved_apply_keeps_the_connection_its_run_chose() {
 /// A yes gives a run no connection it did not choose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workflows_approved_apply_without_a_choice_sends_nothing() {
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     t.connect(USER, "mine-value").await;
     let run = Run::of(t, json!({})).await;
     let answer = run.apply(json!({ "name": "sites" })).await;
@@ -257,7 +247,9 @@ async fn a_workflows_apply_uses_the_apps_connection_its_step_names() {
     assert!(!unnamed.ok, "{}", unnamed.result);
     assert!(run.t.calls().is_empty(), "{:?}", run.t.calls());
 
-    let answer = run.apply(json!({ "name": "sites", "connection": id })).await;
+    let answer = run
+        .apply(json!({ "name": "sites", "connection": id }))
+        .await;
     assert_eq!(answer["ok"], true, "{answer}");
     let calls = run.t.calls();
     let last = calls.last().unwrap();
@@ -309,11 +301,7 @@ spec:
 async fn an_unattended_apply_asks_when_its_run_names_the_state_or_the_connection() {
     use crate::application::tool_invocation_service::storage::{RunStep, RUN_STEP};
     use crate::domain::workflow::StepApproval;
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     let run = Run::of(t, json!({}))
         .await
         .of_workflow(UNATTENDED_APPLIES)
@@ -393,11 +381,7 @@ async fn an_unattended_apply_whose_run_names_the_state_writes_only_after_a_yes()
 /// A run of `USER`'s whose reads answer that the object is absent, with
 /// `input` and the connection it chose.
 async fn choosing(mut input: Value) -> (Run, CredentialBindingId) {
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     let chosen = t.connect(USER, "chosen-value").await;
     input["contexts"] = json!({ PROVIDER: chosen.0.to_string() });
     (Run::of(t, input).await, chosen)
@@ -494,11 +478,11 @@ async fn a_step_of_a_proposed_or_a_shadow_run_plans_and_applies_nothing() {
         let run = Run::of(t, input.clone()).await;
         let args = json!({ "name": "sites", "connection": app.id.0.to_string() }).to_string();
         for action in ["provider_state_plan", "provider_state_apply"] {
-            let step = run
-                .t
-                .h
-                .service
-                .run_host_action(&run.t.h.tenant, run.id, None, action, &args);
+            let step =
+                run.t
+                    .h
+                    .service
+                    .run_host_action(&run.t.h.tenant, run.id, None, action, &args);
             // A step that asks waits for its answer and does not end here.
             let answer = tokio::time::timeout(std::time::Duration::from_secs(5), step).await;
             let answer = answer.unwrap_or_else(|_| panic!("{input}: {action} asked"));
@@ -541,17 +525,9 @@ async fn the_card_of_an_apply_step_says_that_its_run_is_a_lanes() {
 /// The card of a step is for the version it shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workflows_apply_of_a_state_that_changed_since_its_card_writes_nothing() {
-    let t = Hosting::new(
-        hosting(PROVIDER, 404, None),
-        registration(Some(PROVIDER)),
-    )
-    .await;
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
     let chosen = t.connect(USER, "chosen-value").await;
-    let run = Run::of(
-        t,
-        json!({ "contexts": { PROVIDER: chosen.0.to_string() } }),
-    )
-    .await;
+    let run = Run::of(t, json!({ "contexts": { PROVIDER: chosen.0.to_string() } })).await;
     let change_then_yes = async {
         loop {
             let waiting = run

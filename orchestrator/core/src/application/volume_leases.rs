@@ -261,7 +261,9 @@ impl VolumeLeases {
         let until = tokio::time::Instant::now() + within;
         let leaving = || {
             let volumes = self.volumes.lock();
-            volumes.get(&volume).is_some_and(|entered| entered.refs == 0)
+            volumes
+                .get(&volume)
+                .is_some_and(|entered| entered.refs == 0)
         };
         while leaving() && tokio::time::Instant::now() < until {
             tokio::time::sleep(DRAIN_POLL).await;
