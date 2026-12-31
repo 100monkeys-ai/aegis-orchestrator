@@ -15,9 +15,9 @@ pub const LOCAL_HOST: &str = "127.0.0.1";
 pub const LOCAL_PORT: u16 = 8088;
 
 /// The API a command calls: the host (and port) it names with `--host`,
-/// `--port` or `AEGIS_HOST`/`AEGIS_PORT`; else the signed-in environment's
-/// API, `https://api.<env>` on 443; else the local daemon. Pure, for
-/// [`api_target`].
+/// `--port` or `AEGIS_HOST`/`AEGIS_PORT`; else the API of the environment
+/// [`target_env`] answers, `https://api.<env>` on 443; else the local
+/// daemon. Pure, for [`api_target`].
 pub(crate) fn api_target_from(
     explicit_host: Option<&str>,
     explicit_port: Option<u16>,
@@ -36,10 +36,39 @@ pub fn active_profile() -> Result<Option<AegisProfile>> {
     Ok(store.profiles.get(&store.active_profile).cloned())
 }
 
-/// `api_target_from` with the active session's environment.
+/// The stored session a request is built from: the active one, and none
+/// with `AEGIS_KEY` set, when the key is the credential and
+/// `~/.aegis/auth.json` is not opened (DEC-93 CLAUSE-805;
+/// aegis-architecture ITEM-194).
+fn request_session() -> Result<Option<AegisProfile>> {
+    if env::aegis_key().is_some() {
+        return Ok(None);
+    }
+    active_profile()
+}
+
+/// The environment whose API a command calls when it names no host: with
+/// `AEGIS_KEY` set (`key_set`) the one `AEGIS_ENV` names, and `stored` is
+/// not asked; else the signed-in session's, which `stored` reads. Pure, for
+/// [`api_target`].
+pub(crate) fn target_env(
+    key_set: bool,
+    aegis_env: Option<String>,
+    stored: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if key_set {
+        aegis_env
+    } else {
+        stored()
+    }
+}
+
+/// `api_target_from` with the environment [`target_env`] answers.
 pub fn api_target(explicit_host: Option<&str>, explicit_port: Option<u16>) -> (String, u16) {
-    let env = active_profile().ok().flatten().map(|p| p.env);
-    api_target_from(explicit_host, explicit_port, env.as_deref())
+    let environment = target_env(env::aegis_key().is_some(), env::aegis_env(), || {
+        active_profile().ok().flatten().map(|p| p.env)
+    });
+    api_target_from(explicit_host, explicit_port, environment.as_deref())
 }
 
 /// The workspace named for this invocation by `--workspace` (whose clap
@@ -306,9 +335,11 @@ pub(crate) fn switch_notice(
         .then(|| no_profile_notice(label))
 }
 
-/// The profile the active session's calls in `workspace` name.
+/// The profile the active session's calls in `workspace` name; none with
+/// `AEGIS_KEY` set, when no stored session is read and the key's own
+/// profile applies.
 pub fn profile_for(workspace: Option<&str>) -> Result<Option<ChosenProfile>> {
-    Ok(active_profile()?.and_then(|p| profile_in(&p, workspace)))
+    Ok(request_session()?.and_then(|p| profile_in(&p, workspace)))
 }
 
 /// The profile the active session's calls name in the workspace it acts
@@ -332,15 +363,21 @@ pub fn set_profile(profile: Option<ChosenProfile>) -> Result<()> {
 }
 
 /// The Zaru web origin of the active session's environment, where a
-/// refusal's page is: `https://ask.<env>`.
+/// refusal's page is: `https://ask.<env>`; none with `AEGIS_KEY` set, when
+/// no stored session is read.
 pub fn web_origin() -> Option<String> {
-    active_profile()
+    request_session()
         .ok()
         .flatten()
         .map(|p| format!("https://ask.{}", p.env))
 }
 
 pub use device_flow::run_device_flow;
+
+/// Held by each test that sets `HOME`, which every test of the process
+/// shares.
+#[cfg(test)]
+pub(crate) static HOME_OF_A_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -422,6 +459,25 @@ mod tests {
         assert_eq!(
             api_target_from(None, None, None),
             (LOCAL_HOST.to_string(), LOCAL_PORT)
+        );
+    }
+
+    /// With `AEGIS_KEY` set the environment whose API is called is the one
+    /// `AEGIS_ENV` names, and no stored session is read for it; without the
+    /// key it is the signed-in session's.
+    #[test]
+    fn with_a_key_the_environment_is_the_one_aegis_env_names() {
+        fn not_read() -> Option<String> {
+            panic!("a stored session was read with AEGIS_KEY set")
+        }
+        assert_eq!(
+            target_env(true, Some("named.example".to_string()), not_read),
+            Some("named.example".to_string())
+        );
+        assert_eq!(target_env(true, None, not_read), None);
+        assert_eq!(
+            target_env(false, None, || Some("stored.example".to_string())),
+            Some("stored.example".to_string())
         );
     }
 
@@ -596,16 +652,25 @@ mod tests {
     /// authenticates, where without it the same call is told to run
     /// `aegis auth login`; an empty `AEGIS_KEY` is no credential.
     ///
-    /// Nothing else opens the store either (aegis-architecture ITEM-194):
-    /// under a home whose `auth.json` cannot be opened, `api_client`,
-    /// `selected_workspace` and `api_target` still answer, where they used to
-    /// read the store first and fail. This one test sets `AEGIS_KEY` and
-    /// `HOME`, reads them and restores them; no other test reads either.
+    /// Nothing a request is built from opens the store either
+    /// (aegis-architecture ITEM-194): under a home whose `auth.json` cannot
+    /// be opened, `api_client`, `selected_workspace`, `api_target` and
+    /// `profile_for` still answer. Under a second home, whose store opens and
+    /// holds a session signed in to another environment, acting in a team
+    /// workspace, with a profile chosen, they answer the same: the local
+    /// daemon, the person's own workspace, no profile and no web origin. This
+    /// one test sets `AEGIS_KEY`, `AEGIS_AUTH_KEY` and `HOME` and restores
+    /// them; no other test sets the first two, and `HOME_OF_A_TEST` keeps the
+    /// other test that sets `HOME` out meanwhile.
     #[tokio::test]
     async fn aegis_key_is_the_bearer_credential_and_bypasses_the_stored_session() {
         const KEY: &str = "aegis_dec93clause3bearerkeymarker0000000000";
+        let _home = HOME_OF_A_TEST.lock().await;
         let previous = std::env::var_os("AEGIS_KEY");
         let previous_home = std::env::var_os("HOME");
+        let previous_auth_key = std::env::var_os("AEGIS_AUTH_KEY");
+        // `AEGIS_ENV` names no environment here, as `env`'s own test leaves it.
+        std::env::remove_var("AEGIS_ENV");
         let home = tempfile::tempdir().expect("a temporary home");
         std::fs::create_dir_all(home.path().join(".aegis")).expect("create ~/.aegis");
         std::fs::write(
@@ -623,13 +688,50 @@ mod tests {
             .map(|_| ())
             .map_err(|e| e.to_string());
         let target = api_target(None, None);
+        let unopened_profile = profile_for(None).map_err(|e| e.to_string());
         let read = env::aegis_key();
+
+        // A second home, whose store opens: a session signed in to another
+        // environment with an API key, acting in a team workspace, with a
+        // profile chosen in the person's own.
+        let signed_in_home = tempfile::tempdir().expect("a second temporary home");
+        std::env::set_var("HOME", signed_in_home.path());
+        std::env::set_var("AEGIS_AUTH_KEY", "a-test-store-key-for-item-194");
+        let mut stored = session(LoginKind::ApiKey, chrono::Utc::now());
+        stored.env = "stored.example".to_string();
+        stored.workspace = Some(TEAM.to_string());
+        set_profile_in(
+            &mut stored,
+            None,
+            Some(chosen("5b0c1d2e-3f40-4152-8364-758697a8b9ca", "Fundraising")),
+        );
+        let store = profile::AuthStore {
+            active_profile: stored.name.clone(),
+            profiles: std::collections::HashMap::from([(stored.name.clone(), stored)]),
+        };
+        let saved = save_store(&store).map_err(|e| e.to_string());
+        let stored_env = load_store()
+            .map(|s| s.profiles.get(&s.active_profile).map(|p| p.env.clone()))
+            .map_err(|e| e.to_string());
+        let signed_in_target = api_target(None, None);
+        let signed_in_workspace = selected_workspace().map_err(|e| e.to_string());
+        let signed_in_profile = profile_for(None).map_err(|e| e.to_string());
+        let signed_in_origin = web_origin();
+        let signed_in_client = api_client(LOCAL_HOST, LOCAL_PORT)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+
         std::env::set_var("AEGIS_KEY", "");
         let empty = env::aegis_key();
 
         match previous {
             Some(value) => std::env::set_var("AEGIS_KEY", value),
             None => std::env::remove_var("AEGIS_KEY"),
+        }
+        match previous_auth_key {
+            Some(value) => std::env::set_var("AEGIS_AUTH_KEY", value),
+            None => std::env::remove_var("AEGIS_AUTH_KEY"),
         }
         match previous_home {
             Some(value) => std::env::set_var("HOME", value),
@@ -648,7 +750,43 @@ mod tests {
             "with AEGIS_KEY the API client opens no stored session"
         );
         assert_eq!(target, (LOCAL_HOST.to_string(), LOCAL_PORT));
+        assert_eq!(
+            unopened_profile,
+            Ok(None),
+            "with AEGIS_KEY no profile is read from a store that cannot be opened"
+        );
         assert_eq!(read.as_deref(), Some(KEY));
+        assert_eq!(saved, Ok(()), "the second home's store is written");
+        assert_eq!(
+            stored_env,
+            Ok(Some("stored.example".to_string())),
+            "the second home's store opens and holds the session"
+        );
+        assert_eq!(
+            signed_in_target,
+            (LOCAL_HOST.to_string(), LOCAL_PORT),
+            "with AEGIS_KEY the API is not the stored session's environment"
+        );
+        assert_eq!(
+            signed_in_workspace,
+            Ok(None),
+            "with AEGIS_KEY the stored session's workspace is not used"
+        );
+        assert_eq!(
+            signed_in_profile,
+            Ok(None),
+            "with AEGIS_KEY the stored session's profile is not named"
+        );
+        assert_eq!(
+            signed_in_origin,
+            None,
+            "with AEGIS_KEY the stored session's web origin is not used"
+        );
+        assert_eq!(
+            signed_in_client,
+            Ok(()),
+            "with AEGIS_KEY the stored session's login kind refuses nothing"
+        );
         assert!(
             empty.is_none(),
             "an empty AEGIS_KEY must not be a credential"

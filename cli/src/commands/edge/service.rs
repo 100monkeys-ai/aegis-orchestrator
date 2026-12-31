@@ -1229,10 +1229,9 @@ mod tests {
         // dir, run install via the mock manager, and assert the directory
         // exists afterwards.
         let tmp = tempfile::tempdir().unwrap();
+        // The tests of a process run side by side and share its environment.
+        let _home = crate::auth::HOME_OF_A_TEST.blocking_lock();
         let prev_home = std::env::var_os("HOME");
-        // SAFETY: tests in this module are not run concurrently with other
-        // tests that mutate $HOME; cargo test serializes within a process
-        // for `#[test]` fns sharing process-global env at our scale.
         std::env::set_var("HOME", tmp.path());
         let mock = MockServiceManager::new(
             ServiceKind::SystemdUser,

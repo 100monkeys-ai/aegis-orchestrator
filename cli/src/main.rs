@@ -81,7 +81,8 @@ struct Cli {
     port: Option<u16>,
 
     /// HTTP API host. Default: the signed-in environment's API
-    /// (`https://api.<env>`) for the commands that manage your agents,
+    /// (`https://api.<env>`; with `AEGIS_KEY` set, the environment
+    /// `AEGIS_ENV` names) for the commands that manage your agents,
     /// workflows, tasks, credentials, secrets and workspaces, else the local
     /// daemon at 127.0.0.1; daemon, node and status commands always default
     /// to the local daemon.
