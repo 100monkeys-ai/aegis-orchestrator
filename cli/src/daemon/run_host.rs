@@ -8,16 +8,19 @@
 //! looks well while every run sent to it fails. So does one whose file service
 //! has left the socket the FUSE daemon calls it on (ADR-107). All are the
 //! host's own and shared with no other, so their loss takes this node, and
-//! only it, out of the balancer.
+//! only it, out of the balancer, and whoever gives this node containers to run
+//! is told ([`RunHost::telling`]).
 
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
 use tokio::time::MissedTickBehavior;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// How often each part is asked.
 const ROUND_EVERY: Duration = Duration::from_secs(10);
@@ -38,10 +41,17 @@ struct Part {
     missed: AtomicU32,
 }
 
+/// Tells whoever gives this host containers whether it can run them.
+type Tell =
+    Box<dyn Fn(bool) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+
 /// The parts of this host that a run needs.
 pub(crate) struct RunHost {
     parts: Vec<Part>,
     answer_within: Duration,
+    tell: Option<Tell>,
+    /// What was told last; a host is taken to run containers until then.
+    told: AtomicBool,
 }
 
 impl RunHost {
@@ -58,7 +68,19 @@ impl RunHost {
         Self {
             parts,
             answer_within: ANSWER_WITHIN,
+            tell: None,
+            told: AtomicBool::new(true),
         }
+    }
+
+    /// `tell` is given `false` when this host can run no container any more
+    /// and `true` when it can again, and is asked again while it fails.
+    pub(crate) fn telling<F>(mut self, tell: impl Fn(bool) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.tell = Some(Box::new(move |runs| Box::pin(tell(runs))));
+        self
     }
 
     /// `socket`: where this daemon serves its file service to the FUSE daemon,
@@ -100,6 +122,28 @@ impl RunHost {
             let up = missed < ROUNDS_TO_JUDGE;
             metrics::gauge!(PART_UP_METRIC, "part" => part.name).set(if up { 1.0 } else { 0.0 });
         }
+        self.tell_a_change().await;
+    }
+
+    async fn tell_a_change(&self) {
+        let Some(tell) = &self.tell else { return };
+        let runs = self.unfit().is_none();
+        if runs == self.told.load(Ordering::Relaxed) {
+            return;
+        }
+        let failure = match tokio::time::timeout(self.answer_within, tell(runs)).await {
+            Ok(Ok(())) => {
+                self.told.store(runs, Ordering::Relaxed);
+                return;
+            }
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "no answer in time".to_string(),
+        };
+        warn!(
+            runs,
+            error = failure,
+            "whether this host can run containers was not recorded; it is tried again"
+        );
     }
 
     /// Why no run can start on this host, if so.
@@ -138,7 +182,7 @@ mod tests {
     use super::{RunHost, ROUNDS_TO_JUDGE};
     use aegis_orchestrator_core::presentation::grpc::health::{readiness_check, ReadinessCheck};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// A part whose answer the test sets.
@@ -216,6 +260,40 @@ mod tests {
         assert!(path.exists());
         rounds(&host, ROUNDS_TO_JUDGE).await;
         assert_eq!(host.unfit(), Some("file_service_unreachable"));
+    }
+
+    /// Whoever sends this host its work is told once for each change, and
+    /// again while it could not be told.
+    #[tokio::test]
+    async fn whoever_gives_the_host_work_is_told_when_it_cannot_take_it_and_when_it_can() {
+        let podman = Arc::new(AtomicBool::new(true));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let fails = Arc::new(AtomicBool::new(false));
+        let host = {
+            let (heard, fails) = (heard.clone(), fails.clone());
+            RunHost::new(part(&podman), None).telling(move |runs| {
+                let (heard, fails) = (heard.clone(), fails.clone());
+                async move {
+                    anyhow::ensure!(!fails.load(Ordering::Relaxed), "the database is away");
+                    heard.lock().unwrap().push(runs);
+                    Ok(())
+                }
+            })
+        };
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert!(heard.lock().unwrap().is_empty(), "nothing changed");
+
+        podman.store(false, Ordering::Relaxed);
+        fails.store(true, Ordering::Relaxed);
+        rounds(&host, ROUNDS_TO_JUDGE).await;
+        assert!(heard.lock().unwrap().is_empty());
+        fails.store(false, Ordering::Relaxed);
+        rounds(&host, 3).await;
+        assert_eq!(*heard.lock().unwrap(), [false]);
+
+        podman.store(true, Ordering::Relaxed);
+        rounds(&host, 3).await;
+        assert_eq!(*heard.lock().unwrap(), [false, true]);
     }
 
     /// A wedged engine takes the connection and never answers.

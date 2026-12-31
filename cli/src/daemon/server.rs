@@ -3905,6 +3905,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let mut build_rooms: Option<
         Arc<dyn aegis_orchestrator_core::application::run_image_build::BuildRooms>,
     > = None;
+    let mut steps_here: Option<Arc<aegis_orchestrator_core::application::step_room::StepRooms>> =
+        None;
     if let Some(pool) = db_pool.as_ref() {
         use aegis_orchestrator_core::application::step_room::{RecordedStates, StepRooms};
         use aegis_orchestrator_core::domain::cluster::NodeId;
@@ -3945,6 +3947,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         state_services.set_service_resources(step_rooms.clone());
         run_container_step_use_case.set_step_rooms(step_rooms.clone());
         build_rooms = Some(step_rooms.clone());
+        steps_here = Some(step_rooms.clone());
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_step_rooms(step_rooms);
         if temporal_required {
@@ -5210,10 +5213,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 }
             })
         });
-        Arc::new(
-            crate::daemon::run_host::RunHost::new(podman, fuse)
-                .with_file_service(file_service_socket.clone().map(PathBuf::from)),
-        )
+        let host = crate::daemon::run_host::RunHost::new(podman, fuse)
+            .with_file_service(file_service_socket.clone().map(PathBuf::from));
+        Arc::new(match steps_here {
+            Some(rooms) => host.telling(move |runs| {
+                let rooms = rooms.clone();
+                async move { rooms.takes_steps_here(runs).await }
+            }),
+            None => host,
+        })
     };
     run_host.clone().spawn();
     // None is missing on a node that deploys no built-ins.

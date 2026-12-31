@@ -61,6 +61,7 @@ fn every_step_room_statement_and_migration_passes_pg_strict() {
         ("migration 128", migration(128)),
         ("migration 146", migration(146)),
         ("migration 196", migration(196)),
+        ("migration 204", migration(204)),
     ]) {
         assert!(unbounded_writes(sql).is_empty(), "{name}: {sql}");
     }
@@ -283,6 +284,37 @@ async fn freed_room_goes_to_the_customer_that_holds_the_least_however_many_runs_
         "within a customer the oldest"
     );
     assert_eq!(rooms.take(&more[0]).await.unwrap().choice, Choice::On(only));
+    db.drop().await;
+}
+
+/// aegis-architecture ITEM-362: the largest server has the most room of all,
+/// and every step sent there fails while its container engine is lost.
+#[tokio::test]
+async fn a_server_that_cannot_run_a_container_is_given_no_step_until_it_can() {
+    let Some(db) = Db::new().await else { return };
+    let large = db.member(Some(gib(16, 8))).await;
+    let small = db.member(Some(gib(4, 2))).await;
+    let rooms = db.rooms();
+    rooms.takes_steps(large, false).await.unwrap();
+
+    let fits_both = ask(db.run().await, "TEST", gib(2, 1));
+    let taken = rooms.take(&fits_both).await.unwrap();
+    assert_eq!(taken.choice, Choice::On(small));
+    let fits_large = ask(db.run().await, "TEST", gib(8, 4));
+    assert!(
+        waits(&rooms, &fits_large).await,
+        "it waits for the server to come back, and is not refused"
+    );
+
+    rooms.takes_steps(large, true).await.unwrap();
+    let taken = rooms.take(&fits_large).await.unwrap();
+    assert_eq!(taken.choice, Choice::On(large));
+
+    // A core that starts again says anew what its server lends.
+    rooms.takes_steps(small, false).await.unwrap();
+    rooms.lend(small, gib(4, 2)).await.unwrap();
+    let servers = rooms.servers().await.unwrap();
+    assert!(servers.members.iter().all(|m| m.takes_steps));
     db.drop().await;
 }
 

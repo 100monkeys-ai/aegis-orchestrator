@@ -393,6 +393,15 @@ impl StepRooms {
         self.rooms.lend(node, lent).await
     }
 
+    /// This node can run a container, or cannot, from now on. Without what it
+    /// lends no step comes here, so there is nothing to say then.
+    pub async fn takes_steps_here(&self, takes: bool) -> anyhow::Result<()> {
+        match self.here.get() {
+            Some(here) => self.rooms.takes_steps(*here, takes).await,
+            None => Ok(()),
+        }
+    }
+
     /// Why a run of `workflow` is not started: one of its states asks for
     /// more than any server lends. A run is not refused because the servers
     /// could not be read; each of its states asks again.
@@ -610,6 +619,9 @@ spec:
     impl StepRoomRepository for OneServer {
         async fn lend(&self, _: NodeId, room: Room) -> anyhow::Result<()> {
             self.lent.lock().push(room);
+            Ok(())
+        }
+        async fn takes_steps(&self, _: NodeId, _: bool) -> anyhow::Result<()> {
             Ok(())
         }
         async fn servers(&self) -> anyhow::Result<Servers> {

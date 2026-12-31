@@ -206,8 +206,8 @@ pub struct Member {
     pub lends: Room,
     /// What the states already there asked for.
     pub taken: Room,
-    /// Whether it takes a step now. A member that is draining, or whose lease
-    /// ran out a moment ago, does not, and still counts for what the largest
+    /// Whether it takes a step now. A member that is draining, whose lease ran
+    /// out a moment ago or that cannot run a container does not, and still counts for what the largest
     /// server could hold: a core that restarts comes back.
     pub takes_steps: bool,
 }
@@ -629,8 +629,11 @@ pub struct Waiting {
 /// What each member lends and what is taken of it.
 #[async_trait]
 pub trait StepRoomRepository: Send + Sync {
-    /// `node` lends `room` from now on.
+    /// `node` lends `room` from now on, and takes steps.
     async fn lend(&self, node: NodeId, room: Room) -> anyhow::Result<()>;
+    /// Whether `node` takes steps from now on: `false` while it cannot run a
+    /// container. It lends what it lent.
+    async fn takes_steps(&self, node: NodeId, takes: bool) -> anyhow::Result<()>;
     /// Every server a step could go to.
     async fn servers(&self) -> anyhow::Result<Servers>;
     /// Take room for `ask`, or a place among the waiting. Two asks are never

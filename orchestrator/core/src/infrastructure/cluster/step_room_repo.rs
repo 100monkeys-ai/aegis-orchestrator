@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # The room servers have for steps, in PostgreSQL (migrations 128, 146, 196)
+//! # The room servers have for steps, in PostgreSQL (migrations 128, 146, 196, 204)
 //!
 //! What each node lends (`step_room_lent`), what is taken of it
 //! (`step_room`) and which customer and which run was given room when
@@ -33,13 +33,19 @@ VALUES ($1, $2, $3)
 ON CONFLICT (node_id) DO UPDATE SET
     cpu_millis   = EXCLUDED.cpu_millis,
     memory_bytes = EXCLUDED.memory_bytes,
+    takes_steps  = true,
     lent_at      = now()
+"#;
+
+/// Whether a node can run a container now. What it lends stays as it is.
+pub const TAKES_STEPS_SQL: &str = r#"
+UPDATE step_room_lent SET takes_steps = $2::boolean WHERE node_id = $1
 "#;
 
 /// Every node a step could go to, with what is taken of it. With `$1` set,
 /// that node alone: a node outside a cluster has no row in `cluster_nodes`.
 /// A node whose lease ran out less than ten minutes ago still counts, as one
-/// that takes no step now. A live worker that has not said what it lends is
+/// that takes no step now, and so does one that cannot run a container. A live worker that has not said what it lends is
 /// answered with no amounts. A controller and the relay run no steps.
 pub const MEMBERS_SQL: &str = r#"
 WITH nodes AS (
@@ -62,7 +68,8 @@ WITH nodes AS (
       AND w.status IN ('pending', 'running')
     GROUP BY r.node_id
 )
-SELECT nodes.node_id, nodes.takes_steps,
+SELECT nodes.node_id,
+       nodes.takes_steps AND COALESCE(l.takes_steps, true) AS takes_steps,
        l.cpu_millis                  AS lent_cpu_millis,
        l.memory_bytes                AS lent_memory_bytes,
        COALESCE(t.cpu_millis, 0)     AS taken_cpu_millis,
@@ -219,9 +226,10 @@ ORDER BY asked_at, state_name
 "#;
 
 /// Every statement of this module, for the `pg_strict` regression test.
-pub const STATEMENTS: [(&str, &str); 13] = [
+pub const STATEMENTS: [(&str, &str); 14] = [
     ("lock", LOCK_SQL),
     ("lend", LEND_SQL),
+    ("takes_steps", TAKES_STEPS_SQL),
     ("members", MEMBERS_SQL),
     ("ask", ASK_SQL),
     ("line", LINE_SQL),
@@ -342,6 +350,15 @@ impl StepRoomRepository for PgStepRoomRepository {
             .bind(node.0)
             .bind(stored(room.cpu_millis))
             .bind(stored(room.memory_bytes))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn takes_steps(&self, node: NodeId, takes: bool) -> anyhow::Result<()> {
+        sqlx::query(TAKES_STEPS_SQL)
+            .bind(node.0)
+            .bind(takes)
             .execute(&self.pool)
             .await?;
         Ok(())

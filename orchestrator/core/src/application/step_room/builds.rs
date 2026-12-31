@@ -253,6 +253,9 @@ mod tests {
         async fn lend(&self, _: NodeId, _: Room) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn takes_steps(&self, _: NodeId, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
         async fn servers(&self) -> anyhow::Result<Servers> {
             Ok(Servers::default())
         }
