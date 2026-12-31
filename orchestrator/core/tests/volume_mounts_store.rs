@@ -135,6 +135,42 @@ impl Fixture {
         .expect("the child ends");
     }
 
+    /// A workflow run of `u-test` on record, running.
+    async fn run(&self) -> uuid::Uuid {
+        let workflow: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO workflows (tenant_id, name, version, yaml_source, domain_json, \
+             temporal_def_json) VALUES ('u-test', $1, '1.0.0', 'kind: Workflow', '{}', '{}') \
+             RETURNING id",
+        )
+        .bind(format!("w-{}", uuid::Uuid::new_v4().simple()))
+        .fetch_one(&self.db.pool)
+        .await
+        .expect("a workflow");
+        sqlx::query_scalar(
+            "INSERT INTO workflow_executions (tenant_id, workflow_id, temporal_workflow_id, \
+             temporal_run_id, input_params) VALUES ('u-test', $1, 'w', 'r', '{}') RETURNING id",
+        )
+        .bind(workflow)
+        .fetch_one(&self.db.pool)
+        .await
+        .expect("a run")
+    }
+
+    /// A volume the run `run` owns, with the 24 hours a run's shared volume
+    /// is made with.
+    async fn volume_of_run(&self, run: uuid::Uuid) -> VolumeId {
+        self.volumes
+            .create_volume(
+                format!("workspace-{run}"),
+                TenantId::from_string("u-test").unwrap(),
+                StorageClass::ephemeral_hours(24),
+                10,
+                VolumeOwnership::workflow(run),
+            )
+            .await
+            .expect("a volume")
+    }
+
     async fn change(&self, sql: &str, volume: VolumeId) {
         sqlx::query(sql)
             .bind(volume.0)
@@ -329,6 +365,55 @@ async fn the_expiry_sweep_leaves_a_mounted_volume_for_a_later_pass() {
     assert_eq!(fx.volumes.cleanup_expired_volumes().await.unwrap(), 1);
     assert_eq!(fx.status(volume).await, VolumeStatus::Deleted);
     assert_eq!(fx.mounted().await, 0, "the row that lapsed is swept");
+    fx.db.drop().await;
+}
+
+/// A run that states 80 hours is in its thirtieth and waits between two
+/// steps, for a review, so nothing mounts its shared volume, whose 24 hours
+/// have passed (aegis-architecture ITEM-652). The volume stays until its run
+/// is on record as ended, however it ended; the volume of a run on no record
+/// goes at its time.
+#[tokio::test]
+async fn the_expiry_sweep_leaves_the_volume_of_a_run_that_has_not_ended() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let ends = ["completed", "failed", "cancelled", "timed_out"];
+    let mut waiting = Vec::new();
+    for _ in ends {
+        let run = fx.run().await;
+        waiting.push((run, fx.volume_of_run(run).await));
+    }
+    let unrecorded = fx.volume_of_run(uuid::Uuid::new_v4()).await;
+    let thirtieth_hour = "UPDATE volumes SET created_at = now() - interval '30 hours', \
+                          expires_at = now() - interval '6 hours' WHERE id = $1";
+    for (_, volume) in &waiting {
+        fx.change(thirtieth_hour, *volume).await;
+    }
+    fx.change(thirtieth_hour, unrecorded).await;
+
+    assert_eq!(fx.volumes.cleanup_expired_volumes().await.unwrap(), 1);
+    assert_eq!(fx.status(unrecorded).await, VolumeStatus::Deleted);
+    for (_, volume) in &waiting {
+        assert_eq!(fx.status(*volume).await, VolumeStatus::Available);
+        assert!(fx.has_files(*volume).await);
+    }
+
+    for ((run, volume), end) in waiting.iter().zip(ends) {
+        sqlx::query("UPDATE workflow_executions SET status = $2 WHERE id = $1")
+            .bind(*run)
+            .bind(end)
+            .execute(&fx.db.pool)
+            .await
+            .expect("the run ends");
+        assert_eq!(
+            fx.volumes.cleanup_expired_volumes().await.unwrap(),
+            1,
+            "{end}"
+        );
+        assert_eq!(fx.status(*volume).await, VolumeStatus::Deleted, "{end}");
+        assert!(!fx.has_files(*volume).await, "{end}");
+    }
     fx.db.drop().await;
 }
 

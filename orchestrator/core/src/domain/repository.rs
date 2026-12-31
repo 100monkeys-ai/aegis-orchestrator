@@ -2013,7 +2013,10 @@ pub trait VolumeRepository: Send + Sync {
     /// Find volumes by tenant
     async fn find_by_tenant(&self, tenant_id: TenantId) -> Result<Vec<Volume>, RepositoryError>;
 
-    /// Find expired volumes (for garbage collection)
+    /// The volumes whose time has passed, for the clean-up. A store that holds
+    /// the runs' records leaves out the volume of a workflow run that is on
+    /// record and has not ended: nothing mounts it between two steps, and its
+    /// run still needs it (aegis-architecture ITEM-652).
     async fn find_expired(&self) -> Result<Vec<Volume>, RepositoryError>;
 
     /// Up to `limit` volumes whose delete was started and not finished

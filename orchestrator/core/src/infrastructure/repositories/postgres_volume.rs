@@ -183,6 +183,19 @@ impl VolumeRepository for PostgresVolumeRepository {
             FROM volumes
             WHERE expires_at IS NOT NULL AND expires_at < $1
               AND status #>> '{}' NOT IN ('deleted', 'deleting')
+              -- A run's volume does not expire while its run is on record and
+              -- has not ended (aegis-architecture ITEM-652): between two steps
+              -- nothing mounts it, and a run may wait longer than any TTL.
+              -- The statuses are those `postgres_volume_mount` and
+              -- `postgres_run_hold` read a run's end from. An owner that is
+              -- no UUID names no run, and is not cast.
+              AND NOT EXISTS (
+                  SELECT 1 FROM workflow_executions w
+                  WHERE w.id = CASE
+                          WHEN volumes.ownership ->> 'workflow_execution_id'
+                               ~ '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+                          THEN (volumes.ownership ->> 'workflow_execution_id')::uuid END
+                    AND w.status NOT IN ('completed', 'failed', 'cancelled', 'timed_out'))
             ORDER BY expires_at ASC
             "#,
         )

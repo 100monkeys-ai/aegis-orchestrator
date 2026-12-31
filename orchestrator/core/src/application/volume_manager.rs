@@ -231,7 +231,9 @@ pub trait VolumeService: Send + Sync {
     ///
     /// Should be called on a scheduled interval. Volumes whose TTL has elapsed
     /// are deleted; their NFS exports are removed. One that running work still
-    /// mounts is left, with its files, for a later pass.
+    /// mounts is left, with its files, for a later pass, and so is one whose
+    /// owner is a workflow run that has not ended
+    /// ([`crate::domain::repository::VolumeRepository::find_expired`]).
     ///
     /// Returns the number of volumes purged.
     async fn cleanup_expired_volumes(&self) -> Result<usize>;
