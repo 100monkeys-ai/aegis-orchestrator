@@ -61,6 +61,7 @@ use crate::application::complete_workflow_execution::{
 };
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
+use crate::domain::execution_event_receipt::MissingEvents;
 use crate::domain::repository::WorkflowExecutionRepository;
 use crate::domain::workflow::{StateName, WorkflowId};
 use crate::infrastructure::event_bus::EventBus;
@@ -204,6 +205,11 @@ pub struct TemporalEventPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_states: Vec<String>,
 
+    /// The run's events that had not been applied when this one, its end,
+    /// was (zaru ITEM-2062). Set by the orchestrator, never by the worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_events: Vec<MissingEvents>,
+
     /// The concurrency group the run waits for, rendered against its input
     /// (`WorkflowConcurrencyWaiting`, AEGIS ADR-050 Update E4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,6 +246,21 @@ pub struct TemporalEventPayload {
 
     /// Event timestamp
     pub timestamp: String,
+}
+
+impl TemporalEventPayload {
+    /// Whether this event ends its run: each kind that
+    /// [`TemporalEventMapper`] maps to the run's completion, failure or
+    /// cancellation.
+    pub fn ends_run(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            "WorkflowExecutionCompleted"
+                | "WorkflowExecutionFailed"
+                | "WorkflowExecutionCancelled"
+                | "WorkflowStateVisitLimitExceeded"
+        )
+    }
 }
 
 /// Temporal Event Mapper (Anti-Corruption Layer)
@@ -890,10 +911,20 @@ impl TemporalEventListener {
         let state = StateName::new(state_name)
             .context("Invalid state_name in WorkflowStateEntered event")?;
         execution.transition_to(state);
-        self.execution_repository
-            .save_for_tenant(&tenant_id, &execution)
+        // The run may have ended since its record was read: its end does not
+        // wait for this event.
+        let saved = self
+            .execution_repository
+            .save_unfinished(&tenant_id, &execution)
             .await
             .context("Failed to persist the state entered")?;
+        if !saved {
+            tracing::info!(
+                execution_id = %execution_id.0,
+                state_name = %state_name,
+                "Workflow execution ended meanwhile; state entered changes nothing"
+            );
+        }
         Ok(())
     }
 

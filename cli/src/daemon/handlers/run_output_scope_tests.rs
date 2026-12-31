@@ -221,7 +221,7 @@ fn events_read_without_the_logs_scope_leave_the_output_out_and_say_so() {
 }
 
 /// The fields of an event that every reader of the run is told.
-const TOLD: [&str; 22] = [
+const TOLD: [&str; 23] = [
     "event_type",
     "execution_id",
     "temporal_sequence_number",
@@ -238,6 +238,7 @@ const TOLD: [&str; 22] = [
     "duration_ms",
     "tenant_id",
     "skipped_states",
+    "missing_events",
     "holder_execution_id",
     "max_visits",
     "actual_visits",
@@ -284,6 +285,12 @@ fn every_field_of_an_event_is_told_or_is_output() {
         stderr: printed(),
         tenant_id: told(),
         skipped_states: vec!["told".to_string()],
+        missing_events: vec![
+            aegis_orchestrator_core::domain::execution_event_receipt::MissingEvents {
+                first: 3,
+                last: 4,
+            },
+        ],
         group: Some("deploy".to_string()),
         holder_execution_id: told(),
         max_visits: Some(1),

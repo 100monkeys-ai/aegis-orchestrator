@@ -204,13 +204,13 @@ impl PostgresWorkflowExecutionRepository {
         Self { pool }
     }
 
-    /// Save `execution`, with `only_pending` over no record but a pending
-    /// one. Answers whether it was saved.
+    /// Save `execution`, with `only_over` over no record but one of these
+    /// statuses. Answers whether it was saved.
     async fn upsert(
         &self,
         tenant_id: &TenantId,
         execution: &WorkflowExecution,
-        only_pending: bool,
+        only_over: Option<Vec<&'static str>>,
     ) -> Result<bool, RepositoryError> {
         let input_json = serde_json::to_value(&execution.input)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
@@ -297,7 +297,7 @@ impl PostgresWorkflowExecutionRepository {
                 -- The context the run started under is never changed, nor is
                 -- what its version's registration had acknowledged by then.
             WHERE workflow_executions.tenant_id = EXCLUDED.tenant_id
-              AND (NOT $21::boolean OR workflow_executions.status = 'pending')
+              AND ($21::text[] IS NULL OR workflow_executions.status = ANY($21))
             "#,
         )
         .bind(execution.id.0)
@@ -341,7 +341,7 @@ impl PostgresWorkflowExecutionRepository {
         )
         .bind(&execution.security_context_name)
         .bind(execution.edge_id)
-        .bind(only_pending)
+        .bind(only_over)
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -358,7 +358,17 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         tenant_id: &TenantId,
         execution: &WorkflowExecution,
     ) -> Result<bool, RepositoryError> {
-        self.upsert(tenant_id, execution, true).await
+        self.upsert(tenant_id, execution, Some(vec!["pending"]))
+            .await
+    }
+
+    async fn save_unfinished(
+        &self,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.upsert(tenant_id, execution, Some(vec!["pending", "running"]))
+            .await
     }
 
     async fn save_for_tenant(
@@ -368,7 +378,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
     ) -> Result<(), RepositoryError> {
         // An id of another tenant's run affects no row: refused, never a
         // silent success (aegis-architecture ITEM-315).
-        if !self.upsert(tenant_id, execution, false).await? {
+        if !self.upsert(tenant_id, execution, None).await? {
             return Err(RepositoryError::NotFound(format!(
                 "workflow execution {} is not tenant {}'s; nothing was saved",
                 execution.id,

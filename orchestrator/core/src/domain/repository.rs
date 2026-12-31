@@ -1509,6 +1509,18 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         Ok(true)
     }
 
+    /// [`Self::save_for_tenant`] for a run that goes on, unless its record has
+    /// ended meanwhile: ended, it stays ended. Answers whether it was saved.
+    /// By default a store saves it either way.
+    async fn save_unfinished(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        self.save_for_tenant(tenant_id, execution).await?;
+        Ok(true)
+    }
+
     /// Give the edge host `edge` to `execution_id`, a run that is pending and
     /// has no other, unless another run of the tenant that has not ended has it (DEC-117
     /// clause 16: a runner takes one run at a time). Answers whether the run

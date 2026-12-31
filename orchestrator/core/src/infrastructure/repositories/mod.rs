@@ -1456,6 +1456,25 @@ impl crate::domain::repository::WorkflowExecutionRepository
         Ok(true)
     }
 
+    async fn save_unfinished(
+        &self,
+        tenant_id: &TenantId,
+        execution: &crate::domain::workflow::WorkflowExecution,
+    ) -> Result<bool, RepositoryError> {
+        use crate::domain::execution::ExecutionStatus;
+        let recorded = self.find_by_id_for_tenant(tenant_id, execution.id).await?;
+        if recorded.is_some_and(|run| {
+            !matches!(
+                run.status,
+                ExecutionStatus::Pending | ExecutionStatus::Running
+            )
+        }) {
+            return Ok(false);
+        }
+        self.save_for_tenant(tenant_id, execution).await?;
+        Ok(true)
+    }
+
     async fn claim_edge_host(
         &self,
         tenant_id: &TenantId,

@@ -6,13 +6,19 @@
 //! retries an event until the orchestrator answers it. A receipt makes each
 //! (execution, sequence) apply once and in order: an event is claimed before
 //! it is applied, only when the event before it has been applied, and marked
-//! applied after. A step's output chunks come from the step's activity, not
+//! applied after. The end of a run is the exception: an event the worker gave
+//! up on would keep it out for good, and the run would stand as running. So
+//! the end is applied past the events that are missing and names them
+//! ([`MissingEvents`]), and once it is applied the run is over: what comes
+//! late is applied without waiting for the event before it (zaru ITEM-2062).
+//! A step's output chunks come from the step's activity, not
 //! the workflow, and are received once per (state visit, step, attempt,
 //! sequence).
 
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::RepositoryError;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// What a claim on (execution, sequence) found.
@@ -24,8 +30,27 @@ pub enum Claim {
     Applied,
     /// Another caller is applying it now.
     InFlight,
-    /// The event before it has not been applied.
+    /// The event before it has not been applied, and the run has not ended.
     Ahead,
+}
+
+/// Events of a run, from `first` to `last`, that had not been applied when
+/// its end was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingEvents {
+    pub first: i64,
+    pub last: i64,
+}
+
+impl std::fmt::Display for MissingEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { first, last } = self;
+        if first == last {
+            write!(f, "event {first}")
+        } else {
+            write!(f, "events {first} to {last}")
+        }
+    }
 }
 
 /// Which stream of a step a chunk came from.
@@ -62,14 +87,32 @@ pub struct OutputChunk {
 
 #[async_trait]
 pub trait ExecutionEventReceipts: Send + Sync {
-    /// Claim `sequence` of `execution`. A claim left unapplied for longer
-    /// than `stale_after` (its caller died mid-apply) is taken over.
+    /// Claim `sequence` of `execution`, when the event before it has been
+    /// applied, or one after it: only an end is applied ahead of others. A
+    /// claim left unapplied for longer than `stale_after` (its caller died
+    /// mid-apply) is taken over.
     async fn claim(
         &self,
         execution: ExecutionId,
         sequence: i64,
         stale_after: Duration,
     ) -> Result<Claim, RepositoryError>;
+
+    /// [`Self::claim`] for the event that ends the run, which waits for no
+    /// other: never [`Claim::Ahead`].
+    async fn claim_end(
+        &self,
+        execution: ExecutionId,
+        sequence: i64,
+        stale_after: Duration,
+    ) -> Result<Claim, RepositoryError>;
+
+    /// The events before `sequence` that have not been applied, in order.
+    async fn missing_before(
+        &self,
+        execution: ExecutionId,
+        sequence: i64,
+    ) -> Result<Vec<MissingEvents>, RepositoryError>;
 
     /// The claimed event was applied.
     async fn applied(&self, execution: ExecutionId, sequence: i64) -> Result<(), RepositoryError>;

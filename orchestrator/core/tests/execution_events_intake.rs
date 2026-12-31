@@ -246,6 +246,193 @@ async fn an_event_ahead_of_the_sequence_waits_for_the_one_before_it() {
     assert_eq!(running(&run).await, vec!["BUILD", "LINT"]);
 }
 
+async fn recorded(run: &Run) -> WorkflowExecution {
+    run.repo
+        .find_by_id_for_tenant(&run.tenant, run.execution_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The run's stored events, each with its sequence.
+async fn trail(run: &Run) -> Vec<(i64, serde_json::Value)> {
+    run.repo
+        .find_events_by_execution(run.execution_id, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.sequence, row.payload))
+        .collect()
+}
+
+/// A run whose events 3 and 4 did not arrive, and whose end is event 5 (zaru
+/// ITEM-2062).
+async fn a_run_that_ended_with_a_gap() -> Run {
+    let run = a_run().await;
+    for (sequence, state) in [(1, "BUILD"), (2, "LINT")] {
+        let entered = event(
+            &run,
+            sequence,
+            "WorkflowStateEntered",
+            json!({"state_name": state}),
+        );
+        run.intake.publish("tenant-acme", entered).await.unwrap();
+    }
+    let ahead = run
+        .intake
+        .publish("tenant-acme", exited(&run))
+        .await
+        .unwrap_err();
+    assert_eq!(ahead, IntakeError::Ahead { sequence: 4 });
+    assert_eq!(
+        run.intake.publish("tenant-acme", failed(&run)).await,
+        Ok(Applied::First),
+        "the end is taken"
+    );
+    run
+}
+
+fn exited(run: &Run) -> TemporalEventPayload {
+    event(
+        run,
+        4,
+        "WorkflowStateExited",
+        json!({"state_name": "BUILD", "output": {"status": "failed"}}),
+    )
+}
+
+fn failed(run: &Run) -> TemporalEventPayload {
+    event(
+        run,
+        5,
+        "WorkflowExecutionFailed",
+        json!({"error": "BUILD failed"}),
+    )
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_is_taken_although_events_before_it_are_missing() {
+    let run = a_run_that_ended_with_a_gap().await;
+
+    let ended = recorded(&run).await;
+    assert_eq!(ended.status, ExecutionStatus::Failed);
+    assert!(ended.running_states.is_empty());
+    let trail = trail(&run).await;
+    let (sequence, end) = trail.last().unwrap();
+    assert_eq!(*sequence, 5);
+    assert_eq!(end["missing_events"], json!([{"first": 3, "last": 4}]));
+    assert_eq!(
+        run.intake.publish("tenant-acme", failed(&run)).await,
+        Ok(Applied::Repeated)
+    );
+}
+
+#[tokio::test]
+async fn an_event_that_comes_after_the_end_takes_its_place_and_undoes_nothing() {
+    let run = a_run_that_ended_with_a_gap().await;
+    let entered = event(
+        &run,
+        3,
+        "WorkflowStateEntered",
+        json!({"state_name": "LINT"}),
+    );
+    // The run is over, so neither waits for the other.
+    for late in [exited(&run), entered] {
+        assert_eq!(
+            run.intake.publish("tenant-acme", late.clone()).await,
+            Ok(Applied::First)
+        );
+        assert_eq!(
+            run.intake.publish("tenant-acme", late).await,
+            Ok(Applied::Repeated)
+        );
+    }
+
+    let ended = recorded(&run).await;
+    assert_eq!(ended.status, ExecutionStatus::Failed);
+    assert!(ended.running_states.is_empty());
+    let sequences: Vec<i64> = trail(&run).await.iter().map(|(at, _)| *at).collect();
+    assert_eq!(sequences, vec![1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn every_kind_of_end_is_taken_ahead_of_the_sequence() {
+    for (event_type, extra, status) in [
+        (
+            "WorkflowExecutionCompleted",
+            json!({"final_blackboard": {}}),
+            ExecutionStatus::Completed,
+        ),
+        (
+            "WorkflowExecutionFailed",
+            json!({"error": "BUILD failed"}),
+            ExecutionStatus::Failed,
+        ),
+        (
+            "WorkflowExecutionCancelled",
+            json!({"error": "cancelled"}),
+            ExecutionStatus::Cancelled,
+        ),
+        (
+            "WorkflowStateVisitLimitExceeded",
+            json!({"state_name": "BUILD", "max_visits": 3}),
+            ExecutionStatus::Failed,
+        ),
+    ] {
+        let run = a_run().await;
+        let end = event(&run, 3, event_type, extra);
+        assert_eq!(
+            run.intake.publish("tenant-acme", end).await,
+            Ok(Applied::First),
+            "{event_type}"
+        );
+        assert_eq!(recorded(&run).await.status, status, "{event_type}");
+        assert_eq!(
+            trail(&run).await[0].1["missing_events"],
+            json!([{"first": 1, "last": 2}]),
+            "{event_type}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_end_that_misses_nothing_says_nothing_of_a_gap() {
+    let run = a_run().await;
+    let end = event(
+        &run,
+        1,
+        "WorkflowExecutionFailed",
+        json!({"error": "BUILD failed"}),
+    );
+    run.intake.publish("tenant-acme", end).await.unwrap();
+    assert_eq!(trail(&run).await[0].1.get("missing_events"), None);
+}
+
+/// An event read the record before the end was saved, and saves it after.
+#[tokio::test]
+async fn a_record_read_before_the_end_is_not_saved_over_it() {
+    let run = a_run().await;
+    let read_before = recorded(&run).await;
+    assert!(run
+        .repo
+        .save_unfinished(&run.tenant, &read_before)
+        .await
+        .unwrap());
+    let end = event(
+        &run,
+        1,
+        "WorkflowExecutionFailed",
+        json!({"error": "BUILD failed"}),
+    );
+    run.intake.publish("tenant-acme", end).await.unwrap();
+    assert!(!run
+        .repo
+        .save_unfinished(&run.tenant, &read_before)
+        .await
+        .unwrap());
+    assert_eq!(recorded(&run).await.status, ExecutionStatus::Failed);
+}
+
 #[tokio::test]
 async fn a_run_of_another_tenant_or_of_no_one_is_refused() {
     let run = a_run().await;

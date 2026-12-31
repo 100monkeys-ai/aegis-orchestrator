@@ -6,8 +6,10 @@
 //! mode (`test_db`: `AEGIS_TEST_POSTGRES_URL` and `AEGIS_TEST_PGBOUNCER_URL`;
 //! without them it does nothing and says so, and in CI it fails).
 
-use aegis_orchestrator_core::application::execution_events::{Applied, ExecutionEventIntake};
-use aegis_orchestrator_core::domain::execution::ExecutionId;
+use aegis_orchestrator_core::application::execution_events::{
+    Applied, ExecutionEventIntake, IntakeError,
+};
+use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::execution_event_receipt::{
     Claim, ExecutionEventReceipts, OutputChunk, OutputStream,
 };
@@ -175,22 +177,22 @@ fn payload(
     serde_json::from_value(body).unwrap()
 }
 
-/// A run waiting for its concurrency group, then superseded: both stand in
-/// the run's event list, the cancellation with the run that superseded it
-/// (ADR-050 Update E4), each once although the worker sent each twice.
-#[tokio::test]
-async fn a_wait_and_a_superseded_cancellation_stand_once_in_the_runs_event_list() {
-    let Some(db) = TestDb::migrated().await else {
-        return;
-    };
-    let pool = db.pool.clone();
+/// A run on record in `pool`, and the intake of its events.
+async fn a_recorded_run(
+    pool: &sqlx::PgPool,
+) -> (
+    TenantId,
+    WorkflowExecution,
+    Arc<PostgresWorkflowExecutionRepository>,
+    ExecutionEventIntake,
+) {
     let tenant = TenantId::from_string("tenant-deploys").unwrap();
     sqlx::query(
         "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
          VALUES ($1, $1, $1, $1) ON CONFLICT DO NOTHING",
     )
     .bind(tenant.as_str())
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     let workflow = workflow();
@@ -213,6 +215,76 @@ async fn a_wait_and_a_superseded_cancellation_stand_once_in_the_runs_event_list(
         Arc::new(PostgresExecutionEventReceipts::new(pool.clone())),
         bus,
     );
+    (tenant, execution, repo, intake)
+}
+
+/// The end is taken past the events that are missing and names them; they are
+/// taken when they come, and the run stays ended (zaru ITEM-2062).
+#[tokio::test]
+async fn an_end_is_taken_past_missing_events_and_late_ones_leave_it() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let (tenant, execution, repo, intake) = a_recorded_run(&db.pool).await;
+    let run = execution.id;
+    let entered = |sequence| {
+        payload(
+            run,
+            sequence,
+            "WorkflowStateEntered",
+            serde_json::json!({"state_name": "DEPLOY"}),
+        )
+    };
+    let publish = |event| intake.publish(tenant.as_str(), event);
+    let recorded = || async {
+        repo.find_by_id_for_tenant(&tenant, run)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    assert_eq!(publish(entered(1)).await, Ok(Applied::First));
+    assert_eq!(
+        publish(entered(4)).await,
+        Err(IntakeError::Ahead { sequence: 4 })
+    );
+    let read_before = recorded().await;
+    let end = payload(
+        run,
+        6,
+        "WorkflowExecutionFailed",
+        serde_json::json!({"error": "DEPLOY failed"}),
+    );
+    assert_eq!(publish(end.clone()).await, Ok(Applied::First));
+    assert_eq!(publish(end).await, Ok(Applied::Repeated));
+    assert!(!repo.save_unfinished(&tenant, &read_before).await.unwrap());
+    for late in [4, 2] {
+        assert_eq!(publish(entered(late)).await, Ok(Applied::First));
+        assert_eq!(publish(entered(late)).await, Ok(Applied::Repeated));
+    }
+
+    let ended = recorded().await;
+    assert_eq!(ended.status, ExecutionStatus::Failed);
+    assert!(ended.running_states.is_empty());
+    let listed = repo.find_events_by_execution(run, 100, 0).await.unwrap();
+    let sequences: Vec<i64> = listed.iter().map(|event| event.sequence).collect();
+    assert_eq!(sequences, vec![1, 2, 4, 6]);
+    assert_eq!(
+        listed[3].payload["missing_events"],
+        serde_json::json!([{"first": 2, "last": 5}])
+    );
+    db.drop().await;
+}
+
+/// A run waiting for its concurrency group, then superseded: both stand in
+/// the run's event list, the cancellation with the run that superseded it
+/// (ADR-050 Update E4), each once although the worker sent each twice.
+#[tokio::test]
+async fn a_wait_and_a_superseded_cancellation_stand_once_in_the_runs_event_list() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let (tenant, execution, repo, intake) = a_recorded_run(&db.pool).await;
 
     let holder = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
     let newer = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a";

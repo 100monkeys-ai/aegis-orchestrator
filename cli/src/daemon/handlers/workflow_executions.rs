@@ -464,6 +464,16 @@ pub(crate) fn workflow_log_event_from_payload(
         "WorkflowExecutionCancelled" => "Workflow execution cancelled".to_string(),
         _ => event_type.clone(),
     };
+    let message = if payload.missing_events.is_empty() {
+        message
+    } else {
+        let missing: Vec<String> = payload
+            .missing_events
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        format!("{message}. Missing when it ended: {}", missing.join(", "))
+    };
 
     WorkflowLogEventView {
         execution_id: execution_id.0,
@@ -2720,6 +2730,34 @@ spec:
         assert_eq!(
             told[0].message,
             "Workflow execution failed: the check did not pass"
+        );
+    }
+
+    /// zaru ITEM-2062: a run's end that was taken past missing events.
+    #[tokio::test]
+    async fn the_log_names_the_events_that_were_missing_when_a_run_ended() {
+        let (repo, log) = log_of(ExecutionStatus::Failed).await;
+        let run = log.execution_id;
+        let end = serde_json::json!({
+            "event_type": "WorkflowExecutionFailed",
+            "execution_id": run.to_string(),
+            "temporal_sequence_number": 9,
+            "error": "the check did not pass",
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "missing_events": [{"first": 3, "last": 3}, {"first": 5, "last": 7}],
+        });
+        repo.append_event(run, 9, "WorkflowExecutionFailed".to_string(), end, None)
+            .await
+            .unwrap();
+        let bus = EventBus::new(16);
+        let told: Vec<_> = tokio::time::timeout(Duration::from_secs(5), log.follow(&bus).collect())
+            .await
+            .expect("the log of an ended run stays open");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            "Workflow execution failed: the check did not pass. Missing when it ended: event 3, \
+             events 5 to 7"
         );
     }
 

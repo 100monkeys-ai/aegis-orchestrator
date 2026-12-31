@@ -3931,7 +3931,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             use aegis_orchestrator_core::application::ended_runs::{EndedRuns, SWEEP_INTERVAL};
             let ended = Arc::new(EndedRuns::new(
                 Arc::new(
-                    aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithRoom::new(
+                    aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgUnfinishedRuns::new(
                         pool.clone(),
                     ),
                 ),

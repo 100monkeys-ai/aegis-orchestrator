@@ -8,7 +8,9 @@
 //! applied by the [`TemporalEventListener`] within its deadline, and marked
 //! applied; a repeat is answered as the first was, an event whose
 //! predecessor is not applied yet is refused so the worker retries it, and
-//! an event that fails to apply gives its sequence back. A step's output
+//! an event that fails to apply gives its sequence back. The end of a run is
+//! never refused for an event missing before it: it is applied with the
+//! missing events named on it (zaru ITEM-2062). A step's output
 //! chunk is published on the event bus once (ADR-050 Update E5).
 
 use std::sync::Arc;
@@ -103,27 +105,58 @@ impl ExecutionEventIntake {
         Ok(execution)
     }
 
+    /// Give the claim on an event that was not applied back.
+    async fn give_back(&self, execution: ExecutionId, sequence: i64) {
+        if let Err(release) = self.receipts.release(execution, sequence).await {
+            tracing::error!(
+                execution_id = %execution,
+                sequence,
+                error = %release,
+                "an execution event's claim was not given back; it is taken over once stale"
+            );
+        }
+    }
+
     /// Apply one event of a run of `tenant`, once.
     pub async fn publish(
         &self,
         tenant: &str,
-        event: TemporalEventPayload,
+        mut event: TemporalEventPayload,
     ) -> Result<Applied, IntakeError> {
         let execution = self.run_of(tenant, &event.execution_id).await?;
         let sequence = event.temporal_sequence_number;
         if sequence < 1 {
             return Err(IntakeError::NotASequence(sequence.max(0) as u64));
         }
-        match self
-            .receipts
-            .claim(execution, sequence, CLAIM_STALE_AFTER)
-            .await
-            .map_err(|e| IntakeError::Store(e.to_string()))?
-        {
+        let ends_run = event.ends_run();
+        let receipts = &self.receipts;
+        let claim = if ends_run {
+            receipts.claim_end(execution, sequence, CLAIM_STALE_AFTER)
+        } else {
+            receipts.claim(execution, sequence, CLAIM_STALE_AFTER)
+        };
+        match claim.await.map_err(|e| IntakeError::Store(e.to_string()))? {
             Claim::Applied => return Ok(Applied::Repeated),
             Claim::InFlight => return Err(IntakeError::InFlight { sequence }),
             Claim::Ahead => return Err(IntakeError::Ahead { sequence }),
             Claim::Claimed => {}
+        }
+        if ends_run {
+            match receipts.missing_before(execution, sequence).await {
+                Ok(missing) => event.missing_events = missing,
+                Err(e) => {
+                    self.give_back(execution, sequence).await;
+                    return Err(IntakeError::Store(e.to_string()));
+                }
+            }
+            if !event.missing_events.is_empty() {
+                tracing::warn!(
+                    execution_id = %execution,
+                    sequence,
+                    missing = ?event.missing_events,
+                    "a run's end is applied although events before it are missing"
+                );
+            }
         }
         let event_type = event.event_type.clone();
         match self
@@ -139,14 +172,7 @@ impl ExecutionEventIntake {
                 Ok(Applied::First)
             }
             Err(e) => {
-                if let Err(release) = self.receipts.release(execution, sequence).await {
-                    tracing::error!(
-                        execution_id = %execution,
-                        sequence,
-                        error = %release,
-                        "an execution event's claim was not given back; it is taken over once stale"
-                    );
-                }
+                self.give_back(execution, sequence).await;
                 if e.downcast_ref::<EventDeadlineExceeded>().is_some() {
                     Err(IntakeError::DeadlineExceeded(e.to_string()))
                 } else {

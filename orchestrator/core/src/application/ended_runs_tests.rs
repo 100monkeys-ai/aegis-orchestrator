@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use uuid::Uuid;
 
-use super::ended_runs::{EndedRuns, EngineRuns, RunsWithRoom};
+use super::ended_runs::{EndedRuns, EngineRuns, UnfinishedRuns};
 use crate::domain::events::WorkflowEvent;
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::repository::WorkflowExecutionRepository;
@@ -37,10 +37,10 @@ spec:
       transitions: []
 "#;
 
-struct WithRoom(Vec<Uuid>);
+struct Asked(Vec<Uuid>);
 
 #[async_trait]
-impl RunsWithRoom for WithRoom {
+impl UnfinishedRuns for Asked {
     async fn unfinished(&self) -> anyhow::Result<Vec<Uuid>> {
         Ok(self.0.clone())
     }
@@ -108,7 +108,7 @@ impl World {
         let listener = Arc::new(TemporalEventListener::new(bus.clone(), records.clone()));
         let engine = Arc::new(Engine::default());
         let ended = EndedRuns::new(
-            Arc::new(WithRoom(vec![run.0])),
+            Arc::new(Asked(vec![run.0])),
             engine.clone(),
             listener.clone(),
         );
@@ -197,7 +197,7 @@ async fn an_engine_that_never_answers_ends_the_pass_and_no_run() {
     let world = World::new().await;
     let silent = Arc::new(Silent::default());
     let ended = EndedRuns::new(
-        Arc::new(WithRoom(vec![world.run.0, Uuid::new_v4()])),
+        Arc::new(Asked(vec![world.run.0, Uuid::new_v4()])),
         silent.clone(),
         world.listener.clone(),
     );

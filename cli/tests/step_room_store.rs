@@ -568,13 +568,13 @@ async fn a_run_that_ended_without_giving_its_room_back_holds_none() {
 /// and those whose waiting steps have stopped asking.
 #[tokio::test]
 async fn unfinished_runs_that_hold_room_or_stopped_asking_are_named() {
-    use aegis_orchestrator_core::application::ended_runs::RunsWithRoom;
-    use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithRoom;
+    use aegis_orchestrator_core::application::ended_runs::UnfinishedRuns;
+    use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgUnfinishedRuns;
 
     let Some(db) = Db::new().await else { return };
     let only = db.member(Some(gib(8, 4))).await;
     let rooms = db.rooms();
-    let named = PgRunsWithRoom::new(db.pool.clone());
+    let named = PgUnfinishedRuns::new(db.pool.clone());
     let (holds, silent, asks) = (db.run().await, db.run().await, db.run().await);
     let took = rooms.take(&ask(holds, "TEST", gib(8, 4))).await.unwrap();
     assert_eq!(took.choice, Choice::On(only));
@@ -610,6 +610,41 @@ async fn unfinished_runs_that_hold_room_or_stopped_asking_are_named() {
         Choice::On(only),
         "the room of the run that ended is lent again"
     );
+    db.drop().await;
+}
+
+/// A run that holds no room and waits for none is looked at too, once it
+/// stands still (zaru ITEM-2062). One that is starting is not: the workflow
+/// engine does not know it yet.
+#[tokio::test]
+async fn a_running_run_that_holds_no_room_is_named_once_it_stands_still() {
+    use aegis_orchestrator_core::application::ended_runs::UnfinishedRuns;
+    use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgUnfinishedRuns;
+
+    let Some(db) = Db::new().await else { return };
+    let named = PgUnfinishedRuns::new(db.pool.clone());
+    let (still, starting) = (db.run().await, db.run().await);
+    db.run().await;
+    assert!(named.unfinished().await.unwrap().is_empty(), "all just moved");
+    for (run, status) in [(still, "running"), (starting, "pending")] {
+        sqlx::query(
+            "UPDATE workflow_executions SET status = $2, \
+             last_transition_at = now() - interval '6 minutes' WHERE id = $1",
+        )
+        .bind(run)
+        .bind(status)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(named.unfinished().await.unwrap(), vec![still]);
+
+    sqlx::query("UPDATE workflow_executions SET status = 'completed' WHERE id = $1")
+        .bind(still)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(named.unfinished().await.unwrap().is_empty());
     db.drop().await;
 }
 
