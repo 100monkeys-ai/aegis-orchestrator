@@ -12,7 +12,7 @@ use crate::application::git_repo_service::{
 };
 use crate::application::script_service::ScriptServiceError;
 use crate::application::tool_invocation_service::ToolInvocationResult;
-use crate::application::user_volume_service::{QuotaReading, UserVolumeError};
+use crate::application::user_volume_service::{QuotaReading, UserVolumeError, VolumeWithUsage};
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
 use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
@@ -510,24 +510,11 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
 
         let vols = svc
-            .list_volumes(&tenant_id, &owner)
+            .list_volumes_with_usage(&tenant_id, &owner)
             .await
             .map_err(IntoRefusal::into_refusal)?;
 
-        let items: Vec<Value> = vols
-            .into_iter()
-            .map(|v| {
-                json!({
-                    "id": v.id.to_string(),
-                    "name": v.name,
-                    "status": format!("{:?}", v.status),
-                    "size_limit_bytes": v.size_limit_bytes,
-                    "created_at": v.created_at,
-                })
-            })
-            .collect();
-
-        ok_direct(json!(items))
+        ok_direct(vols.iter().map(listed_volume).collect())
     }
 
     pub(super) async fn invoke_aegis_volume_delete(
@@ -2414,6 +2401,20 @@ fn landing_not_approved(status: crate::domain::tool_approval::ToolApprovalStatus
     format!("approval request {}; nothing was landed", status.as_str())
 }
 
+/// One volume in the answer of `aegis.volume.list`.
+fn listed_volume(listed: &VolumeWithUsage) -> Value {
+    let v = &listed.volume;
+    json!({
+        "id": v.id.to_string(),
+        "name": v.name,
+        "status": format!("{:?}", v.status),
+        "size_limit_bytes": v.size_limit_bytes,
+        "created_at": v.created_at,
+        "used_bytes": listed.used_bytes,
+        "usage_incomplete": listed.usage_incomplete(),
+    })
+}
+
 /// The answer of `aegis.volume.quota`.
 fn quota_answer(reading: &QuotaReading) -> Value {
     let usage = &reading.usage;
@@ -2609,6 +2610,37 @@ mod tests {
             file_refusal(missing(), &volume, "/notes.md").refusal().http_status,
             404
         );
+    }
+
+    /// A listed volume says the bytes used, and one whose usage could not be
+    /// read says that and no number, as the REST list route does (AEGIS
+    /// ADR-079).
+    #[test]
+    fn a_listed_volume_says_its_used_bytes_or_that_they_could_not_be_read() {
+        use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeOwnership};
+
+        let volume = Volume::new(
+            "notes".to_string(),
+            TenantId::consumer(),
+            StorageClass::persistent(),
+            VolumeBackend::HostPath {
+                path: "/aegis/volumes/notes".into(),
+            },
+            1024,
+            VolumeOwnership::persistent("caller-sub"),
+        )
+        .unwrap();
+        for (used_bytes, shown, incomplete) in
+            [(Some(512), json!(512), false), (None, Value::Null, true)]
+        {
+            let answer = listed_volume(&VolumeWithUsage {
+                volume: volume.clone(),
+                used_bytes,
+            });
+            assert_eq!(answer["name"], "notes");
+            assert_eq!(answer.get("used_bytes"), Some(&shown));
+            assert_eq!(answer["usage_incomplete"], incomplete);
+        }
     }
 
     /// A total that leaves out a volume whose usage could not be read says so,
