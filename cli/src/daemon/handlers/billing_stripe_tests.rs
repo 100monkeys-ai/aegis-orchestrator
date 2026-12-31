@@ -20,6 +20,8 @@ use crate::daemon::handlers::test_support::consumer;
 const PERSON: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
 const TENANT: &str = "u-d7f8170035d349b6b237c391ccc19035";
 const CHANGE: &str = "POST /v1/subscriptions/sub_1";
+/// A day before the end of the period, for a plan set to end on it.
+const OWN_DAY: i64 = PERIOD_END - 86_400;
 
 fn tenant() -> TenantId {
     TenantId::from_string(TENANT).unwrap()
@@ -618,9 +620,20 @@ async fn the_same_plan_paid_by_the_year_is_a_change() {
 async fn choosing_the_plan_held_withdraws_what_would_end_it() {
     let held = |changes: Value| with(on("business", 9_900), changes);
     let release = "POST /v1/subscription_schedules/sub_sched_1/release";
+    let goes_on = Call::of(CHANGE, &[("cancel_at_period_end", "false")]);
+    let no_day = Call::of(CHANGE, &[("cancel_at", "")]);
+    let both = json!({"cancel_at_period_end": true, "cancel_at": PERIOD_END});
     for (held, sent) in [
-        (held(json!({"cancel_at_period_end": true})), Some(CHANGE)),
-        (held(json!({"schedule": "sub_sched_1"})), Some(release)),
+        (
+            held(json!({"cancel_at_period_end": true})),
+            Some(goes_on.clone()),
+        ),
+        (held(both), Some(goes_on)),
+        (held(json!({"cancel_at": OWN_DAY})), Some(no_day)),
+        (
+            held(json!({"schedule": "sub_sched_1"})),
+            Some(Call::of(release, &[])),
+        ),
         (held(json!({})), None),
     ] {
         let stripe = StripeStandIn::start().await;
@@ -634,12 +647,73 @@ async fn choosing_the_plan_held_withdraws_what_would_end_it() {
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer["action"] == "no_change", sent.is_none());
         assert_eq!(answer["proration_amount_cents"], 0);
-        let done = stripe.done();
-        let calls: Vec<&str> = done.iter().map(|call| call.call.as_str()).collect();
-        assert_eq!(calls, Vec::from_iter(sent));
-        if sent == Some(CHANGE) {
-            assert_eq!(done[0].sent["cancel_at_period_end"], "false");
-        }
+        assert_eq!(stripe.done(), Vec::from_iter(sent));
+    }
+}
+
+/// Whoever pays for a higher plan has it for good: what would have ended the
+/// one before is withdrawn in the same request, by the one name Stripe takes.
+#[tokio::test]
+async fn an_upgrade_withdraws_what_would_end_the_plan() {
+    for (ending, name, value) in [
+        (
+            json!({"cancel_at_period_end": true, "cancel_at": PERIOD_END}),
+            "cancel_at_period_end",
+            "false",
+        ),
+        (json!({"cancel_at": OWN_DAY}), "cancel_at", ""),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        stripe
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, Answer::ok(on("enterprise", 29_900)));
+
+        let held = with(on("business", 9_900), ending);
+        let (status, answer) = change(&stripe, held, "enterprise", 10).await;
+
+        assert_eq!(status, 200, "{answer}");
+        let mut upgrade = upgrade_to_enterprise();
+        upgrade.sent.insert(name.to_string(), value.to_string());
+        assert_eq!(stripe.done(), [upgrade]);
+    }
+}
+
+/// The price shown is that of the change made: with the day a plan was to end
+/// withdrawn, the time after that day is paid for too.
+#[tokio::test]
+async fn a_preview_withdraws_the_day_a_plan_was_to_end() {
+    let day = "subscription_details[cancel_at]";
+    for (ending, withdrawn) in [
+        (json!({"cancel_at": OWN_DAY}), Some("")),
+        (json!({}), None),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        let preview = "POST /v1/invoices/create_preview";
+        stripe
+            .answers(
+                "GET /v1/subscriptions/sub_1",
+                Answer::ok(with(on("business", 9_900), ending)),
+            )
+            .answers(preview, Answer::ok(invoice("in_next", "draft", 0)));
+        let id: SubscriptionId = "sub_1".parse().expect("an id");
+        let held = RetrieveSubscription::new(id)
+            .send(&stripe.client)
+            .await
+            .expect("the subscription held");
+        let items = [UpdateSubscriptionItems {
+            id: Some("si_base".to_string()),
+            price: Some("price_base_enterprise_month".to_string()),
+            ..Default::default()
+        }];
+
+        preview_of_change(&stripe.client, &held, &items)
+            .await
+            .expect("a preview");
+
+        let asked = stripe.done().pop().expect("a preview");
+        assert_eq!(asked.call, preview);
+        assert_eq!(asked.sent["subscription"], "sub_1");
+        assert_eq!(asked.sent.get(day).map(String::as_str), withdrawn);
     }
 }
 

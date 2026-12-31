@@ -1273,7 +1273,7 @@ fn asked_change(
             .is_some_and(|paid| paid.interval.as_str() != body.billing_interval);
         if other_interval {
             direction = TierChangeDirection::SameRankReseat;
-        } else if held.cancel_at_period_end || held.schedule.is_some() {
+        } else if is_to_end(held) || held.schedule.is_some() {
             direction = TierChangeDirection::Keep;
         }
     }
@@ -1282,6 +1282,42 @@ fn asked_change(
         target_extra_seats,
         direction,
     })
+}
+
+/// Whether `held` was cancelled and still runs: to the end of its period, or
+/// to a day of its own.
+fn is_to_end(held: &stripe_billing::Subscription) -> bool {
+    held.cancel_at_period_end || held.cancel_at.is_some()
+}
+
+/// Send `update` of `held` so that `held` goes on after it, whatever was to
+/// end it. Stripe takes only one of the two names in a request. It names the
+/// day of a plan that ends with its period too, and `cancel_at_period_end`
+/// withdraws both.
+async fn send_and_go_on(
+    stripe: &stripe::Client,
+    held: &stripe_billing::Subscription,
+    update: UpdateSubscription,
+) -> Result<stripe_billing::Subscription, stripe::StripeError> {
+    if held.cancel_at_period_end {
+        return update.cancel_at_period_end(false).send(stripe).await;
+    }
+    let mut request = update.build();
+    if held.cancel_at.is_some() {
+        unset(&mut request.body, "cancel_at");
+    }
+    request.customize().send(stripe).await
+}
+
+/// Ask in the form `body` that Stripe empties the field `name`: it does so for
+/// an empty value, which the client's own types cannot say.
+fn unset(body: &mut Option<String>, name: &str) {
+    let body = body.get_or_insert_default();
+    if !body.is_empty() {
+        body.push('&');
+    }
+    body.push_str(name);
+    body.push('=');
 }
 
 // ── Tier-change items diff ─────────────────────────────────────────────────
@@ -2481,6 +2517,31 @@ fn items_to_preview_items(
         .collect()
 }
 
+/// Stripe's preview of the invoice that changing `held` to `items` at once
+/// makes. It changes nothing. The change withdraws the day `held` was to end,
+/// and so does the preview: the time after that day is paid for too.
+async fn preview_of_change(
+    stripe: &stripe::Client,
+    held: &stripe_billing::Subscription,
+    items: &[UpdateSubscriptionItems],
+) -> Result<stripe_billing::Invoice, stripe::StripeError> {
+    let details = CreatePreviewInvoiceSubscriptionDetails {
+        items: Some(items_to_preview_items(items)),
+        proration_behavior: Some(
+            CreatePreviewInvoiceSubscriptionDetailsProrationBehavior::AlwaysInvoice,
+        ),
+        ..Default::default()
+    };
+    let mut request = CreatePreviewInvoice::new()
+        .subscription(held.id.as_str().to_string())
+        .subscription_details(details)
+        .build();
+    if held.cancel_at.is_some() && !held.cancel_at_period_end {
+        unset(&mut request.body, "subscription_details[cancel_at]");
+    }
+    request.customize().send(stripe).await
+}
+
 /// A line of Stripe's preview of the invoice a change makes.
 struct PreviewLine {
     proration: bool,
@@ -2545,7 +2606,7 @@ pub(crate) async fn preview_tier_change_handler(
     identity: Option<Extension<UserIdentity>>,
     Json(body): Json<TierChangeRequest>,
 ) -> axum::response::Response {
-    let (stripe, _tenant_id, _billing_repo, _sub, stripe_sub, stripe_sub_id) =
+    let (stripe, _tenant_id, _billing_repo, _sub, stripe_sub, _stripe_sub_id) =
         match tier_change_context(&state, identity).await {
             Ok(ctx) => ctx,
             Err(resp) => return *resp,
@@ -2657,21 +2718,7 @@ pub(crate) async fn preview_tier_change_handler(
                 }
             };
 
-            let preview_items = items_to_preview_items(&items);
-            let sub_details = CreatePreviewInvoiceSubscriptionDetails {
-                items: Some(preview_items),
-                proration_behavior: Some(
-                    CreatePreviewInvoiceSubscriptionDetailsProrationBehavior::AlwaysInvoice,
-                ),
-                ..Default::default()
-            };
-
-            let preview_invoice = match CreatePreviewInvoice::new()
-                .subscription(stripe_sub_id.as_str().to_string())
-                .subscription_details(sub_details)
-                .send(&stripe)
-                .await
-            {
+            let preview_invoice = match preview_of_change(&stripe, &stripe_sub, &items).await {
                 Ok(inv) => inv,
                 Err(e) => {
                     warn!(error = %e, "Failed to create preview invoice");
@@ -2844,12 +2891,9 @@ async fn apply_tier_change(
             .into_response(),
         TierChangeDirection::Keep => {
             // A pending downgrade ended with its schedule, above.
-            if stripe_sub.cancel_at_period_end {
-                if let Err(e) = UpdateSubscription::new(stripe_sub_id.clone())
-                    .cancel_at_period_end(false)
-                    .send(&stripe)
-                    .await
-                {
+            if is_to_end(&stripe_sub) {
+                let update = UpdateSubscription::new(stripe_sub_id.clone());
+                if let Err(e) = send_and_go_on(&stripe, &stripe_sub, update).await {
                     warn!(error = %e, "Failed to withdraw a cancellation");
                     return (
                         StatusCode::BAD_GATEWAY,
@@ -3061,21 +3105,18 @@ async fn apply_tier_change(
                 }
             };
 
-            // If a prior cancel_at_period_end was set, clear it so the
-            // upgrade actually takes effect.
             let newest_before = newest_invoice(&stripe_sub);
-            let mut update = UpdateSubscription::new(stripe_sub_id.clone())
+            let update = UpdateSubscription::new(stripe_sub_id.clone())
                 .items(items)
                 .proration_behavior(UpdateSubscriptionProrationBehavior::AlwaysInvoice)
                 // A renewal that fails has 14 days; a higher plan whose first
                 // payment fails is not given (DEC-111, aa ITEM-354).
                 .payment_behavior(UpdateSubscriptionPaymentBehavior::ErrorIfIncomplete)
                 .expand(vec!["latest_invoice".to_string()]);
-            if stripe_sub.cancel_at_period_end {
-                update = update.cancel_at_period_end(false);
-            }
 
-            let changed = match update.send(&stripe).await {
+            // A cancellation made before is withdrawn, or the plan just paid
+            // for would still end.
+            let changed = match send_and_go_on(&stripe, &stripe_sub, update).await {
                 Ok(changed) => changed,
                 Err(e) if is_payment_refused(&e) => {
                     info!(tenant_id = %tenant_id, "Plan not changed: the payment was refused");
