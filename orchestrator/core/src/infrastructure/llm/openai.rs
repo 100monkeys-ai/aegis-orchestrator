@@ -56,6 +56,11 @@ impl SentToolNames {
         }
     }
 
+    /// The tool's own name for `returned`, when the request sent it.
+    fn sent(&self, returned: &str) -> Option<String> {
+        self.original_by_sent.get(returned).cloned()
+    }
+
     /// The tool's own name for a name the provider returned.
     pub(super) fn original(&self, provider: &str, returned: &str) -> String {
         match self.original_by_sent.get(returned) {
@@ -111,6 +116,84 @@ fn gemma_native_tool_calls(text: &str, sent_names: &SentToolNames) -> Vec<ChatTo
         rest = after_close;
     }
     calls
+}
+
+/// What a tag of DeepSeek's markup begins with; the bars are U+FF5C.
+const DSML_OPEN: &str = "<｜DSML｜";
+/// What a closing tag of DeepSeek's markup begins with.
+const DSML_CLOSE: &str = "</｜DSML｜";
+
+/// The tag `name` that `text` begins with, blank space aside: its attributes,
+/// and the text after it.
+fn dsml_tag<'a>(text: &'a str, begins: &str, name: &str) -> Option<(&'a str, &'a str)> {
+    let tag = text.trim_start().strip_prefix(begins)?;
+    let (attributes, after) = tag.trim_start().strip_prefix(name)?.split_once('>')?;
+    (attributes.is_empty() || attributes.starts_with(char::is_whitespace))
+        .then_some((attributes, after))
+}
+
+/// The value of the attribute `name` among a tag's `attributes`.
+fn dsml_attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    attributes.split_whitespace().find_map(|attribute| {
+        attribute
+            .strip_prefix(name)?
+            .strip_prefix("=\"")?
+            .strip_suffix('"')
+    })
+}
+
+/// The tool calls DeepSeek wrote as markup in `text`, in order, when it was
+/// to call a tool and answered with text (zaru ITEM-830):
+///
+/// ```text
+/// <｜DSML｜ calls>
+/// <｜DSML｜ invoke name="NAME">
+/// <｜DSML｜ parameter name="KEY" string="true">text</｜DSML｜ parameter>
+/// <｜DSML｜ parameter name="KEY" string="false">json</｜DSML｜ parameter>
+/// </｜DSML｜ invoke>
+/// </｜DSML｜ calls>
+/// ```
+///
+/// All of it is read or none: `None` when a part is broken or names a tool
+/// this request did not send. The markup has to begin a line and end the
+/// message, so an answer that quotes it stays an answer.
+fn dsml_tool_calls(text: &str, sent_names: &SentToolNames) -> Option<Vec<ChatToolCall>> {
+    let open = text.find(DSML_OPEN)?;
+    let before = text[..open].trim_end_matches([' ', '\t']);
+    if !before.is_empty() && !before.ends_with('\n') {
+        return None;
+    }
+    let (_, mut rest) = dsml_tag(&text[open..], DSML_OPEN, "calls")?;
+    let mut calls = Vec::new();
+    while let Some((attributes, inside)) = dsml_tag(rest, DSML_OPEN, "invoke") {
+        let name = sent_names.sent(dsml_attribute(attributes, "name")?)?;
+        let mut arguments = serde_json::Map::new();
+        rest = inside;
+        while let Some((attributes, inside)) = dsml_tag(rest, DSML_OPEN, "parameter") {
+            let key = dsml_attribute(attributes, "name")?;
+            let (value, closing) = inside.split_at(inside.find(DSML_CLOSE)?);
+            if value.contains(DSML_OPEN) {
+                return None;
+            }
+            let value = match dsml_attribute(attributes, "string")? {
+                "true" => serde_json::Value::String(value.to_string()),
+                "false" => serde_json::from_str(value).ok()?,
+                _ => return None,
+            };
+            if arguments.insert(key.to_string(), value).is_some() {
+                return None;
+            }
+            (_, rest) = dsml_tag(closing, DSML_CLOSE, "parameter")?;
+        }
+        (_, rest) = dsml_tag(rest, DSML_CLOSE, "invoke")?;
+        calls.push(ChatToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            arguments: serde_json::Value::Object(arguments),
+        });
+    }
+    let (_, after) = dsml_tag(rest, DSML_CLOSE, "calls")?;
+    (after.trim().is_empty() && !calls.is_empty()).then_some(calls)
 }
 
 /// Workers AI's error code for a generation it ended at its time limit
@@ -656,6 +739,10 @@ impl LLMProvider for OpenAIAdapter {
         // Gemma's own tool-call syntax, written as the message's text.
         let calls = gemma_native_tool_calls(&text, &sent_names);
         if !calls.is_empty() {
+            return Ok(ChatResponse::ToolCalls(calls));
+        }
+        // DeepSeek's markup for tool calls, written as the message's text.
+        if let Some(calls) = dsml_tool_calls(&text, &sent_names) {
             return Ok(ChatResponse::ToolCalls(calls));
         }
 
@@ -1216,6 +1303,126 @@ mod tests {
         .await;
 
         assert_eq!(answer, text);
+    }
+
+    // ── DeepSeek's markup for tool calls in the message text ──
+
+    /// One call as DeepSeek writes it when it answers with text. The bars are
+    /// U+FF5C.
+    const DSML_CALL: &str = concat!(
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"notes_get\">\n",
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">example</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"limit\" string=\"false\">1</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+
+    /// What the adapter makes of a model's `text`, when the request sent the
+    /// tools `notes.get` and `notes.put`.
+    async fn read_answer(text: &str) -> ChatResponse {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(answer_body(text))
+            .create_async()
+            .await;
+        let tools = ["notes.get", "notes.put"].map(|name| ToolSchema {
+            name: name.to_string(),
+            description: "Notes".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        });
+        adapter_at(server.url())
+            .generate_chat(&[message("user", "go on")], &tools, &no_options())
+            .await
+            .expect("the provider answered")
+    }
+
+    /// zaru ITEM-830: the markup is a tool call and not the answer. A value
+    /// marked `string="true"` is text as it stands, any other is JSON.
+    #[tokio::test]
+    async fn deepseeks_markup_in_the_text_is_read_as_a_tool_call() {
+        let calls = match read_answer(DSML_CALL).await {
+            ChatResponse::ToolCalls(calls) => calls,
+            other => panic!("expected a tool call, got {other:?}"),
+        };
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "notes.get");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "example", "limit": 1})
+        );
+        assert!(!calls[0].id.is_empty(), "the call has an id");
+    }
+
+    /// zaru ITEM-830: several calls keep their order, each with its own id. A
+    /// text value keeps its line breaks and looks like JSON without being
+    /// read as JSON. Words before the markup are no part of a call.
+    #[tokio::test]
+    async fn several_calls_in_deepseeks_markup_keep_their_order() {
+        let text = concat!(
+            "I'll write it, then read it.\n\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"notes_put\">\n",
+            "<｜DSML｜ parameter name=\"body\" string=\"true\">{\"a\": 1}\n</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"tags\" string=\"false\">[\"x\"]</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "<｜DSML｜ invoke name=\"notes_get\">\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>\n",
+        );
+        let calls = match read_answer(text).await {
+            ChatResponse::ToolCalls(calls) => calls,
+            other => panic!("expected tool calls, got {other:?}"),
+        };
+        let read: Vec<_> = calls
+            .iter()
+            .map(|c| (c.name.as_str(), c.arguments.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "notes.put",
+                    serde_json::json!({"body": "{\"a\": 1}\n", "tags": ["x"]})
+                ),
+                ("notes.get", serde_json::json!({})),
+            ]
+        );
+        assert_ne!(calls[0].id, calls[1].id);
+    }
+
+    /// A guard for zaru ITEM-830: markup that is broken, names a tool the
+    /// request did not send, or is only quoted runs nothing, not even the
+    /// part of it that could be read. The answer stays as the model wrote it.
+    #[tokio::test]
+    async fn markup_that_is_no_whole_call_of_a_sent_tool_stays_text() {
+        let second_is_unknown = DSML_CALL.replace(
+            "</｜DSML｜ calls>",
+            "<｜DSML｜ invoke name=\"notes_drop\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        );
+        for text in [
+            DSML_CALL.replace("notes_get", "notes_drop"),
+            second_is_unknown,
+            DSML_CALL.replace("</｜DSML｜ calls>", ""),
+            DSML_CALL.replace("</｜DSML｜ invoke>\n", ""),
+            DSML_CALL.replace("example</｜DSML｜ parameter>", "example"),
+            DSML_CALL.replace(">1<", ">one<"),
+            DSML_CALL.replace(" string=\"false\"", ""),
+            DSML_CALL.replace("\"limit\"", "\"path\""),
+            "<｜DSML｜ calls>\n</｜DSML｜ calls>".to_string(),
+            format!("DeepSeek writes a call so:\n```\n{DSML_CALL}\n```"),
+            format!("DeepSeek writes a call so: {DSML_CALL}"),
+            format!("{DSML_CALL}\nis how DeepSeek writes a call."),
+            "No <｜DSML｜ calls> were needed.".to_string(),
+        ] {
+            match read_answer(&text).await {
+                ChatResponse::FinalText(answer) => assert_eq!(answer.text, text),
+                other => panic!("expected the text {text:?}, got {other:?}"),
+            }
+        }
     }
 
     /// A guard: a conversation that ends with the user's message is sent
