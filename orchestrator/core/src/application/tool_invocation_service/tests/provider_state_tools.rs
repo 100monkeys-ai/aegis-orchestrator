@@ -260,6 +260,98 @@ async fn the_state_tools_act_in_the_callers_tenant_only() {
     );
 }
 
+/// Every registration of a provider state is kept, and `get` reads any of
+/// them and what changed between two, in the caller's workspace only (zaru
+/// ITEM-2333). An archived state's versions stay readable by their number.
+#[tokio::test]
+async fn get_reads_an_older_version_and_what_changed_since() {
+    let svc = service();
+    let get = |sub: &'static str, args: Value| {
+        let svc = &svc;
+        async move { call(svc, sub, "aegis.provider_state.get", args).await }
+    };
+    call(
+        &svc,
+        ALICE,
+        "aegis.provider_state.create",
+        json!({ "manifest_yaml": DNS }),
+    )
+    .await;
+    let updated = call(
+        &svc,
+        ALICE,
+        "aegis.provider_state.update",
+        json!({ "name": "zaru-dns", "manifest_yaml": DNS.replace("lb.myzaru.com", "lb2.myzaru.com") }),
+    )
+    .await;
+    assert_eq!(updated["provider_state"]["version"], 2, "{updated}");
+
+    let active = get(ALICE, json!({ "name": "zaru-dns" })).await;
+    assert_eq!(active["provider_state"]["version"], 2, "{active}");
+    let listed = active["versions"].as_array().expect("versions");
+    assert_eq!(listed.len(), 2, "{active}");
+    assert_eq!(listed[0]["version"], 2, "{active}");
+    assert_eq!(listed[0]["status"], "active", "{active}");
+    assert_eq!(listed[1]["version"], 1, "{active}");
+    assert_eq!(listed[1]["status"], "archived", "{active}");
+    assert_eq!(listed[1]["created_by"], ALICE, "{active}");
+    assert!(listed[1].get("manifest_yaml").is_none(), "{active}");
+    assert!(active.get("compared").is_none(), "{active}");
+
+    let older = get(ALICE, json!({ "name": "zaru-dns", "version": 1 })).await;
+    assert_eq!(older["provider_state"]["version"], 1, "{older}");
+    assert_eq!(older["provider_state"]["status"], "archived", "{older}");
+    assert_eq!(older["provider_state"]["provider"], "cloudflare", "{older}");
+    assert_eq!(older["provider_state"]["resources"], 1, "{older}");
+    let text = older["provider_state"]["manifest_yaml"].as_str().unwrap();
+    assert!(text.contains("content: lb.myzaru.com"), "{older}");
+
+    let compared = get(ALICE, json!({ "name": "zaru-dns", "against": 1 })).await;
+    assert_eq!(compared["provider_state"]["version"], 2, "{compared}");
+    assert_eq!(compared["compared"]["from"], 1, "{compared}");
+    assert_eq!(compared["compared"]["to"], 2, "{compared}");
+    assert_eq!(compared["compared"]["changed"], true, "{compared}");
+    let diff = compared["compared"]["diff"].as_str().unwrap();
+    let has = |sign: &str, text: &str| {
+        diff.lines()
+            .any(|line| line.starts_with(sign) && line.contains(text))
+    };
+    assert!(has("- ", "content: lb.myzaru.com"), "{diff}");
+    assert!(has("+ ", "content: lb2.myzaru.com"), "{diff}");
+    assert!(has("  ", "kind: ProviderState"), "{diff}");
+
+    let missing = get(ALICE, json!({ "name": "zaru-dns", "version": 7 })).await;
+    assert_eq!(
+        missing["error"], "zaru-dns has no version 7; it has 2, 1",
+        "{missing}"
+    );
+
+    // Bob reads none of Alice's versions.
+    let bobs = get(BOB, json!({ "name": "zaru-dns", "version": 1 })).await;
+    assert!(bobs["error"].as_str().is_some(), "{bobs}");
+    assert!(bobs.get("versions").is_none(), "{bobs}");
+    assert!(bobs.get("provider_state").is_none(), "{bobs}");
+
+    // Archived: no version is active, and each is still read by its number.
+    call(
+        &svc,
+        ALICE,
+        "aegis.provider_state.archive",
+        json!({ "name": "zaru-dns" }),
+    )
+    .await;
+    let gone = get(ALICE, json!({ "name": "zaru-dns" })).await;
+    assert_eq!(
+        gone["error"],
+        "zaru-dns is archived; its versions 2, 1 are kept: name one as `version` to read it",
+        "{gone}"
+    );
+    let kept = get(ALICE, json!({ "name": "zaru-dns", "version": 2, "against": 1 })).await;
+    assert_eq!(kept["provider_state"]["version"], 2, "{kept}");
+    assert_eq!(kept["provider_state"]["status"], "archived", "{kept}");
+    assert_eq!(kept["compared"]["changed"], true, "{kept}");
+}
+
 #[tokio::test]
 async fn validate_resolves_the_provider_in_the_callers_workspace() {
     let svc = service();

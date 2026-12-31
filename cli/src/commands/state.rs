@@ -1,9 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `aegis host-state list|get|plan|apply|archive` and `aegis provider-state
-//! list|get|plan|apply|archive`: each runs its `aegis.host_state.*` or
-//! `aegis.provider_state.*` tool over a SEAL session in the workspace, never
-//! a REST action route (ADR-157: every action runs through SEAL). A plan or
+//! `aegis host-state list|get|versions|plan|apply|archive` and `aegis
+//! provider-state list|get|versions|plan|apply|archive`: each runs its
+//! `aegis.host_state.*` or `aegis.provider_state.*` tool over a SEAL session
+//! in the workspace, never a REST action route (ADR-157: every action runs
+//! through SEAL). `get` reads any stored version and what changed between
+//! two, and `versions` lists them, both through the `get` tool. A plan or
 //! apply the orchestrator gates waits for the person's answer in Zaru, under
 //! Approvals, then prints what it came to. `aegis provider-state provider
 //! list|get|put|delete` runs the `aegis.provider_state.provider.*` tools the
@@ -35,8 +37,23 @@ pub enum Family {
 pub enum StateCommand {
     /// List the workspace's active states.
     List,
-    /// Show one state by name: its active version and manifest.
-    Get { name: String },
+    /// Show one state by name: its active version and manifest, or the
+    /// stored version `--version` names. With `--against`, print what
+    /// changed from that version to the one shown instead.
+    Get {
+        name: String,
+        /// The number of the stored version to show; the active one if left
+        /// out. An archived state is read only this way.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        version: Option<i32>,
+        /// The number of a stored version to compare with.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        against: Option<i32>,
+    },
+    /// List every stored version of a state by name, the newest first:
+    /// its number, whether it is the active one, when it was stored and by
+    /// whom.
+    Versions { name: String },
     /// Report what applying the state would change; changes nothing.
     Plan {
         name: String,
@@ -165,7 +182,29 @@ pub(crate) async fn act(
     );
     let (verb, name, connection, wait) = match cmd {
         StateCommand::List => ("list", None, None, None),
-        StateCommand::Get { name } => ("get", Some(name), None, None),
+        StateCommand::Get {
+            name,
+            version,
+            against,
+        } => {
+            let tool = family.tool("get");
+            let mut arguments = json!({ "name": name });
+            if let Some(version) = version {
+                arguments["version"] = json!(version);
+            }
+            if let Some(against) = against {
+                arguments["against"] = json!(against);
+            }
+            let answer = session.call_tool(&tool, arguments).await?;
+            refused(&tool, &answer)?;
+            return Ok(answer);
+        }
+        StateCommand::Versions { name } => {
+            let tool = family.tool("get");
+            let answer = session.call_tool(&tool, json!({ "name": name })).await?;
+            refused(&tool, &answer)?;
+            return Ok(json!({ "name": name, "versions": answer["versions"] }));
+        }
         StateCommand::Plan {
             name,
             connection,
@@ -220,14 +259,18 @@ pub(crate) async fn act(
     }
 }
 
-/// What `answer` shows, one line each: a listing's states, a state, an
-/// archived state's name, or a run's hosts (a host state) or resources (a
-/// provider state).
+/// What `answer` shows, one line each: what changed between two versions, a
+/// listing's states, a state, a state's stored versions, an archived state's
+/// name, or a run's hosts (a host state) or resources (a provider state).
 pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
     let (many, one) = match family {
         Family::Host => ("host_states", "host_state"),
         Family::Provider => ("provider_states", "provider_state"),
     };
+    // A comparison was asked for: what changed, not the whole state again.
+    if let Some(compared) = answer.get("compared").filter(|c| c.is_object()) {
+        return compared_lines(compared);
+    }
     if let Some(all) = answer.get(many).and_then(Value::as_array) {
         return all.iter().map(|s| state_line(family, s)).collect();
     }
@@ -237,6 +280,9 @@ pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
             lines.extend(yaml.lines().map(|l| format!("  {l}")));
         }
         return lines;
+    }
+    if let Some(all) = answer.get("versions").and_then(Value::as_array) {
+        return all.iter().map(version_line).collect();
     }
     if let Some(name) = answer.get("archived").and_then(Value::as_str) {
         // Archiving only takes the state out of the active ones: say so,
@@ -319,6 +365,39 @@ fn state_line(family: Family, s: &Value) -> String {
             f("provider")
         ),
     }
+}
+
+/// A stored version: its number, whether it is the active one, when it was
+/// stored and by whom.
+fn version_line(v: &Value) -> String {
+    let f = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+    let version = v.get("version").and_then(Value::as_i64).unwrap_or(0);
+    format!(
+        "v{version}  {}  {}  {}",
+        f("status"),
+        f("created_at"),
+        f("created_by")
+    )
+}
+
+/// What changed from one stored version to another: the two numbers and
+/// whether anything changed, then each line as the orchestrator marked it,
+/// kept, removed (`- `) or added (`+ `).
+fn compared_lines(compared: &Value) -> Vec<String> {
+    let number = |k: &str| compared[k].as_i64().unwrap_or(0);
+    let verdict = if compared["changed"].as_bool() == Some(false) {
+        "no change"
+    } else {
+        "changed"
+    };
+    let mut lines = vec![format!(
+        "v{} -> v{}: {verdict}",
+        number("from"),
+        number("to")
+    )];
+    let diff = compared["diff"].as_str().unwrap_or_default();
+    lines.extend(diff.lines().map(str::to_string));
+    lines
 }
 
 /// A provider registration: its name, whose it is, and how many kinds of
@@ -544,17 +623,40 @@ mod tests {
         }
     }
 
+    /// A `get`, as the orchestrator answers it: the state under `one`, each
+    /// stored version without its text, and what changed when the call
+    /// names a version to compare `against`.
+    fn got(one: &str, state: Value, arguments: &Value) -> Value {
+        let mut answer = json!({"versions": [
+            {"version": 3, "status": "active", "created_by": "alice",
+             "created_at": "2026-12-31T10:00:00+00:00"},
+            {"version": 2, "status": "archived", "created_by": "bob",
+             "created_at": "2026-12-30T10:00:00+00:00"}]});
+        answer[one] = state;
+        if !arguments["against"].is_null() {
+            answer["compared"] = json!({"from": arguments["against"], "to": 3, "changed": true,
+                "diff": "  a: 1\n- b: 2\n+ b: 3"});
+        }
+        answer
+    }
+
     fn answer(name: &str, arguments: &Value) -> Value {
         let named = arguments["name"].as_str().unwrap_or_default();
         match name {
             "aegis.host_state.list" => json!({"host_states": [
                 {"name": "web", "version": 3, "status": "active", "resources": 4}]}),
-            "aegis.host_state.get" => json!({"host_state":
-                {"name": named, "version": 3, "status": "active", "resources": 4}}),
+            "aegis.host_state.get" => got(
+                "host_state",
+                json!({"name": named, "version": 3, "status": "active", "resources": 4}),
+                arguments,
+            ),
             "aegis.provider_state.list" => json!({"provider_states": [
                 {"name": "dns", "version": 2, "status": "active", "provider": "cloudflare", "resources": 2}]}),
-            "aegis.provider_state.get" => json!({"provider_state":
-                {"name": named, "version": 2, "status": "active", "provider": "cloudflare", "resources": 2}}),
+            "aegis.provider_state.get" => got(
+                "provider_state",
+                json!({"name": named, "version": 2, "status": "active", "provider": "cloudflare", "resources": 2}),
+                arguments,
+            ),
             "aegis.host_state.plan" => host_run(true, false),
             "aegis.host_state.apply" => host_run(false, false),
             "aegis.provider_state.plan" => provider_run(true),
@@ -682,6 +784,14 @@ mod tests {
         StateCommand::Provider { command }
     }
 
+    fn get(name: &str) -> StateCommand {
+        StateCommand::Get {
+            name: name.into(),
+            version: None,
+            against: None,
+        }
+    }
+
     /// A registration file in the temp folder, removed when dropped.
     struct RegistrationFile(std::path::PathBuf);
 
@@ -804,14 +914,10 @@ mod tests {
             act(&session, family, StateCommand::List, EVERY)
                 .await
                 .unwrap();
-            act(
-                &session,
-                family,
-                StateCommand::Get { name: "web".into() },
-                EVERY,
-            )
-            .await
-            .unwrap();
+            let shown = act(&session, family, get("web"), EVERY).await.unwrap();
+            // The state and its manifest, as before: its versions are told
+            // by `versions`.
+            assert_eq!(lines(family, &shown).len(), 1, "{shown}");
         }
         let f = fake.lock().unwrap();
         sealed_only(&f);
@@ -826,6 +932,90 @@ mod tests {
         );
         assert_eq!(f.calls[0].0["arguments"], json!({}));
         assert_eq!(f.calls[1].0["arguments"], json!({"name": "web"}));
+    }
+
+    /// An older version is read, and two are compared, by the same `get`
+    /// tool: `--version` and `--against` go into its call, and a comparison
+    /// prints what changed, not the whole state again (zaru ITEM-2333).
+    #[tokio::test]
+    async fn state_get_names_an_older_version_and_the_one_to_compare_against() {
+        let (fake, session) = serve(Gate::Open).await;
+        let parsed = Cli::try_parse_from(&["host-state", "get", "web", "--version", "2"]).unwrap();
+        let older = act(&session, Family::Host, parsed.command, EVERY)
+            .await
+            .unwrap();
+        assert_eq!(
+            lines(Family::Host, &older),
+            vec!["web  v3  active  4 resources"]
+        );
+        let parsed = Cli::try_parse_from(&[
+            "provider-state",
+            "get",
+            "dns",
+            "--version",
+            "3",
+            "--against",
+            "2",
+        ])
+        .unwrap();
+        let compared = act(&session, Family::Provider, parsed.command, EVERY)
+            .await
+            .unwrap();
+        assert_eq!(
+            lines(Family::Provider, &compared),
+            vec!["v2 -> v3: changed", "  a: 1", "- b: 2", "+ b: 3"]
+        );
+        let f = fake.lock().unwrap();
+        sealed_only(&f);
+        assert_eq!(
+            names(&f),
+            vec!["aegis.host_state.get", "aegis.provider_state.get"]
+        );
+        assert_eq!(
+            f.calls[0].0["arguments"],
+            json!({"name": "web", "version": 2})
+        );
+        assert_eq!(
+            f.calls[1].0["arguments"],
+            json!({"name": "dns", "version": 3, "against": 2})
+        );
+    }
+
+    /// `versions` lists every stored version through the same `get` tool,
+    /// the newest first, and answers nothing else of the state.
+    #[tokio::test]
+    async fn state_versions_lists_every_stored_version_through_get() {
+        for (family, tool) in [
+            (Family::Host, "aegis.host_state.get"),
+            (Family::Provider, "aegis.provider_state.get"),
+        ] {
+            let (fake, session) = serve(Gate::Open).await;
+            let parsed = Cli::try_parse_from(&["state", "versions", "web"]).unwrap();
+            let listed = act(&session, family, parsed.command, EVERY).await.unwrap();
+            assert_eq!(listed["name"], "web", "{listed}");
+            assert!(listed.get("host_state").is_none(), "{listed}");
+            assert!(listed.get("provider_state").is_none(), "{listed}");
+            assert_eq!(
+                lines(family, &listed),
+                vec![
+                    "v3  active  2026-12-31T10:00:00+00:00  alice",
+                    "v2  archived  2026-12-30T10:00:00+00:00  bob",
+                ]
+            );
+            let f = fake.lock().unwrap();
+            sealed_only(&f);
+            assert_eq!(names(&f), vec![tool]);
+            assert_eq!(f.calls[0].0["arguments"], json!({"name": "web"}));
+        }
+    }
+
+    #[test]
+    fn state_a_comparison_that_found_no_change_says_so() {
+        let same = json!({"compared": {"from": 2, "to": 2, "changed": false, "diff": "  a: 1"}});
+        assert_eq!(
+            lines(Family::Host, &same),
+            vec!["v2 -> v2: no change", "  a: 1"]
+        );
     }
 
     #[tokio::test]
@@ -1198,6 +1388,25 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["host-state", "list"]).unwrap().command,
             StateCommand::List
+        ));
+        let parsed = Cli::try_parse_from(["host-state", "get", "web"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            StateCommand::Get { ref name, version: None, against: None } if name == "web"
+        ));
+        let parsed =
+            Cli::try_parse_from(["host-state", "get", "web", "--against", "1"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            StateCommand::Get { version: None, against: Some(1), .. }
+        ));
+        assert!(Cli::try_parse_from(["host-state", "get", "web", "--version", "first"]).is_err());
+        assert!(Cli::try_parse_from(["host-state", "get", "web", "--version", "0"]).is_err());
+        assert!(Cli::try_parse_from(["host-state", "versions"]).is_err());
+        let parsed = Cli::try_parse_from(["provider-state", "versions", "dns"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            StateCommand::Versions { ref name } if name == "dns"
         ));
     }
 }

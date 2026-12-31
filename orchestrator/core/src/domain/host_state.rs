@@ -1183,6 +1183,13 @@ pub trait HostStateRepository: Send + Sync {
         name: &str,
         version: i32,
     ) -> Result<Option<HostState>, RepositoryError>;
+    /// Every stored version of a name, the newest first, as it was
+    /// registered; none for a name that never was.
+    async fn list_versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError>;
     /// A tenant's active host states, by name.
     async fn list_active(&self, tenant: &TenantId) -> Result<Vec<HostState>, RepositoryError>;
     /// Archive the active version of a name; `false` when there is none.

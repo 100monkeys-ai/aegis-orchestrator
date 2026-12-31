@@ -615,6 +615,33 @@ impl HostStateService {
             .ok_or_else(|| HostStateError::NotFound(name.to_string()))
     }
 
+    /// Every stored version of `name`, the newest first, an archived state's
+    /// too; a name that was never registered is not found.
+    pub async fn versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, HostStateError> {
+        let versions = self.repo.list_versions(tenant, name).await?;
+        if versions.is_empty() {
+            return Err(HostStateError::NotFound(name.to_string()));
+        }
+        Ok(versions)
+    }
+
+    /// One stored version of `name`, active or not.
+    pub async fn version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<HostState, HostStateError> {
+        self.repo
+            .get_version(tenant, name, version)
+            .await?
+            .ok_or_else(|| HostStateError::NotFound(format!("{name}, version {version}")))
+    }
+
     pub async fn list(&self, tenant: &TenantId) -> Result<Vec<HostState>, HostStateError> {
         Ok(self.repo.list_active(tenant).await?)
     }
@@ -2880,6 +2907,18 @@ mod tests {
                 .iter()
                 .find(|s| &s.tenant_id == tenant && s.name == name && s.version == version)
                 .cloned())
+        }
+        async fn list_versions(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+        ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError> {
+            let states = self.0.lock();
+            let stored = states
+                .iter()
+                .rev()
+                .filter(|s| &s.tenant_id == tenant && s.name == name);
+            Ok(stored.map(Into::into).collect())
         }
         async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
             Ok(self.0.lock().clone())

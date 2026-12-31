@@ -144,6 +144,36 @@ impl HostStateRepository for PgHostStateRepository {
         row.as_ref().map(row_to_state).transpose()
     }
 
+    async fn list_versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError> {
+        let rows = sqlx::query(
+            "SELECT version, status, manifest_yaml, created_by, created_at FROM host_states \
+             WHERE tenant_id = $1 AND name = $2 ORDER BY version DESC",
+        )
+        .bind(tenant.as_str())
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|r| crate::domain::state_versions::StateVersion {
+                version: r.get("version"),
+                status: if r.get::<String, _>("status") == "active" {
+                    HostStateStatus::Active
+                } else {
+                    HostStateStatus::Archived
+                },
+                manifest_yaml: r.get("manifest_yaml"),
+                created_by: r.get("created_by"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     async fn list_active(&self, tenant: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         let rows = sqlx::query(&format!(
             "SELECT {SELECT_COLUMNS} FROM host_states WHERE tenant_id = $1 AND status = 'active' ORDER BY name"

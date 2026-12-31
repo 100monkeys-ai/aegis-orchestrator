@@ -1432,6 +1432,23 @@ pub trait ProviderStateRepository: Send + Sync {
         tenant: &crate::domain::shared_kernel::TenantId,
         name: &str,
     ) -> Result<Option<ProviderState>, crate::domain::repository::RepositoryError>;
+    /// One version of a name, active or not.
+    async fn get_version(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<ProviderState>, crate::domain::repository::RepositoryError>;
+    /// Every stored version of a name, the newest first, as it was
+    /// registered; none for a name that never was.
+    async fn list_versions(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+    ) -> Result<
+        Vec<crate::domain::state_versions::StateVersion>,
+        crate::domain::repository::RepositoryError,
+    >;
     async fn list_active(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
@@ -1527,6 +1544,38 @@ impl ProviderStateRepository for InMemoryProviderStateRepository {
                 &r.tenant_id == tenant && r.name == name && r.status == ProviderStateStatus::Active
             })
             .cloned())
+    }
+
+    async fn get_version(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<ProviderState>, crate::domain::repository::RepositoryError> {
+        Ok(self
+            .rows
+            .lock()
+            .iter()
+            .find(|r| &r.tenant_id == tenant && r.name == name && r.version == version)
+            .cloned())
+    }
+
+    async fn list_versions(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        name: &str,
+    ) -> Result<
+        Vec<crate::domain::state_versions::StateVersion>,
+        crate::domain::repository::RepositoryError,
+    > {
+        let rows = self.rows.lock();
+        let mut versions: Vec<crate::domain::state_versions::StateVersion> = rows
+            .iter()
+            .filter(|r| &r.tenant_id == tenant && r.name == name)
+            .map(Into::into)
+            .collect();
+        versions.sort_by(|a, b| b.version.cmp(&a.version));
+        Ok(versions)
     }
 
     async fn list_active(

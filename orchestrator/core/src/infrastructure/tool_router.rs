@@ -287,14 +287,14 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.schedule.delete", "Deletes a schedule by schedule_id. The runs it started are kept."),
     BuiltinToolDefinition::new("aegis.host_state.create", "Registers a HostState manifest (manifest_yaml): the declared state of a set of edge hosts, an ordered list of resources (files, directories, packages, services, users, groups, sysctls, firewall rules, guarded commands, Podman pods) and the edge target it applies to. Validated first; every problem is reported."),
     BuiltinToolDefinition::new("aegis.host_state.update", "Registers a new version of a HostState by name, from manifest_yaml; the previous version is archived."),
-    BuiltinToolDefinition::new("aegis.host_state.get", "Returns a HostState by name: its active version, target and manifest.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.host_state.get", "Returns a HostState by name: its active version, target and manifest, and every stored version without its text. `version` reads an older stored version instead; `against` also answers what changed from that version to the one returned.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.list", "Lists the tenant's active HostStates.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.validate", "Checks a HostState manifest (manifest_yaml) and reports every problem, registering nothing.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.plan", "Plans a HostState by name: each target edge reports, per resource, what it would change, and changes nothing. Until you approve an apply of this version for a host, its commands are not sent there and are answered as not checked.").skip_judge(),
     BuiltinToolDefinition::new("aegis.host_state.apply", "Applies a HostState by name: each target edge, one at a time, converges to it and reports per resource ok, changed or failed. Stops at the first edge that fails. Waits for your approval.").requires_approval(),
     BuiltinToolDefinition::new("aegis.host_state.archive", "Archives a HostState by name; its history is kept."),
     BuiltinToolDefinition::new("aegis.provider_state.list", "Lists the workspace's active ProviderStates: declared objects at a provider (Cloudflare DNS records and load balancers, or any provider registered on an MCP server).").skip_judge(),
-    BuiltinToolDefinition::new("aegis.provider_state.get", "Returns a ProviderState by name: its active version, provider and manifest.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.provider_state.get", "Returns a ProviderState by name: its active version, provider and manifest, and every stored version without its text. `version` reads an older stored version instead; `against` also answers what changed from that version to the one returned.").skip_judge(),
     BuiltinToolDefinition::new("aegis.provider_state.create", "Registers a ProviderState manifest (manifest_yaml): spec.provider names a provider registration of the workspace, spec.resources the ordered objects, each with an id and one of that provider's kinds. Validated first; every problem is reported."),
     BuiltinToolDefinition::new("aegis.provider_state.update", "Registers a new version of a ProviderState by name, from manifest_yaml; the previous version is archived."),
     BuiltinToolDefinition::new("aegis.provider_state.archive", "Archives a ProviderState by name; its history is kept. Nothing at the provider is changed."),
@@ -589,7 +589,16 @@ impl ToolRouter {
                 },
                 "required": ["name"]
             }),
-            "aegis.host_state.get" | "aegis.host_state.archive" => json!({
+            "aegis.host_state.get" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The HostState's name." },
+                    "version": { "type": "integer", "minimum": 1, "description": "The number of a stored version, to read that one instead of the active one. An archived HostState is read only this way." },
+                    "against": { "type": "integer", "minimum": 1, "description": "The number of a stored version to compare with: `compared` then says, line by line, what changed from it to the version returned." }
+                },
+                "required": ["name"]
+            }),
+            "aegis.host_state.archive" => json!({
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The HostState's name." } },
                 "required": ["name"]
@@ -621,7 +630,16 @@ impl ToolRouter {
                 },
                 "required": ["name"]
             }),
-            "aegis.provider_state.get" | "aegis.provider_state.archive" => json!({
+            "aegis.provider_state.get" => json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The ProviderState's name." },
+                    "version": { "type": "integer", "minimum": 1, "description": "The number of a stored version, to read that one instead of the active one. An archived ProviderState is read only this way." },
+                    "against": { "type": "integer", "minimum": 1, "description": "The number of a stored version to compare with: `compared` then says, line by line, what changed from it to the version returned." }
+                },
+                "required": ["name"]
+            }),
+            "aegis.provider_state.archive" => json!({
                 "type": "object",
                 "properties": { "name": { "type": "string", "description": "The ProviderState's name." } },
                 "required": ["name"]

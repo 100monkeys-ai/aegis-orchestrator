@@ -126,6 +126,54 @@ impl ProviderStateRepository for PgProviderStateRepository {
         row.as_ref().map(row_to_state).transpose()
     }
 
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<Option<ProviderState>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM provider_states WHERE tenant_id = $1 AND name = $2 AND version = $3"
+        ))
+        .bind(tenant.as_str())
+        .bind(name)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref().map(row_to_state).transpose()
+    }
+
+    async fn list_versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError> {
+        let rows = sqlx::query(
+            "SELECT version, status, manifest_yaml, created_by, created_at FROM provider_states \
+             WHERE tenant_id = $1 AND name = $2 ORDER BY version DESC",
+        )
+        .bind(tenant.as_str())
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|r| crate::domain::state_versions::StateVersion {
+                version: r.get("version"),
+                status: if r.get::<String, _>("status") == "active" {
+                    ProviderStateStatus::Active
+                } else {
+                    ProviderStateStatus::Archived
+                },
+                manifest_yaml: r.get("manifest_yaml"),
+                created_by: r.get("created_by"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     async fn list_active(&self, tenant: &TenantId) -> Result<Vec<ProviderState>, RepositoryError> {
         let rows = sqlx::query(&format!(
             "SELECT {SELECT_COLUMNS} FROM provider_states WHERE tenant_id = $1 AND status = 'active' ORDER BY name"

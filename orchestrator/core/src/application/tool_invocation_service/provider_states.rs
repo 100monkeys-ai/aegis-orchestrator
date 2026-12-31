@@ -434,12 +434,26 @@ impl ToolInvocationService {
                 let list = service.list(tenant).await.map_err(err)?;
                 Ok(json!({ "provider_states": list.iter().map(state_view).collect::<Vec<_>>() }))
             }
+            // The active version, or the stored one `version` names; with
+            // `against`, also what changed from that version to the one
+            // shown (zaru ITEM-2333).
             "aegis.provider_state.get" => {
-                let s = service
-                    .get(tenant, text_arg(args, "name")?)
+                use crate::domain::state_versions::{choose, version_number};
+                let name = text_arg(args, "name")?;
+                let version = version_number(args.get("version"), "version")?;
+                let against = version_number(args.get("against"), "against")?;
+                let stored = service.versions(tenant, name).await.map_err(err)?;
+                let chosen = choose(name, &stored, version, against)?;
+                let shown = service
+                    .version(tenant, name, chosen.version)
                     .await
                     .map_err(err)?;
-                Ok(json!({ "provider_state": state_view(&s) }))
+                let mut answer =
+                    json!({ "provider_state": state_view(&shown), "versions": chosen.versions });
+                if let Some(compared) = chosen.compared {
+                    answer["compared"] = compared;
+                }
+                Ok(answer)
             }
             "aegis.provider_state.create" => {
                 let saved = service

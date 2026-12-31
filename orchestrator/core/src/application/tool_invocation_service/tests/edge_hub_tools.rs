@@ -43,6 +43,7 @@ use crate::infrastructure::edge::EdgeConnectionRegistry;
 use serde_json::json;
 
 mod compare;
+mod versions;
 
 const ALICE: &str = "5e6f0000-alice";
 const BOB: &str = "7a8b0000-bob";
@@ -220,15 +221,20 @@ impl HostStateRepository for States {
     ) -> Result<HostState, RepositoryError> {
         let mut states = self.0.lock();
         let name = manifest.metadata.name.clone();
-        let earlier = states
-            .iter()
-            .filter(|s| &s.tenant_id == tenant && s.name == name)
-            .count();
+        // As the store does: the version before it is archived.
+        let mut earlier = 0;
+        let stored = states
+            .iter_mut()
+            .filter(|s| &s.tenant_id == tenant && s.name == name);
+        for before in stored {
+            before.status = crate::domain::host_state::HostStateStatus::Archived;
+            earlier += 1;
+        }
         let state = HostState {
             id: uuid::Uuid::new_v4(),
             tenant_id: tenant.clone(),
             name,
-            version: earlier as i32 + 1,
+            version: earlier + 1,
             status: crate::domain::host_state::HostStateStatus::Active,
             manifest_yaml: yaml.to_string(),
             manifest: manifest.clone(),
@@ -261,6 +267,18 @@ impl HostStateRepository for States {
             .iter()
             .find(|s| &s.tenant_id == tenant && s.name == name && s.version == version)
             .cloned())
+    }
+    async fn list_versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError> {
+        let states = self.0.lock();
+        let stored = states
+            .iter()
+            .rev()
+            .filter(|s| &s.tenant_id == tenant && s.name == name);
+        Ok(stored.map(Into::into).collect())
     }
     async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         Ok(vec![])

@@ -131,6 +131,13 @@ impl HostStateRepository for NoStates {
     ) -> Result<Option<HostState>, RepositoryError> {
         Ok(None)
     }
+    async fn list_versions(
+        &self,
+        _: &TenantId,
+        _: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, RepositoryError> {
+        Ok(vec![])
+    }
     async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
         Ok(vec![])
     }

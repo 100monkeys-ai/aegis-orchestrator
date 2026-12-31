@@ -210,6 +210,39 @@ impl ProviderStateService {
             .ok_or_else(|| ProviderStateError::NotFound(format!("no provider state named {name}")))
     }
 
+    /// Every stored version of `name`, the newest first, an archived state's
+    /// too; a name that was never registered is not found.
+    pub async fn versions(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Vec<crate::domain::state_versions::StateVersion>, ProviderStateError> {
+        let versions = self.repo.list_versions(tenant, name).await?;
+        if versions.is_empty() {
+            return Err(ProviderStateError::NotFound(format!(
+                "no provider state named {name}"
+            )));
+        }
+        Ok(versions)
+    }
+
+    /// One stored version of `name`, active or not.
+    pub async fn version(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+        version: i32,
+    ) -> Result<ProviderState, ProviderStateError> {
+        self.repo
+            .get_version(tenant, name, version)
+            .await?
+            .ok_or_else(|| {
+                ProviderStateError::NotFound(format!(
+                    "no provider state named {name}, version {version}"
+                ))
+            })
+    }
+
     pub async fn list(&self, tenant: &TenantId) -> Result<Vec<ProviderState>, ProviderStateError> {
         Ok(self.repo.list_active(tenant).await?)
     }
