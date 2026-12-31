@@ -446,3 +446,216 @@ async fn an_agent_of_such_a_run_uses_no_repository_and_no_script_of_its_person()
         assert!(agent.cards().await.is_empty(), "agent {at}");
     }
 }
+
+/// The tools that save an agent or a workflow, or change how a saved one
+/// stands.
+const SAVING: [&str; 14] = [
+    "aegis.agent.archive",
+    "aegis.agent.create",
+    "aegis.agent.demote",
+    "aegis.agent.generate",
+    "aegis.agent.promote",
+    "aegis.agent.unarchive",
+    "aegis.agent.update",
+    "aegis.workflow.archive",
+    "aegis.workflow.create",
+    "aegis.workflow.demote",
+    "aegis.workflow.generate",
+    "aegis.workflow.promote",
+    "aegis.workflow.unarchive",
+    "aegis.workflow.update",
+];
+
+/// An agent of a proposed run and one of a shadow run, one started from each,
+/// and an agent of the trunk's run on the trunk and on a lane; with each,
+/// whether it is held.
+async fn held_and_not() -> Vec<(AnAgent, bool)> {
+    let mut agents = Vec::new();
+    for (input, src) in held() {
+        agents.push((agent_of(input, src).await, true));
+    }
+    for held_as in ["proposed", "shadow"] {
+        let agent = agent_of(json!({}), pipeline_on("trunk")).await;
+        agents.push((agent.started_from(json!({ "as": held_as })), true));
+    }
+    agents.push((agent_of(json!({}), pipeline_on("trunk")).await, false));
+    agents.push((agent_of(on_a_lane(), pipeline_on("trunk")).await, false));
+    agents
+}
+
+/// Such an agent, and one that was started from such a run, saves no agent and
+/// no workflow and changes how none stands: its call is refused before its
+/// tool and before anyone is asked. An agent of the trunk's run updates both
+/// as before.
+#[tokio::test]
+async fn an_agent_of_such_a_run_saves_no_agent_and_no_workflow() {
+    for (at, (agent, held)) in held_and_not().await.iter().enumerate() {
+        let tools: &[&str] = if *held {
+            &SAVING
+        } else {
+            &["aegis.agent.update", "aegis.workflow.update"]
+        };
+        for tool in tools {
+            let args = json!({ "manifest_yaml": "kind: Agent", "name": "test-agent" });
+            assert_eq!(
+                agent.is_refused(tool, args).await,
+                *held,
+                "agent {at} {tool}"
+            );
+        }
+        if *held {
+            assert!(agent.cards().await.is_empty(), "agent {at}");
+        }
+    }
+}
+
+/// Such an agent cancels and removes the executions of its own run and those
+/// that were started from it, and the runs that were started from it. Any
+/// other, its own run and one that does not exist are refused in the same
+/// words. It ends no goal.
+#[tokio::test]
+async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
+    for (input, src) in held() {
+        let case = format!("{input} {src}");
+        let mut agent = agent_of(input, src).await;
+        let own = agent.run.id.0;
+        let from = |run: uuid::Uuid| {
+            json!({ STARTED_FROM_INPUT_KEY: { "as": "proposed", "run": run.to_string() } })
+        };
+        let beside = agent.beside(Some(own), json!({}));
+        let started = agent.beside(None, from(own));
+        let earlier = agent.beside(Some(uuid::Uuid::new_v4()), json!({}));
+        let from_another = agent.beside(None, from(uuid::Uuid::new_v4()));
+        let alone = agent.beside(None, json!({}));
+        agent.on_record_with(&[&beside, &started, &earlier, &from_another, &alone]);
+        let unknown = ExecutionId::new();
+        let of = |id: ExecutionId| json!({ "execution_id": id.to_string() });
+        for tool in ["aegis.task.cancel", "aegis.task.remove"] {
+            for (id, refused) in [
+                (agent.execution.id, false),
+                (beside.id, false),
+                (started.id, false),
+                (earlier.id, true),
+                (from_another.id, true),
+                (alone.id, true),
+                (unknown, true),
+            ] {
+                assert_eq!(
+                    agent.is_refused(tool, of(id)).await,
+                    refused,
+                    "{case} {tool} {id}"
+                );
+            }
+            assert_eq!(
+                agent.calls(tool, of(unknown)).await.unwrap_err(),
+                agent.calls(tool, of(alone.id)).await.unwrap_err(),
+                "{case} {tool}"
+            );
+        }
+
+        let started_run = run_with_input(&agent.w, ALICE, from(own)).await;
+        let another = run_with_input(&agent.w, ALICE, json!({})).await;
+        let from_another_run = run_with_input(&agent.w, ALICE, from(uuid::Uuid::new_v4())).await;
+        for tool in [
+            "aegis.workflow.cancel",
+            "aegis.workflow.signal",
+            "aegis.workflow.remove",
+        ] {
+            for (id, refused) in [
+                (started_run, false),
+                (another, true),
+                (from_another_run, true),
+                (own, true),
+                (uuid::Uuid::new_v4(), true),
+            ] {
+                let args = json!({ "execution_id": id.to_string(), "response": "approved" });
+                assert_eq!(
+                    agent.is_refused(tool, args).await,
+                    refused,
+                    "{case} {tool} {id}"
+                );
+            }
+        }
+
+        let goal = json!({ "goal_id": uuid::Uuid::new_v4().to_string() });
+        assert!(agent.is_refused("aegis.goal.cancel", goal).await, "{case}");
+    }
+}
+
+/// One that was started from such a run ends what the same run started, and
+/// nothing another run did.
+#[tokio::test]
+async fn an_agent_started_from_such_a_run_ends_only_what_that_run_started() {
+    let person = json!({ "run_event": "manual", "run_on": "trunk" });
+    let from = |run: uuid::Uuid| json!({ "as": "proposed", "run": run.to_string() });
+    let run = uuid::Uuid::new_v4();
+    let agent = agent_of(json!({}), person).await;
+    let mut agent = agent.started_from(from(run));
+    let in_the_run = agent.beside(Some(run), json!({}));
+    let from_the_run = agent.beside(None, json!({ STARTED_FROM_INPUT_KEY: from(run) }));
+    let from_another = agent.beside(
+        None,
+        json!({ STARTED_FROM_INPUT_KEY: from(uuid::Uuid::new_v4()) }),
+    );
+    agent.on_record_with(&[&in_the_run, &from_the_run, &from_another]);
+    for (other, refused) in [
+        (&in_the_run, false),
+        (&from_the_run, false),
+        (&from_another, true),
+    ] {
+        let args = json!({ "execution_id": other.id.to_string() });
+        assert_eq!(
+            agent.is_refused("aegis.task.cancel", args).await,
+            refused,
+            "{:?}",
+            other.input
+        );
+    }
+}
+
+/// An agent of the trunk's run cancels and removes what its person may, and
+/// is not refused the end of a goal.
+#[tokio::test]
+async fn an_agent_of_the_trunks_run_ends_what_its_person_may_end() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    let alone = agent.beside(None, json!({}));
+    agent.on_record_with(&[&alone]);
+    let another = run_with_input(&agent.w, ALICE, json!({})).await;
+    for (tool, id) in [
+        ("aegis.task.cancel", alone.id.0),
+        ("aegis.task.remove", alone.id.0),
+        ("aegis.workflow.cancel", another),
+        ("aegis.workflow.remove", another),
+    ] {
+        let args = json!({ "execution_id": id.to_string() });
+        assert!(!agent.is_refused(tool, args).await, "{tool}");
+    }
+    let goal = json!({ "goal_id": uuid::Uuid::new_v4().to_string() });
+    assert!(!agent.is_refused("aegis.goal.cancel", goal).await);
+}
+
+/// A call that saves or ends something, made from a run that cannot be read,
+/// is refused and told that it was not made.
+#[tokio::test]
+async fn a_saving_or_ending_call_whose_run_cannot_be_read_is_refused() {
+    let mut agent = agent_of(json!({}), pipeline_on("trunk")).await;
+    agent.execution.input.workflow_execution_id = Some(uuid::Uuid::new_v4());
+    agent.on_record_with(&[]);
+    for tool in [
+        "aegis.agent.update",
+        "aegis.workflow.update",
+        "aegis.task.cancel",
+        "aegis.workflow.cancel",
+        "aegis.goal.cancel",
+    ] {
+        let args = json!({
+            "manifest_yaml": "kind: Agent",
+            "execution_id": uuid::Uuid::new_v4().to_string(),
+            "goal_id": uuid::Uuid::new_v4().to_string(),
+        });
+        assert!(agent.is_refused(tool, args.clone()).await, "{tool}");
+        let refused = agent.calls(tool, args).await.unwrap_err();
+        assert!(refused.contains("The call was not made"), "{refused}");
+    }
+    assert!(agent.cards().await.is_empty());
+}

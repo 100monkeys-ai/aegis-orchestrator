@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! What an agent of a proposed or a shadow run works with: the files of its
 //! own run, and nothing its person keeps (Carbon Forge ADR-0217 D2.4,
-//! ADR-0229 D1.3).
+//! ADR-0229 D1.3). It saves no agent and no workflow, and it ends only what
+//! its own run started.
 
 use super::super::ToolInvocationService;
 use super::{Unlanded, RUN_UNREADABLE};
@@ -22,6 +23,62 @@ const EXECUTION_FILE: &str = "aegis.execution.file";
 /// person keeps, those that only read them too. A proposed or a shadow run is
 /// given no repository, so it has none of its own for them.
 const KEPT_BY_A_PERSON: [&str; 3] = ["aegis.git.", "aegis.script.", "aegis.schedule."];
+
+/// The tools that save an agent or a workflow under a name a later run
+/// starts, or change how a saved one stands, each by its whole name. One that
+/// generates a definition is among them: what it starts saves one.
+const SAVED_DEFINITIONS: [&str; 14] = [
+    "aegis.agent.archive",
+    "aegis.agent.create",
+    "aegis.agent.demote",
+    "aegis.agent.generate",
+    "aegis.agent.promote",
+    "aegis.agent.unarchive",
+    "aegis.agent.update",
+    "aegis.workflow.archive",
+    "aegis.workflow.create",
+    "aegis.workflow.demote",
+    "aegis.workflow.generate",
+    "aegis.workflow.promote",
+    "aegis.workflow.unarchive",
+    "aegis.workflow.update",
+];
+
+/// The tools that cancel or remove the execution their call names.
+const ENDS_AN_EXECUTION: [&str; 2] = ["aegis.task.cancel", "aegis.task.remove"];
+
+/// The tools that cancel, answer or remove the workflow run their call names.
+const ENDS_A_RUN: [&str; 3] = [
+    "aegis.workflow.cancel",
+    "aegis.workflow.remove",
+    "aegis.workflow.signal",
+];
+
+/// The tool that ends a goal. A goal's record does not say which run made it,
+/// so none counts as a run's own.
+const GOAL_CANCEL: &str = "aegis.goal.cancel";
+
+const PROPOSED_RUN_SAVES_NONE: &str =
+    "this run is a proposed change, and such a run saves no agent and no workflow, and changes \
+     how none stands";
+
+const SHADOW_RUN_SAVES_NONE: &str =
+    "this run shadows its tree's old CI, and such a run saves no agent and no workflow, and \
+     changes how none stands";
+
+const PROPOSED_RUN_ENDS_ITS_OWN: &str =
+    "this run is a proposed change, and such a run cancels, answers and removes only what it \
+     started itself";
+
+const SHADOW_RUN_ENDS_ITS_OWN: &str =
+    "this run shadows its tree's old CI, and such a run cancels, answers and removes only what \
+     it started itself";
+
+const PROPOSED_RUN_ENDS_NO_GOAL: &str =
+    "this run is a proposed change, and such a run ends no goal of a person";
+
+const SHADOW_RUN_ENDS_NO_GOAL: &str =
+    "this run shadows its tree's old CI, and such a run ends no goal of a person";
 
 const PROPOSED_RUN_USES_NONE: &str =
     "this run is a proposed change, and such a run uses no repository and no saved script of a \
@@ -52,15 +109,39 @@ impl ToolInvocationService {
         let kept = KEPT_BY_A_PERSON
             .iter()
             .any(|family| tool_name.starts_with(*family));
-        if kept || tool_name == EXECUTION_FILE {
+        let saves = SAVED_DEFINITIONS.contains(&tool_name);
+        let ends = ENDS_AN_EXECUTION.contains(&tool_name) || ENDS_A_RUN.contains(&tool_name);
+        let ends_a_goal = tool_name == GOAL_CANCEL;
+        if kept || saves || ends || ends_a_goal || tool_name == EXECUTION_FILE {
             let why = match self.origin_of_call(scope, execution_id).await {
                 Ok(origin) => match origin.unlanded() {
-                    Some(Unlanded::Proposed) if kept => Some(PROPOSED_RUN_USES_NONE),
-                    Some(Unlanded::Shadow) if kept => Some(SHADOW_RUN_USES_NONE),
                     Some(Unlanded::Lane) | None => None,
-                    Some(_) if self.names_its_own_run(scope, execution_id, args).await => None,
-                    Some(Unlanded::Proposed) => Some(PROPOSED_RUN_READS_ITS_OWN),
-                    Some(Unlanded::Shadow) => Some(SHADOW_RUN_READS_ITS_OWN),
+                    Some(held) => {
+                        let shadow = matches!(held, Unlanded::Shadow);
+                        let says = |proposed: &'static str, shadows: &'static str| {
+                            Some(if shadow { shadows } else { proposed })
+                        };
+                        if kept {
+                            says(PROPOSED_RUN_USES_NONE, SHADOW_RUN_USES_NONE)
+                        } else if saves {
+                            says(PROPOSED_RUN_SAVES_NONE, SHADOW_RUN_SAVES_NONE)
+                        } else if ends_a_goal {
+                            says(PROPOSED_RUN_ENDS_NO_GOAL, SHADOW_RUN_ENDS_NO_GOAL)
+                        } else if ends {
+                            let own = self
+                                .names_what_its_run_started(scope, execution_id, tool_name, args)
+                                .await;
+                            if own {
+                                None
+                            } else {
+                                says(PROPOSED_RUN_ENDS_ITS_OWN, SHADOW_RUN_ENDS_ITS_OWN)
+                            }
+                        } else if self.names_its_own_run(scope, execution_id, args).await {
+                            None
+                        } else {
+                            says(PROPOSED_RUN_READS_ITS_OWN, SHADOW_RUN_READS_ITS_OWN)
+                        }
+                    }
                 },
                 Err(e) => {
                     tracing::error!(execution_id = %execution_id, tool = tool_name, error = %e, "the run a call comes from could not be read");
@@ -138,6 +219,66 @@ impl ToolInvocationService {
                 false
             }
         }
+    }
+
+    /// Whether a call that cancels, answers or removes names what the run it
+    /// is made in, or was started from, started itself: an execution of that
+    /// run or one that was started from it, or a workflow run that was started
+    /// from it. One that is not on record, or cannot be read, could be
+    /// anybody's. A call that names nothing is left to the tool, which says
+    /// what is missing.
+    async fn names_what_its_run_started(
+        &self,
+        scope: &TenantScope,
+        execution_id: ExecutionId,
+        tool_name: &str,
+        args: &Value,
+    ) -> bool {
+        let Some(id) = args.get("execution_id").filter(|id| !id.is_null()) else {
+            return true;
+        };
+        let Some(id) = id.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+            return false;
+        };
+        let Ok(tenant) = Self::enforce_tenant_arg(&mut args.clone(), scope) else {
+            return false;
+        };
+        let runs = async {
+            let theirs = if ENDS_A_RUN.contains(&tool_name) {
+                self.starter_of(&tenant, id).await?
+            } else {
+                self.run_it_belongs_to(&tenant, ExecutionId(id)).await?
+            };
+            let own = self
+                .run_it_belongs_to(&scope.authenticated_tenant, execution_id)
+                .await?;
+            anyhow::Ok((own, theirs))
+        };
+        match runs.await {
+            Ok((Some(own), Some(theirs))) => own == theirs,
+            Ok(_) => false,
+            Err(e) => {
+                tracing::error!(execution_id = %execution_id, tool = tool_name, error = %e, "what a call would end could not be read");
+                false
+            }
+        }
+    }
+
+    /// The run that the workflow run `run` says it was started from; `None`
+    /// for one that says none, another tenant's and one that is not on record.
+    async fn starter_of(&self, tenant: &TenantId, run: Uuid) -> anyhow::Result<Option<Uuid>> {
+        let Some(runs) = &self.workflow_execution_repo else {
+            return Ok(None);
+        };
+        let Some(found) = runs.find_by_id_for_tenant(tenant, ExecutionId(run)).await? else {
+            return Ok(None);
+        };
+        let started_from = found
+            .input
+            .get(STARTED_FROM_INPUT_KEY)
+            .and_then(|mark| mark.get("run")?.as_str())
+            .and_then(|run| Uuid::parse_str(run).ok());
+        Ok(started_from)
     }
 
     /// What the run that owns `volume` belongs to; `None` for a volume that a
