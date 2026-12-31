@@ -455,6 +455,73 @@ fn a_refused_create_fails_with_cloudflares_errors() {
     }
 }
 
+const SPECTRUM: &str = "{ id: ssh, kind: spectrum_application, zone: myzaru.com, name: ssh.myzaru.com, protocol: tcp/22, script: zaru-web }";
+const WORKER_TAG: &str = "e8f70fdbc8b1fb0b8ddb1af166186758";
+
+/// The zone's applications and the account's Workers, and what a write
+/// answers.
+fn spectrum_rules(apps: Value, workers: Value) -> Value {
+    let path = format!("/zones/{ZONE_ID}/spectrum/apps");
+    json!([
+        zone_rule(),
+        { "path": path, "answer": ok(apps) },
+        { "path": format!("/accounts/{ACCOUNT}/workers/scripts"), "answer": ok(workers) },
+        { "method": "POST", "path": path, "answer": ok(json!({ "id": "app-1" })) },
+        { "method": "PUT", "path": format!("{path}/app-1"), "answer": ok(json!({ "id": "app-1" })) },
+    ])
+}
+
+fn spectrum_app(protocol: &str, worker: &str) -> Value {
+    json!({
+        "id": "app-1", "protocol": protocol, "traffic_type": "worker", "origin_worker_id": worker,
+        "dns": { "name": "ssh.myzaru.com", "type": "CNAME" }, "tls": "off"
+    })
+}
+
+/// An application is found by its hostname and its port, whatever else
+/// Cloudflare answers of it, and its Worker is compared by its tag.
+#[test]
+fn a_spectrum_application_is_compared_by_its_workers_tag() {
+    let workers = json!([{ "id": "other", "tag": "t-0" }, { "id": "zaru-web", "tag": WORKER_TAG }]);
+    let there = spectrum_rules(json!([spectrum_app("tcp/22", WORKER_TAG)]), workers.clone());
+    for check in [true, false] {
+        let ran = run(&code_of(SPECTRUM, check), there.clone());
+        assert_eq!(
+            (ran.status(), ran.diff()),
+            ("ok", "in place"),
+            "{}",
+            ran.out
+        );
+        assert!(!ran.wrote(), "check {check}: wrote {:?}", ran.sent);
+    }
+
+    let moved = spectrum_rules(json!([spectrum_app("tcp/22", "t-0")]), workers.clone());
+    let ran = run(&code_of(SPECTRUM, false), moved);
+    assert_eq!(ran.diff(), "set origin_worker_id", "{}", ran.out);
+
+    let another_port = spectrum_rules(json!([spectrum_app("tcp/2222", WORKER_TAG)]), workers);
+    let plan = run(&code_of(SPECTRUM, true), another_port.clone());
+    assert_eq!(plan.diff(), "would create ssh.myzaru.com tcp/22");
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+    let apply = run(&code_of(SPECTRUM, false), another_port);
+    assert_eq!(apply.diff(), "created ssh.myzaru.com tcp/22");
+}
+
+/// A Worker that is not there yet fails the application, planned or applied,
+/// and nothing is written.
+#[test]
+fn a_spectrum_application_needs_its_worker() {
+    for check in [true, false] {
+        let ran = run(
+            &code_of(SPECTRUM, check),
+            spectrum_rules(json!([]), json!([{ "id": "other", "tag": "t-0" }])),
+        );
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("no Worker zaru-web"), "{}", ran.out);
+        assert!(!ran.wrote(), "check {check}: wrote {:?}", ran.sent);
+    }
+}
+
 /// A refused zone lookup fails the object with Cloudflare's errors, not
 /// "no zone".
 #[test]

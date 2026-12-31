@@ -301,7 +301,7 @@ fn generate(
         (
             "cloudflare",
             "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain"
-            | "zone_setting" | "d1_database" | "r2_bucket",
+            | "zone_setting" | "d1_database" | "r2_bucket" | "spectrum_application",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
@@ -605,12 +605,13 @@ const ZONE_SETTINGS: &[(&str, &[&str])] = &[
 /// Where Cloudflare may be asked to place a D1 database or an R2 bucket.
 const LOCATION_HINTS: &[&str] = &["wnam", "enam", "weur", "eeur", "apac", "oc"];
 
-/// A Workers or Pages object, a zone's setting, a D1 database or an R2
-/// bucket a state declares (`worker_route`, `worker_domain`,
-/// `worker_settings`, `pages_project`, `pages_domain`, `zone_setting`,
-/// `d1_database`, `r2_bucket`): read from its collection (every page of
-/// it) by the fields that name it, or, for a Worker's settings and a zone's
-/// setting, read as one object. Only the declared fields
+/// A Workers or Pages object, a zone's setting, a D1 database, an R2 bucket
+/// or a Spectrum application whose origin is a Worker, as a state declares it
+/// (`worker_route`, `worker_domain`, `worker_settings`, `pages_project`,
+/// `pages_domain`, `zone_setting`, `d1_database`, `r2_bucket`,
+/// `spectrum_application`): read from its collection (every page of it) by
+/// the fields that name it, or, for a Worker's settings and a zone's setting,
+/// read as one object. Only the declared fields
 /// are compared; a change sends the declared body with the kind's own
 /// request. A request a kind does not have (creating a Worker's settings,
 /// updating a Pages domain) fails that object rather than being guessed.
@@ -624,7 +625,8 @@ pub struct CfObject {
     list: String,
     /// Read as one object rather than found in a collection.
     single: bool,
-    /// The fields that name the object in its collection.
+    /// The fields that name the object in its collection; of an object
+    /// field, the declared part is matched.
     key: Value,
     /// Query parameters the list is read with, where Cloudflare's API
     /// filters by the key (a custom domain by its hostname); the key is
@@ -632,6 +634,9 @@ pub struct CfObject {
     filter: Value,
     /// The field whose value a write's `{id}` is.
     id_field: &'static str,
+    /// The declared object. A value `{"$worker": name}` is written as that
+    /// Worker's tag, Cloudflare's immutable id of it, read when the code
+    /// runs.
     body: Value,
     /// Fields sent only when the object is created and never compared,
     /// because Cloudflare does not answer them back.
@@ -960,8 +965,48 @@ impl CfObject {
                     present,
                 })
             }
+            "spectrum_application" => {
+                let zone = zone_of()?;
+                let name = str_field(r, "name").ok_or("needs name, the application's hostname")?;
+                if !in_zone(name, &zone) {
+                    return Err(format!("name {name:?} is not in the zone {zone:?}"));
+                }
+                let protocol = str_field(r, "protocol").ok_or("needs protocol, as tcp/22")?;
+                let port = protocol
+                    .strip_prefix("tcp/")
+                    .or_else(|| protocol.strip_prefix("udp/"))
+                    .and_then(|p| p.parse::<u16>().ok().filter(|n| n.to_string() == p));
+                if matches!(port, None | Some(0)) {
+                    return Err(format!(
+                        "protocol {protocol:?} must be one TCP or UDP port, as tcp/22"
+                    ));
+                }
+                let dns = json!({ "type": "CNAME", "name": name });
+                let mut body = declared(&["zone", "name", "script"]);
+                body["dns"] = dns.clone();
+                if present {
+                    body["traffic_type"] = json!("worker");
+                    body["origin_worker_id"] = json!({ "$worker": script_of()? });
+                }
+                Ok(Self {
+                    scope: "zone",
+                    account: Some(account()?),
+                    zone: Some(zone),
+                    list: "spectrum/apps".into(),
+                    single: false,
+                    key: json!({ "dns": dns, "protocol": protocol }),
+                    filter: Value::Null,
+                    id_field: "id",
+                    body,
+                    create_only: json!({}),
+                    create: Some(("POST", "")),
+                    update: Some(("PUT", "/{id}")),
+                    delete: Some("/{id}"),
+                    present,
+                })
+            }
             other => Err(format!(
-                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database or an R2 bucket"
+                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket or a Spectrum application"
             )),
         }
     }
@@ -1015,7 +1060,17 @@ impl CfObject {
   }} else {{
     base = "/accounts/" + want.account + "/" + want.list;
   }}
-  const label = want.key ? Object.values(want.key).join(" ") : want.list;
+  const project = (h, w) => {{
+    if (Array.isArray(w)) return (Array.isArray(h) ? h : []).map((x, i) => project(x, w[i] === undefined ? w[0] : w[i]));
+    if (w && typeof w === "object") {{
+      const out = {{}};
+      for (const k of Object.keys(w)) out[k] = project(h ? h[k] : undefined, w[k]);
+      return out;
+    }}
+    return h === undefined ? null : h;
+  }};
+  const same = (h, w) => JSON.stringify(project(h, w)) === JSON.stringify(w);
+  const label = want.key ? Object.values(want.key).map((v) => (v && typeof v === "object" ? v.name : v)).join(" ") : want.list;
   const listAll = async (path) => {{
     const out = [];
     const seen = new Set();
@@ -1046,7 +1101,7 @@ impl CfObject {
     const filter = new URLSearchParams(want.filter || {{}}).toString();
     const listedAll = await listAll(filter ? base + "?" + filter : base);
     if (!listedAll) return {{ status: "failed", diff: readError }};
-    const found = listedAll.filter((o) => Object.entries(want.key).every(([k, v]) => o[k] === v));
+    const found = listedAll.filter((o) => Object.entries(want.key).every(([k, v]) => same(o[k], v)));
     if (found.length > 1) return {{ status: "failed", diff: found.length + " objects match " + label + "; declare one" }};
     have = found[0];
   }}
@@ -1060,6 +1115,14 @@ impl CfObject {
     return {{ status: "changed", diff: "deleted " + label }};
   }}
   const idOf = (o) => (want.show_id && o && o[want.id_field] ? ", id " + o[want.id_field] : "");
+  for (const [k, v] of Object.entries(want.body)) {{
+    if (!v || !v.$worker) continue;
+    const scripts = listed("the Workers", await cloudflare.request({{ method: "GET", path: "/accounts/" + want.account + "/workers/scripts" }}));
+    if (!scripts) return {{ status: "failed", diff: readError }};
+    const script = scripts.find((s) => s.id === v.$worker);
+    if (!script || !script.tag) return {{ status: "failed", diff: "no Worker " + v.$worker + " yet: deploy it first" }};
+    want.body[k] = script.tag;
+  }}
   if (!have) {{
     if (!want.create) return {{ status: "failed", diff: label + " does not exist and cannot be created here" }};
     if (want.check) return {{ status: "changed", diff: "would create " + label }};
@@ -1067,16 +1130,7 @@ impl CfObject {
     if (made && made.success === false) return {{ status: "failed", diff: ("creating " + label + " failed: " + JSON.stringify(made.errors)).slice(0, 600) }};
     return {{ status: "changed", diff: "created " + label + idOf(made && made.result) }};
   }}
-  const project = (h, w) => {{
-    if (Array.isArray(w)) return (Array.isArray(h) ? h : []).map((x, i) => project(x, w[i] === undefined ? w[0] : w[i]));
-    if (w && typeof w === "object") {{
-      const out = {{}};
-      for (const k of Object.keys(w)) out[k] = project(h ? h[k] : undefined, w[k]);
-      return out;
-    }}
-    return h === undefined ? null : h;
-  }};
-  const diffs = Object.keys(want.body).filter((k) => JSON.stringify(project(have[k], want.body[k])) !== JSON.stringify(want.body[k]));
+  const diffs = Object.keys(want.body).filter((k) => !same(have[k], want.body[k]));
   if (diffs.length === 0) return {{ status: "ok", diff: "in place" + idOf(have) }};
   if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
   const change = want.setting ? want.setting + " from " + JSON.stringify(have.value) + " to " + JSON.stringify(want.body.value) : diffs.join(", ");

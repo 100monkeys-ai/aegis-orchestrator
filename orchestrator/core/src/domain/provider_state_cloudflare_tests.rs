@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The `cloudflare` generator's Workers and Pages kinds (AEGIS ADR-157 D11):
 //! a Worker's route, its custom domain and its script settings, a Pages
-//! project and a Pages project's custom domain, each one call of
+//! project and a Pages project's custom domain, and a Spectrum application
+//! whose origin is a Worker, each one call of
 //! `cloudflare.execute` whose code reads the object, compares the declared
 //! fields and, when applying, writes only the difference.
 
@@ -164,6 +165,53 @@ fn a_pages_project_and_its_domain_are_found_by_name() {
     // A domain has nothing to update: it is there or it is not.
     assert_eq!(domain["update"], Value::Null);
     assert_eq!(domain["delete"], "/{id}");
+}
+
+const SPECTRUM: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: platform-spectrum }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: ssh, kind: spectrum_application, zone: carbonforge.dev, name: ssh.carbonforge.dev, protocol: tcp/22, script: nuclear-notes-production }
+"#;
+
+#[test]
+fn a_spectrum_application_sends_its_port_to_a_worker_named_by_its_script() {
+    assert!(CLOUDFLARE_KINDS.contains(&"spectrum_application"));
+    let m = parse(SPECTRUM).expect("valid");
+    let w = &wants(&m, true)[0].1;
+    assert_eq!(w["scope"], "zone");
+    assert_eq!(w["zone"], "carbonforge.dev");
+    assert_eq!(w["account"], "7f696bea9939feff1d6d2d902be9bc3c");
+    assert_eq!(w["list"], "spectrum/apps");
+    let dns = json!({ "type": "CNAME", "name": "ssh.carbonforge.dev" });
+    assert_eq!(w["key"], json!({ "dns": dns, "protocol": "tcp/22" }));
+    // Cloudflare names the Worker by its tag, which the code reads by the name.
+    assert_eq!(
+        w["body"],
+        json!({ "dns": dns, "protocol": "tcp/22", "traffic_type": "worker",
+                "origin_worker_id": { "$worker": "nuclear-notes-production" } })
+    );
+    assert_eq!(w["create"], json!({ "method": "POST", "path": "" }));
+    assert_eq!(w["update"], json!({ "method": "PUT", "path": "/{id}" }));
+    assert_eq!(w["delete"], "/{id}");
+}
+
+#[test]
+fn a_bad_spectrum_application_is_refused() {
+    let refused = |from: &str, to: &str, needle: &str| {
+        let p = parse(&SPECTRUM.replace(from, to)).unwrap_err();
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    };
+    refused("name: ssh.carbonforge.dev", "name: a.b.com", "not in the zone");
+    refused(", script: nuclear-notes-production", "", "needs script");
+    refused("account_id: 7f696bea9939feff1d6d2d902be9bc3c", "", "account_id");
+    for protocol in ["tcp/22-23", "tcp/0", "tcp/+22", "tcp/70000", "ssh"] {
+        refused("tcp/22", protocol, "one TCP or UDP port");
+    }
 }
 
 #[test]
