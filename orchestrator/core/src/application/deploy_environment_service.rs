@@ -366,6 +366,7 @@ impl EnvironmentGate {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: Some(CARD_SUMMARY.map(str::to_string).to_vec()),
                 },
                 profile_bounds: &[],

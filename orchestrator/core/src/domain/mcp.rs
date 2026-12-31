@@ -280,6 +280,18 @@ impl ToolPolicy {
 /// ```
 pub struct ToolInputContract;
 
+/// The built-in tools whose stored call carries the version of what it
+/// changes, and the argument holding it (AEGIS ADR-151 P1): the ETag a
+/// calendar write's admission read, and the saved version a state apply's
+/// admission read. The gate stores it as the held call's precondition.
+const VERSION_ARGUMENTS: &[(&str, &str)] = &[
+    ("calendar.update", "etag"),
+    ("calendar.delete", "etag"),
+    ("calendar.respond", "etag"),
+    ("aegis.host_state.apply", "version"),
+    ("aegis.provider_state.apply", "version"),
+];
+
 /// One tool's declaration to the approval gate, part of its input contract
 /// (AEGIS ADR-126, Update of 2026-10-04, clause 1).
 pub struct ApprovalDeclaration {
@@ -752,6 +764,10 @@ impl ToolInputContract {
             .iter()
             .find(|d| d.tool == tool_name)
             .map(|d| crate::domain::tool_approval::ApprovalContract {
+                version_argument: VERSION_ARGUMENTS
+                    .iter()
+                    .find(|(tool, _)| *tool == tool_name)
+                    .map(|(_, argument)| argument.to_string()),
                 binding_argument: d.binding_argument.map(str::to_string),
                 approval_summary: d
                     .approval_summary

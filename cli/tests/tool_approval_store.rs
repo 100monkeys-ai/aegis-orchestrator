@@ -323,6 +323,7 @@ fn tenant() -> TenantId {
 fn contract() -> ApprovalContract {
     ApprovalContract {
         binding_argument: Some("account".to_string()),
+        version_argument: None,
         approval_summary: Some(vec![
             "to".to_string(),
             "subject".to_string(),
@@ -700,6 +701,7 @@ fn request_in(conversation: Option<&str>) -> ToolApprovalRequest {
         error: None,
         profile_bounds: Vec::new(),
         admitted_by: None,
+        precondition: None,
     }
 }
 
@@ -1023,6 +1025,58 @@ async fn gate_for(svc: &ToolApprovalService, sub: &str, args: &Value) -> GateOut
     })
     .await
     .expect("gate")
+}
+
+/// AEGIS ADR-151 P2 (migration 195): the gate stores a held call's declared
+/// version with the call, sealed as its arguments are, and a read answers
+/// it opened; a call of a tool declaring none stores none.
+#[tokio::test]
+async fn a_held_calls_declared_version_is_stored_sealed_and_read_back() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let svc = service(&db.pool);
+    let declared = ApprovalContract {
+        version_argument: Some("expected_revision_id".to_string()),
+        ..contract()
+    };
+    let args = json!({
+        "account": "b-1",
+        "to": "a@example.com",
+        "expected_revision_id": "rev-41-planted"
+    });
+    let id = pending_id(gate_declaring(&svc, USER, "outbound.send", &args, declared).await);
+    let stored: Option<String> = sqlx::query(
+        "SELECT precondition #>> '{}' AS precondition FROM tool_approval_requests WHERE id = $1",
+    )
+    .bind(id.0)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+    .get("precondition");
+    let stored = stored.expect("the row holds a precondition");
+    assert!(
+        stored.starts_with("vault:v1:") && !stored.contains("rev-41-planted"),
+        "the stored precondition is not sealed: {stored}"
+    );
+    let read = repo(&db.pool)
+        .find_request(id)
+        .await
+        .unwrap()
+        .expect("the request is stored");
+    assert_eq!(
+        read.precondition,
+        Some(json!({"argument": "expected_revision_id", "value": "rev-41-planted"}))
+    );
+
+    let none = pending_id(gate(&svc, USER, "outbound.send", &args).await);
+    let read = repo(&db.pool)
+        .find_request(none)
+        .await
+        .unwrap()
+        .expect("the request is stored");
+    assert_eq!(read.precondition, None);
+    db.remove().await;
 }
 
 /// The four sealed columns of a row as their text values.

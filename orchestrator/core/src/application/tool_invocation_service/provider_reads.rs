@@ -256,6 +256,7 @@ impl ToolInvocationService {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: Some(summary.map(str::to_string).to_vec()),
                 },
                 profile_bounds: &[],

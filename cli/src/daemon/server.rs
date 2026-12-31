@@ -2312,6 +2312,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::infrastructure::tool_router::ToolRouter::new(builtin_dispatchers)
             .with_tool_capabilities(config.spec.tool_capabilities.as_deref().unwrap_or_default()),
     );
+    // AEGIS ADR-151 P1: a version_argument its tool's input schema lacks
+    // refuses the configuration, naming the tool and the argument.
+    tool_router
+        .check_version_arguments()
+        .map_err(|refusal| anyhow::anyhow!("node configuration refused: {refusal}"))?;
 
     // Connect to the standalone Cortex service if configured (ADR-042).
     // Absence of spec.cortex.grpc_url means memoryless mode — no error, no retry.

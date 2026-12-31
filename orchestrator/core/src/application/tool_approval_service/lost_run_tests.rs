@@ -107,6 +107,7 @@ fn request(at: DateTime<Utc>, status: ToolApprovalStatus) -> ToolApprovalRequest
         error: None,
         profile_bounds: Vec::new(),
         admitted_by: None,
+        precondition: None,
     }
 }
 

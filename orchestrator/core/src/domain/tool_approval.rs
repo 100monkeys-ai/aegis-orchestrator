@@ -458,6 +458,14 @@ pub struct ToolApprovalRequest {
     /// 2026-12-16, item 3); absent for a call a person's choice decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_by: Option<AdmittedBy>,
+    /// The version the held call acts on (AEGIS ADR-151 P2; migration 195):
+    /// `{"argument": <name>, "value": <value>}`, the tool's declared
+    /// version argument and the value the stored call carries for it
+    /// ([`ApprovalContract::precondition_of`]). Sealed with `arguments` and
+    /// answered where they are. `None` for a tool that declares no version
+    /// argument, and for every request stored before the migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<Value>,
     pub status: ToolApprovalStatus,
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
@@ -542,12 +550,20 @@ pub struct ApprovalContract {
     /// The arguments a user reads before answering, in this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<Vec<String>>,
+    /// The argument holding the version of what the call changes (an
+    /// `etag`, a revision id); the gate stores its value with the held call
+    /// as the call's precondition (AEGIS ADR-151 P1). Absent: the tool
+    /// declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_argument: Option<String>,
 }
 
 impl ApprovalContract {
-    /// Whether the tool declares neither key.
+    /// Whether the tool declares no key.
     pub fn is_empty(&self) -> bool {
-        self.binding_argument.is_none() && self.approval_summary.is_none()
+        self.binding_argument.is_none()
+            && self.approval_summary.is_none()
+            && self.version_argument.is_none()
     }
 
     /// The binding a call acts through: the value of the declared binding
@@ -558,6 +574,17 @@ impl ApprovalContract {
             .get(name)
             .and_then(Value::as_str)
             .map(str::to_string)
+    }
+
+    /// The version a held call acts on (AEGIS ADR-151 P2): the declared
+    /// version argument's name and the value the call carries for it, as
+    /// `{"argument": <name>, "value": <value>}`. None when the tool declares
+    /// no version argument, and none when the call leaves it out or null,
+    /// so a call is never said to be tied to a version it does not carry.
+    pub fn precondition_of(&self, arguments: &Value) -> Option<Value> {
+        let name = self.version_argument.as_deref()?;
+        let value = arguments.get(name).filter(|value| !value.is_null())?;
+        Some(serde_json::json!({ "argument": name, "value": value }))
     }
 
     /// The text a user reads before answering.
@@ -722,6 +749,7 @@ impl RequestFields {
     pub fn narrow(self, mut request: ToolApprovalRequest) -> ToolApprovalRequest {
         if !self.answers_arguments(&request) {
             request.arguments = Value::Null;
+            request.precondition = None;
         }
         if !self.answers_contexts_and_result() {
             request.contexts = None;
@@ -970,6 +998,7 @@ mod tests {
         let contract = ApprovalContract {
             binding_argument: Some("account".into()),
             approval_summary: None,
+            version_argument: None,
         };
         assert_eq!(
             contract.binding_of(&json!({"account": "b-1", "mailbox": "m-1"})),
@@ -983,6 +1012,33 @@ mod tests {
         );
     }
 
+    /// AEGIS ADR-151 P1 and P2: the precondition is the argument the
+    /// contract declares as its version, with the value the call carries;
+    /// none without a declaration, and none for a call that leaves it out.
+    #[test]
+    fn the_precondition_is_the_declared_version_argument_and_its_value() {
+        let contract = ApprovalContract {
+            binding_argument: None,
+            approval_summary: None,
+            version_argument: Some("expected_revision_id".into()),
+        };
+        assert_eq!(
+            contract.precondition_of(&json!({"path": "a", "expected_revision_id": 41})),
+            Some(json!({"argument": "expected_revision_id", "value": 41}))
+        );
+        assert_eq!(contract.precondition_of(&json!({"path": "a"})), None);
+        assert_eq!(
+            contract.precondition_of(&json!({"path": "a", "expected_revision_id": null})),
+            None
+        );
+        assert_eq!(
+            ApprovalContract::default().precondition_of(&json!({"expected_revision_id": 41})),
+            None,
+            "a tool that declares no version argument has no precondition"
+        );
+        assert!(!contract.is_empty());
+    }
+
     /// Test (b): a summary lists exactly the declared arguments, in order,
     /// each cut at 2,000 characters.
     #[test]
@@ -990,6 +1046,7 @@ mod tests {
         let contract = ApprovalContract {
             binding_argument: Some("account".into()),
             approval_summary: Some(vec!["recipients".into(), "text".into(), "title".into()]),
+            version_argument: None,
         };
         let long = "z".repeat(SUMMARY_ARGUMENT_CHARS + 500);
         let summary = contract.summarize(

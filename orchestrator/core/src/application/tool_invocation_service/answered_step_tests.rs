@@ -517,7 +517,8 @@ async fn a_steps_card_without_the_word_is_never_sent() {
 }
 
 /// The text of a step's card is of the tool's own arguments, as the card of
-/// an agent's call is: those the tool declares, else all of them.
+/// an agent's call is: those the tool declares, else all of them. The
+/// version stored with it is read from those arguments too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steps_card_says_the_arguments_of_its_tool() {
     let mut w = World::new().await;
@@ -536,6 +537,7 @@ async fn a_steps_card_says_the_arguments_of_its_tool() {
                     requires_approval: true,
                     binding_argument: None,
                     approval_summary: declared,
+                    version_argument: Some("branch".to_string()),
                 },
             ]),
         );
@@ -544,6 +546,10 @@ async fn a_steps_card_says_the_arguments_of_its_tool() {
         assert!(ok, "{sentence}");
         let card = card.expect("the step asks");
         assert_eq!(card.summary, expected);
+        assert_eq!(
+            card.precondition,
+            Some(json!({ "argument": "branch", "value": "main" }))
+        );
         assert_eq!(
             card.arguments,
             json!({ "tool": PUSH_FILES, "args": args }),
@@ -733,6 +739,7 @@ async fn an_agents_call_inside_a_workflow_is_not_a_step() {
             tool_pattern: format!("{GITHUB}.*"),
             requires_approval: true,
             binding_argument: None,
+            version_argument: None,
             approval_summary: None,
         },
     ]);

@@ -3327,6 +3327,9 @@ spec:
                 let expected = ApprovalContract {
                     binding_argument: Some("account".to_string()),
                     approval_summary: Some(summary.iter().map(|s| s.to_string()).collect()),
+                    // AEGIS ADR-151 P1: a write of an event that exists
+                    // acts on the ETag its admission read.
+                    version_argument: (name != "calendar.create").then(|| "etag".to_string()),
                 };
                 if router.approval_contract(name) != expected {
                     wrong.push(format!(

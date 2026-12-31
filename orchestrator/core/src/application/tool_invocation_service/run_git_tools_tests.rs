@@ -906,6 +906,7 @@ fn gating_pushes(mut harness: Harness) -> (Harness, Arc<Gate>, Arc<GateRows>) {
                 tool_pattern: "aegis.git.push".to_string(),
                 requires_approval: true,
                 binding_argument: None,
+                version_argument: None,
                 approval_summary: None,
             },
         ]),

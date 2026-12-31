@@ -446,13 +446,16 @@ impl ToolApprovalService {
             error: None,
             profile_bounds: call.profile_bounds.to_vec(),
             admitted_by: None,
+            // AEGIS ADR-151 P2: the version the call carries, where its
+            // tool declares the argument holding one.
+            precondition: call.contract.precondition_of(call.arguments),
         };
         // A workflow's `tool_call` is stored as its step, `tool` and `args`;
         // its person reads the arguments the tool is called with.
         if request.is_workflow_tool_call() {
-            request.summary = call
-                .contract
-                .summarize(call.tool_name, &call.arguments["args"]);
+            let args = &call.arguments["args"];
+            request.summary = call.contract.summarize(call.tool_name, args);
+            request.precondition = call.contract.precondition_of(args);
         }
         if let Some(run) = call
             .run_approval

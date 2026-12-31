@@ -1982,6 +1982,7 @@ async fn a_remote_tool_that_requires_approval_waits_for_its_user_before_any_call
             requires_approval: true,
             binding_argument: None,
             approval_summary: None,
+            version_argument: None,
         },
     ]);
     let approvals = Arc::new(
@@ -5601,6 +5602,7 @@ async fn approving_github_harness(
             requires_approval: true,
             binding_argument: None,
             approval_summary: None,
+            version_argument: None,
         },
     ]);
     let repo = Arc::new(
@@ -5930,6 +5932,88 @@ async fn a_merge_whose_pull_request_cannot_be_read_asks_nobody() {
         .unwrap();
     assert!(rows.is_empty(), "a person was asked about it");
     assert!(merges_received(&stub).is_empty());
+}
+
+/// AEGIS ADR-151 P1 to P3 (DEC-151 clause 2): a held call of a remote tool
+/// whose `spec.tool_capabilities` entry declares `version_argument` stores
+/// that argument's name and value as its `precondition`, and the approved
+/// run sends the value to the gateway unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_remote_call_stores_its_declared_version_and_its_approved_run_sends_it_unchanged() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let router = ToolRouter::new(ToolRouter::builtin_dispatchers()).with_tool_capabilities(&[
+        crate::domain::node_config::ToolCapabilityConfig {
+            tool_pattern: format!("{SERVER}.*"),
+            requires_approval: true,
+            binding_argument: None,
+            approval_summary: None,
+            version_argument: Some("expected_revision_id".to_string()),
+        },
+    ]);
+    let repo = Arc::new(
+        crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+    );
+    let approvals: Approvals = (
+        Arc::new(
+            crate::application::tool_approval_service::ToolApprovalService::new(
+                repo.clone(),
+                Arc::new(EventBus::new(64)),
+            ),
+        ),
+        repo,
+    );
+    let h = harness(Setup {
+        ca: Some(tls.ca_path.clone()),
+        credentials: Some(vault.service.clone()),
+        remote_servers: vec![SERVER.to_string()],
+        router,
+        approvals: Some(approvals.0.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    vault
+        .bind(
+            &h.tenant,
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[GrantTarget::AllAgents],
+        )
+        .await;
+
+    let answer = h
+        .call_with(
+            h.execution,
+            &format!("{SERVER}.pages.update"),
+            json!({"path": "notes/a", "expected_revision_id": 41}),
+        )
+        .await
+        .expect("the gate answers");
+    assert!(
+        answer.to_string().contains("approval"),
+        "the gate's pending answer: {answer}"
+    );
+    assert!(stub.received.lock().unwrap().tools.is_empty());
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+    assert_eq!(
+        row.precondition,
+        Some(json!({"argument": "expected_revision_id", "value": 41})),
+        "the held call did not store the version it declares"
+    );
+
+    let decided = approve_once(&h, &approvals, &row).await;
+    assert_eq!(decided.error, None, "the approved run failed");
+    let received = stub.received.lock().unwrap();
+    assert_eq!(received.tools.len(), 1, "the approved run made one call");
+    let sent: Value = serde_json::from_str(&received.tools[0].arguments_json).unwrap();
+    assert_eq!(
+        sent["expected_revision_id"],
+        json!(41),
+        "the approved run did not send the stored version: {sent}"
+    );
 }
 
 /// `USER`'s one profile over the chosen `github` binding, its list naming

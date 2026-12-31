@@ -1399,6 +1399,13 @@ pub struct CapabilityConfig {
     /// tool's name and its arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<Vec<String>>,
+
+    /// The argument holding the version of what a call of this tool changes;
+    /// the approval gate stores its value with the held call (AEGIS ADR-151
+    /// P1). It must name an argument of the tool's input schema, or the
+    /// configuration is refused when it loads. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_argument: Option<String>,
 }
 
 impl CapabilityConfig {
@@ -1407,6 +1414,7 @@ impl CapabilityConfig {
         crate::domain::tool_approval::ApprovalContract {
             binding_argument: self.binding_argument.clone(),
             approval_summary: self.approval_summary.clone(),
+            version_argument: self.version_argument.clone(),
         }
     }
 }
@@ -1463,6 +1471,13 @@ pub struct ToolCapabilityConfig {
     /// Absent: the tool's name and its arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<Vec<String>>,
+
+    /// The argument holding the version of what a matching tool's call
+    /// changes (a revision id, an ETag); the gate stores its value with the
+    /// held call, and the approved run sends it unchanged (AEGIS ADR-151
+    /// P1). Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_argument: Option<String>,
 }
 
 impl ToolCapabilityConfig {
@@ -1484,6 +1499,7 @@ impl ToolCapabilityConfig {
         crate::domain::tool_approval::ApprovalContract {
             binding_argument: self.binding_argument.clone(),
             approval_summary: self.approval_summary.clone(),
+            version_argument: self.version_argument.clone(),
         }
     }
 }

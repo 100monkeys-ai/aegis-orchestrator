@@ -318,6 +318,7 @@ pub(super) fn security_context(tool_pattern: &str) -> SecurityContext {
 pub(super) fn declared_contract() -> ApprovalContract {
     ApprovalContract {
         binding_argument: Some("account".to_string()),
+        version_argument: None,
         approval_summary: Some(vec!["agent_id".to_string(), "input".to_string()]),
     }
 }

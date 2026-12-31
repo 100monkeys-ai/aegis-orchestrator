@@ -140,7 +140,7 @@ mod postgres {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    const MIGRATIONS: [(&str, &str); 10] = [
+    const MIGRATIONS: [(&str, &str); 11] = [
         (
             "036",
             include_str!("../../../cli/migrations/036_tool_approvals.sql"),
@@ -180,6 +180,10 @@ mod postgres {
         (
             "100",
             include_str!("../../../cli/migrations/100_tool_approval_admitted_by.sql"),
+        ),
+        (
+            "195",
+            include_str!("../../../cli/migrations/195_tool_approval_precondition.sql"),
         ),
     ];
     const MIGRATION_053: &str = MIGRATIONS[6].1;
@@ -346,6 +350,7 @@ mod postgres {
             error: None,
             profile_bounds: Vec::new(),
             admitted_by: None,
+            precondition: None,
         }
     }
 

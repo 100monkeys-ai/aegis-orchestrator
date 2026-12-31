@@ -262,6 +262,9 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         // The workflow version whose manifest declared the call unattended
         // (AEGIS ADR-164, Update of 2026-12-16, item 3).
         "admitted_by": request.admitted_by,
+        // AEGIS ADR-151 P2: the version the held call acts on,
+        // {argument, value}; null for a call tied to no version.
+        "precondition": request.precondition,
         // AEGIS ADR-164 P4: a workload's call shows its binding, its commit
         // and its run's URL; null for a person's call.
         "workload": request.workload_initiator.as_ref().map(|w| w.card()),
@@ -810,6 +813,7 @@ mod tests {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: Some("mailbox".into()),
+                    version_argument: None,
                     approval_summary: Some(vec![
                         "mailbox".into(),
                         "to".into(),
@@ -848,6 +852,7 @@ mod tests {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
@@ -1003,6 +1008,7 @@ mod tests {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
@@ -1463,6 +1469,7 @@ mod tests {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: Some("mailbox".into()),
+                    version_argument: None,
                     approval_summary: None,
                 },
                 profile_bounds: &[],
@@ -1803,6 +1810,7 @@ mod tests {
                 contexts: None,
                 contract: ApprovalContract {
                     binding_argument: Some("mailbox".into()),
+                    version_argument: None,
                     approval_summary: Some(vec!["mailbox".into(), "subject".into()]),
                 },
                 profile_bounds: &[],

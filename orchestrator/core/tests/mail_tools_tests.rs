@@ -170,6 +170,7 @@ async fn the_nine_mail_tools_list_with_contracts_declaring_mailbox_and_five_are_
         let expected = if gated {
             ApprovalContract {
                 binding_argument: Some("mailbox".to_string()),
+                version_argument: None,
                 approval_summary: Some(summary.iter().map(|s| s.to_string()).collect()),
             }
         } else {
@@ -3306,6 +3307,7 @@ mod attachments_out {
             }
             let expected = ApprovalContract {
                 binding_argument: Some("mailbox".to_string()),
+                version_argument: None,
                 approval_summary: Some(
                     [
                         "mailbox",

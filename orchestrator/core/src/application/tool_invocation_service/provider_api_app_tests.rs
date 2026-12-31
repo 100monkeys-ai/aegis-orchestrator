@@ -1474,6 +1474,7 @@ async fn an_always_is_kept_for_the_app_and_installation_of_its_card() {
             workload_initiator: None,
             policy_id: None,
             admitted_by: None,
+            precondition: None,
             status: ToolApprovalStatus::Pending,
             created_at: chrono::Utc::now(),
             decided_at: None,

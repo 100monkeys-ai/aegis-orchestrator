@@ -371,6 +371,7 @@ impl ToolRouter {
                     skip_judge: def.skip_judge,
                     requires_approval: def.requires_approval,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3338,6 +3339,36 @@ impl ToolRouter {
             .map(|entry| entry.approval_contract())
             .unwrap_or_default()
     }
+
+    /// AEGIS ADR-151 P1: whether every `version_argument` a builtin
+    /// dispatcher's capability entry declares names an argument of its
+    /// tool's input schema; the refusal names the first tool and argument
+    /// that do not. Checked when the node configuration loads. A tool whose
+    /// schema the orchestrator does not hold (a remote tool a
+    /// `spec.tool_capabilities` entry speaks for) is not checked here: its
+    /// call stores a precondition only when it carries the argument.
+    pub fn check_version_arguments(&self) -> Result<(), String> {
+        for cap in self
+            .builtin_dispatchers
+            .iter()
+            .flat_map(|d| d.capabilities.iter())
+        {
+            let Some(argument) = cap.version_argument.as_deref() else {
+                continue;
+            };
+            let schema = Self::schema_for_builtin(&cap.name);
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                continue;
+            };
+            if !properties.contains_key(argument) {
+                return Err(format!(
+                    "version_argument of tool '{}' names '{argument}', which is not an argument of its input schema",
+                    cap.name
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Which outbound mail tool a schema is for.
@@ -3402,6 +3433,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3415,6 +3447,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3428,6 +3461,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3441,6 +3475,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3546,6 +3581,7 @@ mod tests {
                     skip_judge: false,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3559,6 +3595,7 @@ mod tests {
                     skip_judge: false,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3572,6 +3609,7 @@ mod tests {
                     skip_judge: false,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3585,6 +3623,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3680,6 +3719,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3694,6 +3734,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -3707,6 +3748,7 @@ mod tests {
                     skip_judge: true,
                     requires_approval: false,
                     binding_argument: None,
+                    version_argument: None,
                     approval_summary: None,
                 }],
                 api_key: None,
@@ -4540,6 +4582,7 @@ mod tests {
                 skip_judge: true,
                 requires_approval: true,
                 binding_argument: None,
+                version_argument: None,
                 approval_summary: None,
             }],
             api_key: None,
@@ -4633,6 +4676,52 @@ mod tests {
         assert!(parsed.is_err());
     }
 
+    /// AEGIS ADR-151 P1 (DEC-151 clause 3): a `version_argument` naming an
+    /// argument its tool's input schema does not have is refused when the
+    /// configuration loads, naming the tool and the argument; one the
+    /// schema has passes, and so does one on a tool whose schema the
+    /// orchestrator does not hold. The key reaches the gate's contract.
+    #[test]
+    fn a_version_argument_the_tools_schema_lacks_is_refused_by_name() {
+        let with = |argument: &str| {
+            let mut dispatchers = ToolRouter::builtin_dispatchers();
+            for cap in dispatchers
+                .iter_mut()
+                .flat_map(|d| d.capabilities.iter_mut())
+            {
+                if cap.name == "cmd.run" {
+                    cap.version_argument = Some(argument.to_string());
+                }
+            }
+            ToolRouter::new(dispatchers)
+        };
+        let refusal = with("revision")
+            .check_version_arguments()
+            .expect_err("cmd.run has no argument named revision");
+        assert!(
+            refusal.contains("cmd.run") && refusal.contains("revision"),
+            "{refusal}"
+        );
+        assert_eq!(with("command").check_version_arguments(), Ok(()));
+        assert_eq!(
+            with("command").approval_contract("cmd.run").version_argument,
+            Some("command".to_string())
+        );
+
+        let remote = ToolRouter::new(ToolRouter::builtin_dispatchers()).with_tool_capabilities(
+            &tool_capabilities(
+                "- tool_pattern: notes.pages.update\n  requires_approval: true\n  version_argument: expected_revision_id\n",
+            ),
+        );
+        assert_eq!(remote.check_version_arguments(), Ok(()));
+        assert_eq!(
+            remote
+                .approval_contract("notes.pages.update")
+                .version_argument,
+            Some("expected_revision_id".to_string())
+        );
+    }
+
     /// ADR-126, Update of 2026-10-04, clause 1: the gate's keys come from the
     /// tool's capability entry, a builtin dispatcher's or the first matching
     /// `spec.tool_capabilities` entry; a tool whose entry declares none gets
@@ -4648,6 +4737,7 @@ mod tests {
             router.approval_contract("chat.post"),
             ApprovalContract {
                 binding_argument: Some("workspace".to_string()),
+                version_argument: None,
                 approval_summary: Some(vec!["channel".to_string(), "text".to_string()]),
             }
         );
@@ -4655,6 +4745,7 @@ mod tests {
             router.approval_contract("chat.edit"),
             ApprovalContract {
                 binding_argument: Some("other".to_string()),
+                version_argument: None,
                 approval_summary: None,
             }
         );
@@ -4665,6 +4756,7 @@ mod tests {
             router.approval_contract("mail.send"),
             ApprovalContract {
                 binding_argument: Some("mailbox".to_string()),
+                version_argument: None,
                 approval_summary: Some(
                     ["mailbox", "to", "cc", "subject", "body", "attachment_names"]
                         .iter()
