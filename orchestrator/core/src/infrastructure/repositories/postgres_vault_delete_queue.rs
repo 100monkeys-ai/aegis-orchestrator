@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The pending vault deletes in PostgreSQL (migration 077; ADR-164, Update
 //! of 2026-12-10): written by the transaction that deletes the owning
-//! record ([`enqueue`]), claimed with `FOR UPDATE SKIP LOCKED` by any
+//! record ([`enqueue_late`]), claimed with `FOR UPDATE SKIP LOCKED` by any
 //! node's drain.
 
 use std::time::Duration;
@@ -13,9 +13,6 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::application::vault_delete_outbox::{PendingVaultDelete, VaultDeleteQueue, LATE_WRITE};
-
-pub const ENQUEUE_SQL: &str = "INSERT INTO pending_vault_deletes (mount, path, prefix) \
-     VALUES ($1, $2, $3) ON CONFLICT (mount, path, prefix) DO NOTHING";
 
 /// Due rows no live claim holds, taken for this node for the lease. The
 /// inner SELECT skips the rows another claim has locked, so two concurrent
@@ -44,25 +41,10 @@ pub const RETRY_LATER_SQL: &str = "UPDATE pending_vault_deletes \
      WHERE id = $1";
 
 /// Owe the delete of `path` in `mount` (every entry under it when
-/// `prefix`), in the caller's transaction.
-pub async fn enqueue(
-    conn: &mut PgConnection,
-    mount: &str,
-    path: &str,
-    prefix: bool,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(ENQUEUE_SQL)
-        .bind(mount)
-        .bind(path)
-        .bind(prefix)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-/// [`enqueue`], where a write that was under way may still come for
-/// [`LATE_WRITE`]. A delete that is owed there already is kept as long. Only
-/// for a path that nothing new is stored at meanwhile: that would go too.
+/// `prefix`), in the caller's transaction. A write that was under way may
+/// still come for [`LATE_WRITE`]; a delete that is owed there already is kept
+/// as long. Only for a path that nothing new is stored at meanwhile: that
+/// would go too.
 pub async fn enqueue_late(
     conn: &mut PgConnection,
     mount: &str,

@@ -81,6 +81,11 @@ pub struct WebhookSource {
     pub owner: crate::domain::schedule::ScheduleOwner,
     pub created_by: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The place its secret is kept at. A new registration and a new owner
+    /// each get a new one, never used before. `None`: stored before
+    /// migration 183, with its secret at the source's name.
+    #[serde(skip_serializing)]
+    pub secret_id: Option<uuid::Uuid>,
 }
 
 /// What a delivery asks for.
@@ -230,14 +235,26 @@ fn text_of(v: &Value) -> String {
 
 #[async_trait::async_trait]
 pub trait WebhookSourceRepository: Send + Sync {
-    async fn save(
+    /// Before a secret is stored for `name` at the new place `secret_id`:
+    /// owe its delete from `due` on, so that a secret no row comes to name
+    /// does not stay. [`Self::save`] takes the delete back.
+    async fn prepare_secret(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         name: &str,
-        spec: &WebhookSourceSpec,
-        owner: &crate::domain::schedule::ScheduleOwner,
-        created_by: &str,
-    ) -> Result<WebhookSource, crate::domain::repository::RepositoryError>;
+        secret_id: uuid::Uuid,
+        due: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::domain::repository::RepositoryError>;
+    /// Store `source` over the row as it was `read`, or as a new one. With a
+    /// new place for its secret, the delete owed there is taken back and that
+    /// of the old secret is owed, in the same transaction. `false`, and
+    /// nothing is stored: another registration came first, the source was
+    /// deleted, or the new secret is no longer kept.
+    async fn save(
+        &self,
+        source: &WebhookSource,
+        read: Option<&WebhookSource>,
+    ) -> Result<bool, crate::domain::repository::RepositoryError>;
     async fn get(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
@@ -247,10 +264,11 @@ pub trait WebhookSourceRepository: Send + Sync {
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
     ) -> Result<Vec<WebhookSource>, crate::domain::repository::RepositoryError>;
+    /// Delete the row as `source` was read, and owe the delete of its secret.
+    /// `false` when it is gone or has another secret now.
     async fn delete(
         &self,
-        tenant: &crate::domain::shared_kernel::TenantId,
-        name: &str,
+        source: &WebhookSource,
     ) -> Result<bool, crate::domain::repository::RepositoryError>;
     /// Every tenant that registered a source named `name`.
     async fn tenants_for(

@@ -7,8 +7,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
+use uuid::Uuid;
 
 use crate::application::registration_authority::holds_registration_authority;
+use crate::application::vault_delete_outbox::LATE_WRITE;
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::RepositoryError;
 use crate::domain::schedule::ScheduleOwner;
@@ -38,6 +41,10 @@ pub enum WebhookSourceError {
     Invalid(Vec<String>),
     #[error("no webhook source named {0}")]
     NotFound(String),
+    /// The source was registered, changed or deleted by another request
+    /// since this one read it.
+    #[error("the webhook source {0} was changed at the same moment; nothing was changed by this request, so read it again")]
+    ChangedMeanwhile(String),
     /// The caller is neither the source's owner nor an active owner or
     /// admin of the team (aegis-architecture ITEM-214).
     #[error("{0}")]
@@ -58,14 +65,19 @@ pub struct WebhookSourceService {
     memberships: Option<Arc<dyn MembershipRepository>>,
 }
 
-/// Where a source's secret lives: `webhooks/<name>` in the tenant's own
-/// store (a team's under its `teams/<tenant>/`, a person's under
-/// `users/<tenant>/`).
-pub fn secret_path(tenant: &TenantId, name: &str) -> SecretPath {
+/// Where a source's secret lives: `webhooks/<name>/<secret_id>` in the
+/// tenant's own store (a team's under its `teams/<tenant>/`, a person's
+/// under `users/<tenant>/`). Without an id, of a source stored before
+/// migration 183: `webhooks/<name>`.
+pub fn secret_path(tenant: &TenantId, name: &str, secret_id: Option<Uuid>) -> SecretPath {
+    let place = match secret_id {
+        Some(id) => format!("webhooks/{name}/{id}"),
+        None => format!("webhooks/{name}"),
+    };
     let inner = if tenant.as_str().starts_with("u-") {
-        format!("users/{}/webhooks/{name}", tenant.as_str())
+        format!("users/{}/{place}", tenant.as_str())
     } else {
-        format!("webhooks/{name}")
+        place
     };
     SecretPath::for_tenant(tenant.clone(), "kv", inner)
 }
@@ -193,19 +205,37 @@ impl WebhookSourceService {
         if let Some(source) = &existing {
             self.may_change(tenant, source, owner).await?;
         }
-        // Stored before the owner changes, so the old secret never verifies a
-        // delivery that runs as the new owner.
-        let keeps_owner = existing.is_some_and(|source| source.owner.sub == projection.sub);
-        let secret = if keeps_owner {
-            None
-        } else {
-            Some(self.store_secret(tenant, name).await?)
+        let kept = existing
+            .as_ref()
+            .filter(|source| source.owner.sub == projection.sub);
+        let (secret_id, secret) = match kept {
+            Some(source) => (source.secret_id, None),
+            None => {
+                // A new place, stored before the row names it: the owner and
+                // the secret then change together. Until then its delete is
+                // owed, late enough for a write the vault makes late.
+                let id = Uuid::new_v4();
+                let due = Utc::now() + chrono::Duration::seconds(LATE_WRITE.as_secs() as i64);
+                self.repo.prepare_secret(tenant, name, id, due).await?;
+                (
+                    Some(id),
+                    Some(self.store_secret(tenant, name, Some(id)).await?),
+                )
+            }
         };
-        let saved = self
-            .repo
-            .save(tenant, name, &spec, &projection, &owner.sub)
-            .await?;
-        Ok((saved, secret))
+        let source = WebhookSource {
+            tenant_id: tenant.clone(),
+            name: name.to_string(),
+            spec,
+            owner: projection,
+            created_by: owner.sub.clone(),
+            created_at: existing.as_ref().map_or_else(Utc::now, |s| s.created_at),
+            secret_id,
+        };
+        if !self.repo.save(&source, existing.as_ref()).await? {
+            return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
+        }
+        Ok((source, secret))
     }
 
     /// A new secret for `name`, answered once to `caller`, who must be
@@ -218,16 +248,17 @@ impl WebhookSourceService {
     ) -> Result<String, WebhookSourceError> {
         let source = self.get(tenant, name).await?;
         self.may_change(tenant, &source, caller).await?;
-        self.store_secret(tenant, name).await
+        self.store_secret(tenant, name, source.secret_id).await
     }
 
     async fn store_secret(
         &self,
         tenant: &TenantId,
         name: &str,
+        secret_id: Option<Uuid>,
     ) -> Result<String, WebhookSourceError> {
         let secret = new_secret();
-        let at = secret_path(tenant, name);
+        let at = secret_path(tenant, name, secret_id);
         self.secrets
             .write_secret(
                 &at.effective_mount(),
@@ -269,10 +300,10 @@ impl WebhookSourceService {
     ) -> Result<(), WebhookSourceError> {
         let source = self.get(tenant, name).await?;
         self.may_change(tenant, &source, caller).await?;
-        if !self.repo.delete(tenant, name).await? {
-            return Err(WebhookSourceError::NotFound(name.to_string()));
+        if !self.repo.delete(&source).await? {
+            return Err(WebhookSourceError::ChangedMeanwhile(name.to_string()));
         }
-        let at = secret_path(tenant, name);
+        let at = secret_path(tenant, name, source.secret_id);
         let _ = self
             .secrets
             .delete_secret(
@@ -293,7 +324,16 @@ impl WebhookSourceService {
 #[async_trait]
 impl WebhookSecretProvider for WebhookSourceService {
     async fn get_secret(&self, tenant_id: &TenantId, source_name: &str) -> Option<Vec<u8>> {
-        let at = secret_path(tenant_id, source_name);
+        // The place is read from the row at each delivery, so a new owner's
+        // secret counts on every node at once.
+        let source = match self.repo.get(tenant_id, source_name).await {
+            Ok(source) => source?,
+            Err(e) => {
+                tracing::error!(source = %source_name, error = %e, "a webhook source could not be read");
+                return None;
+            }
+        };
+        let at = secret_path(tenant_id, source_name, source.secret_id);
         let fields = self
             .secrets
             .read_secret(
@@ -328,12 +368,22 @@ mod tests {
     #[test]
     fn a_sources_secret_is_in_its_tenants_own_store() {
         let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
-        let at = secret_path(&team, "aegis-temporal-worker");
+        let at = secret_path(&team, "aegis-temporal-worker", None);
         assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
         assert_eq!(
             at.path(),
             "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/webhooks/aegis-temporal-worker"
         );
+        let id = Uuid::new_v4();
+        let person = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        for (tenant, root) in [(&team, "teams"), (&person, "users")] {
+            let at = secret_path(tenant, "gh", Some(id));
+            assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
+            assert_eq!(
+                at.path(),
+                format!("{root}/{}/webhooks/gh/{id}", tenant.as_str())
+            );
+        }
         assert_eq!(new_secret().len(), 64);
         assert_ne!(new_secret(), new_secret());
     }

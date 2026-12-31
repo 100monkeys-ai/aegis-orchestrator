@@ -1,19 +1,28 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! PostgreSQL store of webhook sources (ADR-157 D4; migration 068).
+//! PostgreSQL store of webhook sources (ADR-157 D4; migrations 068, 183).
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
+use super::postgres_vault_delete_queue as vault_deletes;
+use crate::application::webhook_source_service::secret_path;
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::webhook_source::{WebhookSource, WebhookSourceRepository, WebhookSourceSpec};
 
-pub const UPSERT_SQL: &str = "INSERT INTO webhook_sources (tenant_id, name, spec, owner, created_by, created_at) \
-     VALUES ($1, $2, $3, $4, $5, now()) \
-     ON CONFLICT (tenant_id, name) DO UPDATE SET spec = EXCLUDED.spec, owner = EXCLUDED.owner, created_by = EXCLUDED.created_by \
-     RETURNING created_at";
-pub const DELETE_SQL: &str = "DELETE FROM webhook_sources WHERE tenant_id = $1 AND name = $2";
+pub const INSERT_SQL: &str = "INSERT INTO webhook_sources \
+     (tenant_id, name, spec, owner, created_by, secret_id, created_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, name) DO NOTHING";
+/// Over the row as it was read: a new owner always comes with a new
+/// `secret_id`, so an equal one is the same registration and owner.
+pub const UPDATE_SQL: &str = "UPDATE webhook_sources \
+     SET spec = $3, owner = $4, created_by = $5, secret_id = $6 \
+     WHERE tenant_id = $1 AND name = $2 AND secret_id IS NOT DISTINCT FROM $7";
+pub const DELETE_SQL: &str = "DELETE FROM webhook_sources \
+     WHERE tenant_id = $1 AND name = $2 AND secret_id IS NOT DISTINCT FROM $3";
 
 pub struct PgWebhookSourceRepository {
     pool: PgPool,
@@ -43,40 +52,73 @@ fn row_to_source(r: &sqlx::postgres::PgRow) -> Result<WebhookSource, RepositoryE
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
+        secret_id: r.get("secret_id"),
     })
 }
 
 #[async_trait]
 impl WebhookSourceRepository for PgWebhookSourceRepository {
-    async fn save(
+    async fn prepare_secret(
         &self,
         tenant: &TenantId,
         name: &str,
-        spec: &WebhookSourceSpec,
-        owner: &crate::domain::schedule::ScheduleOwner,
-        created_by: &str,
-    ) -> Result<WebhookSource, RepositoryError> {
-        let json = serde_json::to_value(spec)
-            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
-        let owner_json = serde_json::to_value(owner)
-            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
-        let created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(UPSERT_SQL)
-            .bind(tenant.as_str())
-            .bind(name)
-            .bind(json)
-            .bind(owner_json)
-            .bind(created_by)
-            .fetch_one(&self.pool)
+        secret_id: Uuid,
+        due: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        let at = secret_path(tenant, name, Some(secret_id));
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        vault_deletes::enqueue_from(&mut conn, &at.effective_mount(), at.path(), due)
             .await
             .map_err(db)?;
-        Ok(WebhookSource {
-            tenant_id: tenant.clone(),
-            name: name.to_string(),
-            spec: spec.clone(),
-            owner: owner.clone(),
-            created_by: created_by.to_string(),
-            created_at,
+        Ok(())
+    }
+
+    async fn save(
+        &self,
+        source: &WebhookSource,
+        read: Option<&WebhookSource>,
+    ) -> Result<bool, RepositoryError> {
+        let (tenant, name) = (&source.tenant_id, source.name.as_str());
+        let spec = serde_json::to_value(&source.spec)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        let owner = serde_json::to_value(&source.owner)
+            .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = sqlx::query(match read {
+            Some(_) => UPDATE_SQL,
+            None => INSERT_SQL,
         })
+        .bind(tenant.as_str())
+        .bind(name)
+        .bind(spec)
+        .bind(owner)
+        .bind(&source.created_by)
+        .bind(source.secret_id);
+        let row = match read {
+            Some(read) => row.bind(read.secret_id),
+            None => row.bind(source.created_at),
+        };
+        let stored = row.execute(&mut *tx).await.map_err(db)?;
+        if stored.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if read.map(|r| r.secret_id) != Some(source.secret_id) {
+            let new = secret_path(tenant, name, source.secret_id);
+            let kept = vault_deletes::take_back(&mut tx, &new.effective_mount(), new.path())
+                .await
+                .map_err(db)?;
+            if !kept {
+                return Ok(false);
+            }
+            if let Some(read) = read {
+                let old = secret_path(tenant, name, read.secret_id);
+                vault_deletes::enqueue_late(&mut tx, &old.effective_mount(), old.path(), false)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     async fn get(
@@ -85,7 +127,7 @@ impl WebhookSourceRepository for PgWebhookSourceRepository {
         name: &str,
     ) -> Result<Option<WebhookSource>, RepositoryError> {
         let row = sqlx::query(
-            "SELECT tenant_id, name, spec, owner, created_by, created_at FROM webhook_sources WHERE tenant_id = $1 AND name = $2",
+            "SELECT tenant_id, name, spec, owner, created_by, created_at, secret_id FROM webhook_sources WHERE tenant_id = $1 AND name = $2",
         )
         .bind(tenant.as_str())
         .bind(name)
@@ -97,7 +139,7 @@ impl WebhookSourceRepository for PgWebhookSourceRepository {
 
     async fn list(&self, tenant: &TenantId) -> Result<Vec<WebhookSource>, RepositoryError> {
         let rows = sqlx::query(
-            "SELECT tenant_id, name, spec, owner, created_by, created_at FROM webhook_sources WHERE tenant_id = $1 ORDER BY name",
+            "SELECT tenant_id, name, spec, owner, created_by, created_at, secret_id FROM webhook_sources WHERE tenant_id = $1 ORDER BY name",
         )
         .bind(tenant.as_str())
         .fetch_all(&self.pool)
@@ -106,26 +148,24 @@ impl WebhookSourceRepository for PgWebhookSourceRepository {
         rows.iter().map(row_to_source).collect()
     }
 
-    async fn delete(&self, tenant: &TenantId, name: &str) -> Result<bool, RepositoryError> {
+    async fn delete(&self, source: &WebhookSource) -> Result<bool, RepositoryError> {
         // The source's secret is owed in the same transaction (migration 077).
         let mut tx = self.pool.begin().await.map_err(db)?;
         let done = sqlx::query(DELETE_SQL)
-            .bind(tenant.as_str())
-            .bind(name)
+            .bind(source.tenant_id.as_str())
+            .bind(&source.name)
+            .bind(source.secret_id)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         let deleted = done.rows_affected() > 0;
         if deleted {
-            let at = crate::application::webhook_source_service::secret_path(tenant, name);
-            super::postgres_vault_delete_queue::enqueue(
-                &mut tx,
-                &at.effective_mount(),
-                at.path(),
-                false,
-            )
-            .await
-            .map_err(db)?;
+            // Nothing new is ever stored at the place, so it is looked at
+            // again for a write that was under way.
+            let at = secret_path(&source.tenant_id, &source.name, source.secret_id);
+            vault_deletes::enqueue_late(&mut tx, &at.effective_mount(), at.path(), false)
+                .await
+                .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
         Ok(deleted)

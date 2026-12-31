@@ -17,7 +17,8 @@ pub const BINDING_EXISTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM credential_bindings WHERE id = $1)";
 pub const RUN_STATUS_SQL: &str = "SELECT status FROM workflow_executions WHERE id = $1";
 pub const WEBHOOK_SOURCE_EXISTS_SQL: &str =
-    "SELECT EXISTS (SELECT 1 FROM webhook_sources WHERE tenant_id = $1 AND name = $2)";
+    "SELECT EXISTS (SELECT 1 FROM webhook_sources WHERE tenant_id = $1 AND name = $2 \
+     AND secret_id IS NOT DISTINCT FROM $3)";
 
 pub struct PgVaultOwners {
     pool: PgPool,
@@ -59,10 +60,16 @@ impl VaultOwners for PgVaultOwners {
         })
     }
 
-    async fn webhook_source_exists(&self, tenant: &str, name: &str) -> anyhow::Result<bool> {
+    async fn webhook_source_exists(
+        &self,
+        tenant: &str,
+        name: &str,
+        secret_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(WEBHOOK_SOURCE_EXISTS_SQL)
             .bind(tenant)
             .bind(name)
+            .bind(secret_id)
             .fetch_one(&self.pool)
             .await?)
     }

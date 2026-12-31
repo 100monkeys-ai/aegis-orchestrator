@@ -38,6 +38,7 @@ fn refused(e: WebhookSourceError) -> Answer {
         WebhookSourceError::Invalid(_) => StatusCode::BAD_REQUEST,
         WebhookSourceError::NotFound(_) => StatusCode::NOT_FOUND,
         WebhookSourceError::Forbidden(_) => StatusCode::FORBIDDEN,
+        WebhookSourceError::ChangedMeanwhile(_) => StatusCode::CONFLICT,
         WebhookSourceError::Unavailable(_) | WebhookSourceError::Repository(_) => {
             StatusCode::SERVICE_UNAVAILABLE
         }

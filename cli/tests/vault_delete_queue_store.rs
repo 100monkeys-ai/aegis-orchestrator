@@ -155,15 +155,18 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
     let sources = PgWebhookSourceRepository::new(db.pool.clone());
     sqlx::query(
         "INSERT INTO webhook_sources (tenant_id, name, spec, owner, created_by) \
-         VALUES ($1, 'gh', '{}', '{}', 'sub-1')",
+         VALUES ($1, 'gh', '{\"workflow\": \"ci\"}', \
+                 '{\"sub\": \"sub-1\", \"realm\": \"zaru-consumer\", \"kind\": \"consumer_user\"}', \
+                 'sub-1')",
     )
     .bind(PERSON)
     .execute(&db.pool)
     .await
     .unwrap();
     let tenant = TenantId::from_string(PERSON).unwrap();
-    assert!(sources.delete(&tenant, "gh").await.unwrap());
-    assert!(!sources.delete(&tenant, "gh").await.unwrap());
+    let source = sources.get(&tenant, "gh").await.unwrap().expect("stored");
+    assert!(sources.delete(&source).await.unwrap());
+    assert!(!sources.delete(&source).await.unwrap());
     assert!(db.owed().await.contains(&(
         REALM.into(),
         format!("users/{PERSON}/webhooks/gh"),
@@ -216,9 +219,8 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
         .owed()
         .await
         .contains(&("tenant-acme/kv".into(), String::new(), true)));
-    // The binding's and both trees' are looked at again. The source's is not:
-    // its path is its name, which another source can take at once.
-    assert_eq!((db.owed().await.len(), db.late().await), (4, 3));
+    // Each is looked at again, for a write that was under way.
+    assert_eq!((db.owed().await.len(), db.late().await), (4, 4));
 
     db.remove().await;
 }

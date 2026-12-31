@@ -17,8 +17,9 @@
 //! - a workflow run's execution token (`…/<user>/executions/<run id>`) is
 //!   owned by the `workflow_executions` row of that id. A finished run's
 //!   token is kept and reported, never deleted here;
-//! - a webhook source's secret (`…/webhooks/<name>`) is owned by the
-//!   `webhook_sources` row of its tenant and name.
+//! - a webhook source's secret (`…/webhooks/<name>/<secret id>`, or
+//!   `…/webhooks/<name>` of a source stored before migration 183) is owned
+//!   by the `webhook_sources` row of its tenant, name and secret id.
 //!
 //! Everything else is kept and only counted:
 //!
@@ -62,7 +63,7 @@ const NOT_WALKED: [&str; 2] = ["zaru-consumer", "aegis-system"];
 pub enum EntryKind {
     CredentialBinding(Uuid),
     ExecutionToken(Uuid),
-    WebhookSource(String),
+    WebhookSource(String, Option<Uuid>),
     HostStateSecret,
     WorkspaceSecret,
     StagedWrite,
@@ -75,7 +76,7 @@ impl EntryKind {
         match self {
             Self::CredentialBinding(_) => "credential_binding",
             Self::ExecutionToken(_) => "execution_token",
-            Self::WebhookSource(_) => "webhook_source",
+            Self::WebhookSource(..) => "webhook_source",
             Self::HostStateSecret => "host_state_secret",
             Self::WorkspaceSecret => "workspace_secret",
             Self::StagedWrite => "staged_write",
@@ -98,7 +99,10 @@ pub fn classify(tenant: &str, rel: &str) -> EntryKind {
         ["host-states", ..] => EntryKind::HostStateSecret,
         ["secrets", ..] => EntryKind::WorkspaceSecret,
         ["pending-secret-writes", _] => EntryKind::StagedWrite,
-        ["webhooks", name] => EntryKind::WebhookSource(name.to_string()),
+        ["webhooks", name] => EntryKind::WebhookSource(name.to_string(), None),
+        ["webhooks", name, id] => Uuid::parse_str(id)
+            .map(|id| EntryKind::WebhookSource(name.to_string(), Some(id)))
+            .unwrap_or(EntryKind::Unknown),
         _ => {
             // A person's tenant keeps its people's paths directly under its
             // root; any other tenant keeps them under users/<tenant>/.
@@ -139,7 +143,14 @@ pub trait VaultOwners: Send + Sync {
     async fn organisation_tenants(&self) -> anyhow::Result<Vec<String>>;
     async fn credential_binding_exists(&self, id: Uuid) -> anyhow::Result<bool>;
     async fn run_state(&self, id: Uuid) -> anyhow::Result<RunState>;
-    async fn webhook_source_exists(&self, tenant: &str, name: &str) -> anyhow::Result<bool>;
+    /// Whether the source `name` is there and keeps its secret at the place
+    /// `secret_id`.
+    async fn webhook_source_exists(
+        &self,
+        tenant: &str,
+        name: &str,
+        secret_id: Option<Uuid>,
+    ) -> anyhow::Result<bool>;
 }
 
 /// What happened to an entry.
@@ -356,9 +367,11 @@ impl VaultOrphans {
                 Ok(RunState::Finished) => Outcome::RunFinished,
                 Err(_) => Outcome::Undetermined,
             },
-            EntryKind::WebhookSource(name) => {
-                owned(self.owners.webhook_source_exists(tenant, name).await)
-            }
+            EntryKind::WebhookSource(name, secret_id) => owned(
+                self.owners
+                    .webhook_source_exists(tenant, name, *secret_id)
+                    .await,
+            ),
             EntryKind::HostStateSecret
             | EntryKind::WorkspaceSecret
             | EntryKind::StagedWrite

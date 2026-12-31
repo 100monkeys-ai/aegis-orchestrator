@@ -141,9 +141,30 @@ async fn the_owners_of_vault_entries_are_read_as_they_are_stored() {
     .execute(&db.pool)
     .await
     .expect("insert a webhook source");
-    assert!(owners.webhook_source_exists("t-1", "gh").await.unwrap());
-    assert!(!owners.webhook_source_exists("t-2", "gh").await.unwrap());
-    assert!(!owners.webhook_source_exists("t-1", "other").await.unwrap());
+    let id = Uuid::new_v4();
+    for (tenant, name, secret, owned) in [
+        ("t-1", "gh", None, true),
+        ("t-1", "gh", Some(id), false),
+        ("t-2", "gh", None, false),
+        ("t-1", "other", None, false),
+    ] {
+        let found = owners.webhook_source_exists(tenant, name, secret).await;
+        assert_eq!(found.unwrap(), owned, "{tenant} {name} {secret:?}");
+    }
+    // With a place of its own, it owns that one alone.
+    sqlx::query("UPDATE webhook_sources SET secret_id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (secret, owned) in [
+        (Some(id), true),
+        (Some(Uuid::new_v4()), false),
+        (None, false),
+    ] {
+        let found = owners.webhook_source_exists("t-1", "gh", secret).await;
+        assert_eq!(found.unwrap(), owned, "{secret:?}");
+    }
 
     let tenants = owners.organisation_tenants().await.unwrap();
     assert!(

@@ -22,7 +22,7 @@ const ORG: &str = "acme";
 struct Owners {
     bindings: HashSet<Uuid>,
     runs: HashMap<Uuid, RunState>,
-    webhooks: HashSet<(String, String)>,
+    webhooks: HashSet<(String, String, Option<Uuid>)>,
     failing: bool,
 }
 
@@ -44,10 +44,15 @@ impl VaultOwners for Owners {
     async fn run_state(&self, id: Uuid) -> anyhow::Result<RunState> {
         Ok(self.runs.get(&id).copied().unwrap_or(RunState::Missing))
     }
-    async fn webhook_source_exists(&self, tenant: &str, name: &str) -> anyhow::Result<bool> {
+    async fn webhook_source_exists(
+        &self,
+        tenant: &str,
+        name: &str,
+        secret_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
         Ok(self
             .webhooks
-            .contains(&(tenant.to_string(), name.to_string())))
+            .contains(&(tenant.to_string(), name.to_string(), secret_id)))
     }
 }
 
@@ -92,8 +97,13 @@ fn each_kind_is_read_from_its_path() {
     );
     assert_eq!(
         classify(TEAM, "webhooks/gh"),
-        EntryKind::WebhookSource("gh".into())
+        EntryKind::WebhookSource("gh".into(), None)
     );
+    assert_eq!(
+        classify(TEAM, &format!("webhooks/gh/{id}")),
+        EntryKind::WebhookSource("gh".into(), Some(id))
+    );
+    assert_eq!(classify(TEAM, "webhooks/gh/not-a-uuid"), EntryKind::Unknown);
     assert_eq!(
         classify(TEAM, "host-states/hubs/ring"),
         EntryKind::HostStateSecret
@@ -121,6 +131,7 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
     let store = Arc::new(TestSecretStore::new());
     let (kept_binding, gone_binding) = (Uuid::new_v4(), Uuid::new_v4());
     let (live_run, finished_run, gone_run) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (kept_secret, gone_secret) = (Uuid::new_v4(), Uuid::new_v4());
     let realm = REALM_MOUNT;
     let person_root = format!("users/{PERSON}");
     let team_root = format!("teams/{TEAM}");
@@ -149,6 +160,10 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
         (realm.to_string(), format!("{team_root}/webhooks/kept")),
         (
             realm.to_string(),
+            format!("{team_root}/webhooks/moved/{kept_secret}"),
+        ),
+        (
+            realm.to_string(),
             format!("{team_root}/host-states/hubs/ring"),
         ),
         (realm.to_string(), "clients/client-1/tokens/abc".to_string()),
@@ -169,6 +184,12 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
             format!("{person_root}/sub-1/executions/{gone_run}"),
         ),
         (realm.to_string(), format!("{team_root}/webhooks/gone")),
+        // Two places a source no longer keeps its secret at.
+        (realm.to_string(), format!("{team_root}/webhooks/moved")),
+        (
+            realm.to_string(),
+            format!("{team_root}/webhooks/moved/{gone_secret}"),
+        ),
         // The realm's own tenant keeps its people's paths in its mount
         // under users/zaru-consumer/.
         (
@@ -189,13 +210,16 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
             (live_run, RunState::Unfinished),
             (finished_run, RunState::Finished),
         ]),
-        webhooks: HashSet::from([(TEAM.to_string(), "kept".to_string())]),
+        webhooks: HashSet::from([
+            (TEAM.to_string(), "kept".to_string(), None),
+            (TEAM.to_string(), "moved".to_string(), Some(kept_secret)),
+        ]),
         failing: false,
     });
     let reconcile = VaultOrphans::new(store.clone(), owners);
 
     let dry = reconcile.run(false).await.unwrap();
-    assert_eq!(dry.orphaned, 5, "{dry:?}");
+    assert_eq!(dry.orphaned, 7, "{dry:?}");
     assert_eq!(dry.deleted, 0);
     for (mount, path) in kept.iter().chain(orphaned.iter()) {
         assert!(
@@ -212,7 +236,8 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
         count(&dry, "execution_token", PERSON, Outcome::RunFinished),
         1
     );
-    assert_eq!(count(&dry, "webhook_source", TEAM, Outcome::Orphaned), 1);
+    assert_eq!(count(&dry, "webhook_source", TEAM, Outcome::Orphaned), 3);
+    assert_eq!(count(&dry, "webhook_source", TEAM, Outcome::Owned), 2);
     assert_eq!(count(&dry, "credential_binding", ORG, Outcome::Orphaned), 1);
     assert_eq!(
         count(
@@ -258,7 +283,7 @@ async fn only_entries_whose_owner_is_gone_are_deleted_and_a_second_run_finds_non
     }
 
     let applied = reconcile.run(true).await.unwrap();
-    assert_eq!((applied.orphaned, applied.deleted), (5, 5), "{applied:?}");
+    assert_eq!((applied.orphaned, applied.deleted), (7, 7), "{applied:?}");
     for (mount, path) in &kept {
         assert!(exists(&store, mount, path).await, "{path} was deleted");
     }

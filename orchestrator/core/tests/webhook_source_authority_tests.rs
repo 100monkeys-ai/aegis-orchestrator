@@ -19,7 +19,6 @@ use aegis_orchestrator_core::application::webhook_source_service::{
 };
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use aegis_orchestrator_core::domain::repository::RepositoryError;
-use aegis_orchestrator_core::domain::schedule::ScheduleOwner;
 use aegis_orchestrator_core::domain::secrets::AccessContext;
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, MembershipStatus, Team, TeamId,
@@ -33,6 +32,7 @@ use aegis_orchestrator_core::domain::webhook_source::{
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use async_trait::async_trait;
+use uuid::Uuid;
 
 /// The team's owner.
 const ALICE: &str = "5e6f0000-alice";
@@ -69,26 +69,31 @@ struct Sources(Mutex<Vec<WebhookSource>>);
 
 #[async_trait]
 impl WebhookSourceRepository for Sources {
+    async fn prepare_secret(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: Uuid,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), RepositoryError> {
+        Ok(())
+    }
     async fn save(
         &self,
-        tenant: &TenantId,
-        name: &str,
-        spec: &WebhookSourceSpec,
-        owner: &ScheduleOwner,
-        created_by: &str,
-    ) -> Result<WebhookSource, RepositoryError> {
-        let saved = WebhookSource {
-            tenant_id: tenant.clone(),
-            name: name.to_string(),
-            spec: spec.clone(),
-            owner: owner.clone(),
-            created_by: created_by.to_string(),
-            created_at: chrono::Utc::now(),
-        };
+        source: &WebhookSource,
+        read: Option<&WebhookSource>,
+    ) -> Result<bool, RepositoryError> {
         let mut all = self.0.lock().unwrap();
-        all.retain(|s| !(&s.tenant_id == tenant && s.name == name));
-        all.push(saved.clone());
-        Ok(saved)
+        let now = all
+            .iter()
+            .find(|s| s.tenant_id == source.tenant_id && s.name == source.name)
+            .map(|s| s.secret_id);
+        if now != read.map(|s| s.secret_id) {
+            return Ok(false);
+        }
+        all.retain(|s| !(s.tenant_id == source.tenant_id && s.name == source.name));
+        all.push(source.clone());
+        Ok(true)
     }
     async fn get(
         &self,
@@ -113,10 +118,14 @@ impl WebhookSourceRepository for Sources {
             .cloned()
             .collect())
     }
-    async fn delete(&self, tenant: &TenantId, name: &str) -> Result<bool, RepositoryError> {
+    async fn delete(&self, source: &WebhookSource) -> Result<bool, RepositoryError> {
         let mut all = self.0.lock().unwrap();
         let before = all.len();
-        all.retain(|s| !(&s.tenant_id == tenant && s.name == name));
+        all.retain(|s| {
+            !(s.tenant_id == source.tenant_id
+                && s.name == source.name
+                && s.secret_id == source.secret_id)
+        });
         Ok(all.len() != before)
     }
     async fn tenants_for(&self, name: &str) -> Result<Vec<TenantId>, RepositoryError> {
@@ -259,7 +268,8 @@ fn world(wired: bool) -> World {
 impl World {
     /// The secret stored for `name` now.
     async fn stored(&self, name: &str) -> Option<String> {
-        let at = secret_path(&self.team, name);
+        let source = self.service.get(&self.team, name).await.ok()?;
+        let at = secret_path(&self.team, name, source.secret_id);
         self.secrets
             .read_secret(
                 &at.effective_mount(),
