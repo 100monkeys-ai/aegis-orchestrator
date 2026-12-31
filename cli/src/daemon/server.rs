@@ -4879,6 +4879,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             team_access.clone(),
         ),
     );
+    // A SEAL session attested into a team reads the team at each call as a
+    // request does: the same stores and the same cache (ADR-111; ADR-081,
+    // Update of 2026-12-13).
+    tool_invocation_service.set_team_session_access(Arc::new(
+        aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState {
+            team_repo: team_repo_opt.clone(),
+            membership_repo: membership_repo_opt.clone(),
+            event_bus: event_bus.clone(),
+            team_access: team_access.clone(),
+        },
+    ));
     let request_tiers = tier_cache.map(|tiers| {
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });
@@ -7379,6 +7390,48 @@ models:
             >,
         ) {
             listener.set_execution_tokens(service);
+        }
+    }
+
+    /// ADR-111; ADR-081, Update of 2026-12-13 (aegis-architecture ITEM-346):
+    /// the daemon gives the tool invocation service the team access the
+    /// request path reads, once, after the cache the two share is built and
+    /// its forgetting on team events has started, so a session's call reads
+    /// a team as a request does. Read from its own source, as the listener's
+    /// wiring above is.
+    #[test]
+    fn team_session_the_daemon_gives_the_tool_invocation_service_the_request_paths_team_access() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        let wiring = "tool_invocation_service.set_team_session_access(";
+        assert_eq!(
+            body.matches(wiring).count(),
+            1,
+            "the daemon does not give the tool invocation service its team access once"
+        );
+        let forgetting = body
+            .find("request_context_cache::forget_on_team_events(")
+            .expect("the daemon forgets on team events");
+        let wired = body.find(wiring).expect("wired");
+        assert!(
+            wired > forgetting,
+            "the team access is wired before the cache's forgetting starts"
+        );
+        assert!(
+            body[wired..].contains("team_access: team_access.clone(),"),
+            "the team access does not share the request path's cache"
+        );
+
+        // What the daemon passes is the request path's own state.
+        fn _wires(
+            service: &aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService,
+            state: aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState,
+        ) {
+            service.set_team_session_access(std::sync::Arc::new(state));
         }
     }
 

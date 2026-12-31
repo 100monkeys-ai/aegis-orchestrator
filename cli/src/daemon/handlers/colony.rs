@@ -13,6 +13,7 @@
 //!
 //! | Method | Path | Auth |
 //! | --- | --- | --- |
+//! | `GET` | `/v1/colony/access` | Bearer JWT |
 //! | `GET` | `/v1/colony/teams` | Bearer JWT |
 //! | `POST` | `/v1/colony/teams` | Bearer JWT |
 //! | `DELETE` | `/v1/colony/teams/:team_id` | Bearer JWT (Owner) |
@@ -341,6 +342,26 @@ async fn caller_role(
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
+
+/// `GET /v1/colony/access` — the workspace this request acts in, by name:
+/// `{"tenant_id": ...}`. Whether the caller may act in the team they name in
+/// `X-Tenant-Id` is the tenant middleware's decision, made before this
+/// handler: 403 for a team they are no active member of, 402 for a suspended
+/// one, 500 when it cannot be read.
+pub(crate) async fn workspace_access(
+    identity: Option<Extension<UserIdentity>>,
+    request: Request,
+) -> axum::response::Response {
+    let Some(Extension(identity)) = identity else {
+        return unauthenticated();
+    };
+    let tenant = resolved_tenant(&request, Some(&identity));
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"tenant_id": tenant.as_str()})),
+    )
+        .into_response()
+}
 
 /// `GET /v1/colony/teams` — list teams the caller belongs to.
 pub(crate) async fn list_teams(
@@ -1418,7 +1439,75 @@ fn team_kind_for(tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::handlers::test_key_workspaces::{own, team_world, FORMER, MEMBER};
+    use crate::daemon::handlers::test_support::consumer;
     use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::presentation::tenant_middleware::{
+        tenant_context_middleware, TenantMiddlewareState,
+    };
+
+    /// `GET /v1/colony/access` by `sub`, through the tenant middleware over
+    /// `teams`, naming `team` in `X-Tenant-Id` when given.
+    async fn access(
+        teams: &TenantMiddlewareState,
+        sub: &str,
+        team: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let identity = consumer(sub);
+        let app = axum::Router::new()
+            .route("/v1/colony/access", axum::routing::get(workspace_access))
+            .layer(axum::middleware::from_fn_with_state(
+                teams.clone(),
+                tenant_context_middleware,
+            ))
+            .layer(axum::middleware::from_fn(
+                move |mut request: Request, next: axum::middleware::Next| {
+                    let identity = identity.clone();
+                    async move {
+                        request.extensions_mut().insert(identity);
+                        next.run(request).await
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut request = reqwest::Client::new().get(format!("http://{address}/v1/colony/access"));
+        if let Some(team) = team {
+            request = request.header("x-tenant-id", team);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap();
+        server.abort();
+        (status, body)
+    }
+
+    /// The workspace a request acts in is answered by name: a member's team,
+    /// or the person's own when none is named. A team the person is not a
+    /// member of and a suspended team are refused as on every route.
+    #[tokio::test]
+    async fn the_workspace_a_request_acts_in_is_answered_by_name() {
+        let world = team_world();
+        let platform = world.platform.tenant_id.as_str();
+
+        let (status, body) = access(&world.teams, MEMBER, Some(platform)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, serde_json::json!({"tenant_id": platform}));
+
+        let (status, body) = access(&world.teams, MEMBER, None).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, serde_json::json!({"tenant_id": own(MEMBER).as_str()}));
+
+        let (status, body) = access(&world.teams, FORMER, Some(platform)).await;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["error"], "not_a_team_member");
+
+        let lapsed = world.lapsed.tenant_id.as_str();
+        let (status, body) = access(&world.teams, MEMBER, Some(lapsed)).await;
+        assert_eq!(status, 402, "{body}");
+        assert_eq!(body["error"], "colony_suspended");
+    }
 
     fn issued_view() -> InvitationIssuedView {
         InvitationIssuedView {

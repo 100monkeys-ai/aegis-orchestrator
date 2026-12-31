@@ -304,6 +304,7 @@ impl ToolInvocationService {
             run_tree_server: Default::default(),
             tree_origin: None,
             tree_links: std::sync::OnceLock::new(),
+            team_session_access: std::sync::OnceLock::new(),
             tree_copies: Default::default(),
             mail_tools: None,
             calendar_tools: None,
@@ -721,6 +722,17 @@ impl ToolInvocationService {
     pub fn set_tree_links(&self, links: super::tree_links::TreeLinks) {
         // OnceLock ignores a second set; the node's are set at startup.
         let _ = self.tree_links.set(links);
+    }
+
+    /// Read a switched-team session's team access through `access` at each
+    /// of its calls (ADR-111; ADR-081, Update of 2026-12-13): the request
+    /// path's own answers. Set once.
+    pub fn set_team_session_access(
+        &self,
+        access: Arc<dyn crate::application::request_context_cache::TeamSessionAccess>,
+    ) {
+        // OnceLock ignores a second set; the node's is set at startup.
+        let _ = self.team_session_access.set(access);
     }
 
     /// `spec.trees` as the node configures it (AEGIS ADR-147), resolved
@@ -1247,6 +1259,12 @@ impl ToolInvocationService {
         // issuer is active and its profile exists, each re-read here.
         self.workload_session_stands(&session).await?;
 
+        // 2d2. ADR-111; ADR-081, Update of 2026-12-13: a session acting in
+        // a team its person switched to runs a call only while that person
+        // is an active member of the team and the colony is not suspended,
+        // each read here as the request path reads and remembers them.
+        self.switched_team_stands(&session).await?;
+
         // 2e. AEGIS ADR-148, Update of 2026-12-16: a call attested by the
         // person's own session token is a Zaru chat turn, and in a chat an
         // agent or a workflow is built by generation. Its direct changes
@@ -1758,6 +1776,48 @@ impl ToolInvocationService {
             WorkloadStanding::Unavailable(e) => Err(SealSessionError::InternalError(format!(
                 "the workload's binding could not be read: {e}"
             ))),
+        }
+    }
+
+    /// Refuse a call of a session acting in a team its person switched to
+    /// (ADR-111) when the person is not an active member of the team (403
+    /// `NOT_A_TEAM_MEMBER`) or the colony is suspended (402
+    /// `COLONY_SUSPENDED`). The session's record is unchanged: its next
+    /// call reads the team again. A node that cannot read the team refuses
+    /// the call; a session that did not switch into a team is not read.
+    async fn switched_team_stands(
+        &self,
+        session: &crate::domain::seal_session::SealSession,
+    ) -> Result<(), SealSessionError> {
+        use crate::application::request_context_cache::TeamSessionRefusal;
+        use crate::domain::seal_session::SessionStatus;
+        if !session.acts_in_switched_team() {
+            return Ok(());
+        }
+        let Some(access) = self.team_session_access.get() else {
+            return Err(SealSessionError::InternalError(
+                "team access is not configured on this node".to_string(),
+            ));
+        };
+        // A session with no person is no one's membership: refused.
+        let user_sub = session.user_id.as_deref().unwrap_or_default();
+        let refused = |reason: &str, answer: CallerAnswer| {
+            SealSessionError::SessionInactive(SessionStatus::Revoked {
+                reason: reason.to_string(),
+            })
+            .answered(answer)
+        };
+        match access.session_refusal(user_sub, &session.tenant_id).await {
+            None => Ok(()),
+            Some(TeamSessionRefusal::Suspended) => {
+                Err(refused("colony_suspended", CallerAnswer::ColonySuspended))
+            }
+            Some(TeamSessionRefusal::NotAMember) => {
+                Err(refused("not_a_team_member", CallerAnswer::NotATeamMember))
+            }
+            Some(TeamSessionRefusal::Unavailable) => Err(SealSessionError::InternalError(
+                "the session's team could not be read".to_string(),
+            )),
         }
     }
 

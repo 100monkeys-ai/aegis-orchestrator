@@ -60,15 +60,14 @@ fn row_to_team(row: &sqlx::postgres::PgRow) -> Result<Team, RepositoryError> {
     let tenant_id = TenantId::from_string(&tenant_id_str)
         .map_err(|e| RepositoryError::Serialization(format!("invalid tenant id: {e}")))?;
     let tier_str: String = row.get("tier");
-    // `status` is added by migration 024_colony_tier_cleanup.sql (ADR-111).
-    // Defensive: default to Active if a legacy row somehow lacks the column.
-    let status_str: Option<String> = row.try_get("status").ok();
-    let status = match status_str.as_deref() {
-        Some(s) => s
-            .parse::<TeamStatus>()
-            .map_err(RepositoryError::Serialization)?,
-        None => TeamStatus::Active,
-    };
+    // A status that cannot be read is an error, never an active team
+    // (ADR-111).
+    let status_str: String = row
+        .try_get("status")
+        .map_err(|e| RepositoryError::Serialization(format!("unreadable team status: {e}")))?;
+    let status = status_str
+        .parse::<TeamStatus>()
+        .map_err(RepositoryError::Serialization)?;
     Ok(Team {
         id: TeamId(id),
         slug,

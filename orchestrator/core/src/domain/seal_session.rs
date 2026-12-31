@@ -256,6 +256,12 @@ pub enum CallerAnswer {
     /// chat, agents and workflows are built by generation. The sentence
     /// names the generation tools.
     GenerateOnlyInChat(String),
+    /// The session acts in a team that is now a suspended colony (402
+    /// `COLONY_SUSPENDED`, ADR-111). The message is fixed.
+    ColonySuspended,
+    /// The session's person is not an active member of the team the session
+    /// acts in (403 `NOT_A_TEAM_MEMBER`, ADR-111). The message is fixed.
+    NotATeamMember,
     /// `answer`, with what the person lacks and where it is resolved
     /// (`error.needs`, Zaru ADR-0070 D1): the refusal keeps `answer`'s
     /// status, code and message.
@@ -385,6 +391,12 @@ pub const UPSTREAM_UNAVAILABLE_MESSAGE: &str =
     "A service this tool depends on did not answer. Try again in a moment.";
 /// The fixed message of a tool not available on this node (R3).
 pub const SERVICE_UNAVAILABLE_MESSAGE: &str = "This tool is not available right now.";
+/// The message of every 402 `COLONY_SUSPENDED` (ADR-111).
+pub const COLONY_SUSPENDED_MESSAGE: &str =
+    "This team's workspace is suspended. The team's owner must restore a Business or Enterprise subscription.";
+/// The message of every 403 `NOT_A_TEAM_MEMBER` (ADR-111): the tenant
+/// middleware's sentence for the same refusal.
+pub const NOT_A_TEAM_MEMBER_MESSAGE: &str = "You are not an active member of this team.";
 
 impl SealRefusal {
     fn caller(http_status: u16, code: &'static str, message: String) -> Self {
@@ -579,6 +591,16 @@ impl CallerAnswer {
             Self::GenerateOnlyInChat(m) => {
                 SealRefusal::policy(403, "GENERATE_ONLY_IN_CHAT", m.clone())
             }
+            Self::ColonySuspended => SealRefusal::caller(
+                402,
+                "COLONY_SUSPENDED",
+                COLONY_SUSPENDED_MESSAGE.to_string(),
+            ),
+            Self::NotATeamMember => SealRefusal::caller(
+                403,
+                "NOT_A_TEAM_MEMBER",
+                NOT_A_TEAM_MEMBER_MESSAGE.to_string(),
+            ),
             Self::Needs { answer, needs } => SealRefusal {
                 needs: Some(needs.clone()),
                 ..answer.refusal()
@@ -892,6 +914,25 @@ impl SealSession {
     ) -> Self {
         self.caller_identity_kind = kind;
         self
+    }
+
+    /// True when the session acts in a team tenant its person switched to
+    /// (ADR-111): a consumer's session, or a tenant user's outside their own
+    /// realm's tenant, in a `t-` tenant. Such a session's team access is
+    /// read again at each call.
+    pub fn acts_in_switched_team(&self) -> bool {
+        use crate::domain::iam::IdentityKind;
+        if !self.tenant_id.is_team() || self.operator_escalation.is_some() || self.workload.is_some()
+        {
+            return false;
+        }
+        match &self.caller_identity_kind {
+            Some(IdentityKind::ConsumerUser { .. }) => true,
+            Some(IdentityKind::TenantUser { tenant_slug }) => {
+                tenant_slug.as_str() != self.tenant_id.as_str()
+            }
+            _ => false,
+        }
     }
 
     /// Attach optional upstream identity metadata captured during attestation.
@@ -1362,6 +1403,98 @@ mod tests {
                 "a refusal's message carried detail the caller did not send: {error:?} -> {}",
                 refusal.message
             );
+        }
+    }
+
+    /// ADR-111 (aegis-architecture ITEM-346): a person's session in a team
+    /// they switched to has its team access read again at each call.
+    #[test]
+    fn a_persons_session_in_a_team_they_switched_to_is_read_again_at_each_call() {
+        use crate::domain::iam::{IdentityKind, ZaruTier};
+        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        const PERSON: &str = "4c1d0000-team-member";
+        let team = TenantId::new(TEAM).unwrap();
+        let own = TenantId::for_consumer_user(PERSON).unwrap();
+        let consumer = || {
+            Some(IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::for_consumer_user(PERSON).unwrap(),
+            })
+        };
+        let session = |tenant: &TenantId, kind: Option<IdentityKind>| {
+            SealSession::new(
+                AgentId::new(),
+                ExecutionId::new(),
+                vec![],
+                "token".to_string(),
+                SecurityContext {
+                    name: "ctx".to_string(),
+                    description: "ctx".to_string(),
+                    capabilities: vec![],
+                    deny_list: vec![],
+                    metadata: SecurityContextMetadata {
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        version: 1,
+                    },
+                },
+                tenant.clone(),
+            )
+            .with_caller_identity_kind(kind)
+        };
+
+        assert!(
+            session(&team, consumer()).acts_in_switched_team(),
+            "a consumer in a team"
+        );
+        assert!(
+            session(
+                &team,
+                Some(IdentityKind::TenantUser {
+                    tenant_slug: "acme".to_string()
+                })
+            )
+            .acts_in_switched_team(),
+            "another realm's user in a team"
+        );
+        assert!(
+            !session(&own, consumer()).acts_in_switched_team(),
+            "a consumer in their own workspace"
+        );
+    }
+
+    /// The two answers to a call of such a session (ADR-111): 402
+    /// `COLONY_SUSPENDED` and 403 `NOT_A_TEAM_MEMBER`, each a fixed sentence
+    /// that holds none of the detail the log is shown.
+    #[test]
+    fn the_team_session_refusals_answer_their_rows() {
+        let answered = |a: CallerAnswer| {
+            SealSessionError::SessionInactive(SessionStatus::Revoked {
+                reason: "Mk7-shown-detail".into(),
+            })
+            .answered(a)
+        };
+        for (error, http_status, code, message) in [
+            (
+                answered(CallerAnswer::ColonySuspended),
+                402,
+                "COLONY_SUSPENDED",
+                COLONY_SUSPENDED_MESSAGE,
+            ),
+            (
+                answered(CallerAnswer::NotATeamMember),
+                403,
+                "NOT_A_TEAM_MEMBER",
+                NOT_A_TEAM_MEMBER_MESSAGE,
+            ),
+        ] {
+            let refusal = error.refusal();
+            assert_eq!(refusal.http_status, http_status, "{error:?}");
+            assert_eq!(refusal.code, code, "{error:?}");
+            assert_eq!(refusal.status, "error", "{error:?}");
+            assert!(!refusal.internal, "{error:?}");
+            assert_eq!(refusal.message, message, "{error:?}");
+            assert_eq!(refusal.needs, None, "{error:?}");
         }
     }
 

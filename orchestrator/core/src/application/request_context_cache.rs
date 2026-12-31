@@ -22,9 +22,10 @@
 //! (each cache's generation). A subscription change reaches this node's
 //! requests within the TTL.
 //!
-//! Only answers that let a request through are remembered. A refusal (not a
-//! member, a lookup that failed) is read again on the next request, so a
-//! person who has just joined a team is let in at once.
+//! A team's status is remembered whether it is active or suspended. That a
+//! person is not a member, and a lookup that failed, are not remembered: the
+//! next request reads again, so a person who has just joined a team is let in
+//! at once.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -301,6 +302,35 @@ fn forget(event: &TeamEvent, tiers: Option<&CachedPersonTiers>, access: &TeamAcc
         }
         _ => {}
     }
+}
+
+/// Why a call of a SEAL session acting in a team its person switched to is
+/// refused now (ADR-111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamSessionRefusal {
+    /// The team is a suspended colony.
+    Suspended,
+    /// The session's person is not an active member of the team, or the
+    /// team is gone.
+    NotAMember,
+    /// The team or the membership could not be read.
+    Unavailable,
+}
+
+/// A team as a SEAL session's call reads it (ADR-111; ADR-081, Update of
+/// 2026-12-13): whether the session's person is still an active member and
+/// the colony is not suspended. The answers are the request path's own,
+/// remembered for [`REQUEST_CONTEXT_TTL`] and forgotten on the same events
+/// ([`forget_on_team_events`]), so a session attested into a team stops
+/// acting there no later than a request with the same header would.
+#[async_trait]
+pub trait TeamSessionAccess: Send + Sync {
+    /// `None` when `user_sub` may act in the team tenant `tenant_id` now.
+    async fn session_refusal(
+        &self,
+        user_sub: &str,
+        tenant_id: &TenantId,
+    ) -> Option<TeamSessionRefusal>;
 }
 
 #[cfg(test)]

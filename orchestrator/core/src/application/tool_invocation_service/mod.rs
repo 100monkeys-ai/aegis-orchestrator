@@ -51,6 +51,8 @@ mod summary;
 mod system;
 mod tasks;
 #[cfg(test)]
+mod team_session_tests;
+#[cfg(test)]
 mod tests;
 mod tree_links;
 mod trees;
@@ -232,6 +234,11 @@ pub struct ToolInvocationService {
     /// ADR-147 Update `tree-by-signed-links-2026-12-23`). Unset: none, and
     /// every file is read with `blobs.get`.
     tree_links: std::sync::OnceLock<tree_links::TreeLinks>,
+    /// Whether a session's person may still act in the team the session
+    /// switched to (ADR-111; ADR-081, Update of 2026-12-13), read at each
+    /// call of such a session. Unset: such a session's calls are refused.
+    team_session_access:
+        std::sync::OnceLock<Arc<dyn crate::application::request_context_cache::TeamSessionAccess>>,
     /// How far the copy of each run's tree is, while it is copied: the files
     /// copied, and all (zaru ITEM-2054).
     tree_copies: std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, u64)>>,

@@ -23,7 +23,9 @@
 //! (AEGIS ADR-111's entry of 2026-12-07). The routes a key reaches,
 //! `/v1/seal/attest` and `/v1/seal/tools`, apply it themselves.
 
-use crate::application::request_context_cache::{TeamAccess, TeamAccessCache};
+use crate::application::request_context_cache::{
+    TeamAccess, TeamAccessCache, TeamSessionAccess, TeamSessionRefusal,
+};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -51,8 +53,8 @@ use crate::domain::team::TeamStatus;
 #[derive(Clone)]
 pub struct TenantMiddlewareState {
     /// Resolves a `t-{uuid}` slug to a `Team` (and therefore a `TeamId`).
-    /// `None` disables the consumer team-switch branch — the middleware then
-    /// behaves as if the header were absent for consumer callers.
+    /// `None` on a node with no team store: a consumer's team switch is
+    /// refused, and a team's status counts as one that could not be read.
     pub team_repo: Option<Arc<dyn TeamRepository>>,
     /// Authorization primitive for the consumer team-switch branch.
     pub membership_repo: Option<Arc<dyn MembershipRepository>>,
@@ -135,7 +137,7 @@ async fn suspension_gate(
     path: &str,
     tenant_id: &TenantId,
 ) -> Option<Response> {
-    suspended_colony(state, method, path, tenant_id)
+    colony_refusal(state, method, path, tenant_id)
         .await
         .map(IntoResponse::into_response)
 }
@@ -161,14 +163,33 @@ impl IntoResponse for SuspendedColony {
     }
 }
 
-/// The suspended colony `tenant_id` is, when a request to `method` `path`
-/// outside the recovery allowlist may not act in it; `None` otherwise.
-async fn suspended_colony(
+/// Why a request may not act in a team colony now (ADR-111).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColonyRefusal {
+    /// The colony is suspended.
+    Suspended(SuspendedColony),
+    /// The colony's status could not be read: answered 500, never as if the
+    /// colony were active.
+    Unread,
+}
+
+impl IntoResponse for ColonyRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            ColonyRefusal::Suspended(colony) => colony.into_response(),
+            ColonyRefusal::Unread => TeamSwitchRefusal::Internal.into_response(),
+        }
+    }
+}
+
+/// Why a request to `method` `path` outside the recovery allowlist may not
+/// act in the team colony `tenant_id`; `None` when it may.
+async fn colony_refusal(
     state: &TenantMiddlewareState,
     method: &Method,
     path: &str,
     tenant_id: &TenantId,
-) -> Option<SuspendedColony> {
+) -> Option<ColonyRefusal> {
     if !tenant_id.is_team() {
         return None;
     }
@@ -179,7 +200,14 @@ async fn suspended_colony(
         Some(status) => status,
         None => {
             let read_at = state.team_access.generation();
-            let team_repo = state.team_repo.as_ref()?;
+            // No team store on this node: no team's status can be read here.
+            let Some(team_repo) = state.team_repo.as_ref() else {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    "no team store to check team status for suspension gate"
+                );
+                return Some(ColonyRefusal::Unread);
+            };
             match team_repo.find_by_tenant_id(tenant_id).await {
                 Ok(team) => {
                     let status = team.map(|team| (team.id, team.status));
@@ -194,16 +222,18 @@ async fn suspended_colony(
                         tenant_id = %tenant_id,
                         "failed to check team status for suspension gate"
                     );
-                    None
+                    return Some(ColonyRefusal::Unread);
                 }
             }
         }
     };
     match status {
-        Some((team_id, TeamStatus::Suspended)) => Some(SuspendedColony {
+        Some((team_id, TeamStatus::Suspended)) => Some(ColonyRefusal::Suspended(SuspendedColony {
             team_id,
             tenant_id: tenant_id.clone(),
-        }),
+        })),
+        // Active, or read and no team there (a deleted team's tenant):
+        // nothing is suspended, and operators and services still reach it.
         _ => None,
     }
 }
@@ -334,14 +364,14 @@ fn publish_switch(
 }
 
 /// Why a consumer's or tenant user's request may not act in the team it
-/// names in `X-Tenant-Id`: the switch is refused, or the colony is
-/// suspended. Answered as the tenant middleware answers it.
+/// names in `X-Tenant-Id`: the switch or the colony refuses it. Answered as
+/// the tenant middleware answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TeamTenantRefusal {
     /// The switch into the team is refused.
     Switch(TeamSwitchRefusal),
-    /// The team is a suspended colony.
-    Suspended(SuspendedColony),
+    /// The team's colony is suspended, or its status could not be read.
+    Colony(ColonyRefusal),
     /// A call on an API key may not act where it asked to: the key's own
     /// workspace is the only one it acts in.
     Key(KeyWorkspaceRefusal),
@@ -351,7 +381,7 @@ impl IntoResponse for TeamTenantRefusal {
     fn into_response(self) -> Response {
         match self {
             TeamTenantRefusal::Switch(refusal) => refusal.into_response(),
-            TeamTenantRefusal::Suspended(colony) => colony.into_response(),
+            TeamTenantRefusal::Colony(refusal) => refusal.into_response(),
             TeamTenantRefusal::Key(refusal) => refusal.into_response(),
         }
     }
@@ -379,10 +409,81 @@ pub async fn consumer_team_tenant(
         consumer_team_switch(state, identity, base_tenant, requested, "X-Tenant-Id")
             .await
             .map_err(TeamTenantRefusal::Switch)?;
-    if let Some(colony) = suspended_colony(state, method, path, &target_tenant).await {
-        return Err(TeamTenantRefusal::Suspended(colony));
+    if let Some(refusal) = colony_refusal(state, method, path, &target_tenant).await {
+        return Err(TeamTenantRefusal::Colony(refusal));
     }
     Ok(target_tenant)
+}
+
+/// The route the colony suspension gate reads a SEAL session's call as: one
+/// outside the recovery allowlist.
+const SESSION_CALL_PATH: &str = "/v1/seal/invoke";
+
+/// A call of a SEAL session attested into a team, read as the request path
+/// reads the team switch (ADR-111; ADR-081, Update of 2026-12-13): the
+/// person's active membership, then the colony suspension gate, each
+/// remembered and forgotten as [`consumer_team_tenant`]'s are. Nothing is
+/// audited here: the switch was, when the session was attested.
+#[async_trait::async_trait]
+impl TeamSessionAccess for TenantMiddlewareState {
+    async fn session_refusal(
+        &self,
+        user_sub: &str,
+        tenant_id: &TenantId,
+    ) -> Option<TeamSessionRefusal> {
+        // A team's slug is its tenant id (`TeamSlug::to_tenant_id`), so a
+        // membership the switch remembered is found here by the tenant.
+        if self
+            .team_access
+            .member(user_sub, tenant_id.as_str())
+            .is_none()
+        {
+            let read_at = self.team_access.generation();
+            let (Some(team_repo), Some(membership_repo)) =
+                (self.team_repo.as_ref(), self.membership_repo.as_ref())
+            else {
+                return Some(TeamSessionRefusal::NotAMember);
+            };
+            let team = match team_repo.find_by_tenant_id(tenant_id).await {
+                Ok(Some(team)) => team,
+                Ok(None) => return Some(TeamSessionRefusal::NotAMember),
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        tenant_id = %tenant_id,
+                        "team_repo.find_by_tenant_id failed for a session's call"
+                    );
+                    return Some(TeamSessionRefusal::Unavailable);
+                }
+            };
+            match membership_repo.is_active_member(user_sub, &team.id).await {
+                Ok(true) => self.team_access.remember_member(
+                    user_sub,
+                    team.slug.as_str(),
+                    TeamAccess {
+                        team_id: team.id,
+                        tenant_id: team.tenant_id.clone(),
+                    },
+                    read_at,
+                ),
+                Ok(false) => return Some(TeamSessionRefusal::NotAMember),
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        tenant_id = %tenant_id,
+                        "membership_repo.is_active_member failed for a session's call"
+                    );
+                    return Some(TeamSessionRefusal::Unavailable);
+                }
+            }
+        }
+        colony_refusal(self, &Method::POST, SESSION_CALL_PATH, tenant_id)
+            .await
+            .map(|refusal| match refusal {
+                ColonyRefusal::Suspended(_) => TeamSessionRefusal::Suspended,
+                ColonyRefusal::Unread => TeamSessionRefusal::Unavailable,
+            })
+    }
 }
 
 /// Why a call on an API key may not act in the workspace stored for the key
@@ -396,8 +497,9 @@ pub enum KeyWorkspaceRefusal {
     /// The key's owner is no longer an active member of its team
     /// workspace; the team's name, or its id when the team is gone.
     NotAMember(String),
-    /// The key's team workspace is a suspended colony.
-    Suspended(SuspendedColony),
+    /// The key's team workspace is a suspended colony, or its status could
+    /// not be read.
+    Colony(ColonyRefusal),
     /// The team or membership lookup failed.
     Internal,
 }
@@ -412,7 +514,7 @@ impl KeyWorkspaceRefusal {
             KeyWorkspaceRefusal::NotAMember(name) => format!(
                 "This key acts in the team workspace {name}, which you are no longer a member of. Choose another workspace for it on the API keys page in Zaru."
             ),
-            KeyWorkspaceRefusal::Suspended(_) | KeyWorkspaceRefusal::Internal => String::new(),
+            KeyWorkspaceRefusal::Colony(_) | KeyWorkspaceRefusal::Internal => String::new(),
         }
     }
 }
@@ -433,7 +535,7 @@ impl IntoResponse for KeyWorkspaceRefusal {
                 ),
             )
                 .into_response(),
-            KeyWorkspaceRefusal::Suspended(colony) => colony.into_response(),
+            KeyWorkspaceRefusal::Colony(refusal) => refusal.into_response(),
             KeyWorkspaceRefusal::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "internal" })),
@@ -521,8 +623,8 @@ pub async fn key_workspace_tenant(
             via_header: "api_key_workspace".to_string(),
             switched_at: Utc::now(),
         });
-    if let Some(colony) = suspended_colony(state, method, path, &team.tenant_id).await {
-        return Err(KeyWorkspaceRefusal::Suspended(colony));
+    if let Some(refusal) = colony_refusal(state, method, path, &team.tenant_id).await {
+        return Err(KeyWorkspaceRefusal::Colony(refusal));
     }
     Ok(Some(team.tenant_id))
 }
@@ -826,6 +928,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct InMemoryTeamRepo {
         by_slug: Mutex<HashMap<String, Team>>,
+        /// Set, a read by tenant answers an error.
+        tenant_reads_fail: std::sync::atomic::AtomicBool,
     }
 
     impl InMemoryTeamRepo {
@@ -869,6 +973,12 @@ pub(crate) mod tests {
             &self,
             tenant_id: &TenantId,
         ) -> Result<Option<Team>, RepositoryError> {
+            if self
+                .tenant_reads_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RepositoryError::Database("down".into()));
+            }
             Ok(self
                 .by_slug
                 .lock()
@@ -1386,6 +1496,86 @@ pub(crate) mod tests {
         assert!(body.contains("colony_suspended"));
     }
 
+    /// A team whose status cannot be read is answered 500, not remembered,
+    /// and read again on the next request.
+    #[tokio::test]
+    async fn a_team_whose_status_cannot_be_read_is_answered_500_until_it_can() {
+        let (team_repo, _, state, team) = member_of_a_team();
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("internal"), "{body}");
+        assert!(!body.contains("down"), "{body}");
+
+        team_repo
+            .tenant_reads_fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, team.tenant_id.as_str());
+    }
+
+    /// An active status that is remembered holds while the store cannot be
+    /// read, and no longer: once it is forgotten the answer is 500. A
+    /// suspended team is let in at no time.
+    #[tokio::test]
+    async fn a_remembered_status_holds_until_it_is_forgotten_while_the_store_fails() {
+        let (team_repo, _, state, team) = member_of_a_team();
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        state.team_access.forget_team(&team.id);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+        let (team_repo, _, state, mut team) = member_of_a_team();
+        team.suspend().unwrap();
+        team_repo.insert(team.clone());
+        let (status, body) = switch_into(&state, &team).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = switch_into(&state, &team).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+    }
+
+    /// A session's call in a team whose status cannot be read is refused as
+    /// unavailable, not as suspended. The membership is remembered, so the
+    /// status is the only read.
+    #[tokio::test]
+    async fn a_sessions_call_is_unavailable_when_the_teams_status_cannot_be_read() {
+        const PERSON: &str = "a-remembered-member";
+        let (team_repo, _, state, team) = member_of_a_team();
+        state.team_access.remember_member(
+            PERSON,
+            team.slug.as_str(),
+            TeamAccess {
+                team_id: team.id,
+                tenant_id: team.tenant_id.clone(),
+            },
+            state.team_access.generation(),
+        );
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            state.session_refusal(PERSON, &team.tenant_id).await,
+            Some(TeamSessionRefusal::Unavailable)
+        );
+
+        team_repo
+            .tenant_reads_fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state.session_refusal(PERSON, &team.tenant_id).await, None);
+    }
+
     #[tokio::test]
     async fn consumer_with_non_team_shaped_header_is_forbidden_tenant_switch() {
         let team_repo = Arc::new(InMemoryTeamRepo::default());
@@ -1613,6 +1803,172 @@ pub(crate) mod tests {
         let (status, body) = call(app, req).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, tenant_id.as_str());
+    }
+
+    /// What each caller is answered in `team`'s workspace, by status and
+    /// body: the resolved tenant when let in. The four ways in through the
+    /// middleware, and a call on an API key stored in the team.
+    async fn every_caller_in(
+        state: &TenantMiddlewareState,
+        team: &Team,
+    ) -> HashMap<&'static str, (StatusCode, String)> {
+        let slug = team.slug.as_str();
+        let own_realm = UserIdentity {
+            sub: "realm-user".into(),
+            realm_slug: format!("team-{slug}"),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::TenantUser {
+                tenant_slug: slug.to_string(),
+            },
+        };
+        let mut answers = HashMap::new();
+        for (who, identity, header) in [
+            ("member", consumer_identity("user-1"), Some("x-tenant-id")),
+            (
+                "service account",
+                service_account_identity(),
+                Some("x-tenant-id"),
+            ),
+            ("operator", operator_identity(), Some("x-aegis-tenant")),
+            ("own realm", own_realm, None),
+        ] {
+            let mut request = HttpRequest::builder().uri("/v1/agents");
+            if let Some(header) = header {
+                request = request.header(header, slug);
+            }
+            let app = build_app(state.clone(), Some(identity));
+            let answer = call(app, request.body(Body::empty()).unwrap()).await;
+            answers.insert(who, answer);
+        }
+        let key = key_workspace_tenant(
+            state,
+            &consumer_identity("user-1"),
+            &TenantId::consumer(),
+            slug,
+            None,
+            &Method::POST,
+            "/v1/seal/attest",
+        )
+        .await;
+        let answer = match key {
+            Ok(tenant) => (
+                StatusCode::OK,
+                tenant.expect("a team workspace").as_str().to_string(),
+            ),
+            Err(refusal) => {
+                let response = refusal.into_response();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        answers.insert("key", answer);
+        answers
+    }
+
+    const EVERY_CALLER: [&str; 5] = ["member", "service account", "operator", "own realm", "key"];
+
+    /// ADR-111: whoever acts in a team is answered 500 while the team's
+    /// status cannot be read, before any handler runs, and is let in once it
+    /// can be read again.
+    #[tokio::test]
+    async fn every_caller_is_answered_500_while_a_teams_status_cannot_be_read() {
+        let (team_repo, _, state, team) = member_of_a_team();
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let answers = every_caller_in(&state, &team).await;
+        for who in EVERY_CALLER {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{who}: {body}");
+            assert_eq!(body, r#"{"error":"internal"}"#, "{who}");
+        }
+
+        team_repo
+            .tenant_reads_fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let answers = every_caller_in(&state, &team).await;
+        for who in EVERY_CALLER {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::OK, "{who}: {body}");
+            assert_eq!(body, team.tenant_id.as_str(), "{who}");
+        }
+    }
+
+    /// The recovery routes are not gated, so they do not depend on the
+    /// team's status being readable.
+    #[tokio::test]
+    async fn a_recovery_route_answers_while_a_teams_status_cannot_be_read() {
+        let (team_repo, _, state, team) = member_of_a_team();
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let app = build_suspension_app(state, Some(consumer_identity("user-1")));
+        let req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/v1/billing/portal")
+            .header("x-tenant-id", team.slug.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, team.tenant_id.as_str());
+    }
+
+    /// A node with no team store cannot read any team's status: 500 for
+    /// whoever reaches the gate. A member's switch and a key are refused
+    /// before it, as not a member. A tenant that is no team is not asked.
+    #[tokio::test]
+    async fn a_node_with_no_team_store_answers_500_in_a_team() {
+        let (_, _, state, team) = member_of_a_team();
+        let state = TenantMiddlewareState {
+            team_repo: None,
+            membership_repo: None,
+            ..state
+        };
+        let answers = every_caller_in(&state, &team).await;
+        for who in ["service account", "operator", "own realm"] {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::INTERNAL_SERVER_ERROR, "{who}: {body}");
+            assert_eq!(body, r#"{"error":"internal"}"#, "{who}");
+        }
+        for who in ["member", "key"] {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::FORBIDDEN, "{who}: {body}");
+        }
+
+        let app = build_app(state, Some(service_account_identity()));
+        let req = HttpRequest::builder()
+            .uri("/v1/agents")
+            .header("x-tenant-id", "u-some-tenant")
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(app, req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "u-some-tenant");
+    }
+
+    /// A team tenant the store answers has no team (a deleted team's) was
+    /// read, and is not suspended: an operator and a service account still
+    /// reach what is left in it. A person's switch and a key are refused.
+    #[tokio::test]
+    async fn a_tenant_whose_team_is_gone_stays_open_to_operators_and_services() {
+        let (team_repo, _, state, team) = member_of_a_team();
+        team_repo.delete(&team.id).await.unwrap();
+        let answers = every_caller_in(&state, &team).await;
+        for who in ["service account", "operator"] {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::OK, "{who}: {body}");
+            assert_eq!(body, team.tenant_id.as_str(), "{who}");
+        }
+        for who in ["member", "key"] {
+            let (status, body) = &answers[who];
+            assert_eq!(*status, StatusCode::FORBIDDEN, "{who}: {body}");
+        }
     }
 
     #[tokio::test]

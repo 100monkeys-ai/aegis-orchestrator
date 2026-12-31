@@ -4176,6 +4176,20 @@ async fn reconcile_team_suspension(
     .await
 }
 
+/// Publish what `team`, now saved, recorded: every node then forgets the
+/// status it remembers of the team (ADR-081, Update of 2026-12-13).
+fn announce_team_events(
+    team: &mut aegis_orchestrator_core::domain::team::Team,
+    bus: Option<&std::sync::Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>>,
+) {
+    let Some(bus) = bus else {
+        return;
+    };
+    for event in team.take_events() {
+        bus.publish_team_event(event);
+    }
+}
+
 /// Core suspension reconciliation — parameterised by the collaborators so
 /// unit tests can exercise the full state transition without constructing an
 /// [`AppState`].
@@ -4184,7 +4198,7 @@ async fn reconcile_team_suspension_with(
     service: &dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
     tier: &TenantTier,
-    orphan_notify: Option<(
+    notify: Option<(
         &std::sync::Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
         &str,
     )>,
@@ -4206,6 +4220,7 @@ async fn reconcile_team_suspension_with(
                         .await
                         .map_err(Unfinished::at("storing a suspended team"))?;
                     info!(team_id = %team.id, "colony suspended");
+                    announce_team_events(&mut team, notify.map(|(bus, _)| bus));
                 }
             } else if should_resume {
                 if let Err(e) = team.resume() {
@@ -4216,6 +4231,7 @@ async fn reconcile_team_suspension_with(
                         .await
                         .map_err(Unfinished::at("storing a resumed team"))?;
                     info!(team_id = %team.id, "colony resumed");
+                    announce_team_events(&mut team, notify.map(|(bus, _)| bus));
                 }
             }
             // Either way, recompute all member tiers so the shared ceiling
@@ -4235,7 +4251,7 @@ async fn reconcile_team_suspension_with(
                 tenant_id = %tenant_id,
                 "Orphan subscription: team referenced by subscription does not exist"
             );
-            if let Some((bus, customer_id)) = orphan_notify {
+            if let Some((bus, customer_id)) = notify {
                 bus.publish_drift_event(DriftEvent::OrphanSubscription {
                     tenant_id: tenant_id.clone(),
                     stripe_customer_id: customer_id.to_string(),
@@ -5390,7 +5406,7 @@ mod tests {
         };
         use aegis_orchestrator_core::domain::repository::RepositoryError;
         use aegis_orchestrator_core::domain::team::{
-            Team, TeamId, TeamRepository, TeamSlug, TeamStatus,
+            Team, TeamEvent, TeamId, TeamRepository, TeamSlug, TeamStatus,
         };
         use aegis_orchestrator_core::domain::tenancy::TenantTier;
         use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -5401,6 +5417,8 @@ mod tests {
         #[derive(Default)]
         struct InMemoryTeamRepo {
             by_tenant: Mutex<HashMap<String, Team>>,
+            /// Set, a save answers an error and keeps nothing.
+            saves_fail: std::sync::atomic::AtomicBool,
         }
 
         impl InMemoryTeamRepo {
@@ -5422,7 +5440,13 @@ mod tests {
         #[async_trait]
         impl TeamRepository for InMemoryTeamRepo {
             async fn save(&self, team: &Team) -> Result<(), RepositoryError> {
-                self.insert(team.clone());
+                if self.saves_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(RepositoryError::Database("down".into()));
+                }
+                // As Postgres: what a team recorded is not stored with it.
+                let mut stored = team.clone();
+                let _ = stored.take_events();
+                self.insert(stored);
                 Ok(())
             }
             async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
@@ -5581,6 +5605,116 @@ mod tests {
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
             assert_eq!(reloaded.status, TeamStatus::Active);
             assert_eq!(service.recomputed.lock().unwrap().as_slice(), &[team_id]);
+        }
+
+        /// ADR-111: a suspension and a resumption are each announced once,
+        /// after they are saved; a tier that changes nothing, and a change
+        /// that was not saved, announce nothing.
+        #[tokio::test]
+        async fn a_status_change_is_announced_once_it_is_saved() {
+            let team_repo = InMemoryTeamRepo::default();
+            let service = RecordingTierService::default();
+            let team = mk_active_business_team();
+            let tenant_id = team.tenant_id.clone();
+            let team_id = team.id;
+            team_repo.insert(team);
+            let bus = std::sync::Arc::new(EventBus::new(16));
+            let mut events = bus.subscribe();
+
+            for (tier, change) in [
+                (
+                    TenantTier::Pro,
+                    Some((TeamStatus::Active, TeamStatus::Suspended)),
+                ),
+                (TenantTier::Pro, None),
+                (
+                    TenantTier::Business,
+                    Some((TeamStatus::Suspended, TeamStatus::Active)),
+                ),
+                (TenantTier::Business, None),
+            ] {
+                reconcile_team_suspension_with(
+                    &team_repo,
+                    &service,
+                    &tenant_id,
+                    &tier,
+                    Some((&bus, "cus_test")),
+                )
+                .await;
+                if let Some((from, to)) = change {
+                    match events.try_recv() {
+                        Ok(DomainEvent::Team(TeamEvent::StatusChanged {
+                            team_id: announced,
+                            previous,
+                            current,
+                            ..
+                        })) => assert_eq!((announced, previous, current), (team_id, from, to)),
+                        other => panic!("the change to {to:?} was not announced: {other:?}"),
+                    }
+                }
+                let more = events.try_recv();
+                assert!(more.is_err(), "announced beside it: {more:?}");
+            }
+
+            team_repo
+                .saves_fail
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            reconcile_team_suspension_with(
+                &team_repo,
+                &service,
+                &tenant_id,
+                &TenantTier::Pro,
+                Some((&bus, "cus_test")),
+            )
+            .await;
+            let unsaved = events.try_recv();
+            assert!(unsaved.is_err(), "an unsaved change: {unsaved:?}");
+        }
+
+        /// ADR-081, Update of 2026-12-13: the status the request path
+        /// remembers is forgotten when billing suspends the team, not when
+        /// its time is up.
+        #[tokio::test]
+        async fn a_suspension_is_forgotten_by_the_request_path_at_once() {
+            use aegis_orchestrator_core::application::request_context_cache::{
+                forget_on_team_events, TeamAccessCache,
+            };
+            let team_repo = InMemoryTeamRepo::default();
+            let service = RecordingTierService::default();
+            let team = mk_active_business_team();
+            let tenant_id = team.tenant_id.clone();
+            let bus = std::sync::Arc::new(EventBus::new(16));
+            let cache = std::sync::Arc::new(TeamAccessCache::new(
+                std::time::Duration::from_secs(3600),
+            ));
+            cache.remember_colony(
+                &tenant_id,
+                Some((team.id, TeamStatus::Active)),
+                cache.generation(),
+            );
+            team_repo.insert(team);
+            tokio::spawn(forget_on_team_events(&bus, None, cache.clone()));
+
+            reconcile_team_suspension_with(
+                &team_repo,
+                &service,
+                &tenant_id,
+                &TenantTier::Pro,
+                Some((&bus, "cus_test")),
+            )
+            .await;
+
+            for _ in 0..100 {
+                if cache.colony(&tenant_id).is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                cache.colony(&tenant_id),
+                None,
+                "the status read before the suspension is still remembered"
+            );
         }
 
         #[tokio::test]

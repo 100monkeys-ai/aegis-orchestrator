@@ -20,8 +20,10 @@ use axum::response::IntoResponse;
 use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::team::{
-    Membership, MembershipRepository, MembershipRole, Team, TeamEvent, TeamRepository, TeamStatus,
+    Membership, MembershipRepository, MembershipRole, Team, TeamEvent, TeamId, TeamRepository,
+    TeamSlug, TeamStatus,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
@@ -247,6 +249,99 @@ async fn a_non_member_or_a_value_that_is_not_a_team_is_refused_as_the_middleware
     }
 }
 
+/// [`Teams`] whose read by tenant, the one a team's status is read with,
+/// answers an error.
+struct UnreadTeams(Teams);
+
+#[async_trait::async_trait]
+impl TeamRepository for UnreadTeams {
+    async fn save(&self, team: &Team) -> Result<(), RepositoryError> {
+        self.0.save(team).await
+    }
+    async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        self.0.find_by_id(id).await
+    }
+    async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        self.0.find_by_slug(slug).await
+    }
+    async fn find_by_owner(&self, owner: &str) -> Result<Vec<Team>, RepositoryError> {
+        self.0.find_by_owner(owner).await
+    }
+    async fn find_by_tenant_id(&self, _: &TenantId) -> Result<Option<Team>, RepositoryError> {
+        Err(RepositoryError::Database("down".into()))
+    }
+    async fn delete(&self, id: &TeamId) -> Result<(), RepositoryError> {
+        self.0.delete(id).await
+    }
+}
+
+/// ADR-111: while a team's status cannot be read, nothing is attested in
+/// the team, for a member who names it and for a key stored in it: 500, as
+/// the middleware answers.
+#[tokio::test]
+async fn a_team_whose_status_cannot_be_read_is_not_attested() {
+    let world = world();
+    let teams: Arc<dyn TeamRepository> = Arc::new(UnreadTeams(Teams(vec![world.team.clone()])));
+    let world = World {
+        switch: TenantMiddlewareState {
+            team_repo: Some(teams.clone()),
+            ..world.switch.clone()
+        },
+        teams,
+        ..world
+    };
+    let slug = world.team.slug.as_str().to_string();
+    let key = AttestCaller {
+        key_workspace: Some(slug.clone()),
+        ..caller(MEMBER)
+    };
+    let expected = middleware_answer(&world, MEMBER, &slug).await;
+    assert_eq!(expected, (500, json!({ "error": "internal" })));
+    for (who, caller, headers) in [
+        ("a member", caller(MEMBER), naming(&slug)),
+        ("a key", key, HeaderMap::new()),
+    ] {
+        match attested_tenant(&world, &caller, &headers).await {
+            Err(answer) => assert_eq!(answer, expected, "{who}"),
+            Ok(tenant) => panic!("{who} was attested in {tenant}"),
+        }
+    }
+}
+
+/// ADR-111: `GET /v1/seal/tools` resolves the team by the same function, so
+/// it answers the same 500 for a member who names the team and for a key
+/// stored in it.
+#[tokio::test]
+async fn the_tools_of_a_team_whose_status_cannot_be_read_are_not_listed() {
+    let world = world();
+    let switch = TenantMiddlewareState {
+        team_repo: Some(Arc::new(UnreadTeams(Teams(vec![world.team.clone()])))),
+        ..world.switch.clone()
+    };
+    let slug = world.team.slug.as_str().to_string();
+    let key = AttestCaller {
+        key_workspace: Some(slug.clone()),
+        ..caller(MEMBER)
+    };
+    for (who, caller, headers) in [
+        ("a member", caller(MEMBER), naming(&slug)),
+        ("a key", key, HeaderMap::new()),
+    ] {
+        let answer = attest_team_tenant(
+            &switch,
+            Some(&caller),
+            &axum::http::Method::GET,
+            "/v1/seal/tools",
+            &headers,
+        )
+        .await;
+        match answer {
+            Err(refusal) => assert_eq!(refusal.into_response().status().as_u16(), 500, "{who}"),
+            Ok(tenant) => panic!("{who} was let into {tenant:?}"),
+        }
+    }
+}
+
 /// ADR-111: a member naming a suspended colony is refused 402 exactly as
 /// the middleware's suspension gate refuses them (the same status and body),
 /// and never attested in the colony or in their own tenant.
@@ -263,6 +358,123 @@ async fn a_member_naming_a_suspended_team_is_refused_as_the_middleware_refuses_i
         (status, body),
         middleware_answer(&world, MEMBER, &slug).await,
         "the attest route did not answer as the middleware's suspension gate"
+    );
+}
+
+/// ADR-111; ADR-081, Update of 2026-12-13 (aegis-architecture ITEM-346): a
+/// call of a session attested into a team reads the team as the switch read
+/// it: the membership, then the colony's status. A member of an active
+/// team is let through; a person who is not a member, and a team that is
+/// gone, are refused as not a member, whatever the colony's status; a
+/// member of a suspended colony is refused as suspended.
+#[tokio::test]
+async fn a_sessions_call_reads_the_team_as_the_switch_reads_it() {
+    use aegis_orchestrator_core::application::request_context_cache::{
+        TeamSessionAccess, TeamSessionRefusal,
+    };
+    let world = world();
+    let gone = Team::provision("Gone".into(), MEMBER.into(), TenantTier::Business)
+        .expect("a team")
+        .tenant_id;
+
+    assert_eq!(
+        world
+            .switch
+            .session_refusal(MEMBER, &world.team.tenant_id)
+            .await,
+        None,
+        "an active member of an active team was refused"
+    );
+    assert_eq!(
+        world
+            .switch
+            .session_refusal(MEMBER, &world.suspended.tenant_id)
+            .await,
+        Some(TeamSessionRefusal::Suspended)
+    );
+    for (who, tenant) in [
+        ("a non-member, an active team", &world.team.tenant_id),
+        (
+            "a non-member, a suspended colony",
+            &world.suspended.tenant_id,
+        ),
+        ("a team that is gone", &gone),
+    ] {
+        assert_eq!(
+            world.switch.session_refusal(OUTSIDER, tenant).await,
+            Some(TeamSessionRefusal::NotAMember),
+            "{who}"
+        );
+    }
+    assert_eq!(
+        world.switch.session_refusal(MEMBER, &gone).await,
+        Some(TeamSessionRefusal::NotAMember),
+        "a member of other teams, a team that is gone"
+    );
+}
+
+/// ADR-081, Update of 2026-12-13 (DEC-81 clause 8): the answer is remembered
+/// no longer than the request path remembers it. Once what was remembered
+/// is stale, a person removed from the team is refused as not a member and
+/// a team suspended since is refused as suspended; while it is fresh, a
+/// revoked membership is forgotten by the cache's own forgetting.
+#[tokio::test]
+async fn a_sessions_call_is_refused_once_the_remembered_answer_is_stale_or_forgotten() {
+    use aegis_orchestrator_core::application::request_context_cache::{
+        TeamAccessCache, TeamSessionAccess, TeamSessionRefusal,
+    };
+    let world = world();
+    let team = world.team.tenant_id.clone();
+    let nobody: Arc<dyn MembershipRepository> = Arc::new(Memberships(vec![]));
+    let mut lapsed = world.team.clone();
+    lapsed.status = TeamStatus::Suspended;
+    let lapsed: Arc<dyn TeamRepository> = Arc::new(Teams(vec![lapsed]));
+
+    // Nothing is fresh: each call reads the stores.
+    let before = TenantMiddlewareState {
+        team_access: Arc::new(TeamAccessCache::new(std::time::Duration::ZERO)),
+        ..world.switch.clone()
+    };
+    assert_eq!(before.session_refusal(MEMBER, &team).await, None);
+    let removed = TenantMiddlewareState {
+        membership_repo: Some(nobody.clone()),
+        ..before.clone()
+    };
+    assert_eq!(
+        removed.session_refusal(MEMBER, &team).await,
+        Some(TeamSessionRefusal::NotAMember),
+        "a removed member was let through on a stale answer"
+    );
+    let suspended = TenantMiddlewareState {
+        team_repo: Some(lapsed),
+        ..before.clone()
+    };
+    assert_eq!(
+        suspended.session_refusal(MEMBER, &team).await,
+        Some(TeamSessionRefusal::Suspended),
+        "a suspended colony was let through on a stale answer"
+    );
+
+    // Fresh: the membership is remembered as the request path remembers
+    // it, and forgotten as the request path forgets it.
+    assert_eq!(world.switch.session_refusal(MEMBER, &team).await, None);
+    let removed = TenantMiddlewareState {
+        membership_repo: Some(nobody),
+        ..world.switch.clone()
+    };
+    assert_eq!(
+        removed.session_refusal(MEMBER, &team).await,
+        None,
+        "the membership was not remembered for the request path's TTL"
+    );
+    world
+        .switch
+        .team_access
+        .forget_member(MEMBER, &world.team.id);
+    assert_eq!(
+        removed.session_refusal(MEMBER, &team).await,
+        Some(TeamSessionRefusal::NotAMember),
+        "a forgotten membership was not read again"
     );
 }
 
