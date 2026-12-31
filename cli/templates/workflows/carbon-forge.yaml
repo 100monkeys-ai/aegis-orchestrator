@@ -99,6 +99,9 @@ spec:
   context:
     max_code_iterations: 5
 
+  # Two approvals and up to five rounds of code; a run that names no limit ends
+  # after 6 hours.
+  timeout: 24h
   initial_state: ANALYZE
 
   states:

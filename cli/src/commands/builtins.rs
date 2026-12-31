@@ -3221,6 +3221,36 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-015, Update of 2026-12-23: a run ends at its workflow's
+    /// `spec.timeout`, after six hours when it names none, and the time it
+    /// waits for a person counts. A host apply waits up to 72 hours for its
+    /// yes, a provider apply up to 12 inside its call, and a development run
+    /// has two gates and up to five rounds of code.
+    #[test]
+    fn a_builtin_whose_run_may_outlast_six_hours_states_its_limit() {
+        for (name, hours) in [
+            ("infra-apply", 80),
+            ("provider-apply", 16),
+            ("the-forge", 24),
+            ("carbon-forge", 24),
+        ] {
+            let (_, yaml) = BUILTIN_WORKFLOWS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("{name} is not a built-in"));
+            let parsed =
+                aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+                    yaml,
+                )
+                .unwrap_or_else(|e| panic!("{name} does not parse: {e}"));
+            assert_eq!(
+                parsed.spec.timeout,
+                Some(std::time::Duration::from_secs(hours * 3600)),
+                "{name}"
+            );
+        }
+    }
+
     /// AEGIS ADR-157 D4: `infra-apply` is a built-in: PLAN, the gated APPLY
     /// and VERIFY, each a host action, with a terminal state recording each
     /// outcome.

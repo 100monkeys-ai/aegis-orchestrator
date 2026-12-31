@@ -43,6 +43,9 @@ metadata:
       - name
 
 spec:
+  # APPLY takes up to 12 hours with your approval; a run that names no limit
+  # ends after 6 hours.
+  timeout: 16h
   initial_state: PLAN
 
   states:
