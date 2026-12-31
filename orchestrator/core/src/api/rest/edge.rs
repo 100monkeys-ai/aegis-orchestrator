@@ -137,6 +137,15 @@ pub fn router(state: EdgeApiState) -> Router {
                 .put(update_host_state)
                 .delete(archive_host_state),
         )
+        .route("/v1/host-states/{name}/versions", get(host_state_versions))
+        .route(
+            "/v1/host-states/{name}/versions/{version}",
+            get(host_state_version),
+        )
+        .route(
+            "/v1/host-states/{name}/versions/{version}/changes-from/{against}",
+            get(host_state_version_changes),
+        )
         .route("/v1/host-states/{name}/plan", post(plan_host_state))
         .route("/v1/host-states/{name}/apply", post(apply_host_state))
         .route(
@@ -152,6 +161,18 @@ pub fn router(state: EdgeApiState) -> Router {
             get(get_provider_state)
                 .put(update_provider_state)
                 .delete(archive_provider_state),
+        )
+        .route(
+            "/v1/provider-states/{name}/versions",
+            get(provider_state_versions),
+        )
+        .route(
+            "/v1/provider-states/{name}/versions/{version}",
+            get(provider_state_version),
+        )
+        .route(
+            "/v1/provider-states/{name}/versions/{version}/changes-from/{against}",
+            get(provider_state_version_changes),
         )
         .route("/v1/provider-states/{name}/plan", post(plan_provider_state))
         .route(
@@ -1818,6 +1839,272 @@ mod tests {
         }
     }
 
+    /// zaru ITEM-2333: the stored versions of a host state and of a provider
+    /// state are read over REST as `get` reads them for an agent: the list
+    /// without the texts, one version whole, and what changed between two, in
+    /// the request's workspace only. An archived state's versions stay
+    /// readable by their number.
+    #[tokio::test]
+    async fn stored_versions_of_a_state_are_read_and_compared_over_rest() {
+        use crate::application::edge::dispatch_to_edge::DispatchToEdgeService;
+        use crate::application::edge::fleet::{FleetDispatcher, FleetRegistry};
+        use crate::application::host_state_service::HostStateService;
+        use crate::application::provider_state_service::ProviderStateService;
+        use crate::domain::host_state::{
+            HostState, HostStateManifest, HostStateRepository, HostStateStatus,
+        };
+        use crate::domain::provider_registration::InMemoryProviderRegistrationRepository;
+        use crate::domain::provider_state::InMemoryProviderStateRepository;
+        use crate::domain::repository::RepositoryError;
+        use crate::domain::state_versions::StateVersion;
+
+        /// The versions of `motd` in the workspace `u-a`, and nothing else.
+        struct Kept(Vec<StateVersion>);
+
+        #[async_trait::async_trait]
+        impl HostStateRepository for Kept {
+            async fn save_version(
+                &self,
+                _: &TenantId,
+                _: &str,
+                _: &HostStateManifest,
+                _: &str,
+            ) -> Result<HostState, RepositoryError> {
+                Err(RepositoryError::Database("not exercised".into()))
+            }
+            async fn get_active(
+                &self,
+                _: &TenantId,
+                _: &str,
+            ) -> Result<Option<HostState>, RepositoryError> {
+                Ok(None)
+            }
+            async fn get_version(
+                &self,
+                _: &TenantId,
+                _: &str,
+                _: i32,
+            ) -> Result<Option<HostState>, RepositoryError> {
+                Ok(None)
+            }
+            async fn list_versions(
+                &self,
+                tenant: &TenantId,
+                name: &str,
+            ) -> Result<Vec<StateVersion>, RepositoryError> {
+                Ok(if tenant.as_str() == "u-a" && name == "motd" {
+                    self.0.clone()
+                } else {
+                    Vec::new()
+                })
+            }
+            async fn list_active(&self, _: &TenantId) -> Result<Vec<HostState>, RepositoryError> {
+                Ok(vec![])
+            }
+            async fn archive(&self, _: &TenantId, _: &str) -> Result<bool, RepositoryError> {
+                Ok(false)
+            }
+        }
+
+        let stored = |version: i32, status: HostStateStatus, text: &str| StateVersion {
+            version,
+            status,
+            manifest_yaml: format!("kind: HostState\nmotd: {text}\n"),
+            created_by: "alice".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        let mut state = build_state();
+        let dispatch = Arc::new(DispatchToEdgeService::new(
+            state.edge_repo.clone(),
+            state.connection_registry.clone(),
+        ));
+        let host_states = Arc::new(HostStateService::new(
+            Arc::new(Kept(vec![
+                stored(2, HostStateStatus::Active, "hello"),
+                stored(1, HostStateStatus::Archived, "hi"),
+            ])),
+            state.resolver.clone(),
+            Arc::new(FleetDispatcher::new(dispatch, FleetRegistry::new())),
+            None,
+        ));
+        state.host_states = Some(host_states);
+
+        const DNS: &str = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: zaru-dns }\nspec:\n  provider: cloudflare\n  resources:\n    - { id: api, kind: dns_record, zone: myzaru.com, type: CNAME, name: api.myzaru.com, content: lb.myzaru.com }\n";
+        let cloudflare = serde_json::from_value(serde_json::json!({
+            "name": "cloudflare", "server": "cloudflare",
+            "kinds": [{ "kind": "dns_record", "mode": "code", "tool": "execute", "generator": "cloudflare" }],
+        }))
+        .unwrap();
+        let provider_states = Arc::new(ProviderStateService::new(
+            Arc::new(InMemoryProviderStateRepository::default()),
+            Arc::new(InMemoryProviderRegistrationRepository::with_platform(vec![
+                cloudflare,
+            ])),
+        ));
+        let alice = TenantId::new("u-a").unwrap();
+        provider_states
+            .register(&alice, DNS, "alice")
+            .await
+            .unwrap();
+        provider_states
+            .register(
+                &alice,
+                &DNS.replace("lb.myzaru.com", "lb2.myzaru.com"),
+                "alice",
+            )
+            .await
+            .unwrap();
+        state.provider_states = Some(provider_states.clone());
+
+        let app = router(state).layer(from_fn(
+            |req: axum::extract::Request, next: Next| async move {
+                let tenant = req
+                    .headers()
+                    .get("X-Tenant-Id")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| TenantId::new(s).ok());
+                let mut req = req;
+                if let Some(t) = tenant {
+                    req.extensions_mut().insert(t);
+                }
+                next.run(req).await
+            },
+        ));
+        let read = |uri: &'static str, tenant: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = HttpRequest::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("X-Tenant-Id", tenant)
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                (status, v)
+            }
+        };
+        let has = |v: &serde_json::Value, line: &str| {
+            let diff = v["compared"]["diff"].as_str().unwrap_or_default();
+            diff.lines().any(|l| l == line)
+        };
+
+        // A host state: every stored version, the newest first, without its text.
+        let (status, v) = read("/v1/host-states/motd/versions", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["name"], "motd", "{v}");
+        let listed = v["versions"].as_array().expect("versions");
+        assert_eq!(listed.len(), 2, "{v}");
+        assert_eq!(listed[0]["version"], 2, "{v}");
+        assert_eq!(listed[0]["status"], "active", "{v}");
+        assert_eq!(listed[1]["version"], 1, "{v}");
+        assert_eq!(listed[1]["status"], "archived", "{v}");
+        assert_eq!(listed[1]["created_by"], "alice", "{v}");
+        assert_eq!(
+            listed[1]["manifest_sha256"].as_str().map(str::len),
+            Some(64),
+            "{v}"
+        );
+        assert!(listed[1].get("manifest_yaml").is_none(), "{v}");
+        assert!(v.get("version").is_none(), "{v}");
+        assert!(v.get("compared").is_none(), "{v}");
+
+        // One version, whole.
+        let (status, v) = read("/v1/host-states/motd/versions/1", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["version"]["version"], 1, "{v}");
+        assert_eq!(v["version"]["status"], "archived", "{v}");
+        assert_eq!(
+            v["version"]["manifest_yaml"], "kind: HostState\nmotd: hi\n",
+            "{v}"
+        );
+        assert_eq!(v["versions"].as_array().map(Vec::len), Some(2), "{v}");
+
+        // What changed from one version to another.
+        let (status, v) = read("/v1/host-states/motd/versions/2/changes-from/1", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["compared"]["from"], 1, "{v}");
+        assert_eq!(v["compared"]["to"], 2, "{v}");
+        assert_eq!(v["compared"]["changed"], true, "{v}");
+        assert!(has(&v, "- motd: hi"), "{v}");
+        assert!(has(&v, "+ motd: hello"), "{v}");
+        assert!(has(&v, "  kind: HostState"), "{v}");
+
+        // A version that was never stored, and one that is no number.
+        let (status, v) = read("/v1/host-states/motd/versions/7", "u-a").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+        assert_eq!(v["message"], "motd has no version 7; it has 2, 1", "{v}");
+        let (status, v) = read("/v1/host-states/motd/versions/first", "u-a").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["message"].as_str().is_some_and(|m| m.contains("`version`")),
+            "{v}"
+        );
+        let (status, v) = read("/v1/host-states/motd/versions/2/changes-from/0", "u-a").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["message"].as_str().is_some_and(|m| m.contains("`against`")),
+            "{v}"
+        );
+
+        // Another workspace reads none of them.
+        for uri in [
+            "/v1/host-states/motd/versions",
+            "/v1/host-states/motd/versions/1",
+            "/v1/host-states/motd/versions/2/changes-from/1",
+            "/v1/provider-states/zaru-dns/versions",
+            "/v1/provider-states/zaru-dns/versions/1",
+            "/v1/provider-states/zaru-dns/versions/2/changes-from/1",
+        ] {
+            let (status, v) = read(uri, "u-b").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {v}");
+            assert!(v.get("versions").is_none(), "{uri}: {v}");
+        }
+
+        // A provider state, the same.
+        let (status, v) = read("/v1/provider-states/zaru-dns/versions", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let listed = v["versions"].as_array().expect("versions");
+        assert_eq!(listed.len(), 2, "{v}");
+        assert_eq!(listed[0]["version"], 2, "{v}");
+        assert_eq!(listed[0]["status"], "active", "{v}");
+        assert_eq!(listed[1]["status"], "archived", "{v}");
+        assert!(listed[1].get("manifest_yaml").is_none(), "{v}");
+        let (status, v) =
+            read("/v1/provider-states/zaru-dns/versions/2/changes-from/1", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["compared"]["changed"], true, "{v}");
+        let diff = v["compared"]["diff"].as_str().unwrap_or_default();
+        let line = |sign: &str, text: &str| {
+            diff.lines()
+                .any(|l| l.starts_with(sign) && l.contains(text))
+        };
+        assert!(line("- ", "content: lb.myzaru.com"), "{diff}");
+        assert!(line("+ ", "content: lb2.myzaru.com"), "{diff}");
+
+        // Archived: the state itself is not found, and each version still is.
+        provider_states.archive(&alice, "zaru-dns").await.unwrap();
+        let (status, v) = read("/v1/provider-states/zaru-dns", "u-a").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+        let (status, v) = read("/v1/provider-states/zaru-dns/versions", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let listed = v["versions"].as_array().expect("versions");
+        assert_eq!(listed[0]["status"], "archived", "{v}");
+        assert_eq!(listed[1]["status"], "archived", "{v}");
+        let (status, v) = read("/v1/provider-states/zaru-dns/versions/1", "u-a").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            v["version"]["manifest_yaml"]
+                .as_str()
+                .is_some_and(|text| text.contains("content: lb.myzaru.com")),
+            "{v}"
+        );
+    }
+
     /// ADR-157 Update host-state-from-the-cut-2026-12-22, H4: a step whose
     /// pinned version is no longer the active one is refused as a conflict,
     /// and the sentence naming both versions reaches the caller.
@@ -2184,6 +2471,114 @@ async fn list_host_states(
         .await
         .map_err(host_state_error)?;
     Ok(Json(list.iter().map(host_state_view).collect()))
+}
+
+// ── Stored versions of a state (zaru ITEM-2333) ────────────────────────
+//
+// What `aegis.host_state.get` and `aegis.provider_state.get` tell an agent
+// of a state's stored versions, a person reads here with the bearer:
+//
+// | Path under the state's own | Answer |
+// | --- | --- |
+// | /versions | `versions`: each stored one, the newest first, without its text. |
+// | /versions/{version} | and `version`: that one, whole. |
+// | /versions/{version}/changes-from/{against} | and `compared`: what changed from `against` to `version`. |
+//
+// An archived state's versions are read as any other's. An earlier text
+// comes back only by registering it again as a new version.
+
+/// The answer of a versions route for the state `name` with the stored
+/// `versions`: the path's `version` and `against`, each a whole number of 1
+/// or more (400 otherwise); a version that was never stored is not found,
+/// by the sentence that names those that were.
+fn stored_versions(
+    name: &str,
+    versions: &[crate::domain::state_versions::StateVersion],
+    version: Option<&str>,
+    against: Option<&str>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::domain::state_versions::{read, version_number};
+    let number = |given: Option<&str>, key: &str| {
+        let given = given.map(|text| serde_json::Value::String(text.to_string()));
+        version_number(given.as_ref(), key).map_err(ApiError::bad_request)
+    };
+    let version = number(version, "version")?;
+    let against = number(against, "against")?;
+    read(name, versions, version, against)
+        .map(Json)
+        .map_err(ApiError::not_found)
+}
+
+async fn host_state_versions(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = host_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(host_state_error)?;
+    stored_versions(&name, &versions, None, None)
+}
+
+async fn host_state_version(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path((name, version)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = host_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(host_state_error)?;
+    stored_versions(&name, &versions, Some(&version), None)
+}
+
+async fn host_state_version_changes(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path((name, version, against)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = host_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(host_state_error)?;
+    stored_versions(&name, &versions, Some(&version), Some(&against))
+}
+
+async fn provider_state_versions(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = provider_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(provider_state_error)?;
+    stored_versions(&name, &versions, None, None)
+}
+
+async fn provider_state_version(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path((name, version)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = provider_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(provider_state_error)?;
+    stored_versions(&name, &versions, Some(&version), None)
+}
+
+async fn provider_state_version_changes(
+    State(s): State<EdgeApiState>,
+    Extension(tenant): Extension<TenantId>,
+    Path((name, version, against)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let versions = provider_states(&s)?
+        .versions(&tenant, &name)
+        .await
+        .map_err(provider_state_error)?;
+    stored_versions(&name, &versions, Some(&version), Some(&against))
 }
 
 // ── Spokes (ADR-157 D10) ───────────────────────────────────────────────
