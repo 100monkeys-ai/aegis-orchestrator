@@ -6583,17 +6583,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     .context("HTTP server failed")?;
 
     info!("Daemon shutting down");
+    let store_within = aegis_orchestrator_core::domain::node_config::STORE_WITHIN;
     // What the write-back queues hold goes to storage before the leases it
     // is held under lapse with this process.
-    if let Some(write_back) = write_back_queues.as_ref() {
-        match write_back
-            .sync_all_within(aegis_orchestrator_core::domain::node_config::STORE_WITHIN)
-            .await
-        {
-            Ok(()) => info!("write-back queues drained"),
-            Err(e) => error!(error = %e, "write-back queues not all drained at shutdown"),
+    let stored = async {
+        if let Some(write_back) = write_back_queues.as_ref() {
+            match write_back.sync_all_within(store_within).await {
+                Ok(()) => info!("write-back queues drained"),
+                Err(e) => error!(error = %e, "write-back queues not all drained at shutdown"),
+            }
         }
-    }
+    };
+    // In the same time the events still waiting go to their durable trails.
+    let recorded = async {
+        let unwritten = event_bus.trails_written_within(store_within).await;
+        if unwritten > 0 {
+            error!(unwritten, "events not all written at shutdown");
+        }
+    };
+    tokio::join!(stored, recorded);
     duty_runner
         .shutdown_within(aegis_orchestrator_core::domain::node_config::HAND_OVER_WITHIN)
         .await;

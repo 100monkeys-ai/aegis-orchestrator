@@ -72,10 +72,11 @@ use crate::domain::events::{
 use crate::domain::execution::ExecutionId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
-use tracing::warn;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{broadcast, Notify};
+use tracing::{error, warn};
 
 fn domain_event_type(event: &DomainEvent) -> &'static str {
     match event {
@@ -1157,13 +1158,113 @@ pub fn relayed_category(event: &DomainEvent) -> bool {
     )
 }
 
+/// How many bytes of events the bus holds for receivers that have not read
+/// them yet, over all events and receivers together. The ring counts events
+/// and an event can be large, so a receiver that stopped reading would keep
+/// as much as the ring has places for.
+const HELD_BYTES: usize = 64 * 1024 * 1024;
+
 /// One message on the local bus: the event, its origin when it belongs to a
 /// relayed category on a clustered node, and whether it came from a peer.
+/// Its copies share the one event.
 #[derive(Clone)]
 struct BusItem {
-    event: DomainEvent,
+    held: Arc<HeldEvent>,
     origin: Option<EventOrigin>,
     relayed: bool,
+}
+
+/// An event on the ring. It is freed when its last receiver has read it, or
+/// let go before that when the bus holds too many bytes.
+struct HeldEvent {
+    event: Mutex<Option<Arc<DomainEvent>>>,
+    execution_id: Option<ExecutionId>,
+    bytes: usize,
+    total: Arc<AtomicUsize>,
+}
+
+impl HeldEvent {
+    /// An event larger than `limit` is never held and never counted, so that
+    /// it pushes out no other. Its receivers are told that they missed it.
+    fn new(event: DomainEvent, limit: usize, total: Arc<AtomicUsize>) -> Self {
+        let bytes = size_of_event(&event);
+        let execution_id = event.execution_id();
+        let event = (bytes <= limit).then(|| Arc::new(event));
+        if event.is_some() {
+            total.fetch_add(bytes, Ordering::SeqCst);
+        }
+        Self {
+            execution_id,
+            event: Mutex::new(event),
+            bytes,
+            total,
+        }
+    }
+
+    /// The event, or `None` once it was let go.
+    fn read(&self) -> Option<Arc<DomainEvent>> {
+        self.event.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn let_go(&self) {
+        let event = self.event.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if event.is_some() {
+            self.total.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for HeldEvent {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+/// The events on the ring, oldest first, and the bytes they hold together.
+struct HeldEvents {
+    limit: usize,
+    total: Arc<AtomicUsize>,
+    oldest_first: Mutex<VecDeque<Weak<HeldEvent>>>,
+    /// How long `oldest_first` may be before the events already freed are
+    /// taken out of it: twice the ring.
+    places: usize,
+}
+
+/// What the parts of a JSON value take in memory beside their text: an
+/// object, which has room for some entries from the start, a list, and each
+/// further entry or element with its name and its text's allocations.
+const OBJECT_BYTES: usize = 640;
+const LIST_BYTES: usize = 128;
+const ELEMENT_BYTES: usize = 96;
+const NAME_BYTES: usize = 80;
+
+/// About how much memory an event takes: the length of its JSON, which is
+/// counted and not kept, with the weight of each part, and at least the size
+/// of its type. The fields of an event count as parts too, so that a small
+/// event counts for more than it takes and none for less.
+fn size_of_event<T: Serialize>(event: &T) -> usize {
+    struct Counted(usize);
+    impl std::io::Write for Counted {
+        fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+            // The serialiser writes each of these signs as a piece of its own.
+            let part = match piece {
+                b"{" => OBJECT_BYTES,
+                b"[" => LIST_BYTES,
+                b"," => ELEMENT_BYTES,
+                b":" => NAME_BYTES,
+                _ => 0,
+            };
+            self.0 = self.0.saturating_add(piece.len() + part);
+            Ok(piece.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counted = Counted(0);
+    // An event that does not serialise counts as far as it got.
+    let _ = serde_json::to_writer(&mut counted, event);
+    counted.0.max(std::mem::size_of::<T>())
 }
 
 /// Event bus for publishing and subscribing to domain events.
@@ -1178,19 +1279,26 @@ struct BusItem {
 ///
 /// The broadcast is one ring shared by every subscriber: one that falls more
 /// than its capacity behind misses events and is told so (`Lagged`), which
-/// each subscriber survives. A subscriber that may miss none, the persister
-/// of the durable `execution_events` trail, uses
-/// [`EventBus::subscribe_execution_trail`] instead.
+/// each subscriber survives. The events nobody has read to the end yet are
+/// also limited in bytes, all together: past that the oldest are let go, and
+/// a subscriber still to read them is told the same way. One that follows a
+/// single run is told of that run's events only. A subscriber that may miss
+/// none, the persister of a durable trail, uses
+/// [`EventBus::subscribe_execution_trail`] or
+/// [`EventBus::subscribe_storage_trail`] instead.
 #[derive(Clone)]
 pub struct EventBus {
     sender: Arc<broadcast::Sender<BusItem>>,
+    held: Arc<HeldEvents>,
     process: Arc<std::sync::OnceLock<(uuid::Uuid, i64)>>,
     seq: Arc<std::sync::atomic::AtomicU64>,
     /// Raised when relayed events may have been missed (ADR-152 D3.5, D3.7):
     /// cluster-wide subscribers re-read the durable trail.
     resync: Arc<tokio::sync::watch::Sender<u64>>,
     /// The queues of [`EventBus::subscribe_execution_trail`].
-    trails: Arc<std::sync::RwLock<Vec<ExecutionTrailSender>>>,
+    execution_trails: Arc<Trails<ExecutionEvent>>,
+    /// The queues of [`EventBus::subscribe_storage_trail`].
+    storage_trails: Arc<Trails<StorageEvent>>,
 }
 
 impl EventBus {
@@ -1198,13 +1306,30 @@ impl EventBus {
     /// Capacity determines how many events can be buffered before dropping old ones
     /// Default: 1000 events
     pub fn new(capacity: usize) -> Self {
+        Self::with_held_bytes(capacity, HELD_BYTES)
+    }
+
+    fn with_held_bytes(capacity: usize, limit: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
         Self {
             sender: Arc::new(sender),
+            held: Arc::new(HeldEvents {
+                limit,
+                total: Arc::new(AtomicUsize::new(0)),
+                oldest_first: Mutex::new(VecDeque::new()),
+                places: 2 * capacity.next_power_of_two(),
+            }),
             process: Arc::new(std::sync::OnceLock::new()),
             seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             resync: Arc::new(tokio::sync::watch::channel(0).0),
-            trails: Arc::new(std::sync::RwLock::new(Vec::new())),
+            execution_trails: Arc::new(Trails::new(
+                "execution",
+                "aegis_event_bus_execution_trail_waiting",
+            )),
+            storage_trails: Arc::new(Trails::new(
+                "storage",
+                "aegis_event_bus_storage_trail_waiting",
+            )),
         }
     }
 
@@ -1221,6 +1346,19 @@ impl EventBus {
     /// Publish an execution event
     pub fn publish_execution_event(&self, event: ExecutionEvent) {
         self.publish(DomainEvent::Execution(event));
+    }
+
+    /// Publish an execution event, then wait while too many bytes of its run
+    /// are still to be written to the durable trail, for
+    /// [`TRAIL_WAIT_LIMIT`] at most. The event is on the
+    /// trail before the wait, so a caller that is cancelled loses none.
+    pub async fn record_execution_event(&self, event: ExecutionEvent) {
+        let event = DomainEvent::Execution(event);
+        let run = event.execution_id();
+        self.publish(event);
+        if let Some(run) = run {
+            self.execution_trails.room_for(run.0).await;
+        }
     }
 
     /// Publish a workflow event
@@ -1253,6 +1391,25 @@ impl EventBus {
     /// Publish a storage event (ADR-036)
     pub fn publish_storage_event(&self, event: StorageEvent) {
         self.publish(DomainEvent::Storage(event));
+    }
+
+    /// Publish a storage event, then wait as
+    /// [`EventBus::record_execution_event`] does.
+    pub async fn record_storage_event(&self, event: StorageEvent) {
+        let run = event.raised_by();
+        self.publish_storage_event(event);
+        self.storage_trails.room_for(run).await;
+    }
+
+    /// Wait until every event on the durable trails is written, for `limit`
+    /// at most: how many still were not. For a server that stops.
+    pub async fn trails_written_within(&self, limit: std::time::Duration) -> usize {
+        let written = async {
+            self.execution_trails.written().await;
+            self.storage_trails.written().await;
+        };
+        let _ = tokio::time::timeout(limit, written).await;
+        self.execution_trails.unwritten() + self.storage_trails.unwritten()
     }
 
     /// Publish an MCP event (ADR-033/035)
@@ -1373,11 +1530,53 @@ impl EventBus {
     pub fn publish_relayed(&self, event: DomainEvent, origin: EventOrigin) {
         metrics::counter!("aegis_cluster_events_relayed_in_total", "event_type" => domain_event_type(&event))
             .increment(1);
-        let _ = self.sender.send(BusItem {
-            event,
-            origin: Some(origin),
-            relayed: true,
-        });
+        self.send(event, Some(origin), true);
+    }
+
+    /// Put an event on the ring, and let the oldest go while the bus holds
+    /// more bytes than it may. `false` when nobody listens.
+    fn send(&self, event: DomainEvent, origin: Option<EventOrigin>, relayed: bool) -> bool {
+        if self.sender.receiver_count() == 0 {
+            return false;
+        }
+        let (limit, total) = (self.held.limit, self.held.total.clone());
+        let held = Arc::new(HeldEvent::new(event, limit, total));
+        if held.bytes > limit {
+            warn!(
+                bytes = held.bytes,
+                "An event is larger than the event bus may hold"
+            );
+        }
+        // Kept until the event is on the ring, so that both have one order.
+        let mut oldest_first = self
+            .held
+            .oldest_first
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        oldest_first.push_back(Arc::downgrade(&held));
+        if oldest_first.len() > self.held.places {
+            // One that was read may stand behind one that was not.
+            oldest_first.retain(|held| held.strong_count() > 0);
+        }
+        while let Some(oldest) = oldest_first.front().map(Weak::upgrade) {
+            if let Some(oldest) = oldest {
+                if self.held.total.load(Ordering::SeqCst) <= self.held.limit {
+                    break;
+                }
+                oldest.let_go();
+                metrics::counter!("aegis_event_bus_events_let_go_total").increment(1);
+            }
+            oldest_first.pop_front();
+        }
+        metrics::gauge!("aegis_event_bus_held_bytes")
+            .set(self.held.total.load(Ordering::SeqCst) as f64);
+        self.sender
+            .send(BusItem {
+                held,
+                origin,
+                relayed,
+            })
+            .is_ok()
     }
 
     /// Publish a domain event to all subscribers
@@ -1386,8 +1585,14 @@ impl EventBus {
         metrics::counter!("aegis_event_bus_published_total", "event_type" => event_type)
             .increment(1);
         // Before the broadcast and apart from it: no lag there loses a row.
-        if let DomainEvent::Execution(execution_event) = &event {
-            self.queue_for_trails(execution_event);
+        match (&event, event.execution_id()) {
+            (DomainEvent::Execution(recorded), Some(run)) => {
+                self.execution_trails.put(run.0, recorded);
+            }
+            (DomainEvent::Storage(recorded), _) => {
+                self.storage_trails.put(recorded.raised_by(), recorded);
+            }
+            _ => {}
         }
         let origin = match self.process.get() {
             Some(&(node_id, incarnation)) if relayed_category(&event) => Some(EventOrigin {
@@ -1397,12 +1602,7 @@ impl EventBus {
             }),
             _ => None,
         };
-        let item = BusItem {
-            event,
-            origin,
-            relayed: false,
-        };
-        if self.sender.send(item).is_err() {
+        if !self.send(event, origin, false) {
             metrics::counter!(
                 "aegis_event_bus_delivery_failures_total",
                 "reason" => "no_receivers"
@@ -1411,41 +1611,29 @@ impl EventBus {
         }
     }
 
-    fn queue_for_trails(&self, event: &ExecutionEvent) {
-        let trails = self.trails.read().unwrap_or_else(|e| e.into_inner());
-        for trail in trails.iter() {
-            trail.waiting.fetch_add(1, Ordering::SeqCst);
-            // A send fails only when its receiver was dropped.
-            if trail.queue.send(event.clone()).is_err() {
-                trail.waiting.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
+    /// Every [`ExecutionEvent`] this process publishes from this call on,
+    /// none missed however far the receiver falls behind: they wait in a
+    /// queue of its own, not in the broadcast ring. The runs take turns, and
+    /// each run's events keep their order. The queue refuses none: a run that
+    /// has much on it waits a while instead, in
+    /// [`EventBus::record_execution_event`]. Never a copy relayed from a
+    /// peer. For the persister of the durable trail (ADR-030, ADR-152 D3); a
+    /// view of live events uses [`EventBus::subscribe`].
+    pub fn subscribe_execution_trail(&self) -> TrailReceiver<ExecutionEvent> {
+        self.execution_trails.subscribe()
     }
 
-    /// Every [`ExecutionEvent`] this process publishes from this call on, in
-    /// order, none missed however far the receiver falls behind: they wait in
-    /// a queue of its own, without a bound, not in the broadcast ring. Never
-    /// a copy relayed from a peer. For the persister of the durable trail
-    /// (ADR-030, ADR-152 D3); a view of live events uses
-    /// [`EventBus::subscribe`].
-    pub fn subscribe_execution_trail(&self) -> ExecutionTrailReceiver {
-        let (queue, receiver) = mpsc::unbounded_channel();
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let mut trails = self.trails.write().unwrap_or_else(|e| e.into_inner());
-        trails.retain(|trail| !trail.queue.is_closed());
-        trails.push(ExecutionTrailSender {
-            queue,
-            waiting: waiting.clone(),
-        });
-        ExecutionTrailReceiver { receiver, waiting }
+    /// Every [`StorageEvent`] this process publishes from this call on, as
+    /// [`EventBus::subscribe_execution_trail`] gives the execution events.
+    pub fn subscribe_storage_trail(&self) -> TrailReceiver<StorageEvent> {
+        self.storage_trails.subscribe()
     }
 
     /// Subscribe to all domain events
     /// Returns a receiver that can be used to listen for events
     pub fn subscribe(&self) -> EventReceiver {
-        let receiver = self.sender.subscribe();
         EventReceiver {
-            receiver,
+            reader: self.reader("all").of_this_process(),
             cluster_wide: false,
         }
     }
@@ -1454,7 +1642,7 @@ impl EventBus {
     /// (ADR-152 D3: a cluster-wide subscriber).
     pub fn subscribe_cluster_wide(&self) -> EventReceiver {
         EventReceiver {
-            receiver: self.sender.subscribe(),
+            reader: self.reader("all"),
             cluster_wide: true,
         }
     }
@@ -1463,7 +1651,7 @@ impl EventBus {
     /// with its origin (ADR-152 D3): what the relay streams to peers.
     pub fn subscribe_origin(&self) -> OriginEventReceiver {
         OriginEventReceiver {
-            receiver: self.sender.subscribe(),
+            reader: self.reader("origin").of_this_process(),
         }
     }
 
@@ -1473,9 +1661,8 @@ impl EventBus {
         &self,
         execution_id: crate::domain::execution::ExecutionId,
     ) -> ExecutionEventReceiver {
-        let receiver = self.sender.subscribe();
         ExecutionEventReceiver {
-            receiver,
+            reader: self.reader("filtered").of_execution(execution_id),
             execution_id,
         }
     }
@@ -1486,7 +1673,7 @@ impl EventBus {
         execution_id: crate::domain::execution::ExecutionId,
     ) -> ExecutionDomainEventReceiver {
         ExecutionDomainEventReceiver {
-            receiver: self.sender.subscribe(),
+            reader: self.reader("filtered").of_execution(execution_id),
             execution_id,
         }
     }
@@ -1499,15 +1686,27 @@ impl EventBus {
         id: crate::domain::execution::ExecutionId,
     ) -> WorkflowEventReceiver {
         WorkflowEventReceiver {
-            receiver: self.sender.subscribe(),
+            reader: self.reader("workflow").of_execution(id),
             execution_id: id,
         }
     }
 
     /// Subscribe and filter for specific agent ID
     pub fn subscribe_agent(&self, agent_id: crate::domain::agent::AgentId) -> AgentEventReceiver {
-        let receiver = self.sender.subscribe();
-        AgentEventReceiver { receiver, agent_id }
+        AgentEventReceiver {
+            reader: self.reader("filtered"),
+            agent_id,
+        }
+    }
+
+    fn reader(&self, name: &'static str) -> BusReader {
+        BusReader {
+            ring: self.sender.subscribe(),
+            next: None,
+            name,
+            execution_id: None,
+            relayed: true,
+        }
     }
 
     /// Get the number of active subscribers
@@ -1516,24 +1715,307 @@ impl EventBus {
     }
 }
 
-struct ExecutionTrailSender {
-    queue: mpsc::UnboundedSender<ExecutionEvent>,
-    waiting: Arc<AtomicUsize>,
+/// How many bytes of one run's events may wait on a trail before the run
+/// waits for them to be written.
+const TRAIL_BYTES_OF_ONE: usize = 4 * 1024 * 1024;
+
+/// How many bytes may wait on a trail together. Past that every run waits
+/// that has more than [`TRAIL_BYTES_LET_BY`] on it.
+const TRAIL_BYTES: usize = 64 * 1024 * 1024;
+const TRAIL_BYTES_LET_BY: usize = 64 * 1024;
+
+/// How long a run waits for its events to be written before it goes on: well
+/// under the time after which a file operation is taken for stuck.
+const TRAIL_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a persister waits for one row to be written before it gives the
+/// row up and goes on with the next.
+pub(crate) const TRAIL_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Count and report an event that was not written to its durable trail.
+pub(crate) fn event_not_recorded(trail: &'static str, run: uuid::Uuid, event: &str, reason: &str) {
+    metrics::counter!("aegis_event_trail_rows_lost_total", "trail" => trail).increment(1);
+    error!(
+        trail,
+        execution_id = %run,
+        event,
+        reason,
+        "An event was not written to its durable trail"
+    );
 }
 
-/// The receiver of [`EventBus::subscribe_execution_trail`].
-pub struct ExecutionTrailReceiver {
-    receiver: mpsc::UnboundedReceiver<ExecutionEvent>,
-    waiting: Arc<AtomicUsize>,
+/// The trails of one kind of event, each read by one persister.
+struct Trails<T> {
+    name: &'static str,
+    gauge: &'static str,
+    trails: std::sync::RwLock<Vec<Arc<Trail<T>>>>,
 }
 
-impl ExecutionTrailReceiver {
-    /// The next event, or `None` once the bus is gone and the queue is empty.
-    pub async fn recv(&mut self) -> Option<ExecutionEvent> {
-        let event = self.receiver.recv().await?;
-        let waiting = self.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
-        metrics::gauge!("aegis_event_bus_execution_trail_waiting").set(waiting as f64);
+impl<T> Trails<T> {
+    fn new(name: &'static str, gauge: &'static str) -> Self {
+        Self {
+            name,
+            gauge,
+            trails: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+
+    fn all(&self) -> Vec<Arc<Trail<T>>> {
+        let trails = self.trails.read().unwrap_or_else(|e| e.into_inner());
+        trails.clone()
+    }
+
+    fn subscribe(&self) -> TrailReceiver<T> {
+        let trail = Arc::new(Trail::new());
+        let mut trails = self.trails.write().unwrap_or_else(|e| e.into_inner());
+        trails.retain(|trail| !trail.state().receiver_gone);
+        trails.push(trail.clone());
+        TrailReceiver {
+            trail,
+            name: self.name,
+            gauge: self.gauge,
+        }
+    }
+
+    /// Wait until `run` may go on, for [`TRAIL_WAIT_LIMIT`] at most. Its event
+    /// is on the trail already, so going on before that loses nothing.
+    async fn room_for(&self, run: uuid::Uuid) {
+        let room = async {
+            for trail in self.all() {
+                trail.room_for(run).await;
+            }
+        };
+        if tokio::time::timeout(TRAIL_WAIT_LIMIT, room).await.is_err() {
+            warn!(
+                trail = self.name,
+                execution_id = %run,
+                "A run goes on with many of its events still to be written"
+            );
+        }
+    }
+
+    async fn written(&self) {
+        for trail in self.all() {
+            trail.written().await;
+        }
+    }
+
+    fn unwritten(&self) -> usize {
+        self.all().iter().map(|trail| trail.unwritten()).sum()
+    }
+}
+
+impl<T: Clone + Serialize> Trails<T> {
+    fn put(&self, run: uuid::Uuid, event: &T) {
+        let trails = self.all();
+        if trails.is_empty() {
+            return;
+        }
+        let bytes = size_of_event(event);
+        for trail in trails {
+            if !trail.put(run, event.clone(), bytes) {
+                event_not_recorded(self.name, run, "event", "nothing reads the trail any more");
+            }
+        }
+    }
+}
+
+/// The bus is gone: a receiver reads what waits and then ends.
+impl<T> Drop for Trails<T> {
+    fn drop(&mut self) {
+        for trail in self.all() {
+            trail.state().bus_gone = true;
+            trail.queued.notify_one();
+        }
+    }
+}
+
+/// A queue in which the runs take turns, one event each, so that a run with
+/// many events delays itself and not the others.
+struct Trail<T> {
+    state: Mutex<TrailState<T>>,
+    queued: Notify,
+    taken: Notify,
+}
+
+struct TrailState<T> {
+    of_one: HashMap<uuid::Uuid, WaitingEvents<T>>,
+    /// Each run of `of_one` once, the next to be read first.
+    turns: VecDeque<uuid::Uuid>,
+    events: usize,
+    bytes: usize,
+    /// Whether the event taken last is still being written: until its
+    /// receiver asks for the next.
+    writing: bool,
+    bus_gone: bool,
+    receiver_gone: bool,
+}
+
+/// One run's events on a trail, each with its bytes, and those together.
+struct WaitingEvents<T> {
+    events: VecDeque<(T, usize)>,
+    bytes: usize,
+}
+
+impl<T> Trail<T> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TrailState {
+                of_one: HashMap::new(),
+                turns: VecDeque::new(),
+                events: 0,
+                bytes: 0,
+                writing: false,
+                bus_gone: false,
+                receiver_gone: false,
+            }),
+            queued: Notify::new(),
+            taken: Notify::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, TrailState<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `false` when nothing reads the trail any more.
+    fn put(&self, run: uuid::Uuid, event: T, bytes: usize) -> bool {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if state.receiver_gone {
+            return false;
+        }
+        let waiting = state.of_one.entry(run).or_insert_with(|| {
+            state.turns.push_back(run);
+            WaitingEvents {
+                events: VecDeque::new(),
+                bytes: 0,
+            }
+        });
+        waiting.events.push_back((event, bytes));
+        waiting.bytes += bytes;
+        state.events += 1;
+        state.bytes += bytes;
+        drop(guard);
+        self.queued.notify_one();
+        true
+    }
+
+    /// The first event of the run whose turn it is.
+    fn take(&self) -> Option<T> {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let Some(run) = state.turns.pop_front() else {
+            state.writing = false;
+            drop(guard);
+            self.taken.notify_waiters();
+            return None;
+        };
+        let waiting = state.of_one.get_mut(&run)?;
+        let (event, bytes) = waiting.events.pop_front()?;
+        waiting.bytes -= bytes;
+        if waiting.events.is_empty() {
+            state.of_one.remove(&run);
+        } else {
+            state.turns.push_back(run);
+        }
+        state.writing = true;
+        state.events -= 1;
+        state.bytes -= bytes;
+        drop(guard);
+        self.taken.notify_waiters();
         Some(event)
+    }
+
+    fn is_full_for(&self, run: uuid::Uuid) -> bool {
+        let state = self.state();
+        let own = state.of_one.get(&run).map_or(0, |waiting| waiting.bytes);
+        own >= TRAIL_BYTES_OF_ONE || (state.bytes >= TRAIL_BYTES && own > TRAIL_BYTES_LET_BY)
+    }
+
+    async fn room_for(&self, run: uuid::Uuid) {
+        loop {
+            // Made before the look, so that no event taken after it is missed.
+            let taken = self.taken.notified();
+            if !self.is_full_for(run) {
+                return;
+            }
+            taken.await;
+        }
+    }
+
+    /// Wait until every event on the trail is written.
+    async fn written(&self) {
+        loop {
+            // Made before the look, as in `room_for`.
+            let taken = self.taken.notified();
+            if self.unwritten() == 0 {
+                return;
+            }
+            taken.await;
+        }
+    }
+
+    fn unwritten(&self) -> usize {
+        let state = self.state();
+        state.events + usize::from(state.writing)
+    }
+
+    /// Nothing reads the trail any more: nobody waits for it. How many events
+    /// were still to be read.
+    fn receiver_is_gone(&self) -> usize {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let unread = std::mem::take(&mut state.events);
+        state.receiver_gone = true;
+        state.writing = false;
+        state.bytes = 0;
+        state.of_one.clear();
+        state.turns.clear();
+        drop(guard);
+        self.taken.notify_waiters();
+        unread
+    }
+}
+
+/// The receiver of [`EventBus::subscribe_execution_trail`] and
+/// [`EventBus::subscribe_storage_trail`].
+pub struct TrailReceiver<T> {
+    trail: Arc<Trail<T>>,
+    name: &'static str,
+    gauge: &'static str,
+}
+
+impl<T> TrailReceiver<T> {
+    /// The next event, or `None` once the bus is gone and the queue is empty.
+    pub async fn recv(&mut self) -> Option<T> {
+        loop {
+            // Read before the queue: what the bus put there last is not missed.
+            let bus_gone = self.trail.state().bus_gone;
+            if let Some(event) = self.trail.take() {
+                metrics::gauge!(self.gauge).set(self.trail.state().events as f64);
+                return Some(event);
+            }
+            if bus_gone {
+                return None;
+            }
+            self.trail.queued.notified().await;
+        }
+    }
+}
+
+impl<T> Drop for TrailReceiver<T> {
+    fn drop(&mut self) {
+        let unread = self.trail.receiver_is_gone();
+        if unread > 0 {
+            metrics::counter!("aegis_event_trail_rows_lost_total", "trail" => self.name)
+                .increment(unread as u64);
+            error!(
+                trail = %self.name,
+                unread,
+                "Nothing writes a durable trail any more, and events were still waiting"
+            );
+        }
     }
 }
 
@@ -1546,15 +2028,115 @@ fn lagged(receiver: &'static str, missed: u64) -> EventBusError {
     EventBusError::Lagged(missed)
 }
 
+/// Reads the ring for every kind of receiver.
+struct BusReader {
+    ring: broadcast::Receiver<BusItem>,
+    /// Taken from the ring while counting missed events, and still to read.
+    next: Option<BusItem>,
+    name: &'static str,
+    /// The one run whose missed events the receiver is told of, if any.
+    execution_id: Option<ExecutionId>,
+    /// Whether it is told of missed events that came from a peer.
+    relayed: bool,
+}
+
+/// An event read from the ring.
+struct ReadItem {
+    event: Arc<DomainEvent>,
+    origin: Option<EventOrigin>,
+    relayed: bool,
+}
+
+impl BusReader {
+    fn of_execution(self, execution_id: ExecutionId) -> Self {
+        Self {
+            execution_id: Some(execution_id),
+            ..self
+        }
+    }
+
+    fn of_this_process(self) -> Self {
+        Self {
+            relayed: false,
+            ..self
+        }
+    }
+
+    async fn recv(&mut self) -> Result<ReadItem, EventBusError> {
+        loop {
+            let item = match self.next.take() {
+                Some(item) => item,
+                None => self.ring.recv().await.map_err(|e| match e {
+                    broadcast::error::RecvError::Closed => EventBusError::Closed,
+                    broadcast::error::RecvError::Lagged(n) => lagged(self.name, n),
+                })?,
+            };
+            if let Some(read) = self.read(item) {
+                return read;
+            }
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<ReadItem, EventBusError> {
+        loop {
+            let item = match self.next.take() {
+                Some(item) => item,
+                None => self.ring.try_recv().map_err(|e| match e {
+                    broadcast::error::TryRecvError::Empty => EventBusError::Empty,
+                    broadcast::error::TryRecvError::Closed => EventBusError::Closed,
+                    broadcast::error::TryRecvError::Lagged(n) => lagged(self.name, n),
+                })?,
+            };
+            if let Some(read) = self.read(item) {
+                return read;
+            }
+        }
+    }
+
+    /// The event of `item`. When it was let go, `Lagged` with the number of
+    /// events missed in a row, or `None` when it does not concern this
+    /// receiver.
+    fn read(&mut self, item: BusItem) -> Option<Result<ReadItem, EventBusError>> {
+        if let Some(event) = item.held.read() {
+            return Some(Ok(ReadItem {
+                event,
+                origin: item.origin,
+                relayed: item.relayed,
+            }));
+        }
+        if !self.concerns(&item) {
+            return None;
+        }
+        let mut missed = 1;
+        loop {
+            match self.ring.try_recv() {
+                Ok(item) if item.held.read().is_some() => {
+                    self.next = Some(item);
+                    break;
+                }
+                Ok(item) => missed += u64::from(self.concerns(&item)),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => missed += n,
+                Err(_) => break,
+            }
+        }
+        Some(Err(lagged(self.name, missed)))
+    }
+
+    fn concerns(&self, item: &BusItem) -> bool {
+        (self.relayed || !item.relayed)
+            && (self.execution_id.is_none() || self.execution_id == item.held.execution_id)
+    }
+}
+
 /// Receiver for all domain events
 pub struct EventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
     cluster_wide: bool,
 }
 
 /// The relayed-category events this process originates (ADR-152 D3).
 pub struct OriginEventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
 }
 
 impl OriginEventReceiver {
@@ -1562,12 +2144,9 @@ impl OriginEventReceiver {
     /// the relay closes its stream and the peer resynchronises.
     pub async fn recv(&mut self) -> Result<(EventOrigin, DomainEvent), EventBusError> {
         loop {
-            let item = self.receiver.recv().await.map_err(|e| match e {
-                broadcast::error::RecvError::Closed => EventBusError::Closed,
-                broadcast::error::RecvError::Lagged(n) => lagged("origin", n),
-            })?;
+            let item = self.reader.recv().await?;
             if let (false, Some(origin)) = (item.relayed, item.origin) {
-                return Ok((origin, item.event));
+                return Ok((origin, Arc::unwrap_or_clone(item.event)));
             }
         }
     }
@@ -1577,12 +2156,9 @@ impl EventReceiver {
     /// Receive the next event (blocks until event is available)
     pub async fn recv(&mut self) -> Result<DomainEvent, EventBusError> {
         loop {
-            let item = self.receiver.recv().await.map_err(|e| match e {
-                broadcast::error::RecvError::Closed => EventBusError::Closed,
-                broadcast::error::RecvError::Lagged(n) => lagged("all", n),
-            })?;
+            let item = self.reader.recv().await?;
             if self.cluster_wide || !item.relayed {
-                return Ok(item.event);
+                return Ok(Arc::unwrap_or_clone(item.event));
             }
         }
     }
@@ -1590,13 +2166,9 @@ impl EventReceiver {
     /// Try to receive an event without blocking
     pub fn try_recv(&mut self) -> Result<DomainEvent, EventBusError> {
         loop {
-            let item = self.receiver.try_recv().map_err(|e| match e {
-                broadcast::error::TryRecvError::Empty => EventBusError::Empty,
-                broadcast::error::TryRecvError::Closed => EventBusError::Closed,
-                broadcast::error::TryRecvError::Lagged(n) => lagged("all", n),
-            })?;
+            let item = self.reader.try_recv()?;
             if self.cluster_wide || !item.relayed {
-                return Ok(item.event);
+                return Ok(Arc::unwrap_or_clone(item.event));
             }
         }
     }
@@ -1604,31 +2176,23 @@ impl EventReceiver {
 
 /// Receiver for execution-specific events (filtered)
 pub struct ExecutionEventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
     execution_id: crate::domain::execution::ExecutionId,
 }
 
 /// Receiver for all domain events correlated to a specific execution.
 pub struct ExecutionDomainEventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
     execution_id: crate::domain::execution::ExecutionId,
 }
 
 impl ExecutionDomainEventReceiver {
     pub async fn recv(&mut self) -> Result<DomainEvent, EventBusError> {
         loop {
-            let event = self
-                .receiver
-                .recv()
-                .await
-                .map_err(|e| match e {
-                    broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
-                })?
-                .event;
+            let event = self.reader.recv().await?.event;
 
             if event.execution_id() == Some(self.execution_id) {
-                return Ok(event);
+                return Ok(Arc::unwrap_or_clone(event));
             }
         }
     }
@@ -1639,20 +2203,12 @@ impl ExecutionEventReceiver {
     /// Filters out events from other executions
     pub async fn recv(&mut self) -> Result<ExecutionEvent, EventBusError> {
         loop {
-            let event = self
-                .receiver
-                .recv()
-                .await
-                .map_err(|e| match e {
-                    broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
-                })?
-                .event;
+            let event = self.reader.recv().await?.event;
 
             // Filter for execution events matching our ID
-            if let DomainEvent::Execution(exec_event) = event {
-                if self.matches_execution(&exec_event) {
-                    return Ok(exec_event);
+            if let DomainEvent::Execution(exec_event) = event.as_ref() {
+                if self.matches_execution(exec_event) {
+                    return Ok(exec_event.clone());
                 }
             }
             // Continue loop if event doesn't match
@@ -1741,7 +2297,7 @@ impl ExecutionEventReceiver {
 
 /// Filtered receiver for workflow-execution–scoped domain events.
 pub struct WorkflowEventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
     execution_id: crate::domain::execution::ExecutionId,
 }
 
@@ -1750,22 +2306,14 @@ impl WorkflowEventReceiver {
     /// Filters out events from other executions and non-workflow events.
     pub async fn recv(&mut self) -> Result<crate::domain::events::WorkflowEvent, EventBusError> {
         loop {
-            match self.receiver.recv().await {
-                Ok(BusItem {
-                    event: DomainEvent::Workflow(ev),
-                    ..
-                }) => {
-                    if self.matches_execution(&ev) {
-                        return Ok(ev);
-                    }
-                }
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    lagged("workflow", n);
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(EventBusError::Closed);
+            let event = match self.reader.recv().await {
+                Ok(item) => item.event,
+                Err(EventBusError::Lagged(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if let DomainEvent::Workflow(ev) = event.as_ref() {
+                if self.matches_execution(ev) {
+                    return Ok(ev.clone());
                 }
             }
         }
@@ -1793,7 +2341,7 @@ impl WorkflowEventReceiver {
 
 /// Receiver for agent-specific events (filtered)
 pub struct AgentEventReceiver {
-    receiver: broadcast::Receiver<BusItem>,
+    reader: BusReader,
     agent_id: crate::domain::agent::AgentId,
 }
 
@@ -1801,18 +2349,10 @@ impl AgentEventReceiver {
     /// Receive the next event for the specified agent ID
     pub async fn recv(&mut self) -> Result<DomainEvent, EventBusError> {
         loop {
-            let event = self
-                .receiver
-                .recv()
-                .await
-                .map_err(|e| match e {
-                    broadcast::error::RecvError::Closed => EventBusError::Closed,
-                    broadcast::error::RecvError::Lagged(n) => lagged("filtered", n),
-                })?
-                .event;
+            let event = self.reader.recv().await?.event;
 
             if self.matches_agent(&event) {
-                return Ok(event);
+                return Ok(Arc::unwrap_or_clone(event));
             }
         }
     }
@@ -1990,6 +2530,276 @@ mod tests {
             }
         }
         assert_eq!(reasons, ["one", "two", "three"]);
+    }
+
+    fn failed_in(execution_id: ExecutionId, bytes: usize) -> ExecutionEvent {
+        ExecutionEvent::ExecutionFailed {
+            execution_id,
+            agent_id: AgentId::new(),
+            reason: "x".repeat(bytes),
+            total_iterations: 1,
+            failed_at: Utc::now(),
+        }
+    }
+
+    fn held_by(event_bus: &EventBus) -> usize {
+        event_bus.held.total.load(Ordering::SeqCst)
+    }
+
+    /// A receiver that stopped reading keeps no more bytes than the bus may
+    /// hold: it misses the oldest events and is told how many, once.
+    #[tokio::test]
+    async fn a_receiver_that_stopped_reading_misses_the_oldest_and_is_told() {
+        let event_bus = EventBus::with_held_bytes(64, 1_000_000);
+        let run = ExecutionId::new();
+        let mut receiver = event_bus.subscribe_execution(run);
+        for _ in 0..8 {
+            event_bus.publish_execution_event(failed_in(run, 250_000));
+            assert!(held_by(&event_bus) <= 1_000_000);
+        }
+
+        let first = receiver.recv().await;
+        assert!(
+            matches!(first, Err(EventBusError::Lagged(5))),
+            "expected five missed events, got {first:?}"
+        );
+        for _ in 0..3 {
+            assert!(receiver.recv().await.is_ok());
+        }
+        assert_eq!(held_by(&event_bus), 0, "all were read, none is held");
+    }
+
+    fn written(execution_id: ExecutionId, bytes: u64) -> StorageEvent {
+        StorageEvent::FileWritten {
+            execution_id: Some(execution_id),
+            workflow_execution_id: None,
+            user_id: None,
+            volume_id: crate::domain::volume::VolumeId::new(),
+            path: "/notes.txt".to_string(),
+            offset: 0,
+            bytes_written: bytes,
+            duration_ms: 1,
+            written_at: Utc::now(),
+            caller_node_id: None,
+            host_node_id: None,
+            transport: None,
+        }
+    }
+
+    /// The storage trail's receiver misses nothing a ring of one event would
+    /// have dropped.
+    #[tokio::test]
+    async fn the_storage_trail_misses_nothing() {
+        let event_bus = EventBus::new(1);
+        let mut trail = event_bus.subscribe_storage_trail();
+        for bytes in 1..=3 {
+            event_bus.publish_storage_event(written(ExecutionId::new(), bytes));
+        }
+        drop(event_bus);
+
+        let mut sizes = Vec::new();
+        while let Some(event) = trail.recv().await {
+            if let StorageEvent::FileWritten { bytes_written, .. } = event {
+                sizes.push(bytes_written);
+            }
+        }
+        assert_eq!(sizes, [1, 2, 3]);
+    }
+
+    /// A run with much still to be written waits until it is, another run
+    /// does not, and the event it waits after is on the trail already.
+    #[tokio::test]
+    async fn a_run_waits_for_its_own_events_to_be_written() {
+        const SOON: std::time::Duration = std::time::Duration::from_millis(100);
+        let event_bus = EventBus::new(16);
+        let mut trail = event_bus.subscribe_execution_trail();
+        let (large, small) = (ExecutionId::new(), ExecutionId::new());
+
+        let recorded = event_bus.record_execution_event(failed_in(large, TRAIL_BYTES_OF_ONE));
+        assert!(
+            tokio::time::timeout(SOON, recorded).await.is_err(),
+            "the run went on with its events still to be written"
+        );
+        let recorded = event_bus.record_execution_event(failed_in(small, 3));
+        assert!(
+            tokio::time::timeout(SOON, recorded).await.is_ok(),
+            "another run waited too"
+        );
+
+        assert!(trail.recv().await.is_some());
+        let recorded = event_bus.record_execution_event(failed_in(large, 3));
+        assert!(
+            tokio::time::timeout(SOON, recorded).await.is_ok(),
+            "the run waited with its events written"
+        );
+        assert!(trail.recv().await.is_some());
+        assert!(trail.recv().await.is_some());
+    }
+
+    /// Each run has its turn, and its own events keep their order.
+    #[test]
+    fn a_run_with_many_events_does_not_keep_another_from_its_turn() {
+        let trail = Trail::new();
+        let (many, one) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for event in 1..=3 {
+            assert!(trail.put(many, event, 10));
+        }
+        assert!(trail.put(one, 4, 10));
+
+        let taken: Vec<i32> = std::iter::from_fn(|| trail.take()).collect();
+        assert_eq!(taken, [1, 4, 2, 3]);
+        assert!(trail.state().of_one.is_empty());
+        assert_eq!(trail.state().bytes, 0);
+    }
+
+    /// A server that stops waits for the rows still to be written, the one
+    /// being written with them.
+    #[tokio::test]
+    async fn a_stopping_server_waits_until_the_trails_are_written() {
+        const SOON: std::time::Duration = std::time::Duration::from_millis(100);
+        let event_bus = EventBus::new(16);
+        let mut trail = event_bus.subscribe_storage_trail();
+        assert_eq!(event_bus.trails_written_within(SOON).await, 0);
+        event_bus.publish_storage_event(written(ExecutionId::new(), 1));
+        assert_eq!(event_bus.trails_written_within(SOON).await, 1);
+
+        assert!(trail.recv().await.is_some());
+        assert_eq!(event_bus.trails_written_within(SOON).await, 1);
+        let next = tokio::spawn(async move { trail.recv().await });
+        assert_eq!(event_bus.trails_written_within(SOON).await, 0);
+        next.abort();
+    }
+
+    /// Nobody waits for a trail that nothing reads.
+    #[tokio::test]
+    async fn a_run_does_not_wait_for_a_receiver_that_is_gone() {
+        let trail = Arc::new(Trail::new());
+        let run = uuid::Uuid::new_v4();
+        assert!(trail.put(run, 1, TRAIL_BYTES_OF_ONE));
+        let waits = tokio::spawn({
+            let trail = trail.clone();
+            async move { trail.room_for(run).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waits.is_finished());
+
+        assert_eq!(trail.receiver_is_gone(), 1, "one event was still to read");
+        assert!(waits.await.is_ok());
+        assert!(!trail.put(run, 2, 10));
+    }
+
+    /// With the trail full, the runs that filled it wait and one with little
+    /// on it does not.
+    #[test]
+    fn a_full_trail_holds_up_the_runs_that_filled_it() {
+        let trail = Trail::new();
+        let each = TRAIL_BYTES_OF_ONE / 2;
+        let large: Vec<uuid::Uuid> = (0..TRAIL_BYTES / each)
+            .map(|_| uuid::Uuid::new_v4())
+            .collect();
+        for run in &large[1..] {
+            trail.put(*run, 1, each);
+        }
+        assert!(!trail.is_full_for(large[1]));
+        trail.put(large[0], 1, each);
+        assert!(trail.is_full_for(large[1]));
+
+        let small = uuid::Uuid::new_v4();
+        trail.put(small, 1, 1_000);
+        assert!(!trail.is_full_for(small));
+    }
+
+    /// A run does not wait without end for events that nothing writes: the
+    /// file system it works in would be taken for stuck.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_goes_on_after_a_while_with_its_events_still_to_be_written() {
+        const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+        let event_bus = EventBus::new(16);
+        let mut trail = event_bus.subscribe_execution_trail();
+        let run = ExecutionId::new();
+        for _ in 0..2 {
+            let recorded = event_bus.record_execution_event(failed_in(run, TRAIL_BYTES_OF_ONE));
+            assert!(
+                tokio::time::timeout(LONG, recorded).await.is_ok(),
+                "the run still waits"
+            );
+        }
+        for _ in 0..2 {
+            assert!(trail.recv().await.is_some(), "an event was lost");
+        }
+    }
+
+    /// A receiver that keeps one event and reads no more does not keep the
+    /// places of the events that came after it.
+    #[tokio::test]
+    async fn an_event_that_stays_unread_keeps_no_place_for_the_later_ones() {
+        let event_bus = EventBus::with_held_bytes(16, 1_000_000);
+        let mut receiver = event_bus.subscribe();
+        for _ in 0..5 {
+            event_bus.publish_execution_event(failed_in(ExecutionId::new(), 250_000));
+        }
+        // It has the third in its hand once it was told of the first two.
+        let first = receiver.recv().await;
+        assert!(
+            matches!(first, Err(EventBusError::Lagged(2))),
+            "expected two missed events, got {first:?}"
+        );
+        for _ in 0..1_000 {
+            event_bus.publish_execution_event(failed("later"));
+        }
+
+        let places = event_bus.held.oldest_first.lock().unwrap().len();
+        assert!(places <= 32, "{places} places for a ring of 16");
+        assert!(receiver.recv().await.is_ok());
+    }
+
+    /// A value of many small parts takes far more memory than its JSON has
+    /// bytes.
+    #[test]
+    fn the_parts_of_a_json_value_are_counted() {
+        let objects = serde_json::Value::from(vec![serde_json::json!({"a": 1}); 1_000]);
+        assert!(size_of_event(&objects) >= 600 * 1_000);
+        let numbers = serde_json::Value::from(vec![1; 10_000]);
+        assert!(size_of_event(&numbers) >= 32 * 10_000);
+    }
+
+    /// What one run's events push out is no gap in the events of another.
+    #[tokio::test]
+    async fn a_run_is_told_of_its_own_missed_events_only() {
+        let event_bus = EventBus::with_held_bytes(64, 1_000_000);
+        let (loud, quiet) = (ExecutionId::new(), ExecutionId::new());
+        let mut receiver = event_bus.subscribe_execution(quiet);
+        for _ in 0..8 {
+            event_bus.publish_execution_event(failed_in(loud, 250_000));
+        }
+        event_bus.publish_execution_event(failed_in(quiet, 3));
+
+        let received = receiver.recv().await;
+        assert!(
+            matches!(
+                &received,
+                Ok(ExecutionEvent::ExecutionFailed { reason, .. }) if reason == "xxx"
+            ),
+            "expected the quiet run's event, got {received:?}"
+        );
+    }
+
+    /// An event larger than all the bus may hold is not held, and pushes out
+    /// no other.
+    #[tokio::test]
+    async fn an_event_larger_than_the_limit_pushes_out_no_other() {
+        let event_bus = EventBus::with_held_bytes(64, 1_000_000);
+        let mut receiver = event_bus.subscribe();
+        event_bus.publish_execution_event(failed("before"));
+        event_bus.publish_execution_event(failed_in(ExecutionId::new(), 2_000_000));
+        assert!(held_by(&event_bus) <= 1_000_000);
+
+        assert!(receiver.recv().await.is_ok());
+        let second = receiver.recv().await;
+        assert!(
+            matches!(second, Err(EventBusError::Lagged(1))),
+            "expected one missed event, got {second:?}"
+        );
     }
 
     #[tokio::test]

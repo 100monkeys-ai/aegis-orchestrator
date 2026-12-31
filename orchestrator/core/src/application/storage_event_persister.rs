@@ -21,10 +21,10 @@
 
 use crate::application::nfs_gateway::NfsVolumeRegistry;
 use crate::domain::repository::StorageEventRepository;
-use crate::infrastructure::event_bus::{DomainEvent, EventBus};
+use crate::infrastructure::event_bus::{event_not_recorded, EventBus, TRAIL_WRITE_LIMIT};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::info;
 
 // ============================================================================
 // Service
@@ -32,8 +32,10 @@ use tracing::{debug, error, info, warn};
 
 /// Application service that persists storage events to database
 ///
-/// Runs as a background task consuming events from the event bus.
-/// Never crashes the orchestrator - all errors are logged and ignored.
+/// Runs as a background task that reads the event bus's storage trail, a
+/// queue apart from the broadcast ring, so a burst or a slow database delays
+/// rows and drops none. An event that could not be written is counted and
+/// logged as an error, and the task goes on.
 pub struct StorageEventPersister {
     repository: Arc<dyn StorageEventRepository>,
     event_bus: Arc<EventBus>,
@@ -86,81 +88,23 @@ impl StorageEventPersister {
     pub fn start(self: Arc<Self>) -> JoinHandle<()> {
         info!("Starting storage event persister background task");
 
+        // Subscribe before the task is spawned, so an event published right
+        // after `start` returns is received.
+        let mut receiver = self.event_bus.subscribe_storage_trail();
         tokio::spawn(async move {
-            let mut receiver = self.event_bus.subscribe();
-            let mut events_processed = 0u64;
-            let mut errors_encountered = 0u64;
-
-            loop {
-                match receiver.recv().await {
-                    Ok(DomainEvent::Storage(storage_event)) => {
-                        events_processed += 1;
-
-                        // Log every 100 events for observability
-                        if events_processed.is_multiple_of(100) {
-                            debug!(
-                                "Storage event persister processed {} events ({} errors)",
-                                events_processed, errors_encountered
-                            );
-                        }
-
-                        // Persist to database
-                        if let Err(e) = self.persist(&storage_event).await {
-                            errors_encountered += 1;
-                            error!(
-                                event = ?storage_event,
-                                error = ?e,
-                                "Failed to persist storage event to database"
-                            );
-
-                            // Log warning every 10 errors to avoid spam
-                            if errors_encountered.is_multiple_of(10) {
-                                warn!(
-                                    "Storage event persistence has failed {} times",
-                                    errors_encountered
-                                );
-                            }
-                        }
-                    }
-                    Ok(_other_event) => {
-                        // Ignore non-storage events
-                        continue;
-                    }
-                    Err(e) => {
-                        match e {
-                            crate::infrastructure::event_bus::EventBusError::Closed => {
-                                info!(
-                                    "Event bus closed, shutting down storage event persister \
-                                     (processed {} events, {} errors)",
-                                    events_processed, errors_encountered
-                                );
-                                break;
-                            }
-                            crate::infrastructure::event_bus::EventBusError::Lagged(n) => {
-                                warn!(
-                                    "Storage event persister lagged by {} events, \
-                                     some audit trail data may be lost",
-                                    n
-                                );
-                                // Continue processing, don't crash
-                            }
-                            _ => {
-                                error!(
-                                    error = ?e,
-                                    "Unexpected error receiving event from bus"
-                                );
-                                // Continue processing, don't crash
-                            }
-                        }
-                    }
-                }
+            // One row after the other: nothing else limits how fast the rows
+            // of all runs together are added.
+            while let Some(event) = receiver.recv().await {
+                let written = tokio::time::timeout(TRAIL_WRITE_LIMIT, self.persist(&event)).await;
+                let reason = match written {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => format!("not written within {TRAIL_WRITE_LIMIT:?}"),
+                };
+                let what = format!("{event:?}");
+                event_not_recorded("storage", event.raised_by(), &what, &reason);
             }
-
-            info!(
-                "Storage event persister shut down gracefully \
-                 (processed {} events, {} errors)",
-                events_processed, errors_encountered
-            );
+            info!("Event bus closed, storage event persister shut down");
         })
     }
 }
@@ -332,6 +276,33 @@ mod tests {
             host_node_id: None,
             transport: None,
         }
+    }
+
+    /// A burst larger than the bus's ring is saved whole and in order. The
+    /// test's one thread publishes all of it before the persister runs.
+    #[tokio::test]
+    async fn every_event_of_a_burst_larger_than_the_bus_is_saved() {
+        let event_bus = Arc::new(EventBus::new(4));
+        let owners = Arc::new(Owners::default());
+        let persister = Arc::new(StorageEventPersister::new(
+            owners.clone(),
+            event_bus.clone(),
+        ));
+        let _handle = persister.start();
+
+        let runs: Vec<ExecutionId> = (0..50).map(|_| ExecutionId::new()).collect();
+        for run in &runs {
+            event_bus.publish_storage_event(written(*run));
+        }
+        for _ in 0..100 {
+            if owners.executions.lock().len() == runs.len() {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+
+        let saved: Vec<Option<ExecutionId>> = owners.executions.lock().clone();
+        assert_eq!(saved, runs.into_iter().map(Some).collect::<Vec<_>>());
     }
 
     /// `storage-faults` (b): a git step's events were saved as an

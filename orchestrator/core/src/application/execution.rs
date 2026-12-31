@@ -11639,20 +11639,20 @@ impl SupervisorObserver for ExecutionMonitor {
         }
         // Emit Event
         self.event_bus
-            .publish_execution_event(ExecutionEvent::IterationStarted {
+            .record_execution_event(ExecutionEvent::IterationStarted {
                 execution_id: self.execution_id,
                 agent_id: self.agent_id,
                 iteration_number: iteration,
                 action: action.to_string(),
                 started_at: now,
-            });
+            })
+            .await;
     }
 
     async fn on_console_output(&self, iteration: u8, stream: &str, content: &str) {
         let now = Utc::now();
-        // Streams live to user but doesn't persist (stored in validation_results instead)
         self.event_bus
-            .publish_execution_event(ExecutionEvent::ConsoleOutput {
+            .record_execution_event(ExecutionEvent::ConsoleOutput {
                 execution_id: self.execution_id,
                 agent_id: self.agent_id,
                 iteration_number: iteration,
@@ -11663,7 +11663,8 @@ impl SupervisorObserver for ExecutionMonitor {
                     content.to_string()
                 },
                 timestamp: now,
-            });
+            })
+            .await;
     }
 
     async fn on_iteration_complete(&self, iteration: u8, output: &str, _exit_code: i64) {
@@ -14874,7 +14875,7 @@ impl ExecutionService for StandardExecutionService {
             match receiver.recv().await {
                 Ok(event) => Some((Ok(event), receiver)),
                 Err(EventBusError::Closed) => None,
-                Err(e) => Some((Err(anyhow!("Event bus error: {e}")), receiver)),
+                Err(e) => Some((Err(anyhow::Error::new(e)), receiver)),
             }
         });
 
@@ -15758,7 +15759,7 @@ impl ExecutionService for StandardExecutionService {
     }
 
     async fn record_execution_event(&self, event: ExecutionEvent) {
-        self.event_bus.publish_execution_event(event);
+        self.event_bus.record_execution_event(event).await;
     }
 }
 

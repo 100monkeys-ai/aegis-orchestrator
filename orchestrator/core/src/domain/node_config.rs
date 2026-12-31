@@ -1828,7 +1828,8 @@ pub struct ClusterMembershipConfig {
 
 /// After the drain, how long a stopping node has to end the executions left.
 pub const END_LEFT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
-/// Then, how long to store the files its write-back queues still hold.
+/// Then, how long to store the files its write-back queues still hold, and in
+/// the same time the events not yet written to their durable trails.
 pub const STORE_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
 /// Then, how long to hand its duties over to its peers.
 pub const HAND_OVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);

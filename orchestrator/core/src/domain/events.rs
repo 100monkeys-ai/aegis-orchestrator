@@ -377,6 +377,72 @@ impl StorageEvent {
         }
     }
 
+    /// The run the event was raised under, an execution's or a workflow's, or
+    /// the volume when it names no run.
+    pub fn raised_by(&self) -> uuid::Uuid {
+        let (workflow_execution_id, volume_id) = match self {
+            StorageEvent::FileOpened {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FileRead {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FileWritten {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FileClosed {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::DirectoryListed {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FileCreated {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FileDeleted {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::FilesystemPolicyViolation {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::QuotaExceeded {
+                workflow_execution_id,
+                volume_id,
+                ..
+            }
+            | StorageEvent::UnauthorizedVolumeAccess {
+                workflow_execution_id,
+                volume_id,
+                ..
+            } => (*workflow_execution_id, Some(volume_id.0)),
+            StorageEvent::PathTraversalBlocked {
+                workflow_execution_id,
+                ..
+            } => (*workflow_execution_id, None),
+        };
+        self.execution_id()
+            .map(|id| id.0)
+            .or(workflow_execution_id)
+            .or(volume_id)
+            .unwrap_or_default()
+    }
+
     /// The transport frontend the operation arrived over, when it came
     /// through a mount.
     pub fn transport(&self) -> Option<TransportType> {

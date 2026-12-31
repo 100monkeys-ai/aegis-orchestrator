@@ -755,78 +755,15 @@ impl AegisRuntime for AegisRuntimeService {
                 Ok(execution_id) => {
                     // Stream execution events
                     match execution_service.stream_execution(execution_id).await {
-                        Ok(mut stream) => {
-                            use futures::StreamExt;
-                            let mut terminal_sent = false;
-                            let mut terminal_poll =
-                                tokio::time::interval(std::time::Duration::from_millis(
-                                    EXECUTION_TERMINAL_POLL_INTERVAL_MS,
-                                ));
-
-                            loop {
-                                tokio::select! {
-                                    event_result = stream.next() => {
-                                        match event_result {
-                                            Some(Ok(domain_event)) => {
-                                                // Convert domain event to protobuf event
-                                                if let Some(pb_event) = convert_domain_event_to_proto(
-                                                    domain_event,
-                                                    execution_id,
-                                                ) {
-                                                    terminal_sent = is_terminal_proto_event(&pb_event);
-                                                    if tx_clone.send(Ok(pb_event)).await.is_err() {
-                                                        break; // Client disconnected
-                                                    }
-                                                    if terminal_sent {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Some(Err(e)) => {
-                                                let _ = tx_clone
-                                                    .send(Ok(ExecutionEvent {
-                                                        event: Some(
-                                                            execution_event::Event::ExecutionFailed(
-                                                                ExecutionFailed {
-                                                                    execution_id: execution_id.to_string(),
-                                                                    reason: e.to_string(),
-                                                                    total_iterations: 0,
-                                                                    failed_at: Utc::now().to_rfc3339(),
-                                                                },
-                                                            ),
-                                                        ),
-                                                    }))
-                                                    .await;
-                                                break;
-                                            }
-                                            None => {
-                                                if !terminal_sent {
-                                                    let _ = send_persisted_terminal_event(
-                                                        &*execution_service,
-                                                        &tenant_id,
-                                                        execution_id,
-                                                        &tx_clone,
-                                                    )
-                                                    .await;
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    _ = terminal_poll.tick(), if !terminal_sent => {
-                                        if send_persisted_terminal_event(
-                                            &*execution_service,
-                                            &tenant_id,
-                                            execution_id,
-                                            &tx_clone,
-                                        )
-                                        .await
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                        Ok(stream) => {
+                            forward_execution_events(
+                                stream,
+                                &*execution_service,
+                                &tenant_id,
+                                execution_id,
+                                &tx_clone,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             let _ = tx_clone
@@ -2416,6 +2353,88 @@ fn is_terminal_proto_event(event: &ExecutionEvent) -> bool {
     )
 }
 
+/// Whether an error of a run's event stream says that events were missed,
+/// and nothing about the run.
+fn events_were_missed(e: &anyhow::Error) -> bool {
+    use crate::infrastructure::event_bus::EventBusError;
+    matches!(
+        e.downcast_ref::<EventBusError>(),
+        Some(EventBusError::Lagged(_))
+    )
+}
+
+/// Send a run's events to the caller until its end, which is read from the
+/// run's record when the events do not bring it.
+async fn forward_execution_events(
+    mut stream: impl futures::Stream<Item = anyhow::Result<crate::domain::events::ExecutionEvent>>
+        + Unpin,
+    execution_service: &dyn ExecutionService,
+    tenant_id: &TenantId,
+    execution_id: crate::domain::execution::ExecutionId,
+    tx: &mpsc::Sender<Result<ExecutionEvent, Status>>,
+) {
+    use futures::StreamExt;
+    let mut terminal_poll = tokio::time::interval(std::time::Duration::from_millis(
+        EXECUTION_TERMINAL_POLL_INTERVAL_MS,
+    ));
+
+    // Until the caller has left.
+    while !tx.is_closed() {
+        tokio::select! {
+            event_result = stream.next() => {
+                match event_result {
+                    Some(Ok(domain_event)) => {
+                        // Convert domain event to protobuf event
+                        if let Some(pb_event) =
+                            convert_domain_event_to_proto(domain_event, execution_id)
+                        {
+                            let terminal = is_terminal_proto_event(&pb_event);
+                            if tx.send(Ok(pb_event)).await.is_err() || terminal {
+                                break;
+                            }
+                        }
+                    }
+                    // The run goes on, or its end is in its record, which the
+                    // poll reads.
+                    Some(Err(e)) if events_were_missed(&e) => {}
+                    Some(Err(e)) => {
+                        let _ = tx
+                            .send(Ok(ExecutionEvent {
+                                event: Some(execution_event::Event::ExecutionFailed(
+                                    ExecutionFailed {
+                                        execution_id: execution_id.to_string(),
+                                        reason: e.to_string(),
+                                        total_iterations: 0,
+                                        failed_at: Utc::now().to_rfc3339(),
+                                    },
+                                )),
+                            }))
+                            .await;
+                        break;
+                    }
+                    None => {
+                        let _ = send_persisted_terminal_event(
+                            execution_service,
+                            tenant_id,
+                            execution_id,
+                            tx,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+            _ = terminal_poll.tick() => {
+                if send_persisted_terminal_event(execution_service, tenant_id, execution_id, tx)
+                    .await
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn send_persisted_terminal_event(
     execution_service: &dyn ExecutionService,
     tenant_id: &TenantId,
@@ -3808,6 +3827,48 @@ mod tests {
         assert!(
             end.is_none(),
             "stream should terminate after task completion"
+        );
+    }
+
+    /// A reader that missed events has not seen its run fail: the stream goes
+    /// on and ends with the run's own end.
+    #[tokio::test]
+    async fn missed_events_are_not_told_as_a_failed_run() {
+        use crate::infrastructure::event_bus::EventBusError;
+
+        let execution_id = ExecutionId::new();
+        let service = TestExecutionService {
+            execution_id,
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        };
+        let events = futures::stream::iter(vec![
+            Err(anyhow::Error::new(EventBusError::Lagged(3))),
+            Ok(DomainExecutionEvent::ExecutionCompleted {
+                execution_id,
+                agent_id: AgentId::new(),
+                final_output: "done".to_string(),
+                total_iterations: 1,
+                completed_at: Utc::now(),
+            }),
+        ]);
+        let (tx, mut rx) = mpsc::channel(8);
+
+        forward_execution_events(events, &service, &TenantId::system(), execution_id, &tx).await;
+        drop(tx);
+
+        let mut told = Vec::new();
+        while let Some(event) = rx.recv().await {
+            told.push(event.expect("an event").event.expect("a kind"));
+        }
+        assert!(
+            matches!(
+                told.as_slice(),
+                [execution_event::Event::ExecutionCompleted(completed)]
+                    if completed.final_output == "done"
+            ),
+            "expected the run's end alone, got {told:?}"
         );
     }
 

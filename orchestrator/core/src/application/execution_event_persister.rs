@@ -41,7 +41,7 @@
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{WorkflowExecutionRepository, LOCAL_SEQUENCE_START};
-use crate::infrastructure::event_bus::EventBus;
+use crate::infrastructure::event_bus::{event_not_recorded, EventBus, TRAIL_WRITE_LIMIT};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -76,8 +76,9 @@ impl ExecutionEventPersister {
     /// Spawn the background persistence task.
     ///
     /// The task subscribes to the event bus and persists every
-    /// [`ExecutionEvent`] it observes. Errors from the repository are logged
-    /// and swallowed — the persister never crashes the orchestrator.
+    /// [`ExecutionEvent`] it observes, one after the other. An event that
+    /// could not be written is counted and logged as an error with its
+    /// execution's id, and the persister goes on.
     pub fn start(self: Arc<Self>) -> JoinHandle<()> {
         info!("ExecutionEvent persister started (audit trail enabled)");
 
@@ -87,13 +88,14 @@ impl ExecutionEventPersister {
         let mut receiver = self.event_bus.subscribe_execution_trail();
         tokio::spawn(async move {
             while let Some(event) = receiver.recv().await {
-                if let Err(e) = self.persist(&event).await {
-                    warn!(
-                        error = %e,
-                        event_type = event_type_str(&event),
-                        "Failed to persist execution event (continuing)"
-                    );
-                }
+                let written = tokio::time::timeout(TRAIL_WRITE_LIMIT, self.persist(&event)).await;
+                let reason = match written {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => e,
+                    Err(_) => format!("not written within {TRAIL_WRITE_LIMIT:?}"),
+                };
+                let run = execution_id_for(&event).0;
+                event_not_recorded("execution", run, event_type_str(&event), &reason);
             }
             info!("execution event persister: event bus closed; shutting down");
         })
@@ -314,12 +316,16 @@ mod tests {
     struct RecordingRepo {
         events: RwLock<Vec<RecordedEvent>>,
         fail_after: AtomicUsize,
+        hang_on: AtomicUsize,
         call_count: AtomicUsize,
     }
 
     impl RecordingRepo {
         fn new() -> Self {
             Self::default()
+        }
+        fn hang_on_call(&self, n: usize) {
+            self.hang_on.store(n, Ordering::SeqCst);
         }
         fn fail_on_call(&self, n: usize) {
             self.fail_after.store(n, Ordering::SeqCst);
@@ -418,6 +424,9 @@ mod tests {
             let fail_at = self.fail_after.load(Ordering::SeqCst);
             if fail_at != 0 && n == fail_at {
                 return Err(RepositoryError::Database("simulated failure".into()));
+            }
+            if n == self.hang_on.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
             }
             self.events.write().await.push((
                 execution_id,
@@ -659,6 +668,34 @@ mod tests {
         // First and third stored; second was rejected.
         let events = repo.events.read().await.clone();
         assert_eq!(events.len(), 2);
+    }
+
+    /// A store that never answers one write does not keep the later events
+    /// from being written.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_ends_is_given_up() {
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        let repo = Arc::new(RecordingRepo::new());
+        repo.hang_on_call(1);
+        let persister = Arc::new(ExecutionEventPersister::new(
+            repo.clone(),
+            event_bus.clone(),
+        ));
+        let _h = persister.start();
+
+        let exec_id = ExecutionId::new();
+        event_bus.publish_execution_event(iteration_started(exec_id, 1));
+        event_bus.publish_execution_event(iteration_started(exec_id, 2));
+        tokio::time::sleep(TRAIL_WRITE_LIMIT * 2).await;
+
+        let stored: Vec<Option<u8>> = repo
+            .events
+            .read()
+            .await
+            .iter()
+            .map(|(.., iteration)| *iteration)
+            .collect();
+        assert_eq!(stored, [Some(2)]);
     }
 
     /// zaru ITEM-1466: a burst larger than the bus's ring lost the events the

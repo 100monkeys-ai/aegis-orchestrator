@@ -744,8 +744,9 @@ impl EventBusPublisher {
 #[async_trait]
 impl EventPublisher for EventBusPublisher {
     async fn publish_storage_event(&self, event: StorageEvent) {
-        // Publish StorageEvent via EventBus
-        self.event_bus.publish_storage_event(event);
+        // A run with many operations still to be recorded waits here, after
+        // the operation and before its next one.
+        self.event_bus.record_storage_event(event).await;
     }
 }
 
