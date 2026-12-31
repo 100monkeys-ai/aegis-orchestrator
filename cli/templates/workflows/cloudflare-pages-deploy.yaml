@@ -22,10 +22,14 @@
 # DEPLOY installs the pinned wrangler in a directory of its own, not the
 # tree's node_modules, and runs `wrangler pages deploy` from the site
 # directory, so Pages Functions (functions/), _redirects, _headers and
-# wrangler.toml deploy as `wrangler pages deploy` deploys them anywhere. The
-# API token is the field your input names in your workspace's secrets/,
-# read for this step only and scrubbed from its output. Its stdout is the
-# deployment's URL, which COMPLETE records.
+# wrangler.toml deploy as `wrangler pages deploy` deploys them anywhere.
+# `wrangler_version` is a version number, a digit first and then digits and
+# dots: npm reads more than a version after `wrangler@` (a tag, a range,
+# another package's alias, a path), so anything else ends the step before
+# the install. The API token is the field your input names in your
+# workspace's secrets/, read for this step only and scrubbed from its
+# output; the install runs without it, and `wrangler pages deploy` alone is
+# given it. Its stdout is the deployment's URL, which COMPLETE records.
 
 apiVersion: 100monkeys.ai/v1
 kind: Workflow
@@ -72,7 +76,7 @@ metadata:
         description: "The container image the build runs in. Default ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm."
       wrangler_version:
         type: string
-        description: "The wrangler version that deploys. Default 4.173.1."
+        description: "The wrangler version that deploys: a version number, digits and dots. Default 4.173.1."
       commit_message:
         type: string
         description: "The message Cloudflare shows for the deployment. Default: the tree, its revision and this run."
@@ -148,7 +152,10 @@ spec:
           target: BUILD_FAILED
 
     # The image is fixed, and wrangler comes from its own install, never the
-    # tree's: the token reaches only the pinned wrangler.
+    # tree's. The version is checked to be a version number before npm is
+    # started, and npm runs with CLOUDFLARE_API_TOKEN taken out of its
+    # environment, so no script of an install is given the token: it reaches
+    # `wrangler pages deploy` of that version and nothing else.
     DEPLOY:
       kind: ContainerRun
       name: "Deploy to Cloudflare Pages"
@@ -157,8 +164,11 @@ spec:
       command:
         - |
           set -eu
+          case "$WRANGLER_VERSION" in
+            ''|[!0-9]*|*[!0-9.]*) echo "wrangler_version is a version number, digits and dots (e.g. 4.173.1): $WRANGLER_VERSION" >&2; exit 2 ;;
+          esac
           mkdir -p /deploy
-          (cd /deploy && npm install --no-save --no-audit --no-fund --loglevel=error "wrangler@$WRANGLER_VERSION" >&2)
+          (cd /deploy && env -u CLOUDFLARE_API_TOKEN npm install --no-save --no-audit --no-fund --loglevel=error "wrangler@$WRANGLER_VERSION" >&2)
           cd "/workspace/$SITE_DIR"
           /deploy/node_modules/.bin/wrangler pages deploy "$OUTPUT_DIR" \
             --project-name "$PAGES_PROJECT" \

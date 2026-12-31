@@ -3615,6 +3615,8 @@ mod tests {
     /// runs sees the token; the deploy is one ContainerRun (the only kind that
     /// reads a secret), on a fixed image, with wrangler from its own install
     /// rather than the tree's, the token read from the secret the input names.
+    /// What the install is given, and which versions it takes, is in the two
+    /// tests after this one.
     #[test]
     fn cloudflare_pages_deploy_builds_without_the_token_and_deploys_with_it() {
         let Some((_, yaml)) = BUILTIN_WORKFLOWS
@@ -3748,6 +3750,106 @@ mod tests {
             states["COMPLETE"]["args"]["deployment_url"].as_str(),
             Some("{{trim DEPLOY.output.stdout}}"),
             "COMPLETE records the deployment's URL"
+        );
+    }
+
+    /// Runs the DEPLOY script of `cloudflare-pages-deploy` under `sh` with the
+    /// environment the step gives it. An `npm` of the test's own stands first
+    /// on PATH: it writes down its arguments and whether it was given
+    /// CLOUDFLARE_API_TOKEN, then exits 7, so the script ends at the install.
+    /// `mkdir` and `cd` do nothing, because /deploy and /workspace are the
+    /// container's. Answers the script's exit code and what npm wrote down,
+    /// `None` when npm was never started.
+    #[cfg(unix)]
+    fn run_pages_deploy_script(wrangler_version: &str) -> (Option<i32>, Option<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, yaml) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "cloudflare-pages-deploy")
+            .expect("cloudflare-pages-deploy is registered");
+        let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let script = wf["spec"]["states"]["DEPLOY"]["command"][0]
+            .as_str()
+            .expect("the deploy script");
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("npm.record");
+        let npm = dir.path().join("npm");
+        std::fs::write(
+            &npm,
+            "#!/bin/sh\n{\n  echo \"args=$*\"\n  if [ \"${CLOUDFLARE_API_TOKEN+set}\" = set ]; then echo token=present; else echo token=absent; fi\n} > \"$NPM_RECORD\"\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("mkdir() {{ :; }}\ncd() {{ :; }}\n{script}"))
+            .env("PATH", path)
+            .env("NPM_RECORD", &record)
+            .env("WRANGLER_VERSION", wrangler_version)
+            .env("CLOUDFLARE_API_TOKEN", "a-token-of-the-test")
+            .env("CLOUDFLARE_ACCOUNT_ID", "an-account")
+            .env("PAGES_PROJECT", "a-project")
+            .env("PAGES_BRANCH", "main")
+            .env("SITE_DIR", ".")
+            .env("OUTPUT_DIR", "out")
+            .env("COMMIT_MESSAGE", "a message")
+            .output()
+            .expect("sh runs the deploy script");
+        (output.status.code(), std::fs::read_to_string(&record).ok())
+    }
+
+    /// `wrangler_version` is a version number: a digit first, then digits and
+    /// dots. npm reads more than a version after `wrangler@` (a tag, a range,
+    /// an alias of another package, a path), so anything else ends the step
+    /// with exit code 2 before npm is started.
+    #[cfg(unix)]
+    #[test]
+    fn cloudflare_pages_deploy_takes_a_version_number_for_wrangler_and_nothing_else() {
+        for version in [
+            "npm:x@1.0.0",
+            "latest",
+            "^4",
+            "4.173.1 x",
+            "4.173.1-beta.1",
+            ".",
+            "../workspace",
+            "",
+        ] {
+            let (code, npm) = run_pages_deploy_script(version);
+            assert_eq!(npm, None, "npm was started for the wrangler version {version:?}");
+            assert_eq!(
+                code,
+                Some(2),
+                "the wrangler version {version:?} is not refused with exit code 2"
+            );
+        }
+        for version in ["4.173.1", "4", "3.114.0"] {
+            let (code, npm) = run_pages_deploy_script(version);
+            let npm = npm.expect("npm is started for a version number");
+            assert!(
+                npm.contains(&format!("wrangler@{version}\n")),
+                "npm installs wrangler@{version}: {npm}"
+            );
+            assert_eq!(code, Some(7), "the script ends with npm's exit code");
+        }
+    }
+
+    /// The install of wrangler runs without CLOUDFLARE_API_TOKEN in its
+    /// environment: the token is for `wrangler pages deploy` alone, and no
+    /// script that npm runs during an install is given it.
+    #[cfg(unix)]
+    #[test]
+    fn cloudflare_pages_deploy_installs_wrangler_without_the_token() {
+        let (_, npm) = run_pages_deploy_script("4.173.1");
+        let npm = npm.expect("npm is started for the default wrangler version");
+        assert!(
+            npm.contains("token=absent"),
+            "the install of wrangler was given CLOUDFLARE_API_TOKEN: {npm}"
         );
     }
 
