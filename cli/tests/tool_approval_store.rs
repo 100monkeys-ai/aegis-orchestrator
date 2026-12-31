@@ -55,7 +55,8 @@ use aegis_orchestrator_core::application::tool_approval_service::{
     ApprovedCallRunner, GateOutcome, GatedCall, ToolApprovalService,
 };
 use aegis_orchestrator_core::domain::agent::AgentId;
-use aegis_orchestrator_core::domain::execution::ExecutionId;
+use aegis_orchestrator_core::domain::execution::{Execution, ExecutionId, ExecutionInput};
+use aegis_orchestrator_core::domain::repository::ExecutionRepository;
 use aegis_orchestrator_core::domain::secrets::{
     DomainDynamicSecret, SecretStore, SecretsError, SensitiveString,
 };
@@ -66,6 +67,7 @@ use aegis_orchestrator_core::domain::tool_approval::{
     ToolApprovalStatus,
 };
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_execution::PostgresExecutionRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::{
     transit_key, PostgresToolApprovalRepository,
 };
@@ -877,28 +879,51 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
     .execute(&db.pool)
     .await
     .unwrap();
-    let run = |schedule: Option<uuid::Uuid>, workflow_run: Option<uuid::Uuid>| {
+    let run = |schedule: Option<uuid::Uuid>| {
         let pool = db.pool.clone();
         async move {
             let id = uuid::Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO executions (id, tenant_id, agent_id, input, security_context_name, \
-                 schedule_id, workflow_execution_id) VALUES ($1, $2, $3, '{}', 'zaru-free', $4, $5)",
+                 schedule_id) VALUES ($1, $2, $3, '{}', 'zaru-free', $4)",
             )
             .bind(id)
             .bind(TENANT)
             .bind(agent)
             .bind(schedule)
-            .bind(workflow_run)
             .execute(&pool)
             .await
             .unwrap();
             ExecutionId(id)
         }
     };
-    let agent_run = run(Some(digest), None).await;
-    let state_run = run(None, Some(workflow_run)).await;
-    let unscheduled = run(None, None).await;
+    let agent_run = run(Some(digest)).await;
+    // A state's run as core saves it: its workflow run is named in its stored
+    // input, and no save fills the column of that name.
+    let state_run = {
+        let input = ExecutionInput {
+            intent: None,
+            input: json!({}),
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            workflow_execution_id: Some(workflow_run),
+            attachments: Vec::new(),
+        };
+        let mut execution = Execution::new(AgentId(agent), input, 3, "zaru-free".to_string());
+        execution.tenant_id = TenantId::system();
+        PostgresExecutionRepository::new(db.pool.clone())
+            .save_for_tenant(&execution.tenant_id, &execution)
+            .await
+            .expect("save the state's run");
+        execution.id
+    };
+    let unscheduled = run(None).await;
+    assert_eq!(
+        repo(&db.pool).schedule_of_run(state_run).await.unwrap(),
+        Some(triage),
+        "the run of a scheduled workflow run's state was not found as its schedule's"
+    );
 
     let svc = service(&db.pool);
     let mut stored = Vec::new();

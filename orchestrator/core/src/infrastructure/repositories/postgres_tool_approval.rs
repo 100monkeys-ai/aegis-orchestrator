@@ -1132,11 +1132,17 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         execution_id: ExecutionId,
     ) -> Result<Option<Uuid>, RepositoryError> {
         // The agent run's own schedule, else the schedule of the workflow
-        // run it is a state of (a workflow's agent states carry none).
+        // run it is a state of (a workflow's agent states carry none). That
+        // workflow run is named in the agent run's stored input; the column
+        // `executions.workflow_execution_id` is never written. A value that
+        // is no UUID names none, and is not cast.
         let row = sqlx::query(
             "SELECT COALESCE(e.schedule_id, we.schedule_id) AS schedule_id \
              FROM executions e \
-             LEFT JOIN workflow_executions we ON we.id = e.workflow_execution_id \
+             LEFT JOIN workflow_executions we ON we.id = CASE \
+                 WHEN e.input->>'workflow_execution_id' \
+                      ~ '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' \
+                 THEN (e.input->>'workflow_execution_id')::uuid END \
              WHERE e.id = $1",
         )
         .bind(execution_id.0)
