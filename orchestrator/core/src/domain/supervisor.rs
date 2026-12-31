@@ -43,10 +43,11 @@ use crate::domain::agent::DeclaredOutput;
 use crate::domain::execution::{ExecutionId, ExecutionInput, ProducedFile, TrajectoryStep};
 use crate::domain::repository::ExecutionRepository;
 use crate::domain::runtime::{
-    with_exit_code, AgentRuntime, InstanceId, RuntimeConfig, RuntimeError, TaskInput,
+    platform_fault_of_a_run, with_exit_code, AgentRuntime, InstanceId, RuntimeConfig, RuntimeError,
+    TaskInput,
 };
 use crate::domain::validation::{
-    JudgeFault, ValidationContext, ValidationPipeline, ValidationResults,
+    JudgeFault, ValidationContext, ValidationPipeline, ValidationResults, ValidationStopped,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -1011,6 +1012,7 @@ impl Supervisor {
                     id
                 }
                 Err(e) => {
+                    let e = e.for_the_run(runtime_config.execution_id);
                     let error_msg = format!("Failed to spawn instance: {e}");
                     warn!("{}", error_msg);
                     observer.on_iteration_fail(attempts as u8, &error_msg).await;
@@ -1107,6 +1109,7 @@ impl Supervisor {
             let output = match execution_result {
                 Ok(out) => out,
                 Err(e) => {
+                    let e = e.for_the_run(runtime_config.execution_id);
                     if let RuntimeError::ExecutionFailedWithLogs { logs, .. } = &e {
                         if !logs.is_empty() {
                             observer
@@ -1401,14 +1404,24 @@ impl Supervisor {
                         return Err(RuntimeError::ExecutionFailed(reason));
                     }
                     Err(e) => {
-                        let reason = format!("validation error: {e}");
+                        // What stopped the validation is told in its own
+                        // sentence when it has one; anything else is a fault
+                        // of the platform.
+                        let stopped = match ValidationStopped::of(&e) {
+                            Some(stopped) => stopped.to_string(),
+                            None => platform_fault_of_a_run(
+                                runtime_config.execution_id,
+                                &format!("{e:#}"),
+                            ),
+                        };
+                        let reason = format!("validation error: {stopped}");
                         warn!(
                             iteration = attempts,
                             error = %e,
                             "Validation pipeline error — treating iteration as failed"
                         );
                         last_end = Some(AttemptEnd::Cause(format!(
-                            "the last attempt failed validation: {e:#}"
+                            "the last attempt failed validation: {stopped}"
                         )));
                         iteration_history.push(serde_json::json!({
                             "iteration": attempts,
@@ -1483,13 +1496,10 @@ fn max_retries_exceeded(attempts: u32, last_end: Option<AttemptEnd>) -> String {
     }
 }
 
-/// "the last attempt could not start: …", with the spawn's own error.
+/// "the last attempt could not start: …", with the spawn's error as the run
+/// is told it ([`RuntimeError::for_the_run`]).
 fn spawn_failure_cause(error: &RuntimeError) -> String {
-    let detail = match error {
-        RuntimeError::SpawnFailed(detail) => detail.clone(),
-        other => other.to_string(),
-    };
-    format!("the last attempt could not start: {detail}")
+    format!("the last attempt could not start: {error}")
 }
 
 /// At most this many lines of a failed process's standard error are named.
@@ -1518,7 +1528,6 @@ fn execution_failure_cause(error: &RuntimeError) -> String {
                 format!("the last attempt failed: {named}; the end of its standard error:\n{tail}")
             }
         }
-        RuntimeError::ExecutionFailed(detail) => format!("the last attempt failed: {detail}"),
         other => format!("the last attempt failed: {other}"),
     }
 }
@@ -2857,21 +2866,32 @@ mod tests {
         }
     }
 
-    /// Every attempt that could not start: the ending names the attempts and
-    /// the last spawn's error, in the singular for one attempt.
+    const PLATFORM_FAULT: &str = "a part of the platform failed, not the agent or its input. Run \
+         it again; if it fails again, report request id ";
+
+    /// The one sentence of a fault of the platform, after `before`, with its
+    /// request id and nothing of the fault's own words.
+    fn told_as_a_platform_fault(said: &str, before: &str) -> bool {
+        let id = said
+            .strip_prefix(before)
+            .and_then(|rest| rest.strip_prefix(PLATFORM_FAULT));
+        id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    }
+
+    /// Every attempt that could not start through a fault of the platform:
+    /// the ending names the attempts, in the singular for one, and tells the
+    /// fault by a request id.
     #[tokio::test]
-    async fn past_max_retries_after_spawn_errors_the_ending_names_the_last_spawn_error() {
+    async fn past_max_retries_after_spawn_errors_the_ending_tells_a_platform_fault_by_its_id() {
         let mut complaints = Vec::new();
         for (attempts, expected) in [
             (
                 3,
-                "Max retries exceeded after 3 attempts; the last attempt could not start: \
-                 Resource exhausted",
+                "Max retries exceeded after 3 attempts; the last attempt could not start: ",
             ),
             (
                 1,
-                "Max retries exceeded after 1 attempt; the last attempt could not start: \
-                 Resource exhausted",
+                "Max retries exceeded after 1 attempt; the last attempt could not start: ",
             ),
         ] {
             let runtime = Arc::new(TestRuntime::new());
@@ -2885,12 +2905,97 @@ mod tests {
                     )));
             }
             match final_error(runtime, create_test_config(), attempts, None).await {
-                Ok(reason) if reason == expected => {}
+                Ok(reason) if told_as_a_platform_fault(&reason, expected) => {}
                 Ok(reason) => complaints.push(format!("expected {expected:?}, got {reason:?}")),
                 Err(other) => complaints.push(other),
             }
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// What the engine said of a failed start or a failed command is in no
+    /// ending, no iteration's failure and no history a later try is handed; a
+    /// refusal the reader can mend is in each, in its own sentence.
+    #[tokio::test]
+    async fn the_engines_words_reach_no_reader_of_a_run() {
+        let words = "Error response from daemon: unix:///run/engine-7f.sock";
+        let refusal = "Image acme/node:9 was not pulled";
+        for (error, kept) in [
+            (RuntimeError::SpawnFailed(words.to_string()), None),
+            (
+                RuntimeError::VolumeMountFailed {
+                    execution_id: "e".to_string(),
+                    volume_id: "v".to_string(),
+                    mount_point: "/workspace".to_string(),
+                    error: words.to_string(),
+                },
+                None,
+            ),
+            (RuntimeError::Refused(refusal.to_string()), Some(refusal)),
+        ] {
+            let runtime = Arc::new(TestRuntime::new());
+            {
+                let mut results = runtime.spawn_results.lock().await;
+                results.push(Err(error));
+                results.push(Ok(InstanceId::new("instance-1".to_string())));
+            }
+            runtime
+                .execute_results
+                .lock()
+                .await
+                .push(Err(RuntimeError::ExecutionFailed(words.to_string())));
+            let observer = Arc::new(TestObserver::default());
+            let result = Supervisor::new(runtime.clone())
+                .run_loop(
+                    create_test_config(),
+                    create_test_input(),
+                    2,
+                    observer.clone(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            let ending = result.expect_err("no try answered").to_string();
+            let fails = observer.fail_reasons.lock().await.clone();
+            let handed: Vec<String> = runtime
+                .spawn_envs
+                .lock()
+                .await
+                .iter()
+                .filter_map(|env| env.get("AEGIS_ITERATION_HISTORY").cloned())
+                .collect();
+            for said in fails.iter().chain(&handed).chain([&ending]) {
+                assert!(!said.contains("engine-7f"), "{said}");
+            }
+            assert!(ending.contains("report request id "), "{ending}");
+            assert_eq!(fails.len(), 2, "{fails:?}");
+            if let Some(kept) = kept {
+                assert!(fails[0].contains(kept), "{fails:?}");
+                assert!(handed[0].contains(kept), "{handed:?}");
+            }
+        }
+    }
+
+    /// A validation that stopped for no reason of its own naming is a fault
+    /// of the platform: its words are not told.
+    #[tokio::test]
+    async fn past_max_retries_after_an_unnamed_validation_error_the_ending_tells_its_id() {
+        let runtime = Arc::new(
+            TestRuntime::new()
+                .with_spawn_success(1)
+                .with_execute_success(vec!["the draft".to_string()]),
+        );
+        let broken = Err(anyhow::anyhow!("error returned from database: pool-7f"));
+        let pipeline = semantic_pipeline(vec![broken]);
+
+        let reason = final_error(runtime, create_test_config(), 1, Some(pipeline)).await;
+
+        let before =
+            "Max retries exceeded after 1 attempt; the last attempt failed validation: ";
+        assert!(
+            matches!(&reason, Ok(said) if told_as_a_platform_fault(said, before)),
+            "{reason:?}"
+        );
     }
 
     /// Every attempt cut off at the iteration's bound: the ending says so,
@@ -3011,9 +3116,10 @@ mod tests {
                 .with_execute_success(vec!["the draft".to_string(); 3]),
         );
         let judge_failed = || {
-            Err(anyhow::anyhow!(
-                "Judge 'email-draft-judge' execution failed or was cancelled"
-            ))
+            Err(ValidationStopped(
+                "Judge 'email-draft-judge' execution failed or was cancelled".to_string(),
+            )
+            .into())
         };
         let pipeline = semantic_pipeline(vec![judge_failed(), judge_failed(), judge_failed()]);
 
@@ -3487,12 +3593,10 @@ mod tests {
         let (started, ending) =
             tries_started(crate::domain::agent::ExecutionMode::OneShot, 5).await;
         assert_eq!(started, 1, "tries started");
-        assert_eq!(
-            ending.as_deref(),
-            Ok(
-                "Max retries exceeded after 1 attempt; the last attempt could not start: \
-                Resource exhausted"
-            )
+        let before = "Max retries exceeded after 1 attempt; the last attempt could not start: ";
+        assert!(
+            matches!(&ending, Ok(said) if told_as_a_platform_fault(said, before)),
+            "{ending:?}"
         );
     }
 
@@ -3502,12 +3606,10 @@ mod tests {
         let (started, ending) =
             tries_started(crate::domain::agent::ExecutionMode::Iterative, 3).await;
         assert_eq!(started, 3, "tries started");
-        assert_eq!(
-            ending.as_deref(),
-            Ok(
-                "Max retries exceeded after 3 attempts; the last attempt could not start: \
-                Resource exhausted"
-            )
+        let before = "Max retries exceeded after 3 attempts; the last attempt could not start: ";
+        assert!(
+            matches!(&ending, Ok(said) if told_as_a_platform_fault(said, before)),
+            "{ending:?}"
         );
     }
 

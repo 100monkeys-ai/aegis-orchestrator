@@ -209,6 +209,21 @@ pub struct JudgeFault {
     pub output: String,
 }
 
+/// A validation that was not carried out, in a sentence of our own: a judge
+/// that ran out of time, failed or does not exist, or a validator its manifest
+/// declares wrongly. Any other error of a validation is a fault of the
+/// platform, whose words no run is told.
+#[derive(Debug, Clone, Error)]
+#[error("{0}")]
+pub struct ValidationStopped(pub String);
+
+impl ValidationStopped {
+    /// The one `error` is or carries.
+    pub fn of(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
+    }
+}
+
 /// Read a judge agent's final output as a verdict (ADR-016, ADR-017).
 ///
 /// The verdict is the first fenced block when the output has one, else the
@@ -582,7 +597,10 @@ impl OutputGradientValidator {
                 Ok(()) => None,
                 Err(Unmet::Value(why)) => Some(why),
                 Err(Unmet::Schema(why)) => {
-                    anyhow::bail!("Invalid JSON schema in manifest: {why}")
+                    return Err(ValidationStopped(format!(
+                        "Invalid JSON schema in manifest: {why}"
+                    ))
+                    .into());
                 }
             };
             if let Some(why) = unmet {
@@ -603,7 +621,7 @@ impl OutputGradientValidator {
         // Step 3: Regex match
         if let Some(ref pattern) = self.regex_pattern {
             let re = super::text_pattern::compile(pattern)
-                .map_err(|e| anyhow::anyhow!("Invalid regex in manifest: {e}"))?;
+                .map_err(|e| ValidationStopped(format!("Invalid regex in manifest: {e}")))?;
             if !re.is_match(output) {
                 return Ok(GradientResult {
                     score: 0.0,

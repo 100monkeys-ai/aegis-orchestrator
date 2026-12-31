@@ -236,19 +236,19 @@ impl RuntimeConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::SpawnFailed`] for `"firecracker"`, `"process"`, or any
+    /// Returns [`RuntimeError::Refused`] for `"firecracker"`, `"process"`, or any
     /// unknown isolation string. Only `"docker"` and `"inherit"` are accepted in Phase 1.
     pub fn validate_isolation(&self) -> Result<(), RuntimeError> {
         match self.isolation.as_str() {
             "docker" | "inherit" => Ok(()),
-            "firecracker" => Err(RuntimeError::SpawnFailed(
+            "firecracker" => Err(RuntimeError::Refused(
                 "Firecracker isolation is not yet implemented. Use 'docker' or 'inherit'."
                     .to_string(),
             )),
-            "process" => Err(RuntimeError::SpawnFailed(
+            "process" => Err(RuntimeError::Refused(
                 "Process isolation is not yet implemented. Use 'docker' or 'inherit'.".to_string(),
             )),
-            other => Err(RuntimeError::SpawnFailed(format!(
+            other => Err(RuntimeError::Refused(format!(
                 "Unknown isolation mode '{other}'. Supported: docker, inherit"
             ))),
         }
@@ -336,9 +336,31 @@ pub fn with_exit_code(error: &str, exit_code: Option<i64>) -> String {
     }
 }
 
+/// What a run is told when a part of the platform failed it (AEGIS DEC-35):
+/// one sentence with a request id, the same in its record, its events, its
+/// log and its agent's answer. What failed, in its own words, goes to the
+/// orchestrator's log alone, under that id.
+pub fn platform_fault_of_a_run(execution_id: ExecutionId, error: &dyn std::fmt::Display) -> String {
+    let request_id = uuid::Uuid::new_v4();
+    tracing::error!(%request_id, %execution_id, %error, "a fault of the platform stopped a run");
+    format!(
+        "a part of the platform failed, not the agent or its input. Run it again; if it fails \
+         again, report request id {request_id}"
+    )
+}
+
 /// Errors returned by [`AgentRuntime`] implementations.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    /// The instance was not started, or its try was stopped, for a reason
+    /// the run's person can mend, in a sentence of our own that names what
+    /// they wrote or the limit that was met.
+    #[error("{0}")]
+    Refused(String),
+    /// A fault of the platform as a run is told it: the sentence of
+    /// [`platform_fault_of_a_run`]. Made by [`RuntimeError::for_the_run`].
+    #[error("{0}")]
+    PlatformFault(String),
     /// The runtime could not create a new container/MicroVM instance.
     /// Includes Docker daemon errors, image pull failures, and unsupported isolation modes.
     #[error("Failed to spawn instance: {0}")]
@@ -435,6 +457,24 @@ pub enum RuntimeError {
         /// Engine kind that returned the failure, used to select the operator playbook.
         engine: ContainerEngineKind,
     },
+}
+
+impl RuntimeError {
+    /// This error as a run's record, events and agent may hold it. What the
+    /// person can mend, the agent's own process and a limit that was reached
+    /// stay as they are; anything else is a fault of the platform, told by
+    /// [`platform_fault_of_a_run`].
+    pub fn for_the_run(self, execution_id: ExecutionId) -> Self {
+        match self {
+            Self::Refused(_)
+            | Self::PlatformFault(_)
+            | Self::ExecutionFailedWithLogs { .. }
+            | Self::TimedOut(_)
+            | Self::ImagePullTimeout { .. }
+            | Self::Cancelled => self,
+            fault => Self::PlatformFault(platform_fault_of_a_run(execution_id, &fault)),
+        }
+    }
 }
 
 /// Identifies which container engine the orchestrator is talking to.

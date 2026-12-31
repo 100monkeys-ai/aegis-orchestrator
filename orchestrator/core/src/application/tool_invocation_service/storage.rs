@@ -138,13 +138,20 @@ fn internal(e: &impl std::fmt::Display) -> SealSessionError {
 
 /// A file operation's error, answered by the caller's own `volume_id` and
 /// `path`. A not-found's own text names the storage backend's path, so it is
-/// never the answer.
+/// neither the answer nor what an agent is shown.
 fn file_refusal(e: FileOperationsError, volume_id: &str, path: &str) -> SealSessionError {
     let answer = match &e {
-        // A volume of another tenant or owner is answered as a missing one:
-        // one message, so existence is not told (R5, NOT_FOUND).
+        // A volume of another tenant or owner is answered as a missing one,
+        // to the caller and to the agent (AEGIS ADR-035, R5 NOT_FOUND and
+        // Update T1): one sentence, so existence is not told. Only the log
+        // tells the two apart, for the operator.
         FileOperationsError::NotFound(_) | FileOperationsError::Unauthorized => {
-            CallerAnswer::NotFound(format!("Not found: '{path}' in volume '{volume_id}'."))
+            tracing::info!(volume_id, path, error = %e, "aegis.file: answered as not found");
+            // Shown as invalid arguments: the inner loop reads a
+            // `SealSessionError::NotFound` as a tool that is not available.
+            let sentence = format!("Not found: '{path}' in volume '{volume_id}'.");
+            return SealSessionError::InvalidArguments(sentence.clone())
+                .answered(CallerAnswer::NotFound(sentence));
         }
         FileOperationsError::FileTooLarge => {
             CallerAnswer::QuotaExceeded("The file is larger than your tier allows.".to_string())
@@ -169,23 +176,7 @@ fn file_refusal(e: FileOperationsError, volume_id: &str, path: &str) -> SealSess
             CallerAnswer::Internal(InternalFailure::Server)
         }
     };
-    // What the inner loop shows an agent for another tenant's or owner's
-    // volume is the text it shows for a volume that does not exist (AEGIS
-    // ADR-035, Update T1: R7 yields for this one text). Only this warn line
-    // tells the two apart, for the operator.
-    let foreign = matches!(e, FileOperationsError::Unauthorized);
-    let shown_error = match crate::domain::shared_kernel::VolumeId::from_string(volume_id) {
-        Ok(id) if foreign => {
-            tracing::warn!(
-                volume_id,
-                path,
-                "aegis.file: volume of another tenant or owner; answered as not found"
-            );
-            FileOperationsError::from(crate::domain::fsal::FsalError::VolumeNotFound(id))
-        }
-        _ => e,
-    };
-    shown(&shown_error).answered(answer)
+    shown(&e).answered(answer)
 }
 
 /// A storage service's typed error, answered by its variant.
@@ -2508,6 +2499,23 @@ mod tests {
             } => assert_eq!(message, sentence),
             other => panic!("not answered CONFLICT with the sentence: {other:?}"),
         }
+    }
+
+    /// A file that does not exist is named by the caller's own path, to the
+    /// agent as to the caller, and another tenant's volume in the same words.
+    #[test]
+    fn a_missing_file_is_named_by_the_callers_path_alone() {
+        let volume = VolumeId::new().0.to_string();
+        let missing = || FileOperationsError::NotFound("/aegis/volumes/t/v/notes.md".to_string());
+        let told = |e| file_refusal(e, &volume, "/notes.md").to_string();
+        let said = told(missing());
+        assert!(said.contains("Not found: '/notes.md'"), "{said}");
+        assert!(!said.contains("/aegis/volumes"), "{said}");
+        assert_eq!(told(FileOperationsError::Unauthorized), said);
+        assert_eq!(
+            file_refusal(missing(), &volume, "/notes.md").refusal().http_status,
+            404
+        );
     }
 
     /// A git binding naming a credential that is not the caller's active

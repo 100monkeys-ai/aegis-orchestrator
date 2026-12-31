@@ -159,7 +159,7 @@ pub struct ResourceLimits {
 /// Kernel-level isolation technology used to run the agent container.
 ///
 /// The orchestrator validates this field via [`crate::domain::runtime::RuntimeConfig::validate_isolation`]
-/// before spawning; unsupported variants return a [`crate::domain::runtime::RuntimeError::SpawnFailed`].
+/// before spawning; unsupported variants return a [`crate::domain::runtime::RuntimeError::Refused`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IsolationType {
     /// ⚠️ Phase 2 — Firecracker MicroVM isolation. Not yet implemented.

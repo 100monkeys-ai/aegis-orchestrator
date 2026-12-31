@@ -54,7 +54,7 @@ use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::iam::UserIdentity;
 use crate::domain::node_config::resolve_env_value;
 use crate::domain::repository::{ExecutionListRow, ExecutionRepository, ExecutionsOf};
-use crate::domain::runtime::RuntimeError;
+use crate::domain::runtime::{platform_fault_of_a_run, RuntimeError};
 use crate::domain::supervisor::{
     DeclaredOutputReader, OutputHead, OutputLocation, Supervisor, SupervisorObserver,
 };
@@ -1578,7 +1578,7 @@ impl StandardExecutionService {
                 let reason = anyhow!(
                     "Not started: it could not be read whether it was cancelled meanwhile: {e}"
                 );
-                self.fail_unstarted(tenant_id, id, agent_id, &reason).await;
+                self.fail_unstarted(tenant_id, id, agent_id, reason).await;
             }
         }
     }
@@ -7218,7 +7218,9 @@ mod tests {
             .unwrap_or_else(|| panic!("the start saved no record; it failed with: {error:#}"));
         assert_eq!(record.status, ExecutionStatus::Failed);
         assert!(record.ended_at.is_some());
-        assert_eq!(record.error.as_deref(), Some(error.to_string().as_str()));
+        let told = record.error.unwrap_or_default();
+        assert!(told.starts_with("Invalid mount path '/data':"), "{told}");
+        assert!(error.to_string().ends_with(&told), "{error}: {told}");
         assert_eq!(
             record.timeout_seconds,
             Some(crate::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS)
@@ -7266,6 +7268,40 @@ mod tests {
             let given_back = u64::from(!starts);
             assert_eq!(tally.counts(), (1, given_back), "{case}");
         }
+    }
+
+    /// A start is told in its own sentence when it was refused or met a limit;
+    /// any other error of a start is a fault of the platform.
+    #[test]
+    fn a_failed_start_has_a_sentence_of_its_own_only_when_it_was_refused() {
+        use crate::domain::tenancy::{PlanQuotaReached, TenantQuotaKind};
+        let sentence = StandardExecutionService::own_sentence;
+        let refused = || ExecutionError::Refused("no such workspace".to_string());
+        assert_eq!(
+            sentence(&refused().into()).as_deref(),
+            Some("no such workspace")
+        );
+        let beneath = anyhow!("no unit").context(refused());
+        assert_eq!(sentence(&beneath).as_deref(), Some("no such workspace"));
+        let foreign = ExecutionError::CrossTenantAccessForbidden {
+            requested_agent_tenant: "t-theirs".to_string(),
+            caller_tenant: "t-mine".to_string(),
+        };
+        assert_eq!(
+            sentence(&foreign.into()).as_deref(),
+            Some("the agent belongs to another workspace")
+        );
+        let reached = PlanQuotaReached {
+            kind: TenantQuotaKind::ConcurrentExecutions,
+            current: 2,
+            limit: 2,
+            team: false,
+        };
+        let told = reached.to_string();
+        assert_eq!(sentence(&reached.into()), Some(told));
+        assert_eq!(sentence(&anyhow!("pool-7f timed out")), None);
+        let database = crate::application::tenant_quota::QuotaError::Repository("pool-7f".into());
+        assert_eq!(sentence(&anyhow::Error::new(database).context("quota")), None);
     }
 
     /// A start refused before it saved anything leaves an existing record of
@@ -14346,9 +14382,9 @@ impl StandardExecutionService {
         let token = starting.token.clone();
         let Some(this) = this else {
             if let Err(e) = self.finish_start(rest, token).await {
-                self.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
-                    .await;
-                return Err(e);
+                return Err(self
+                    .fail_unstarted(&tenant_id, execution_id, agent_id, e)
+                    .await);
             }
             charge.keep();
             return Ok(execution_id);
@@ -14359,7 +14395,7 @@ impl StandardExecutionService {
             match this.finish_start(rest, token).await {
                 Ok(()) => charge.keep(),
                 Err(e) => {
-                    this.fail_unstarted(&tenant_id, execution_id, agent_id, &e)
+                    this.fail_unstarted(&tenant_id, execution_id, agent_id, e)
                         .await;
                     charge.settle().await;
                 }
@@ -14416,29 +14452,65 @@ impl StandardExecutionService {
         })
     }
 
+    /// What a start that failed says of itself, when the person can act on it:
+    /// a refusal, an input that does not fit, an archived agent, a limit that
+    /// was reached, or one that could not be checked just now.
+    /// None: a fault of the platform, whose words no one is told.
+    pub(crate) fn own_sentence(error: &anyhow::Error) -> Option<String> {
+        use crate::domain::rate_limit::{RateLimitExceeded, RateLimitUnchecked};
+        use crate::domain::repository::ArchivedTarget;
+        use crate::domain::tenancy::PlanQuotaReached;
+        if let Some(refused) = error.downcast_ref::<ExecutionError>() {
+            return Some(match refused {
+                ExecutionError::Refused(sentence)
+                | ExecutionError::InvalidExecutionInput(sentence) => sentence.clone(),
+                ExecutionError::CrossTenantSpawnForbidden { .. }
+                | ExecutionError::CrossTenantAccessForbidden { .. } => {
+                    "the agent belongs to another workspace".to_string()
+                }
+                other => other.to_string(),
+            });
+        }
+        if let Some(reached) = error.downcast_ref::<PlanQuotaReached>() {
+            return Some(reached.to_string());
+        }
+        if let Some(archived) = error.downcast_ref::<ArchivedTarget>() {
+            return Some(archived.to_string());
+        }
+        if let Some(unchecked) = error.downcast_ref::<RateLimitUnchecked>() {
+            return Some(unchecked.to_string());
+        }
+        let limit = error.downcast_ref::<RateLimitExceeded>();
+        limit.map(ToString::to_string)
+    }
+
     /// Ends an execution whose start failed after its record was saved (its
     /// run's preparation, or anything after it, before the supervisor took
     /// it), on either path, in the request or in its own task: `Failed` with
     /// the reason, and `ExecutionFailed` published, which also releases the
     /// run's repositories (AEGIS ADR-136 G4). It is never left pending and
     /// counted against the tenant's executions (ADR-040, Update of
-    /// 2026-12-12).
+    /// 2026-12-12). Answers the error as the caller is told it: one with no
+    /// sentence of its own says what the record says.
     async fn fail_unstarted(
         &self,
         tenant_id: &TenantId,
         execution_id: ExecutionId,
         agent_id: AgentId,
-        error: &anyhow::Error,
-    ) {
-        let reason = match error.downcast_ref::<ExecutionError>() {
-            Some(ExecutionError::Refused(sentence)) => sentence.clone(),
-            _ => error.to_string(),
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let (reason, error) = match Self::own_sentence(&error) {
+            Some(sentence) => (sentence, error),
+            None => {
+                let told = platform_fault_of_a_run(execution_id, &format!("{error:#}"));
+                (told.clone(), error.context(told))
+            }
         };
         tracing::warn!(%execution_id, %reason, "an execution's start failed after its record was saved");
         let Some(mut execution) =
             unfinished_execution(self.repository.as_ref(), tenant_id, execution_id).await
         else {
-            return;
+            return error;
         };
         execution.fail(reason.clone());
         if end_once(self.repository.as_ref(), tenant_id, &execution).await {
@@ -14451,6 +14523,7 @@ impl StandardExecutionService {
                     failed_at: Utc::now(),
                 });
         }
+        error
     }
 
     /// The start of an execution from its run's repositories on: prepared
@@ -14944,9 +15017,10 @@ impl StandardExecutionService {
 
             for path in &mount_paths {
                 if !(path == "/workspace" || path.starts_with("/workspace/")) {
-                    return Err(anyhow!(
+                    return Err(ExecutionError::Refused(format!(
                         "Invalid mount path '{path}': all mounts must be /workspace or /workspace/*"
-                    ));
+                    ))
+                    .into());
                 }
             }
 
@@ -14959,11 +15033,11 @@ impl StandardExecutionService {
                     }
                     if a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
                     {
-                        return Err(anyhow!(
+                        return Err(ExecutionError::Refused(format!(
                             "Overlapping mount paths are not allowed: '{}' and '{}'",
-                            mount_paths[i],
-                            mount_paths[j]
-                        ));
+                            mount_paths[i], mount_paths[j]
+                        ))
+                        .into());
                     }
                 }
             }
@@ -16115,9 +16189,10 @@ impl ExecutionService for StandardExecutionService {
             for (index, mount) in own_volume_mounts.iter().enumerate() {
                 let path = mount.mount_point.to_string_lossy().to_string();
                 if !(path == "/workspace" || path.starts_with("/workspace/")) {
-                    return Err(anyhow!(
+                    return Err(ExecutionError::Refused(format!(
                         "Invalid mount path '{path}': all mounts must be /workspace or /workspace/*"
-                    ));
+                    ))
+                    .into());
                 }
                 // AEGIS ADR-136 G4: a run's repository may sit beneath an
                 // inherited mount, as it sat beneath the parent's own
@@ -16157,11 +16232,11 @@ impl ExecutionService for StandardExecutionService {
                     }
                     if a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
                     {
-                        return Err(anyhow!(
+                        return Err(ExecutionError::Refused(format!(
                             "Overlapping mount paths are not allowed: '{}' and '{}'",
-                            own_paths[i],
-                            own_paths[j]
-                        ));
+                            own_paths[i], own_paths[j]
+                        ))
+                        .into());
                     }
                 }
             }

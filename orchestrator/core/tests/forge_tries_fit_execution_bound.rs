@@ -19,7 +19,7 @@ use aegis_orchestrator_core::domain::runtime::{
 use aegis_orchestrator_core::domain::supervisor::{Supervisor, SupervisorObserver};
 use aegis_orchestrator_core::domain::validation::{
     GradientResult, GradientValidator, ValidationContext, ValidationPipeline, ValidationResults,
-    ValidatorEntry, ValidatorKind,
+    ValidationStopped, ValidatorEntry, ValidatorKind,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -290,9 +290,10 @@ impl GradientValidator for SlowJudge {
                 metadata: HashMap::new(),
             })
         } else {
-            Err(anyhow::anyhow!(
-                "Judge 'email-draft-judge' timed out after 180 seconds"
-            ))
+            Err(ValidationStopped(
+                "Judge 'email-draft-judge' timed out after 180 seconds".to_string(),
+            )
+            .into())
         }
     }
 }

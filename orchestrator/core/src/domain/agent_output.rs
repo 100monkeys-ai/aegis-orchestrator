@@ -91,7 +91,7 @@ impl AgentOutput {
         self.stderr_read += piece.len() as u64;
         let most = STDERR_READ_TIMES * self.limits.kept_stderr_bytes as u64;
         if self.stderr_read > most {
-            return Err(RuntimeError::ExecutionFailed(format!(
+            return Err(RuntimeError::Refused(format!(
                 "the agent wrote more than {most} bytes to its error output, the most one try \
                  may write there, so it was stopped"
             )));
@@ -129,7 +129,7 @@ impl AgentOutput {
 }
 
 fn answer_too_long(most: usize) -> RuntimeError {
-    RuntimeError::ExecutionFailed(format!(
+    RuntimeError::Refused(format!(
         "the agent printed more than {most} bytes, the most one try may print, so it was \
          stopped; a long result is written to a file, and the answer names the file"
     ))
@@ -162,7 +162,7 @@ mod tests {
 
     fn sentence(ended: Result<(), RuntimeError>) -> String {
         match ended {
-            Err(RuntimeError::ExecutionFailed(sentence)) => sentence,
+            Err(RuntimeError::Refused(sentence)) => sentence,
             other => panic!("not a failure with a sentence: {other:?}"),
         }
     }

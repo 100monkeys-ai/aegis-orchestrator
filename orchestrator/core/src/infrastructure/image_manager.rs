@@ -68,26 +68,36 @@ where
     }
 }
 
-/// What is said of a pull the registry or the engine refused: its own words,
-/// then what to do about them.
-fn pull_failed_message(image: &str, cause: &str) -> String {
-    let words = cause.to_lowercase();
+/// A pull that failed. A registry that refuses it or has no such image is told
+/// in our own words, naming the image; the cause, in the engine's, goes to the
+/// log. Any other failure keeps its cause: it is not the reader's to mend.
+fn pull_failure(image: &str, cause: &str) -> RuntimeError {
+    // The image's own name is no word of the engine's: "localhost" holds "host".
+    let registry = image.split('/').next().unwrap_or_default();
+    let words = cause.replace(image, "").replace(registry, "").to_lowercase();
     let says = |any: &[&str]| any.iter().any(|word| words.contains(word));
     // A registry answers a private image it does not show with a refusal, so
-    // the refusal is read first and names both.
-    let act = if says(&["unauthorized", "denied", "authentication required"]) {
-        "The registry refused it: check that the image exists there, and check the credential it \
+    // the refusal is read first and names both. The engine's own socket
+    // refuses with "permission denied", a missing program or host is "not
+    // found" too: neither is the registry's answer.
+    let refused = says(&["unauthorized", "authentication required"])
+        || (says(&["denied"]) && !says(&["permission denied"]));
+    let absent = says(&["manifest unknown", "name unknown", "no such image"])
+        || (says(&["not found"]) && !says(&["executable", "host"]));
+    let told = if refused {
+        "the registry refused it. Check that the image exists there, and check the credential it \
          is pulled with"
-    } else if says(&["not found", "manifest unknown", "no such image"]) {
-        "The registry has no such image. Check its name, tag and digest"
+    } else if absent {
+        "the registry has no such image. Check its name, tag and digest"
     } else {
-        "Run it again; if it fails again, an operator of AEGIS checks the connection of the node \
-         it ran on to the registry"
+        return RuntimeError::SpawnFailed(format!(
+            "Failed to pull image {image}: {}. Run it again; if it fails again, an operator of \
+             AEGIS checks the connection of the node it ran on to the registry",
+            cause.trim_end_matches('.')
+        ));
     };
-    format!(
-        "Failed to pull image {image}: {}. {act}",
-        cause.trim_end_matches('.')
-    )
+    error!(image = %image, cause = %cause, "the registry gave no image");
+    RuntimeError::Refused(format!("Image {image} was not pulled: {told}"))
 }
 
 // ── CredentialResolver ────────────────────────────────────────────────────────
@@ -230,7 +240,7 @@ impl DockerImageManager for StandardDockerImageManager {
 
         if !should_pull {
             if !image_exists && matches!(policy, ImagePullPolicy::Never) {
-                return Err(RuntimeError::SpawnFailed(format!(
+                return Err(RuntimeError::Refused(format!(
                     "Image {image} not found locally and image_pull_policy is Never"
                 )));
             }
@@ -292,10 +302,7 @@ impl DockerImageManager for StandardDockerImageManager {
                         }
                     }
                     Err(e) => {
-                        return Err(RuntimeError::SpawnFailed(pull_failed_message(
-                            &image_owned,
-                            &e.to_string(),
-                        )));
+                        return Err(pull_failure(&image_owned, &e.to_string()));
                     }
                 }
             }
@@ -336,8 +343,8 @@ mod tests {
     use super::*;
     use std::future::pending;
 
-    /// A failed pull tells the reader what to do about that failure, not a
-    /// list of guesses about another registry.
+    /// A pull the registry refused or has no image for is told in our words,
+    /// naming the image; any other failure of a pull is not the reader's.
     #[test]
     fn a_failed_pull_says_what_to_do() {
         let image = "ghcr.io/acme/node@sha256:0";
@@ -347,17 +354,34 @@ mod tests {
                 "check the credential",
             ),
             ("denied: requested access is denied", "check the credential"),
+            (
+                "pull access denied for acme/node, repository does not exist",
+                "check the credential",
+            ),
             ("manifest unknown", "Check its name, tag and digest"),
             ("no such image: not found", "Check its name, tag and digest"),
-            ("connection reset by peer", "Run it again"),
         ] {
-            let said = pull_failed_message(image, cause);
-            assert!(
-                said.starts_with(&format!("Failed to pull image {image}: {cause}. ")),
-                "{said}"
-            );
+            let RuntimeError::Refused(said) = pull_failure(image, cause) else {
+                panic!("{cause}: not told as the reader's to mend");
+            };
+            let local = "localhost:5000/x:1";
+            let named = pull_failure(local, &format!("{local}: {cause}"));
+            assert!(matches!(named, RuntimeError::Refused(_)), "{named}");
+            assert!(said.contains(image), "{said}");
             assert!(said.contains(act), "{cause}: {said}");
-            assert!(!said.contains("Docker Hub"), "{said}");
+            assert!(!said.contains(cause), "{said}");
+        }
+        for cause in [
+            "connection reset by peer",
+            "dial tcp: lookup ghcr.io: no such host",
+            "dial unix /run/podman/podman.sock: connect: permission denied",
+            "docker-credential-x: executable file not found in $PATH",
+        ] {
+            let failed = pull_failure(image, cause);
+            assert!(
+                matches!(failed, RuntimeError::SpawnFailed(_)),
+                "{cause}: {failed}"
+            );
         }
     }
 

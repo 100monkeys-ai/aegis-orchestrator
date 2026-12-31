@@ -4323,7 +4323,7 @@ mod tests {
     async fn a_try_that_prints_more_than_it_may_ends_and_says_so() {
         let (ended, killed) = a_try_that_prints(1, 48).await;
         match ended {
-            Err(super::RuntimeError::ExecutionFailed(sentence)) => {
+            Err(super::RuntimeError::Refused(sentence)) => {
                 assert!(sentence.contains("2097152 bytes"), "{sentence}")
             }
             Err(other) => panic!("another failure: {other:?}"),

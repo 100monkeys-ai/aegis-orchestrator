@@ -27,11 +27,12 @@
 //! the caller logs the error but leaves the execution in the `Completed` state.
 
 use crate::application::agent::AgentLifecycleService;
-use crate::application::execution::ExecutionService;
+use crate::application::execution::{ExecutionService, StandardExecutionService};
 use crate::application::work_apart;
 use crate::domain::events::ExecutionEvent;
 use crate::domain::execution::{ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::output_handler::OutputHandlerConfig;
+use crate::domain::runtime::platform_fault_of_a_run;
 use crate::domain::shared_kernel::TenantId;
 use crate::infrastructure::log_sanitizer::sanitize_url;
 use crate::infrastructure::template_rendering::{self, MissingKey, NotRendered};
@@ -60,14 +61,36 @@ pub enum OutputHandlerError {
 
     /// Handler invocation failed at runtime (network error, agent resolution
     /// failure, timeout, non-success HTTP status, etc.). Maps to gRPC
-    /// `INTERNAL` / HTTP `500`.
+    /// `INTERNAL` / HTTP `500`. Holds what the run is told: what its person
+    /// can mend, or the sentence of a fault of the platform.
     #[error("output handler failed: {0}")]
     Failed(String),
 }
 
-impl From<anyhow::Error> for OutputHandlerError {
-    fn from(e: anyhow::Error) -> Self {
-        OutputHandlerError::Failed(e.to_string())
+/// What stopped a handler, in a sentence of our own its person can act on.
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct HandlerRefusal(String);
+
+/// A [`HandlerRefusal`] as an error, worded as `format!` words it.
+macro_rules! refused {
+    ($($said:tt)*) => {
+        anyhow::Error::new(HandlerRefusal(format!($($said)*)))
+    };
+}
+
+impl OutputHandlerError {
+    /// `error` as the run `execution_id` is told it. One that is no refusal,
+    /// of the handler or of the execution it starts, is a fault of the
+    /// platform.
+    fn of(execution_id: ExecutionId, error: &anyhow::Error) -> Self {
+        let own = error
+            .downcast_ref::<HandlerRefusal>()
+            .map(ToString::to_string)
+            .or_else(|| StandardExecutionService::own_sentence(error));
+        Self::Failed(
+            own.unwrap_or_else(|| platform_fault_of_a_run(execution_id, &format!("{error:#}"))),
+        )
     }
 }
 
@@ -187,10 +210,12 @@ impl StandardOutputHandlerService {
         )
         .await
         .map_err(|e| {
-            anyhow!(
-                "{}",
-                crate::domain::workspace_secrets::scrub(&e.to_string(), &values)
-            )
+            let said = crate::domain::workspace_secrets::scrub(&e.to_string(), &values);
+            if e.is::<HandlerRefusal>() {
+                refused!("{said}")
+            } else {
+                anyhow!("{said}")
+            }
         })
     }
 
@@ -246,18 +271,18 @@ impl StandardOutputHandlerService {
             return Ok((headers.clone(), values));
         }
         let Some(secrets) = self.header_secrets.as_ref() else {
-            return Err(anyhow!(
+            return Err(refused!(
                 "this node has no secret store for a webhook header's secret reference"
             ));
         };
         let Some(run) = run else {
-            return Err(anyhow!(
+            return Err(refused!(
                 "a webhook outside a workflow run reads no secret for its headers"
             ));
         };
         match secrets.proposed.vault_refusal(tenant_id, run).await {
             Ok(None) => {}
-            Ok(Some(refusal)) => return Err(anyhow!("{refusal}")),
+            Ok(Some(refusal)) => return Err(refused!("{refusal}")),
             Err(_) => {
                 return Err(anyhow!(
                     "the webhook's run could not be read, so no secret is read for its headers"
@@ -265,14 +290,14 @@ impl StandardOutputHandlerService {
             }
         }
         if tenant_id.is_system() || !(tenant_id.is_team() || tenant_id.as_str().starts_with("u-")) {
-            return Err(anyhow!(
+            return Err(refused!(
                 "only a workspace's own run may name a secret in a webhook header"
             ));
         }
         if tenant_id.is_team() {
             match secrets.readers.read_refusal(tenant_id, run).await {
                 Ok(None) => {}
-                Ok(Some(refusal)) => return Err(anyhow!("{refusal}")),
+                Ok(Some(refusal)) => return Err(refused!("{refusal}")),
                 Err(_) => {
                     return Err(anyhow!(
                         "who started the webhook's run could not be read, so no secret is read for its headers"
@@ -295,7 +320,7 @@ impl StandardOutputHandlerService {
                 )
                 .await
                 .map_err(|_| {
-                    anyhow!(
+                    refused!(
                         "the webhook header's secret {}#{} could not be read from the workspace's secrets/",
                         r.path,
                         r.field
@@ -323,10 +348,10 @@ pub(crate) fn webhook_host_allowed(
     use crate::domain::network_policy::{EgressTarget, Protocol, TlsMode};
     let shown = sanitize_url(url);
     let parsed =
-        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{shown}' is not a URL: {e}"))?;
+        reqwest::Url::parse(url).map_err(|_| refused!("Webhook URL '{shown}' is not a URL"))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no host"))?
+        .ok_or_else(|| refused!("Webhook URL '{shown}' refused: it names no host"))?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
@@ -344,7 +369,7 @@ pub(crate) fn webhook_host_allowed(
     if admitted {
         Ok(())
     } else {
-        Err(anyhow!(
+        Err(refused!(
             "Webhook host '{host}' refused: no egress rule of spec.security.network in the agent that declares this webhook names it on port {port} for {}, and a webhook is delivered only to a host its agent declares",
             parsed.scheme()
         ))
@@ -366,11 +391,11 @@ fn header_secret_references(
     let mut from = 0;
     while let Some(open) = text[from..].find(OPEN).map(|i| i + from) {
         let Some(close) = text[open..].find('}').map(|i| i + open) else {
-            return Err(anyhow!("a webhook header's secret reference is not closed"));
+            return Err(refused!("a webhook header's secret reference is not closed"));
         };
         let inner = text[open + OPEN.len()..close].trim();
         let r = crate::domain::workspace_secrets::SecretRef::parse(inner).ok_or_else(|| {
-            anyhow!(
+            refused!(
                 "the webhook header's secret reference '{inner}' must be PATH#FIELD, the path under the workspace's secrets/"
             )
         })?;
@@ -449,7 +474,7 @@ impl OutputHandlerService for StandardOutputHandlerService {
                 workflow_execution_id,
             )
             .await
-            .map_err(OutputHandlerError::from),
+            .map_err(|e| OutputHandlerError::of(correlation_id, &e)),
 
             // ADR-103 phase 2: Container and McpTool variants are declared in
             // the domain type for forward compatibility but their executors
@@ -485,7 +510,7 @@ impl OutputHandlerService for StandardOutputHandlerService {
                     workflow_execution_id,
                 )
                 .await
-                .map_err(OutputHandlerError::from),
+                .map_err(|e| OutputHandlerError::of(correlation_id, &e)),
         };
 
         match &result {
@@ -549,7 +574,7 @@ async fn invoke_agent_handler(
     let agent = agents
         .into_iter()
         .find(|a| a.name == agent_id_str || a.id.0.to_string() == agent_id_str)
-        .ok_or_else(|| anyhow!("Output handler agent '{}' not found", agent_id_str))?;
+        .ok_or_else(|| refused!("Output handler agent '{}' not found", agent_id_str))?;
 
     // Build the execution input. The synthetic payload must include `tenant_id`
     // because `StandardExecutionService::resolve_tenant_from_payload` requires it,
@@ -624,7 +649,7 @@ async fn invoke_agent_handler(
                 return Ok(output);
             }
             ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
-                return Err(anyhow!(
+                return Err(refused!(
                     "Output handler agent execution {} failed or was cancelled",
                     child_exec_id
                 ));
@@ -635,7 +660,7 @@ async fn invoke_agent_handler(
         }
     }
 
-    Err(anyhow!(
+    Err(refused!(
         "Output handler agent execution timed out after {} seconds",
         timeout_secs
     ))
@@ -654,7 +679,7 @@ async fn render_handler_template(
     let template = template.to_string();
     let render = move || match template_rendering::render(&template, &data, MissingKey::Fails) {
         Ok(text) => Ok(text),
-        Err(NotRendered::Refused(refusal)) => Err(anyhow!(
+        Err(NotRendered::Refused(refusal)) => Err(refused!(
             "the output handler's template cannot be used: {refusal}"
         )),
         Err(NotRendered::Failed(e)) => Ok(
@@ -724,7 +749,7 @@ async fn deliver_webhook(
         "PUT" => client.put(url),
         "PATCH" => client.patch(url),
         other => {
-            return Err(anyhow!(
+            return Err(refused!(
                 "Unsupported webhook HTTP method '{}': expected POST, PUT, or PATCH",
                 other
             ));
@@ -740,10 +765,24 @@ async fn deliver_webhook(
         .body(body)
         .send()
         .await
-        .map_err(|e| anyhow!("Webhook delivery failed: {}", e))?;
+        .map_err(|e| {
+            let why = if e.is_timeout() {
+                "the receiver did not answer in time"
+            } else if e.is_connect() {
+                "no connection to the receiver could be made"
+            } else if e.is_builder() {
+                "one of its headers is not a valid header"
+            } else {
+                "the connection to the receiver broke"
+            };
+            // The URL can carry a credential.
+            let error = e.without_url();
+            tracing::warn!(host, %error, "a webhook was not delivered");
+            refused!("Webhook delivery failed: {why}")
+        })?;
 
     if !response.status().is_success() {
-        return Err(anyhow!(
+        return Err(refused!(
             "Webhook returned non-success status: {}",
             response.status()
         ));
@@ -807,32 +846,32 @@ async fn webhook_destination(
     // carry a credential in its user info or query (credential_log_corpus).
     let shown = sanitize_url(url);
     let parsed =
-        reqwest::Url::parse(url).map_err(|e| anyhow!("Webhook URL '{shown}' is not a URL: {e}"))?;
+        reqwest::Url::parse(url).map_err(|_| refused!("Webhook URL '{shown}' is not a URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(anyhow!(
+        return Err(refused!(
             "Webhook URL '{shown}' refused: its scheme '{}' is not http or https",
             parsed.scheme()
         ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no host"))?
+        .ok_or_else(|| refused!("Webhook URL '{shown}' refused: it names no host"))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("Webhook URL '{shown}' refused: it names no port"))?;
+        .ok_or_else(|| refused!("Webhook URL '{shown}' refused: it names no port"))?;
     let lookup = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((lookup, port))
         .await
-        .map_err(|e| anyhow!("Webhook host '{host}' refused: it did not resolve: {e}"))?
+        .map_err(|_| refused!("Webhook host '{host}' refused: it did not resolve"))?
         .collect();
     if addrs.is_empty() {
-        return Err(anyhow!(
+        return Err(refused!(
             "Webhook host '{host}' refused: it resolved to no address"
         ));
     }
     if let Some(internal) = addrs.iter().find(|addr| webhook_ip_is_forbidden(addr.ip())) {
-        return Err(anyhow!(
+        return Err(refused!(
             "Webhook host '{host}' refused: it resolves to {}, an internal address \
              (loopback, private, link-local or reserved)",
             internal.ip()
@@ -1616,6 +1655,22 @@ mod tests {
                 "policy {allowlist:?}, parent {parent}: refused for another reason: {err}"
             );
         }
+    }
+
+    /// What stopped a handler is told only when it is the reader's to mend:
+    /// any other error is a fault of the platform, told by a request id.
+    #[test]
+    fn a_failed_handler_tells_only_what_the_reader_can_mend() {
+        let run = ExecutionId::new();
+        let refused = refused!("Webhook host '{}' refused", "hooks.test");
+        assert_eq!(
+            OutputHandlerError::of(run, &refused).to_string(),
+            "output handler failed: Webhook host 'hooks.test' refused"
+        );
+        let fault = anyhow!("error returned from database: pool-7f");
+        let told = OutputHandlerError::of(run, &fault).to_string();
+        assert!(told.contains("report request id "), "{told}");
+        assert!(!told.contains("pool-7f"), "{told}");
     }
 
     /// A webhook is held to the whole rule, not to its host alone: the port

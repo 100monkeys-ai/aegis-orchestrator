@@ -30,7 +30,7 @@
 
 use crate::domain::agent::{TenantHostPaths, VolumeSpec};
 use crate::domain::events::VolumeEvent;
-use crate::domain::execution::ExecutionId;
+use crate::domain::execution::{ExecutionError, ExecutionId};
 use crate::domain::iam::ZaruTier;
 use crate::domain::repository::VolumeRepository;
 use crate::domain::runtime::InstanceId;
@@ -707,10 +707,11 @@ impl VolumeService for StandardVolumeService {
 
         for spec in volume_specs {
             // Parse size limit from string (e.g., "1Gi", "500Mi")
-            let size_limit_bytes = parse_size_string(&spec.size_limit).context(format!(
-                "Invalid size_limit '{}' in volume spec '{}'",
-                spec.size_limit, spec.name
-            ))?;
+            let size_limit_bytes =
+                parse_size_string(&spec.size_limit).context(ExecutionError::Refused(format!(
+                    "Invalid size_limit '{}' in volume spec '{}'",
+                    spec.size_limit, spec.name
+                )))?;
 
             // Parse storage class
             let storage_class = match spec.storage_class.as_str() {
@@ -720,11 +721,12 @@ impl VolumeService for StandardVolumeService {
                 }
                 "persistent" => StorageClass::persistent(),
                 other => {
-                    return Err(anyhow::anyhow!(
+                    return Err(ExecutionError::Refused(format!(
                         "Invalid storage_class '{}' in volume spec '{}'. Expected 'ephemeral' or 'persistent'",
                         other,
                         spec.name
-                    ));
+                    ))
+                    .into());
                 }
             };
 
@@ -762,7 +764,7 @@ impl VolumeService for StandardVolumeService {
                     // for an agent stored before it or on a node whose
                     // allowance has changed since.
                     spec.admission(&tenant_id, &self.tenant_host_paths)
-                        .map_err(|refusal| anyhow::anyhow!(refusal))?;
+                        .map_err(|refusal| ExecutionError::Refused(refusal.to_string()))?;
                     // Custom non-standard volume types.
                     // Construct backend directly and persist without the standard SeaweedFS routine.
                     let backend = match spec.volume_type.as_str() {

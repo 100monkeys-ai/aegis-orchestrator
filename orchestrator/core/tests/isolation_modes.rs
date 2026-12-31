@@ -44,7 +44,7 @@ fn config(isolation: &str) -> RuntimeConfig {
 
 fn refusal(isolation: &str) -> String {
     let config = config(isolation);
-    let Err(RuntimeError::SpawnFailed(sentence)) = config.validate_isolation() else {
+    let Err(RuntimeError::Refused(sentence)) = config.validate_isolation() else {
         panic!("{isolation} is refused before any instance is spawned");
     };
     assert_eq!(

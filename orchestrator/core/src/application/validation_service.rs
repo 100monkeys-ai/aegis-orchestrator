@@ -77,20 +77,23 @@
 
 use crate::application::agent::AgentLifecycleService;
 use crate::application::dispatch_capability::as_judge;
-use crate::application::execution::ExecutionService;
+use crate::application::execution::{ExecutionService, StandardExecutionService};
 use crate::application::work_apart;
 use crate::domain::agent::{AgentId, AgentManifest, ValidatorSpec};
-use crate::domain::execution::{Execution, ExecutionId, ExecutionInput, ExecutionStatus};
+use crate::domain::execution::{
+    Execution, ExecutionError, ExecutionId, ExecutionInput, ExecutionStatus,
+};
 use crate::domain::goal::{
     judge_context_or_default, JudgeContext, JudgeContextSource, OverLimit,
     JUDGE_PROMPT_RESERVE_BYTES,
 };
 use crate::domain::repository::RepositoryError;
+use crate::domain::runtime::platform_fault_of_a_run;
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::validation::{
     extract_json_from_text, read_judge_verdict, GradientResult, GradientValidator, JudgeFault,
     MultiJudgeConsensus, OutputGradientValidator, SystemGradientValidator, ValidationContext,
-    ValidationPipeline, ValidationRequest, ValidatorEntry, ValidatorKind,
+    ValidationPipeline, ValidationRequest, ValidationStopped, ValidatorEntry, ValidatorKind,
 };
 use crate::domain::workflow::{ConfidenceWeighting, ConsensusConfig, ConsensusStrategy};
 use anyhow::{anyhow, Result};
@@ -187,7 +190,7 @@ impl ValidationService {
         attribution: &JudgeAttribution,
     ) -> Result<MultiJudgeConsensus> {
         if judges.is_empty() {
-            return Err(anyhow!("No judges provided for validation"));
+            return Err(ValidationStopped("No judges provided for validation".to_string()).into());
         }
 
         let config = config.unwrap_or(ConsensusConfig {
@@ -203,7 +206,7 @@ impl ValidationService {
         if let Some(ref weighting) = config.confidence_weighting {
             weighting
                 .validate()
-                .map_err(|e| anyhow!("Invalid confidence weighting: {e}"))?;
+                .map_err(|e| ValidationStopped(format!("Invalid confidence weighting: {e}")))?;
         }
 
         let mut futures = Vec::new();
@@ -267,7 +270,7 @@ impl ValidationService {
                 Ok(Err(e)) => {
                     tracing::warn!("Judge execution failed: {}", e);
                     keep_first_judge_fault(&mut first_fault, &e);
-                    failures.push(judge_failure_of(&e));
+                    failures.push(judge_failure_of(execution_id, &e));
                 }
                 Err(e) => tracing::error!("Join error: {}", e),
             }
@@ -561,9 +564,14 @@ pub(crate) fn multi_judge_input(ctx: &ValidationContext, criteria: &str) -> serd
 pub const JUDGE_START_FAILURES_METRIC: &str = "aegis_judge_start_failures_total";
 
 /// A judge that could not be started: logged at ERROR and counted by judge,
-/// so a refused start is seen at once, and answered naming the judge and the
-/// start's own error, which the caller's failure carries.
-fn judge_could_not_start(judge_name: &str, error: anyhow::Error) -> anyhow::Error {
+/// so a refused start is seen at once, and answered naming the judge and what
+/// the start says of itself, which the caller's failure carries. `parent` is
+/// the execution it was to judge.
+fn judge_could_not_start(
+    judge_name: &str,
+    parent: ExecutionId,
+    error: anyhow::Error,
+) -> anyhow::Error {
     let reason = format!("{error:#}");
     tracing::error!(
         judge_agent = %judge_name,
@@ -571,7 +579,9 @@ fn judge_could_not_start(judge_name: &str, error: anyhow::Error) -> anyhow::Erro
         "a judge could not start"
     );
     metrics::counter!(JUDGE_START_FAILURES_METRIC, "judge" => judge_name.to_string()).increment(1);
-    anyhow!("judge {judge_name} could not start: {reason}")
+    let told = StandardExecutionService::own_sentence(&error)
+        .unwrap_or_else(|| platform_fault_of_a_run(parent, &reason));
+    ValidationStopped(format!("judge {judge_name} could not start: {told}")).into()
 }
 
 /// Too few judges gave a verdict: how many did, of how many, then each
@@ -600,7 +610,7 @@ fn judges_shortfall(
 /// The wait between two reads of a judge's execution; zero is refused.
 fn judge_poll_interval(poll_interval_ms: u64) -> Result<Duration> {
     if poll_interval_ms == 0 {
-        return Err(anyhow!("poll_interval_ms must be greater than 0"));
+        return Err(ValidationStopped("poll_interval_ms must be greater than 0".to_string()).into());
     }
     Ok(Duration::from_millis(poll_interval_ms))
 }
@@ -722,11 +732,12 @@ async fn run_judge_once(
 
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!(
+            return Err(ValidationStopped(format!(
                 "Judge '{}' timed out after {} seconds",
                 run.judge_name,
                 judge_seconds(budget)
-            ));
+            ))
+            .into());
         }
         let exec = run
             .service
@@ -743,7 +754,7 @@ async fn run_judge_once(
                 return Ok(verdict.map(|verdict| named_by_its_execution(verdict, exec_id)));
             }
             ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
-                return Err(anyhow!(judge_ended_error(run.judge_name, &exec)));
+                return Err(ValidationStopped(judge_ended_error(run.judge_name, &exec)).into());
             }
             _ => {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -798,10 +809,12 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
     {
         return Err(judge_could_not_start(
             run.judge_name,
-            anyhow!(
+            run.parent_execution_id,
+            ExecutionError::Refused(format!(
                 "the judged execution {} is not one of this tenant",
                 run.parent_execution_id
-            ),
+            ))
+            .into(),
         ));
     }
     let child_refused = match as_judge(run.service.start_child_execution(
@@ -815,7 +828,11 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         Err(e) => e,
     };
     if parent_tenant.is_some() {
-        return Err(judge_could_not_start(run.judge_name, child_refused));
+        return Err(judge_could_not_start(
+            run.judge_name,
+            run.parent_execution_id,
+            child_refused,
+        ));
     }
     tracing::info!(
         judge_agent = %run.judge_name,
@@ -830,7 +847,7 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
         Some(run.caller),
     ))
     .await
-    .map_err(|e| judge_could_not_start(run.judge_name, e))
+    .map_err(|e| judge_could_not_start(run.judge_name, run.parent_execution_id, e))
 }
 
 /// The tenant of the stored execution `id`, or `None` when it is stored
@@ -980,15 +997,19 @@ fn keep_first_judge_fault(first_fault: &mut Option<JudgeFault>, error: &anyhow::
 }
 
 /// A judge's failure as the shortfall names it; a [`JudgeFault`] is not
-/// named here, because the shortfall carries it beneath itself.
-fn judge_failure_of(error: &anyhow::Error) -> String {
+/// named here, because the shortfall carries it beneath itself. A failure with
+/// no sentence of its own is a fault of the platform.
+fn judge_failure_of(execution_id: ExecutionId, error: &anyhow::Error) -> String {
     if error
         .chain()
         .any(|cause| cause.downcast_ref::<JudgeFault>().is_some())
     {
         return String::new();
     }
-    format!("{error:#}")
+    match ValidationStopped::of(error) {
+        Some(stopped) => stopped.to_string(),
+        None => platform_fault_of_a_run(execution_id, &format!("{error:#}")),
+    }
 }
 
 /// Too few judges succeeded. When one of them faulted, the error carries that
@@ -997,7 +1018,7 @@ fn judge_failure_of(error: &anyhow::Error) -> String {
 fn insufficient_judges_error(message: String, first_fault: Option<JudgeFault>) -> anyhow::Error {
     match first_fault {
         Some(fault) => anyhow::Error::new(fault).context(message),
-        None => anyhow!(message),
+        None => ValidationStopped(message).into(),
     }
 }
 
@@ -1024,7 +1045,7 @@ fn compute_weighted_average(
 ) -> Result<MultiJudgeConsensus> {
     let total_weight: f64 = results.iter().map(|(_, _, w)| w).sum();
     if total_weight == 0.0 {
-        return Err(anyhow!("Total weight is zero"));
+        return Err(ValidationStopped("Total weight is zero".to_string()).into());
     }
     let weighted_score: f64 =
         results.iter().map(|(_, r, w)| r.score * w).sum::<f64>() / total_weight;
@@ -1131,7 +1152,7 @@ fn compute_best_of_n(
 ) -> Result<MultiJudgeConsensus> {
     let n = config.n.unwrap_or(results.len());
     if n == 0 {
-        return Err(anyhow!("BestOfN requires n > 0"));
+        return Err(ValidationStopped("BestOfN requires n > 0".to_string()).into());
     }
     let mut sorted_results = results.clone();
     sorted_results.sort_by(|(_, a, _), (_, b, _)| {
@@ -1243,7 +1264,9 @@ impl GradientValidator for SemanticAgentValidator {
             .agent_lifecycle_service
             .lookup_agent_visible_for_tenant(&self.tenant_id, &self.judge_agent_name)
             .await?
-            .ok_or_else(|| anyhow!("Judge agent '{}' not found", self.judge_agent_name))?;
+            .ok_or_else(|| {
+                ValidationStopped(format!("Judge agent '{}' not found", self.judge_agent_name))
+            })?;
 
         let generation_evidence = extract_json_from_text(&ctx.output)
             .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
@@ -1383,7 +1406,10 @@ impl MultiJudgeAgentValidator {
 impl GradientValidator for MultiJudgeAgentValidator {
     async fn validate(&self, ctx: &ValidationContext) -> Result<GradientResult> {
         if self.judges.is_empty() {
-            return Err(anyhow!("MultiJudge validator has no judges configured"));
+            return Err(ValidationStopped(
+                "MultiJudge validator has no judges configured".to_string(),
+            )
+            .into());
         }
 
         // 1. Resolve all judge agent ids — use visible (cross-tenant) lookup so
@@ -1395,7 +1421,7 @@ impl GradientValidator for MultiJudgeAgentValidator {
                 .agent_lifecycle_service
                 .lookup_agent_visible_for_tenant(&self.tenant_id, name)
                 .await?
-                .ok_or_else(|| anyhow!("Judge agent '{name}' not found"))?;
+                .ok_or_else(|| ValidationStopped(format!("Judge agent '{name}' not found")))?;
             let bound = judge_bound(
                 self.agent_lifecycle_service.as_ref(),
                 &self.tenant_id,
@@ -1464,7 +1490,7 @@ impl GradientValidator for MultiJudgeAgentValidator {
                 Ok(Err(e)) => {
                     tracing::warn!("MultiJudge: judge failed: {}", e);
                     keep_first_judge_fault(&mut first_fault, &e);
-                    failures.push(judge_failure_of(&e));
+                    failures.push(judge_failure_of(self.parent_execution_id, &e));
                 }
                 Err(e) => tracing::error!("MultiJudge: join error: {}", e),
             }
@@ -2388,8 +2414,8 @@ mod exit_code_pipeline_tests {
 #[cfg(test)]
 mod judge_input_contract_tests {
     use super::{
-        judge_could_not_start, judge_input_payload, judge_start_input, judges_shortfall,
-        multi_judge_input, semantic_judge_input,
+        judge_could_not_start, judge_failure_of, judge_input_payload, judge_start_input,
+        judges_shortfall, multi_judge_input, semantic_judge_input, ExecutionId, ValidationStopped,
     };
     use crate::domain::validation::{ValidationContext, ValidationRequest};
     use serde_json::{json, Value};
@@ -2767,17 +2793,38 @@ mod judge_input_contract_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// A judge that cannot start is named with the start's own error.
+    /// A judge that cannot start is named with the start's own sentence.
     #[test]
     fn a_judge_that_cannot_start_is_named_with_its_start_error() {
-        let error = judge_could_not_start(
-            "code-quality-judge",
-            anyhow::anyhow!("Input validation failed: null is not of type \"object\""),
+        let refused = crate::domain::execution::ExecutionError::InvalidExecutionInput(
+            "Input validation failed: null is not of type \"object\"".to_string(),
         );
+        let error =
+            judge_could_not_start("code-quality-judge", ExecutionId::new(), refused.into());
         assert_eq!(
             format!("{error:#}"),
             "judge code-quality-judge could not start: Input validation failed: null is not of \
              type \"object\""
+        );
+    }
+
+    /// A start that failed through a fault of the platform is told by its
+    /// request id, by the judge that could not start and in a shortfall.
+    #[test]
+    fn a_judge_stopped_by_the_platform_is_told_by_a_request_id() {
+        let fault = || anyhow::anyhow!("error returned from database: pool-7f");
+        let parent = ExecutionId::new();
+        for said in [
+            judge_could_not_start("code-quality-judge", parent, fault()).to_string(),
+            judge_failure_of(parent, &fault()),
+        ] {
+            assert!(said.contains("report request id "), "{said}");
+            assert!(!said.contains("pool-7f"), "{said}");
+        }
+        let named = ValidationStopped("Judge 'j' timed out after 2 seconds".to_string());
+        assert_eq!(
+            judge_failure_of(parent, &named.into()),
+            "Judge 'j' timed out after 2 seconds"
         );
     }
 
