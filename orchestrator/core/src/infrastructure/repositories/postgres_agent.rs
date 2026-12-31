@@ -487,7 +487,7 @@ impl AgentRepository for PostgresAgentRepository {
         new_scope: AgentScope,
         new_tenant_id: &TenantId,
     ) -> Result<(), RepositoryError> {
-        sqlx::query(
+        let updated = sqlx::query(
             r#"
             UPDATE agents SET scope = $1, tenant_id = $2, updated_at = NOW()
             WHERE id = $3
@@ -499,6 +499,12 @@ impl AgentRepository for PostgresAgentRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        if updated.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "Agent {} not found",
+                id.0
+            )));
+        }
         Ok(())
     }
 

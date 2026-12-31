@@ -4162,7 +4162,7 @@ async fn handle_subscription_changed(
             );
         }
         billing_repo
-            .update_seat_count_by_customer(customer_id, new_seats_u32)
+            .update_seat_count(&sub.tenant_id, new_seats_u32)
             .await
             .map_err(Unfinished::at("storing the seat count"))?;
         if let Some(team_id) = team_id {
@@ -6477,9 +6477,9 @@ mod tests {
                 }
                 Ok(())
             }
-            async fn update_seat_count_by_customer(
+            async fn update_seat_count(
                 &self,
-                _stripe_customer_id: &str,
+                _tenant_id: &TenantId,
                 _seat_count: u32,
             ) -> Result<(), RepositoryError> {
                 Ok(())

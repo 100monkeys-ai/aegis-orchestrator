@@ -105,7 +105,11 @@ impl WorkflowScopeService {
         // 6. Perform the scope update
         self.workflow_repo
             .update_scope(workflow_id, target_scope.clone(), &new_tenant_id)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                RepositoryError::NotFound(_) => ScopeChangeError::NotFound,
+                other => ScopeChangeError::Repository(other),
+            })?;
 
         // 7. Record the global write (AEGIS security-audits/020): every change
         // is to or from global.

@@ -835,7 +835,7 @@ impl WorkflowRepository for PostgresWorkflowRepository {
             })?;
         }
 
-        sqlx::query(
+        let updated = sqlx::query(
             r#"
             UPDATE workflows
             SET scope = $1, tenant_id = $2, updated_at = NOW()
@@ -848,6 +848,12 @@ impl WorkflowRepository for PostgresWorkflowRepository {
         .execute(&mut *tx)
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to update workflow scope: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "Workflow {} not found",
+                id.0
+            )));
+        }
 
         sqlx::query(
             r#"

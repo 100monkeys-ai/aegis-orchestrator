@@ -103,12 +103,12 @@ pub trait BillingRepository: Send + Sync {
         Ok(())
     }
 
-    /// Update the `seat_count` column for a subscription identified by Stripe
-    /// customer id. Used by the Stripe webhook reconciliation path
-    /// (ADR-111 §Billing Model).
-    async fn update_seat_count_by_customer(
+    /// Update the `seat_count` column of a tenant's subscription. Used by the
+    /// Stripe webhook reconciliation path (ADR-111 §Billing Model).
+    /// `NotFound` when the tenant has none.
+    async fn update_seat_count(
         &self,
-        stripe_customer_id: &str,
+        tenant_id: &TenantId,
         seat_count: u32,
     ) -> Result<(), RepositoryError>;
 
@@ -464,23 +464,29 @@ impl BillingRepository for PostgresBillingRepository {
         Ok(())
     }
 
-    async fn update_seat_count_by_customer(
+    async fn update_seat_count(
         &self,
-        stripe_customer_id: &str,
+        tenant_id: &TenantId,
         seat_count: u32,
     ) -> Result<(), RepositoryError> {
-        sqlx::query(
+        let updated = sqlx::query(
             r#"
             UPDATE tenant_subscriptions
             SET seat_count = $2, updated_at = NOW()
-            WHERE stripe_customer_id = $1
+            WHERE tenant_id = $1
             "#,
         )
-        .bind(stripe_customer_id)
+        .bind(tenant_id.as_str())
         .bind(seat_count as i32)
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(format!("Failed to update seat_count: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "subscription of tenant {}",
+                tenant_id.as_str()
+            )));
+        }
         Ok(())
     }
 }

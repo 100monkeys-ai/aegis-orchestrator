@@ -297,14 +297,14 @@ impl AgentRepository for InMemoryAgentRepository {
                 break;
             }
         }
-        if let Some(mut agent) = found {
-            agent.scope = new_scope;
-            agent.tenant_id = new_tenant_id.clone();
-            agents
-                .entry(new_tenant_id.clone())
-                .or_default()
-                .insert(id, agent);
-        }
+        let mut agent =
+            found.ok_or_else(|| RepositoryError::NotFound(format!("Agent {} not found", id.0)))?;
+        agent.scope = new_scope;
+        agent.tenant_id = new_tenant_id.clone();
+        agents
+            .entry(new_tenant_id.clone())
+            .or_default()
+            .insert(id, agent);
         Ok(())
     }
 

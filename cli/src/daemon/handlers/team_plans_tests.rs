@@ -396,7 +396,7 @@ impl BillingRepository for Given {
     ) -> Result<(), RepositoryError> {
         unreachable!()
     }
-    async fn update_seat_count_by_customer(&self, _: &str, _: u32) -> Result<(), RepositoryError> {
+    async fn update_seat_count(&self, _: &TenantId, _: u32) -> Result<(), RepositoryError> {
         unreachable!()
     }
 }

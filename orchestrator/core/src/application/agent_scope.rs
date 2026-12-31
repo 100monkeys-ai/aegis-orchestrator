@@ -96,7 +96,11 @@ impl AgentScopeService {
         // 6. Perform the scope update
         self.agent_repo
             .update_scope(agent_id, target_scope.clone(), &new_tenant_id)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                RepositoryError::NotFound(_) => AgentScopeChangeError::NotFound,
+                other => AgentScopeChangeError::Repository(other),
+            })?;
 
         // 7. Record the global write (AEGIS security-audits/020): every change
         // is to or from global.
@@ -334,6 +338,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentScopeChangeError::NotFound));
+    }
+
+    /// An agent that is gone when its scope is written is not found, in the
+    /// in-memory store as in PostgreSQL.
+    #[tokio::test]
+    async fn a_scope_written_to_an_agent_that_is_gone_is_not_found() {
+        let written = InMemoryAgentRepository::new()
+            .update_scope(AgentId::new(), AgentScope::Global, &TenantId::system())
+            .await;
+        assert!(
+            matches!(written, Err(RepositoryError::NotFound(_))),
+            "{written:?}"
+        );
     }
 
     #[tokio::test]

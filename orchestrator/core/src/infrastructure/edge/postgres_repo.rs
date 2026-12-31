@@ -171,6 +171,15 @@ fn row_to_edge(row: &sqlx::postgres::PgRow) -> anyhow::Result<EdgeDaemon> {
     })
 }
 
+/// An update that found no row stored nothing: its edge is not enrolled.
+fn found(updated: sqlx::postgres::PgQueryResult, node_id: &NodeId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        updated.rows_affected() > 0,
+        "edge {node_id} is not enrolled"
+    );
+    Ok(())
+}
+
 #[async_trait]
 impl EdgeDaemonRepository for PgEdgeDaemonRepository {
     async fn upsert(&self, edge: &EdgeDaemon) -> anyhow::Result<()> {
@@ -333,12 +342,12 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         node_id: &NodeId,
         display_name: &str,
     ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE edge_daemons SET display_name = $1 WHERE node_id = $2")
+        let updated = sqlx::query("UPDATE edge_daemons SET display_name = $1 WHERE node_id = $2")
             .bind(display_name)
             .bind(node_id.0)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        found(updated, node_id)
     }
 
     async fn update_capabilities(
@@ -347,12 +356,13 @@ impl EdgeDaemonRepository for PgEdgeDaemonRepository {
         capabilities: &EdgeCapabilities,
     ) -> anyhow::Result<()> {
         let caps_json = serde_json::to_value(capabilities)?;
-        sqlx::query("UPDATE edge_daemons SET capabilities_json = $1 WHERE node_id = $2")
-            .bind(caps_json)
-            .bind(node_id.0)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let updated =
+            sqlx::query("UPDATE edge_daemons SET capabilities_json = $1 WHERE node_id = $2")
+                .bind(caps_json)
+                .bind(node_id.0)
+                .execute(&self.pool)
+                .await?;
+        found(updated, node_id)
     }
 
     async fn update_public_key(&self, node_id: &NodeId, public_key: &[u8]) -> anyhow::Result<()> {

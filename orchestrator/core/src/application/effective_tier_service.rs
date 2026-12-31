@@ -578,9 +578,9 @@ mod tests {
         ) -> Result<(), RepositoryError> {
             Ok(())
         }
-        async fn update_seat_count_by_customer(
+        async fn update_seat_count(
             &self,
-            _stripe_customer_id: &str,
+            _tenant_id: &TenantId,
             _seat_count: u32,
         ) -> Result<(), RepositoryError> {
             Ok(())

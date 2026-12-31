@@ -257,7 +257,11 @@ impl ConnectEdgeService {
                     if let Ok(Some(current)) = self.edge_repo.get(&node_id).await {
                         caps.tags = current.capabilities.tags;
                     }
-                    let _ = self.edge_repo.update_capabilities(&node_id, &caps).await;
+                    // Not stored, they do not end the stream: the daemon's
+                    // next Hello sends them again.
+                    if let Err(e) = self.edge_repo.update_capabilities(&node_id, &caps).await {
+                        tracing::warn!(error = %e, node_id = %node_id, "could not store the edge's capabilities");
+                    }
                 }
             }
         }
@@ -314,6 +318,8 @@ mod tests {
         /// Edges revoked, with when: their rows are kept, as the Postgres
         /// store keeps them (DEC-97 clause 7).
         revoked: Mutex<HashMap<NodeId, chrono::DateTime<chrono::Utc>>>,
+        /// Whether storing an edge's capabilities fails.
+        refuses_capabilities: bool,
     }
 
     impl RecordingRepo {
@@ -324,6 +330,7 @@ mod tests {
                 edges: Mutex::new(m),
                 heartbeats: Mutex::new(0),
                 revoked: Mutex::new(HashMap::new()),
+                refuses_capabilities: false,
             }
         }
     }
@@ -378,6 +385,7 @@ mod tests {
             _: &NodeId,
             _: &EdgeCapabilities,
         ) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.refuses_capabilities, "the store is away");
             Ok(())
         }
         async fn delete(&self, node_id: &NodeId) -> anyhow::Result<()> {
@@ -469,6 +477,39 @@ mod tests {
             "an inbound heartbeat must reset status to Active so a daemon \
              that briefly went unhealthy recovers without manual intervention"
         );
+    }
+
+    /// Capabilities that could not be stored are named in the log with their
+    /// edge and the reason, and the daemon's stream goes on.
+    #[test]
+    fn capabilities_that_are_not_stored_are_logged_and_the_stream_goes_on() {
+        let node_id = NodeId::new();
+        let mut repo = RecordingRepo::new(seed_edge(node_id));
+        repo.refuses_capabilities = true;
+        let svc = ConnectEdgeService::new(
+            Arc::new(repo),
+            EdgeConnectionRegistry::new(),
+            Arc::new(NodeEnvelopeVerifier::new(
+                Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+                "unused".to_string(),
+            )),
+        );
+        let mut event = InboundEvent::CapabilityUpdate(Default::default());
+        if let InboundEvent::CapabilityUpdate(update) = &mut event {
+            update.capabilities = Some(Default::default());
+        }
+
+        let (handled, logs) = crate::presentation::test_log_capture::capture_logs(
+            svc.handle_event(node_id, EdgeEvent { event: Some(event) }),
+        );
+
+        assert!(handled.is_ok(), "{handled:?}");
+        assert!(
+            logs.contains("could not store the edge's capabilities"),
+            "{logs}"
+        );
+        assert!(logs.contains("the store is away"), "{logs}");
+        assert!(logs.contains(&node_id.to_string()), "{logs}");
     }
 
     // ── ADR-117 §C: a held stream ends when its edge stops being enrolled ──
