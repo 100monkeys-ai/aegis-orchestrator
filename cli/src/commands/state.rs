@@ -5,8 +5,12 @@
 //! `aegis.provider_state.*` tool over a SEAL session in the workspace, never
 //! a REST action route (ADR-157: every action runs through SEAL). A plan or
 //! apply the orchestrator gates waits for the person's answer in Zaru, under
-//! Approvals, then prints what it came to.
+//! Approvals, then prints what it came to. `aegis provider-state provider
+//! list|get|put|delete` runs the `aegis.provider_state.provider.*` tools the
+//! same way: a provider's registration says which tools read and write its
+//! objects.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -61,6 +65,29 @@ pub enum StateCommand {
         #[arg(long, default_value_t = 3600)]
         wait_seconds: u64,
     },
+    /// Provider registrations, which provider states are planned and
+    /// applied through (`aegis provider-state` only).
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// List the provider registrations this workspace can use.
+    List,
+    /// Show one registration by name, as a file `put` takes.
+    Get { name: String },
+    /// Register a provider from a YAML or JSON file, or replace the
+    /// workspace's registration of that name.
+    Put {
+        /// The file that holds the registration: one mapping.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Delete one of the workspace's registrations by name.
+    Delete { name: String },
 }
 
 impl Family {
@@ -79,6 +106,41 @@ impl Family {
             Family::Provider => "aegis provider-state",
         }
     }
+}
+
+/// The tool and arguments of a provider registration command. A `put` reads
+/// its file here, so a file that holds no registration sends nothing.
+fn registration_call(family: Family, command: ProviderCommand) -> Result<(&'static str, Value)> {
+    if family == Family::Host {
+        bail!("A host state has no provider registrations: use `aegis provider-state provider`. Nothing was sent.");
+    }
+    Ok(match command {
+        ProviderCommand::List => ("aegis.provider_state.provider.list", json!({})),
+        ProviderCommand::Get { name } => (
+            "aegis.provider_state.provider.get",
+            json!({ "name": name }),
+        ),
+        ProviderCommand::Put { file } => {
+            let shown = file.display();
+            let text = std::fs::read_to_string(&file).map_err(|e| {
+                anyhow::anyhow!("{shown} could not be read: {e}. Nothing was sent.")
+            })?;
+            let registration: Value = serde_yaml::from_str(&text).map_err(|e| {
+                anyhow::anyhow!("{shown} is neither YAML nor JSON: {e}. Nothing was sent.")
+            })?;
+            if !registration.is_object() {
+                bail!("{shown} holds no registration: a registration is one mapping, as `aegis provider-state provider get` shows one. Nothing was sent.");
+            }
+            (
+                "aegis.provider_state.provider.put",
+                json!({ "registration": registration }),
+            )
+        }
+        ProviderCommand::Delete { name } => (
+            "aegis.provider_state.provider.delete",
+            json!({ "name": name }),
+        ),
+    })
 }
 
 /// Run `cmd` for `family` on `session`, polling a gated call's card every
@@ -104,6 +166,12 @@ pub(crate) async fn act(
         } => ("apply", Some(name), connection, Some(wait_seconds)),
         StateCommand::Archive { name, wait_seconds } => {
             ("archive", Some(name), None, Some(wait_seconds))
+        }
+        StateCommand::Provider { command } => {
+            let (tool, arguments) = registration_call(family, command)?;
+            let answer = session.call_tool(tool, arguments).await?;
+            refused(tool, &answer)?;
+            return Ok(answer);
         }
     };
     let tool = family.tool(verb);
@@ -160,6 +228,24 @@ pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
         };
         return vec![format!("{name}: archived ({untouched})")];
     }
+    if let Some(all) = answer.get("providers").and_then(Value::as_array) {
+        let mut lines: Vec<String> = all.iter().map(registration_line).collect();
+        // Why a team's own registrations are left out, when they are.
+        if let Some(note) = answer.get("note").and_then(Value::as_str) {
+            lines.push(note.to_string());
+        }
+        return lines;
+    }
+    if let Some(registration) = answer.get("provider").filter(|r| r.is_object()) {
+        let mut lines = vec![registration_line(registration)];
+        if let Ok(yaml) = serde_yaml::to_string(registration) {
+            lines.extend(yaml.lines().map(|l| format!("  {l}")));
+        }
+        return lines;
+    }
+    if let Some(name) = answer.get("deleted").and_then(Value::as_str) {
+        return vec![format!("{name}: registration deleted")];
+    }
     match family {
         Family::Host => host_lines(answer),
         Family::Provider => resource_lines(answer),
@@ -183,6 +269,18 @@ fn state_line(family: Family, s: &Value) -> String {
             f("provider")
         ),
     }
+}
+
+/// A provider registration: its name, whose it is, and how many kinds of
+/// object it maps.
+fn registration_line(r: &Value) -> String {
+    let f = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+    let kinds = match r.get("kinds") {
+        Some(Value::Array(kinds)) => kinds.len(),
+        Some(Value::Object(kinds)) => kinds.len(),
+        _ => 0,
+    };
+    format!("{}  {}  {kinds} kinds", f("name"), f("scope"))
 }
 
 /// Each host's outcome, then each host skipped.
@@ -415,6 +513,14 @@ mod tests {
             "aegis.host_state.archive" | "aegis.provider_state.archive" => {
                 json!({"archived": named})
             }
+            "aegis.provider_state.provider.list" => json!({"providers": [
+                {"name": "cloudflare", "scope": "platform", "kinds": [{}, {}]}]}),
+            "aegis.provider_state.provider.get" => json!({"provider":
+                {"name": named, "scope": "workspace", "kinds": []}}),
+            "aegis.provider_state.provider.put" => {
+                json!({"provider": arguments["registration"]})
+            }
+            "aegis.provider_state.provider.delete" => json!({"deleted": named}),
             other => json!({"error": format!("unknown tool {other}")}),
         }
     }
@@ -515,6 +621,30 @@ mod tests {
         StateCommand::Archive {
             name: name.into(),
             wait_seconds: 5,
+        }
+    }
+
+    fn registration(command: ProviderCommand) -> StateCommand {
+        StateCommand::Provider { command }
+    }
+
+    /// A registration file in the temp folder, removed when dropped.
+    struct RegistrationFile(std::path::PathBuf);
+
+    impl RegistrationFile {
+        fn holding(tag: &str, text: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "aegis-state-registration-{}-{tag}.yaml",
+                std::process::id()
+            ));
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for RegistrationFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
     }
 
@@ -747,6 +877,109 @@ mod tests {
         assert_eq!(f.calls.len(), 1);
     }
 
+    #[tokio::test]
+    async fn state_provider_registrations_are_listed_shown_put_and_deleted_over_seal() {
+        let file = RegistrationFile::holding(
+            "put",
+            "name: gh-labels\nserver: github\nkinds: []\n",
+        );
+        let (fake, session) = serve(Gate::Open).await;
+        let run = |command| act(&session, Family::Provider, registration(command), EVERY);
+        let listed = run(ProviderCommand::List).await.unwrap();
+        assert_eq!(
+            lines(Family::Provider, &listed),
+            vec!["cloudflare  platform  2 kinds"]
+        );
+        let shown = run(ProviderCommand::Get {
+            name: "cloudflare".into(),
+        })
+        .await
+        .unwrap();
+        let shown = lines(Family::Provider, &shown);
+        assert_eq!(shown[0], "cloudflare  workspace  0 kinds");
+        assert!(
+            shown.contains(&"  name: cloudflare".to_string()),
+            "the registration is not shown as it would be put: {shown:?}"
+        );
+        let put = run(ProviderCommand::Put {
+            file: file.0.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(put["provider"]["name"], "gh-labels");
+        let deleted = run(ProviderCommand::Delete {
+            name: "gh-labels".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lines(Family::Provider, &deleted),
+            vec!["gh-labels: registration deleted"]
+        );
+        let f = fake.lock().unwrap();
+        sealed_only(&f);
+        assert_eq!(
+            names(&f),
+            vec![
+                "aegis.provider_state.provider.list",
+                "aegis.provider_state.provider.get",
+                "aegis.provider_state.provider.put",
+                "aegis.provider_state.provider.delete"
+            ]
+        );
+        assert_eq!(f.calls[0].0["arguments"], json!({}));
+        assert_eq!(f.calls[1].0["arguments"], json!({"name": "cloudflare"}));
+        assert_eq!(
+            f.calls[2].0["arguments"],
+            json!({"registration": {"name": "gh-labels", "server": "github", "kinds": []}})
+        );
+        assert_eq!(f.calls[3].0["arguments"], json!({"name": "gh-labels"}));
+    }
+
+    #[tokio::test]
+    async fn state_a_host_state_has_no_provider_registrations_and_sends_nothing() {
+        let (fake, session) = serve(Gate::Open).await;
+        let refused = act(
+            &session,
+            Family::Host,
+            registration(ProviderCommand::List),
+            EVERY,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("aegis provider-state provider"),
+            "{refused}"
+        );
+        assert!(fake.lock().unwrap().calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_a_file_that_holds_no_registration_is_refused_before_any_call() {
+        let file = RegistrationFile::holding("no-mapping", "- name: gh-labels\n");
+        let (fake, session) = serve(Gate::Open).await;
+        for path in [
+            file.0.clone(),
+            std::env::temp_dir().join("aegis-state-registration-that-is-not-there.yaml"),
+        ] {
+            let refused = act(
+                &session,
+                Family::Provider,
+                registration(ProviderCommand::Put { file: path }),
+                EVERY,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                refused.to_string().contains("Nothing was sent"),
+                "{refused}"
+            );
+        }
+        assert!(fake.lock().unwrap().calls.is_empty());
+    }
+
     #[test]
     fn state_an_apply_shows_each_host_and_fails_when_one_failed() {
         let run = host_run(false, true);
@@ -831,6 +1064,16 @@ mod tests {
             StateCommand::Archive { ref name, wait_seconds: 3600 } if name == "dns"
         ));
         assert!(Cli::try_parse_from(["host-state", "archive"]).is_err());
+        let parsed =
+            Cli::try_parse_from(["provider-state", "provider", "put", "--file", "r.yaml"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            StateCommand::Provider {
+                command: ProviderCommand::Put { ref file }
+            } if file == std::path::Path::new("r.yaml")
+        ));
+        assert!(Cli::try_parse_from(["provider-state", "provider", "put"]).is_err());
+        assert!(Cli::try_parse_from(["provider-state", "provider", "delete"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["host-state", "list"]).unwrap().command,
             StateCommand::List
