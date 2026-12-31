@@ -2031,6 +2031,23 @@ spec:
                 "{case} is answered as a calendar account"
             );
         }
+        // Zaru ADR-0085 S5: it works in the workspace it was added in only.
+        let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let in_a_team = ToolCallActor {
+            tenant_id: &team,
+            user_id: USER,
+            agent_id: AgentId::new(),
+            workflow_id: None,
+            context: aegis_orchestrator_core::domain::execution::ContextChoice::NotGiven,
+        };
+        assert!(
+            service
+                .tool_calendar(&in_a_team, &connected)
+                .await
+                .unwrap()
+                .is_none(),
+            "a calendar of the person's own workspace was used in a team's"
+        );
         let stranger = ToolCallActor {
             user_id: "someone-else",
             ..actor

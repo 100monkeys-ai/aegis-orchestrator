@@ -18,8 +18,10 @@
 //!   chosen" sentence and the mailbox family's `needs`; the turn that chose
 //!   the mailbox reaches it.
 //!
-//! Beside them: a family the person has not connected keeps its own refusal
-//! (ADR-0069 D3), and the new sentence names no record.
+//! Beside them: a turn on a profile reaches only the connections the profile
+//! names and can use (AEGIS ADR-140 D6); a family the person has not
+//! connected keeps its own refusal (ADR-0069 D3), and the new sentence names
+//! no record.
 
 #[path = "support/mcp_connections_orchestrator_fixture.rs"]
 mod fixture;
@@ -132,10 +134,10 @@ impl ToolCredentialSource for OneBindingPerServer {
 }
 
 /// The person's one profile, naming their mailbox and admitting every mail
-/// tool.
+/// tool. `mailbox` is `None` when the one it names is not usable here.
 struct MailboxProfile {
     id: uuid::Uuid,
-    mailbox: String,
+    mailbox: Option<String>,
 }
 
 #[async_trait]
@@ -149,10 +151,11 @@ impl RunProfiles for MailboxProfile {
         if id != self.id || person != Some(PERSON) {
             return Err(ProfileError::NotFound);
         }
-        Ok(json!({ "imap": [self.mailbox] })
-            .as_object()
-            .unwrap()
-            .clone())
+        let mut contexts = Map::new();
+        if let Some(mailbox) = &self.mailbox {
+            contexts.insert("imap".to_string(), json!([mailbox]));
+        }
+        Ok(contexts)
     }
 
     async fn admission_of(
@@ -174,6 +177,15 @@ impl RunProfiles for MailboxProfile {
 /// The node of the fixture with the person's server bindings and profile,
 /// and a fresh session attested by `credential`, whose token it answers.
 async fn node(credential: impl FnOnce(uuid::Uuid) -> AttestingCredential) -> (Fixture, String) {
+    let (f, token, _) = node_with(credential, true).await;
+    (f, token)
+}
+
+/// [`node`] with the profile's id, its mailbox `usable` here or not.
+async fn node_with(
+    credential: impl FnOnce(uuid::Uuid) -> AttestingCredential,
+    usable: bool,
+) -> (Fixture, String, uuid::Uuid) {
     let Fixture {
         service,
         sessions,
@@ -191,7 +203,7 @@ async fn node(credential: impl FnOnce(uuid::Uuid) -> AttestingCredential) -> (Fi
         }))
         .with_profiles(Arc::new(MailboxProfile {
             id: profile,
-            mailbox: mailbox.0.to_string(),
+            mailbox: usable.then(|| mailbox.0.to_string()),
         }));
     let token = format!("token-{}", uuid::Uuid::new_v4());
     sessions
@@ -225,6 +237,7 @@ async fn node(credential: impl FnOnce(uuid::Uuid) -> AttestingCredential) -> (Fi
             _dirs,
         },
         token,
+        profile,
     )
 }
 
@@ -234,12 +247,22 @@ async fn call(
     tool: &str,
     meta: Option<Value>,
 ) -> Result<Value, SealSessionError> {
+    call_with(f, token, tool, json!({}), meta).await
+}
+
+async fn call_with(
+    f: &Fixture,
+    token: &str,
+    tool: &str,
+    arguments: Value,
+    meta: Option<Value>,
+) -> Result<Value, SealSessionError> {
     f.service
         .invoke_tool_with_meta(
             &Call {
                 token: token.to_string().into(),
                 tool: tool.to_string(),
-                arguments: json!({}),
+                arguments,
             },
             meta.as_ref(),
         )
@@ -345,6 +368,47 @@ async fn d_an_interactive_turn_with_nothing_chosen_for_imap_is_refused_mail_list
         answer.contains(REACHED),
         "the turn's chosen mailbox: {answer}"
     );
+}
+
+/// AEGIS ADR-140 D6: the person's own chat turn on a profile reaches a family
+/// only through a connection the profile names and can use here. Their other
+/// connection of the family, named by the call or not, does not stand in. The
+/// refusal has a code of its own and names the profile's page, so a reader
+/// tells it from a run with no profile.
+#[tokio::test]
+async fn an_interactive_turn_on_a_profile_reaches_only_what_the_profile_names() {
+    let mut wrong = Vec::new();
+    for (usable, tool, what) in [
+        (true, "github.list_issues", "GitHub"),
+        (true, "acme-forge.pages_read", "Carbon Forge"),
+        (false, "mail.list", "mailbox"),
+    ] {
+        let (f, token, profile) = node_with(|_| AttestingCredential::Interactive, usable).await;
+        let meta = json!({ "profile": profile.to_string() });
+        let expected = (
+            "CONNECTION_NOT_IN_PROFILE".to_string(),
+            format!(
+                "The profile chosen for this conversation does not name your {what}, or names one that cannot be used in this workspace. Change the profile, or choose another one."
+            ),
+            needs("profile", &format!("/vault/profiles/{profile}")),
+        );
+        for arguments in [json!({}), json!({ "mailbox": f.mailbox.0.to_string() })] {
+            let answer = call_with(&f, &token, tool, arguments.clone(), Some(meta.clone())).await;
+            let got = refused(&answer);
+            if got != expected {
+                wrong.push(format!("{tool} with {arguments}: {got:?}"));
+            }
+            if record_pattern().is_match(&got.1) {
+                wrong.push(format!("{tool} names a record: {}", got.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let (f, token, profile) = node_with(|_| AttestingCredential::Interactive, true).await;
+    let meta = json!({ "profile": profile.to_string() });
+    let answer = told(&call(&f, &token, "mail.list", Some(meta)).await);
+    assert!(answer.contains(REACHED), "the profile's mailbox: {answer}");
 }
 
 /// ADR-0069 D3 stands: a family the person has not connected is refused

@@ -20,6 +20,7 @@ use aegis_orchestrator_core::domain::credential::{
 };
 use aegis_orchestrator_core::domain::execution::ContextChoice;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
+use aegis_orchestrator_core::domain::team::{TeamId, TeamSlug};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
@@ -159,11 +160,21 @@ impl Vault {
         self.bindings.save(&binding).await.unwrap();
     }
 
-    /// The credential Alice's call of `SERVER` carries under `context`.
+    /// The credential Alice's call of `SERVER` carries under `context`, in
+    /// her own workspace.
     async fn alices_credential(&self, context: ContextChoice) -> Option<String> {
-        let tenant = tenant_of(ALICE);
+        self.alices_credential_in(&tenant_of(ALICE), context).await
+    }
+
+    /// The credential Alice's call of `SERVER` carries under `context`,
+    /// acting in `tenant`.
+    async fn alices_credential_in(
+        &self,
+        tenant: &TenantId,
+        context: ContextChoice,
+    ) -> Option<String> {
         let actor = ToolCallActor {
-            tenant_id: &tenant,
+            tenant_id: tenant,
             user_id: ALICE,
             agent_id: AgentId::new(),
             workflow_id: None,
@@ -242,6 +253,67 @@ async fn a_chosen_binding_that_is_not_alices_active_one_for_the_server_answers_n
         }
     }
     assert!(carried.is_empty(), "a chosen binding that is not Alice's own active one for the server was the credential: {carried:?}");
+}
+
+/// Zaru ADR-0085 S5: a connection works only in the workspace it was added
+/// in. Alice keeps one in her own workspace and one, for herself alone, in a
+/// team's. A call acting in either workspace is offered and carries that
+/// workspace's, and never the other's, chosen or not.
+#[tokio::test]
+async fn a_connection_is_used_only_in_the_workspace_it_was_added_in() {
+    let v = vault();
+    let own = tenant_of(ALICE);
+    let team = TeamSlug::new(TeamId::new())
+        .to_tenant_id()
+        .expect("a team's tenant");
+    let in_own = v.store(ALICE, &own, SERVER, "added-in-her-own").await;
+    let in_team = v.store(ALICE, &team, SERVER, "added-in-the-team").await;
+
+    for (tenant, here, value, elsewhere) in [
+        (&own, in_own, "added-in-her-own", in_team),
+        (&team, in_team, "added-in-the-team", in_own),
+    ] {
+        let offered: Vec<CredentialBindingId> = v
+            .service
+            .context_bindings(tenant, ALICE, SERVER)
+            .await
+            .expect("the choices are listed")
+            .into_iter()
+            .map(|context| context.id)
+            .collect();
+        assert_eq!(offered, vec![here], "the choices offered in {tenant:?}");
+        assert_eq!(
+            v.alices_credential_in(tenant, ContextChoice::Binding(here))
+                .await
+                .as_deref(),
+            Some(value),
+            "the connection added in {tenant:?} did not work there"
+        );
+        assert_eq!(
+            v.alices_credential_in(tenant, ContextChoice::Binding(elsewhere))
+                .await,
+            None,
+            "a connection of another workspace was used in {tenant:?}"
+        );
+        assert_eq!(
+            v.service
+                .own_server_credential(tenant, ALICE, SERVER)
+                .await
+                .expect("no error")
+                .map(|secret| secret.expose().to_string())
+                .as_deref(),
+            Some(value),
+            "with nothing chosen, not the one added in {tenant:?}"
+        );
+    }
+
+    // One that Alice added for herself alone is nobody else's in the team.
+    assert!(v
+        .service
+        .context_bindings(&team, BOB, SERVER)
+        .await
+        .expect("the choices are listed")
+        .is_empty());
 }
 
 /// D2, D15: `null` chose no credential, even under an all-agents grant;

@@ -45,11 +45,9 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::application::credential_service::{
-    is_calendar_binding, is_mailbox_binding, CredentialManagementService,
+    is_calendar_binding, is_mailbox_binding, CredentialActor, CredentialManagementService,
 };
-use crate::domain::credential::{
-    CredentialBindingId, CredentialScope, CredentialStatus, UserCredentialBinding,
-};
+use crate::domain::credential::{CredentialBindingId, CredentialStatus, UserCredentialBinding};
 use crate::domain::git_repo::{GitRepoBindingId, GitRepoBindingRepository};
 use crate::domain::iam::UserIdentity;
 use crate::domain::node_config::ToolCapabilityConfig;
@@ -89,10 +87,8 @@ impl From<RepositoryError> for ProfileError {
     }
 }
 
-/// The owner's credential bindings, active or not: theirs in the tenant
-/// and, in any other tenant (a team's), their personal ones in their
-/// personal tenant, which are theirs whatever tenant they act in (AEGIS
-/// ADR-158 R14; Zaru ADR-0085 W4, W5).
+/// The owner's credential bindings in the tenant, active or not. One of
+/// another tenant is not usable in it (Zaru ADR-0085 S5).
 #[async_trait]
 pub trait ProfileBindingSource: Send + Sync {
     async fn owner_bindings(
@@ -100,6 +96,19 @@ pub trait ProfileBindingSource: Send + Sync {
         tenant_id: &TenantId,
         user_sub: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>>;
+
+    /// `user_sub`'s binding `id`, whichever tenant it is in now, to say
+    /// what a profile of `tenant_id` names, never to use it. `None` for one
+    /// that is gone. The default reads [`Self::owner_bindings`].
+    async fn named_binding(
+        &self,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        let held = self.owner_bindings(tenant_id, user_sub).await?;
+        Ok(held.into_iter().find(|b| &b.id == id))
+    }
 }
 
 #[async_trait]
@@ -110,22 +119,24 @@ impl ProfileBindingSource for Arc<dyn CredentialManagementService> {
         user_sub: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         let mut bindings = self.list_bindings(tenant_id, user_sub).await?;
-        let Ok(personal) = TenantId::for_consumer_user(user_sub) else {
-            bindings.retain(is_chosen_by_profiles);
-            return Ok(bindings);
-        };
-        if &personal != tenant_id {
-            for binding in self.list_bindings(&personal, user_sub).await? {
-                if is_own_personal(&binding, user_sub)
-                    && !bindings.iter().any(|have| have.id == binding.id)
-                {
-                    bindings.push(binding);
-                }
-            }
-        }
         // A plan or an apply names an App's connection itself; no profile does.
         bindings.retain(is_chosen_by_profiles);
         Ok(bindings)
+    }
+
+    async fn named_binding(
+        &self,
+        _tenant_id: &TenantId,
+        user_sub: &str,
+        id: &CredentialBindingId,
+    ) -> anyhow::Result<Option<UserCredentialBinding>> {
+        // Read by the platform, as the binding may be in another tenant;
+        // only its owner's is answered, and none that no profile names.
+        let reader = CredentialActor::Operator { may_write: false };
+        Ok(self
+            .get_binding(&reader, id)
+            .await?
+            .filter(|b| b.owner_user_id == user_sub && is_chosen_by_profiles(b)))
     }
 }
 
@@ -134,17 +145,11 @@ fn is_chosen_by_profiles(binding: &UserCredentialBinding) -> bool {
     binding.credential_type != crate::domain::credential::CredentialType::App
 }
 
-/// Whether `binding` is `user_sub`'s personal binding in their personal
-/// tenant (ADR-097), theirs in any tenant they act in (ADR-158 R14).
-fn is_own_personal(binding: &UserCredentialBinding, user_sub: &str) -> bool {
-    binding.owner_user_id == user_sub
-        && binding.scope == CredentialScope::Personal
-        && TenantId::for_consumer_user(user_sub).is_ok_and(|personal| binding.tenant_id == personal)
-}
-
 /// What a run's dispatch reads of its profile at a call (AEGIS ADR-140 D2,
-/// D7): the allow-list as it stands now, and the families it governs (those
-/// of the profile's active bindings).
+/// D7): the allow-list as it stands now, and the families it governs: those
+/// of every binding the profile names, usable or not, and those its list
+/// names. While a binding it names is gone, whose families are not known, it
+/// governs every family of connections, so none is opened by the deletion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileAdmission {
     pub tools: ToolAllowList,
@@ -207,6 +212,18 @@ pub trait RunProfiles: Send + Sync {
     /// profile in `tenant`, or it cannot be read.
     async fn owner_of(&self, _tenant: &TenantId, _id: Uuid) -> Option<String> {
         None
+    }
+
+    /// The labels of the active connections the profile names that are in
+    /// another workspace than `tenant`, and so not usable on it (Zaru
+    /// ADR-0085 S5): a run on it is refused at its start (S7).
+    async fn elsewhere_of(
+        &self,
+        _tenant: &TenantId,
+        _person: Option<&str>,
+        _id: Uuid,
+    ) -> Result<Vec<String>, ProfileError> {
+        Ok(Vec::new())
     }
 
     /// The profile's name, for a refusal that names it; `None` when it
@@ -465,6 +482,11 @@ pub trait ProfileOwnServers: Send + Sync {
     /// other binding, or a context that admits no own server.
     fn admitted_own_family(&self, context: &str, binding: &UserCredentialBinding)
         -> Option<String>;
+    /// The families whose tools act through a person's connection: the mail
+    /// and calendar tools', and each remote server's the platform registers.
+    fn connection_families(&self) -> Vec<String> {
+        vec![MAIL_FAMILY.to_string(), CALENDAR_FAMILY.to_string()]
+    }
     /// The tools `binding`'s server lists, as the platform calls them
     /// (`<family>.<tool>`) with their descriptions: now, or its last good
     /// listing when the server cannot be listed now. `Err` is the reason no
@@ -622,9 +644,7 @@ impl ProfileService {
             .map_err(|e| ProfileError::Repository(format!("binding lookup failed: {e}")))?;
         Ok(bindings
             .into_iter()
-            .filter(|b| {
-                (b.owner_user_id == sub && &b.tenant_id == tenant) || is_own_personal(b, sub)
-            })
+            .filter(|b| b.owner_user_id == sub && &b.tenant_id == tenant)
             .collect())
     }
 
@@ -1330,7 +1350,25 @@ impl RunProfiles for ProfileService {
     ) -> Result<ProfileAdmission, ProfileError> {
         let profile = self.of_person(tenant, person, id).await?;
         let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
-        Ok(Self::admission_from(profile, &owned))
+        let elsewhere = self.named_elsewhere(&profile, &owned).await?;
+        Ok(self.admission_from(profile, &owned, &elsewhere))
+    }
+
+    async fn elsewhere_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: Uuid,
+    ) -> Result<Vec<String>, ProfileError> {
+        let profile = self.of_person(tenant, person, id).await?;
+        let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        Ok(self
+            .named_elsewhere(&profile, &owned)
+            .await?
+            .into_iter()
+            .filter(|b| b.status == CredentialStatus::Active)
+            .map(|b| b.metadata.label)
+            .collect())
     }
 
     /// One read of the profile and of its owner's bindings for both.
@@ -1342,9 +1380,10 @@ impl RunProfiles for ProfileService {
     ) -> Result<ProfileResolution, ProfileError> {
         let profile = self.of_person(tenant, person, id).await?;
         let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        let elsewhere = self.named_elsewhere(&profile, &owned).await?;
         Ok(ProfileResolution {
             contexts: Self::contexts_from(&profile, &owned),
-            admission: Self::admission_from(profile, &owned),
+            admission: self.admission_from(profile, &owned, &elsewhere),
         })
     }
 
@@ -1387,10 +1426,75 @@ impl ProfileService {
         contexts
     }
 
-    /// D7: the profile's allow-list and the families it governs.
-    fn admission_from(profile: Profile, owned: &[UserCredentialBinding]) -> ProfileAdmission {
+    /// The bindings the profile names that are not among `owned`, its
+    /// owner's in its tenant: those that are in another tenant now. One
+    /// that is gone is not answered.
+    async fn named_elsewhere(
+        &self,
+        profile: &Profile,
+        owned: &[UserCredentialBinding],
+    ) -> Result<Vec<UserCredentialBinding>, ProfileError> {
+        let mut elsewhere = Vec::new();
+        for id in &profile.bindings {
+            if owned.iter().any(|b| &b.id == id) {
+                continue;
+            }
+            let named = self
+                .bindings
+                .named_binding(&profile.tenant_id, &profile.user_sub, id)
+                .await
+                .map_err(|e| ProfileError::Repository(format!("binding lookup failed: {e}")))?;
+            elsewhere.extend(named);
+        }
+        Ok(elsewhere)
+    }
+
+    /// The families whose tools act through a person's connection
+    /// ([`ProfileOwnServers::connection_families`]); the mail and calendar
+    /// tools' until the own servers are wired.
+    fn connection_families(&self) -> Vec<String> {
+        match self.own_servers.get() {
+            Some(own) => own.connection_families(),
+            None => vec![MAIL_FAMILY.to_string(), CALENDAR_FAMILY.to_string()],
+        }
+    }
+
+    /// D7: the profile's allow-list and the families it governs: of every
+    /// binding it names, in its tenant (`owned`) or another (`elsewhere`),
+    /// active or not, and of every pattern of its list. A binding in neither
+    /// is gone and its families with it, so the profile then governs every
+    /// family of connections.
+    fn admission_from(
+        &self,
+        profile: Profile,
+        owned: &[UserCredentialBinding],
+        elsewhere: &[UserCredentialBinding],
+    ) -> ProfileAdmission {
+        let mut families = Self::active_families(&profile.bindings, owned);
+        let known = |id: &CredentialBindingId| owned.iter().chain(elsewhere).any(|b| &b.id == id);
+        let of_gone = if profile.bindings.iter().all(known) {
+            Vec::new()
+        } else {
+            self.connection_families()
+        };
+        let named = profile
+            .bindings
+            .iter()
+            .filter_map(|id| owned.iter().chain(elsewhere).find(|b| &b.id == id))
+            .flat_map(binding_families);
+        let listed = profile
+            .tools
+            .0
+            .iter()
+            .map(|pattern| pattern.family().to_string())
+            .filter(|family| family != crate::domain::aegis_presets::AEGIS_FAMILY);
+        for family in named.chain(listed).chain(of_gone) {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
         ProfileAdmission {
-            families: Self::active_families(&profile.bindings, owned),
+            families,
             tools: profile.tools,
         }
     }

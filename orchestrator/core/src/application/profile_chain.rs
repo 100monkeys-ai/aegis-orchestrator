@@ -107,10 +107,27 @@ pub async fn chain_contexts(
     Ok(held)
 }
 
+/// The refusal of a start on the profile `profile`, which names the
+/// connections `labels` of another workspace (Zaru ADR-0085 S7).
+pub fn connections_of_another_workspace(profile: &str, labels: &[String]) -> String {
+    let named = labels
+        .iter()
+        .map(|label| format!("'{label}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "The profile '{profile}' names connections that are in another workspace: {named}. A \
+         connection works only in the workspace it was added in. Add it in this workspace, \
+         choose the new one in the profile, then start the run again."
+    )
+}
+
 /// The start of a run on `input` (an object): its chain, read from the
 /// input's reserved keys, bounded by the definition's profile; every
 /// profile of it read as `person`'s (one not theirs refuses the start with
-/// the profile-gone sentence). The input's `contexts` become the chain's
+/// the profile-gone sentence, and one naming a connection of another
+/// workspace with [`connections_of_another_workspace`]). The input's
+/// `contexts` become the chain's
 /// bindings with any the input names applied over them, narrowed to the
 /// chain's; the chain is written back. Answers the bindings left out. An
 /// input carrying no profile and a definition naming none is left as it is.
@@ -129,6 +146,18 @@ pub async fn resolve_start(
     }
     let profiles = profiles.ok_or_else(unavailable)?;
     let held = chain_contexts(profiles, tenant, person, &chain).await?;
+    for profile in chain.all() {
+        let labels = profiles.elsewhere_of(tenant, person, profile).await?;
+        if !labels.is_empty() {
+            let name = profiles
+                .name_of(tenant, person, profile)
+                .await
+                .unwrap_or_else(|| profile.to_string());
+            return Err(ChainRefusal::Refused(connections_of_another_workspace(
+                &name, &labels,
+            )));
+        }
+    }
     let own = input.get(CONTEXTS_INPUT_KEY);
     let (contexts, dropped) = if contexts_chosen(own) {
         let own = ExecutionContexts::from_value(own);

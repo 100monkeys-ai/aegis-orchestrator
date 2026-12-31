@@ -131,12 +131,11 @@ struct HeldBindings(Mutex<Vec<UserCredentialBinding>>);
 
 #[async_trait]
 impl ProfileBindingSource for HeldBindings {
-    /// As the credential service answers: the person's bindings in the
-    /// tenant and, in a team's, their personal ones too (AEGIS ADR-158 R14;
-    /// Zaru ADR-0085 W4, W5).
+    /// Every binding the person holds, in whichever tenant: the profile
+    /// service keeps only the profile's own (Zaru ADR-0085 S5).
     async fn owner_bindings(
         &self,
-        tenant_id: &TenantId,
+        _tenant_id: &TenantId,
         user_sub: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         Ok(self
@@ -144,12 +143,7 @@ impl ProfileBindingSource for HeldBindings {
             .lock()
             .unwrap()
             .iter()
-            .filter(|b| {
-                b.owner_user_id == user_sub
-                    && (&b.tenant_id == tenant_id
-                        || (b.scope == CredentialScope::Personal
-                            && b.tenant_id == tenant_of(user_sub)))
-            })
+            .filter(|b| b.owner_user_id == user_sub)
             .cloned()
             .collect())
     }
@@ -813,21 +807,20 @@ async fn deleting_a_profile_revokes_its_standing_choices() {
     );
 }
 
-/// Arc `tools-vanish-until-reselect`, defect C: in a team workspace the
-/// vault lists the person's personal bindings beside the team's (Zaru
-/// ADR-0085 W5), and a team-tenant session resolves them (AEGIS ADR-158
-/// R14, PR 476). A profile made in the team, naming the person's personal
-/// GitHub, was refused as naming a binding not theirs, and a profile naming
-/// one ran without it: every binding check of a profile read the person's
-/// bindings in the team tenant only, so the conversation lost GitHub's
-/// tools until the person chose the binding by hand.
+/// Zaru ADR-0085 S5: a profile made in a team names and runs what its owner
+/// added in that team, for themselves alone. One of their own workspace is
+/// refused there as not theirs, and so is another person's.
 #[tokio::test]
-async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
+async fn a_team_profile_names_and_runs_only_what_its_owner_added_in_the_team() {
     use super::RunProfiles;
 
-    let h = harness().await;
+    let mut h = harness().await;
     let owner = person(OWNER);
     let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let from_own_workspace = h.b.github.clone();
+    h.b.github.id = CredentialBindingId::new();
+    h.b.github.tenant_id = team.clone();
+    h.held.0.lock().unwrap().push(h.b.github.clone());
     let made = h
         .service
         .create(
@@ -840,7 +833,7 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
             })),
         )
         .await
-        .expect("a team profile naming the person's personal GitHub is made");
+        .expect("a team profile naming the GitHub its owner added there is made");
     let contexts = h
         .service
         .contexts_of(&team, Some(OWNER), made.profile.id.0)
@@ -849,7 +842,7 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
     assert_eq!(
         Value::Object(contexts),
         json!({ "github": [id_of(&h.b.github)] }),
-        "the personal binding the team profile names was not run"
+        "the binding the team profile names was not run"
     );
     let admission = h
         .service
@@ -860,26 +853,204 @@ async fn a_team_profile_names_and_runs_the_persons_own_personal_binding() {
         admission.governs("github.create_issue"),
         "the profile does not govern GitHub"
     );
-    let theirs = h
-        .service
+    for (whose, unusable) in [
+        ("the owner's own workspace's", &from_own_workspace),
+        ("another person's", &h.b.others),
+    ] {
+        let named = h
+            .service
+            .create(
+                &owner,
+                &team,
+                draft(json!({
+                    "name": "Not of this team",
+                    "bindings": [id_of(unusable)],
+                    "tools": [],
+                })),
+            )
+            .await;
+        assert_eq!(
+            refused(named),
+            format!(
+                "'{}' is not an active connection of yours.",
+                id_of(unusable)
+            ),
+            "{whose} binding was named in a team's profile"
+        );
+    }
+}
+
+/// The team the profiles below are made in.
+fn a_team() -> TenantId {
+    TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap()
+}
+
+/// A profile of the owner's in [`a_team`] naming a mailbox and a GitHub
+/// connection, its list `github.create_issue` alone.
+async fn a_team_profile(h: &Harness) -> uuid::Uuid {
+    h.held.0.lock().unwrap().iter_mut().for_each(|b| {
+        if b.id == h.b.github.id || b.id == h.b.imap.id {
+            b.tenant_id = a_team();
+        }
+    });
+    h.service
         .create(
-            &owner,
-            &team,
+            &person(OWNER),
+            &a_team(),
             draft(json!({
-                "name": "Theirs",
-                "bindings": [id_of(&h.b.others)],
-                "tools": [],
+                "name": "Team work",
+                "bindings": [id_of(&h.b.github), id_of(&h.b.imap)],
+                "tools": ["github.create_issue"],
             })),
         )
-        .await;
-    assert_eq!(
-        refused(theirs),
-        format!(
-            "'{}' is not an active connection of yours.",
-            id_of(&h.b.others)
+        .await
+        .expect("the team profile is made")
+        .profile
+        .id
+        .0
+}
+
+/// AEGIS ADR-140 D2: a profile governs the family of every connection it
+/// names, one that is not usable in its workspace, revoked or deleted
+/// included. A new connection of the same family in the workspace does not
+/// open the tools the profile leaves out.
+#[tokio::test]
+async fn a_profile_governs_the_families_of_connections_it_can_no_longer_use() {
+    use super::RunProfiles;
+    let mut wrong = Vec::new();
+    for state in ["in another workspace", "revoked", "deleted"] {
+        let h = harness().await;
+        let id = a_team_profile(&h).await;
+        {
+            let mut held = h.held.0.lock().unwrap();
+            match state {
+                "deleted" => held.retain(|b| b.id != h.b.github.id),
+                "revoked" => held.iter_mut().for_each(|b| {
+                    if b.tenant_id == a_team() {
+                        b.revoke();
+                    }
+                }),
+                _ => held
+                    .iter_mut()
+                    .filter(|b| b.owner_user_id == OWNER)
+                    .for_each(|b| b.tenant_id = tenant_of(OWNER)),
+            }
+            let mut added = binding(OWNER, "GitHub, only me", CredentialType::OAuth2, "github");
+            added.tenant_id = a_team();
+            held.push(added);
+        }
+        let admission = h
+            .service
+            .admission_of(&a_team(), Some(OWNER), id)
+            .await
+            .expect("admission read");
+        for (tool, admitted) in [
+            ("github.create_issue", true),
+            ("github.delete_repository", false),
+            ("mail.send", false),
+            ("web.search", true),
+        ] {
+            if admission.admits(tool) != admitted {
+                wrong.push(format!(
+                    "{state}: {tool} admitted: {}",
+                    admission.admits(tool)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// AEGIS ADR-140 D2, D4: a profile that names a deleted connection governs
+/// every family of connections, since the deleted one's is not known: of
+/// those, only what its list names is admitted. A tool that acts through no
+/// connection is the security context's alone, as before.
+#[tokio::test]
+async fn a_profile_naming_a_deleted_connection_governs_every_family_of_connections() {
+    use super::RunProfiles;
+    let h = harness().await;
+    h.service.set_own_servers(Arc::new(OwnServers));
+    h.held.0.lock().unwrap().iter_mut().for_each(|b| {
+        if b.id == h.b.github.id || b.id == h.b.imap.id {
+            b.tenant_id = a_team();
+        }
+    });
+    let id = h
+        .service
+        .create(
+            &person(OWNER),
+            &a_team(),
+            draft(json!({
+                "name": "Mail work",
+                "bindings": [id_of(&h.b.imap), id_of(&h.b.github)],
+                "tools": ["mail.*"],
+            })),
+        )
+        .await
+        .expect("the profile is made")
+        .profile
+        .id
+        .0;
+    {
+        let mut held = h.held.0.lock().unwrap();
+        held.retain(|b| b.id != h.b.github.id);
+        let mut added = binding(OWNER, "GitHub, added later", CredentialType::OAuth2, "github");
+        added.tenant_id = a_team();
+        held.push(added);
+    }
+    let admission = h
+        .service
+        .admission_of(&a_team(), Some(OWNER), id)
+        .await
+        .expect("admission read");
+    let wrong: Vec<&str> = [
+        ("mail.send", true),
+        ("github.create_issue", false),
+        ("github.delete_repository", false),
+        ("calendar.list", false),
+        ("web.search", true),
+        ("cmd.run", true),
+    ]
+    .into_iter()
+    .filter(|(tool, admitted)| admission.admits(tool) != *admitted)
+    .map(|(tool, _)| tool)
+    .collect();
+    assert!(wrong.is_empty(), "admitted or refused wrongly: {wrong:?}");
+}
+
+/// Zaru ADR-0085 S7: a run on a profile that names a connection of another
+/// workspace is refused at its start, naming the profile and the connection;
+/// it does not run without it. A removed connection is left out, as before
+/// (AEGIS ADR-140 D4).
+#[tokio::test]
+async fn a_start_on_a_profile_naming_a_connection_of_another_workspace_is_refused() {
+    use crate::application::profile_chain::{resolve_start, ChainRefusal};
+    use crate::domain::execution::PROFILE_INPUT_KEY;
+    let h = harness().await;
+    let id = a_team_profile(&h).await;
+    let team = a_team();
+    let start = || async {
+        let mut input = json!({ PROFILE_INPUT_KEY: id.to_string() });
+        resolve_start(Some(&h.service), &team, Some(OWNER), None, &mut input).await
+    };
+    assert_eq!(start().await, Ok(Vec::new()), "usable in the team");
+
+    let set = |change: fn(&mut UserCredentialBinding)| {
+        let mut held = h.held.0.lock().unwrap();
+        let github = held.iter_mut().find(|b| b.id == h.b.github.id);
+        change(github.expect("the GitHub connection is held"));
+    };
+    set(|b| b.tenant_id = tenant_of(OWNER));
+    match start().await {
+        Err(ChainRefusal::Refused(sentence)) => assert!(
+            sentence.contains("'Team work'") && sentence.contains("'GitHub'"),
+            "the profile and the connection are not named: {sentence}"
         ),
-        "another person's personal binding was named"
-    );
+        other => panic!("the run started without its connection: {other:?}"),
+    }
+
+    set(|b| b.revoke());
+    assert_eq!(start().await, Ok(Vec::new()), "a removed connection");
 }
 
 /// The owner's own servers as the tool invocation service reads them: a
@@ -898,6 +1069,10 @@ impl super::ProfileOwnServers for OwnServers {
             && binding.credential_type == CredentialType::Secret
             && binding.metadata.service_url.is_some())
         .then(|| binding.provider.as_str().to_string())
+    }
+
+    fn connection_families(&self) -> Vec<String> {
+        ["mail", "calendar", "github"].map(str::to_string).to_vec()
     }
 
     async fn own_server_tools(

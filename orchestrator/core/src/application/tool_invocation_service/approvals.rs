@@ -91,6 +91,26 @@ impl ApprovedCallRunner for ToolInvocationService {
             .stored_choice(request, &chain)
             .await
             .map_err(|e| e.to_string())?;
+        // AEGIS ADR-140 D6: the stored call of a person's own server names
+        // the connection it was approved on; its profiles, read now, still
+        // have to hold it.
+        if chain.primary().is_some() && self.admits_own_servers(&security_context.name) {
+            if let Some(family) = self.own_server_family(&request.tool_name) {
+                let stored = request
+                    .arguments
+                    .get("_own_mcp_binding")
+                    .and_then(Value::as_str);
+                let held = match call_contexts.as_ref().map(|held| held.server(family)) {
+                    Some(crate::domain::execution::ServerChoice::Bindings(ids)) => {
+                        ids.iter().any(|id| stored == Some(id.0.to_string().as_str()))
+                    }
+                    _ => false,
+                };
+                if !held {
+                    return Err(crate::domain::own_mcp::binding_required_sentence(family));
+                }
+            }
+        }
         let invocation_id = ToolInvocationId::new();
         let started_at = Instant::now();
         self.publish_invocation_requested(
@@ -304,8 +324,9 @@ impl ToolInvocationService {
     /// the choice it was made with: its profiles, resolved to the bindings
     /// every one holds as a start resolves them (AEGIS ADR-140 D6; Updates,
     /// 2026-12-13), else its stored contexts. A binding no longer the
-    /// person's own active one is refused at dispatch with D15's sentence; a
-    /// call that stored neither takes the grant path.
+    /// person's own active one is refused at dispatch with D15's sentence,
+    /// and so is a server its profiles name no usable binding of; a call
+    /// that stored neither takes the grant path.
     async fn stored_choice(
         &self,
         request: &ToolApprovalRequest,
@@ -314,7 +335,8 @@ impl ToolInvocationService {
         Ok(match (chain.primary(), &request.contexts) {
             (Some(_), _) => Some(
                 self.chain_contexts(&request.tenant_id, Some(request.user_sub.as_str()), chain)
-                    .await?,
+                    .await?
+                    .named_only(),
             ),
             (None, Some(contexts)) => Some(
                 crate::domain::execution::ExecutionContexts::from_value(Some(contexts)),

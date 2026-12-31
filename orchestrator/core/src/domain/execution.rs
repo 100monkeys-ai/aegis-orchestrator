@@ -604,6 +604,8 @@ pub fn check_contexts_shape(value: &serde_json::Value) -> Result<(), &'static st
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionContexts {
     choices: std::collections::BTreeMap<String, ServerChoice>,
+    /// Set by [`Self::named_only`]: a server not named has none.
+    named_only: bool,
 }
 
 impl ExecutionContexts {
@@ -622,15 +624,27 @@ impl ExecutionContexts {
                 );
             }
         }
-        Self { choices }
+        Self {
+            choices,
+            named_only: false,
+        }
+    }
+
+    /// These choices as a call on a profile carries them (AEGIS ADR-140 D6):
+    /// a server they do not name is `None`, never `NotGiven`, so the person's
+    /// other connection of it does not stand in.
+    pub fn named_only(mut self) -> Self {
+        self.named_only = true;
+        self
     }
 
     /// The choice for `server`.
     pub fn server(&self, server: &str) -> ServerChoice {
-        self.choices
-            .get(server)
-            .cloned()
-            .unwrap_or(ServerChoice::NotGiven)
+        match self.choices.get(server) {
+            Some(choice) => choice.clone(),
+            None if self.named_only => ServerChoice::None,
+            None => ServerChoice::NotGiven,
+        }
     }
 
     /// Every server named, with its choice.
@@ -672,7 +686,10 @@ impl ExecutionContexts {
                 _ => {}
             }
         }
-        ExecutionContexts { choices }
+        ExecutionContexts {
+            choices,
+            named_only: self.named_only,
+        }
     }
 
     /// The bindings these choices name that `bound` does not choose for
@@ -706,14 +723,20 @@ impl ExecutionContexts {
         for (server, choice) in &own.choices {
             choices.insert(server.clone(), choice.clone());
         }
-        ExecutionContexts { choices }
+        ExecutionContexts {
+            choices,
+            named_only: self.named_only,
+        }
     }
 
     /// These choices without `server`.
     pub fn without(&self, server: &str) -> ExecutionContexts {
         let mut choices = self.choices.clone();
         choices.remove(server);
-        ExecutionContexts { choices }
+        ExecutionContexts {
+            choices,
+            named_only: self.named_only,
+        }
     }
 
     /// The choices as a `contexts` value: `null` for none, a list of

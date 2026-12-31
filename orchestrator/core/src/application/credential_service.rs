@@ -1386,6 +1386,16 @@ pub fn not_chosen_sentence(key: &str) -> String {
     )
 }
 
+/// The sentence the person's own chat turn on a profile is refused with when
+/// the profile names no usable connection of the family `key` (AEGIS ADR-140
+/// D6), which the person has connected.
+pub fn not_in_profile_sentence(key: &str) -> String {
+    format!(
+        "The profile chosen for this conversation does not name your {}, or names one that cannot be used in this workspace. Change the profile, or choose another one.",
+        your_family(key)
+    )
+}
+
 /// The sentence a call on an API key is refused with when neither the
 /// key's profile nor the request names a binding of the call's family
 /// (Zaru ADR-0071 D1 (e), D3).
@@ -2049,13 +2059,14 @@ impl StandardCredentialManagementService {
     }
 
     /// Whether `binding` is `user_id`'s own for a call acting in
-    /// `tenant_id`: theirs in that tenant, or their personal binding in their
-    /// personal tenant (ADR-097), which is theirs whatever tenant the call
-    /// acts in (ADR-158 R14; Zaru ADR-0085 W4). Never another person's.
-    /// The one decision every lookup of a person's own binding reads, by
-    /// listing ([`Self::own_bindings_in`]) or by id. A connection that holds
-    /// an App's key is never found this way (AEGIS ADR-157, Update of
-    /// 2026-12-30, R12): only the plan or apply that names it reads it.
+    /// `tenant_id`: theirs, and stored in that tenant. A connection works only
+    /// in the workspace it was added in (Zaru ADR-0085 S5): one of the
+    /// person's own workspace is not used in a team's, nor the other way
+    /// round. Never another person's. The one decision every lookup of a
+    /// person's own binding reads, by listing ([`Self::own_bindings_in`]) or
+    /// by id. A connection that holds an App's key is never found this way
+    /// (AEGIS ADR-157, Update of 2026-12-30, R12): only the plan or apply
+    /// that names it reads it.
     fn is_own_in(binding: &UserCredentialBinding, tenant_id: &TenantId, user_id: &str) -> bool {
         binding.credential_type != CredentialType::App
             && Self::belongs_to(binding, tenant_id, user_id)
@@ -2063,16 +2074,11 @@ impl StandardCredentialManagementService {
 
     /// [`Self::is_own_in`], of a connection of any type.
     fn belongs_to(binding: &UserCredentialBinding, tenant_id: &TenantId, user_id: &str) -> bool {
-        binding.owner_user_id == user_id
-            && (&binding.tenant_id == tenant_id
-                || (binding.scope == CredentialScope::Personal
-                    && TenantId::for_consumer_user(user_id)
-                        .is_ok_and(|personal| binding.tenant_id == personal)))
+        binding.owner_user_id == user_id && &binding.tenant_id == tenant_id
     }
 
     /// `user_id`'s own bindings for a call acting in `tenant_id`, as
-    /// [`Self::is_own_in`] decides: theirs in the tenant and, in any other
-    /// tenant (a team's), their personal bindings in their personal tenant.
+    /// [`Self::is_own_in`] decides.
     async fn own_bindings_in(
         &self,
         tenant_id: &TenantId,
@@ -2090,15 +2096,6 @@ impl StandardCredentialManagementService {
         user_id: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
         let mut own = self.repo.find_by_owner(tenant_id, user_id).await?;
-        if let Ok(personal) = TenantId::for_consumer_user(user_id) {
-            if &personal != tenant_id {
-                for binding in self.repo.find_by_owner(&personal, user_id).await? {
-                    if !own.iter().any(|have| have.id == binding.id) {
-                        own.push(binding);
-                    }
-                }
-            }
-        }
         own.retain(|binding| Self::belongs_to(binding, tenant_id, user_id));
         Ok(own)
     }

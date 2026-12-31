@@ -4284,16 +4284,16 @@ async fn inside_an_execution_the_records_choice_governs_and_meta_is_ignored() {
     );
 }
 
-/// AEGIS ADR-158 R14, Zaru ADR-0085 W4: in a team-workspace conversation
-/// (a SEAL session acting in the team's tenant), the person's own binding of
-/// a server the platform registers (GitHub, Carbon Forge), kept in their
-/// personal tenant, is theirs: the conversation's listing lists it with its
-/// credential and the invoke route calls it with that credential, in the
-/// team's tenant. Another member's personal binding, chosen by its id, is
-/// neither listed nor sent.
+/// Zaru ADR-0085 S5, S6: in a team-workspace conversation (a SEAL session
+/// acting in the team's tenant), the binding of a server the platform
+/// registers (GitHub, Carbon Forge) that the person added in that team for
+/// themselves alone is listed with its credential and called with it, in the
+/// team's tenant. Another member's in the same team, and the person's own of
+/// their own workspace, each chosen by its id, are neither listed nor sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_binding() {
+async fn a_team_conversation_lists_and_calls_only_what_the_person_added_in_the_team() {
     const THEIRS: &str = "Mk-another-members-token";
+    const ELSEWHERE: &str = "Mk-own-workspaces-token";
     let team_tenant = crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
         .to_tenant_id()
         .unwrap();
@@ -4310,7 +4310,7 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_b
     .await;
     let own = vault
         .bind(
-            &TenantId::for_consumer_user(USER).unwrap(),
+            &team_tenant,
             USER,
             SERVER,
             CredentialType::Secret,
@@ -4320,11 +4320,21 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_b
         .await;
     let theirs = vault
         .bind(
-            &TenantId::for_consumer_user("user-2").unwrap(),
+            &team_tenant,
             "user-2",
             SERVER,
             CredentialType::Secret,
             &[("value", THEIRS)],
+            &[],
+        )
+        .await;
+    let elsewhere = vault
+        .bind(
+            &TenantId::for_consumer_user(USER).unwrap(),
+            USER,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", ELSEWHERE)],
             &[],
         )
         .await;
@@ -4352,18 +4362,34 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_b
         assert_eq!(received.tools[0].tenant_id, team_tenant.as_str());
     }
 
-    let listed = h
-        .list_with_meta(&token, meta(theirs), "team-theirs")
-        .await
-        .expect("the team conversation lists");
-    assert!(
-        names(&listed).is_empty(),
-        "another member's binding was listed: {:?}",
-        names(&listed)
-    );
-    let _ = h
-        .route_with_meta(&token, &format!("{SERVER}.pages.read"), meta(theirs))
-        .await;
+    for (whose, id, request) in [
+        ("another member's", theirs, "team-theirs"),
+        ("the person's own workspace's", elsewhere, "team-elsewhere"),
+    ] {
+        let answered = h
+            .listing_with_meta(&token, meta(id), request)
+            .await
+            .expect("the team conversation lists");
+        assert!(
+            names(&answered.tools).is_empty(),
+            "{whose} binding was listed: {:?}",
+            names(&answered.tools)
+        );
+        // Zaru ADR-0085 S3: told, never only left out.
+        let told: Vec<(&str, &str)> = answered
+            .unlisted
+            .iter()
+            .map(|u| (u.binding_id.as_str(), u.code.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            vec![(id.0.to_string().as_str(), "CONNECTION_NOT_USABLE_HERE")],
+            "{whose} binding was left out without a line"
+        );
+        let _ = h
+            .route_with_meta(&token, &format!("{SERVER}.pages.read"), meta(id))
+            .await;
+    }
     let received = stub.received.lock().unwrap();
     let sent: Vec<&str> = received
         .tools
@@ -4378,8 +4404,8 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_registered_server_b
         )
         .collect();
     assert!(
-        !sent.contains(&THEIRS),
-        "another member's credential was sent: {sent:?}"
+        !sent.contains(&THEIRS) && !sent.contains(&ELSEWHERE),
+        "a credential of another member or another workspace was sent: {sent:?}"
     );
 }
 
@@ -6168,6 +6194,292 @@ async fn a_conversations_gated_call_on_a_profile_is_rerun_under_the_profiles_bin
     );
 }
 
+/// [`GithubProfile`], whose binding stops being usable when a test says so.
+struct GithubProfileUntil {
+    profile: GithubProfile,
+    unusable: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for GithubProfileUntil {
+    async fn contexts_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        let contexts = self.profile.contexts_of(tenant, person, id).await?;
+        if self.unusable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(serde_json::Map::new());
+        }
+        Ok(contexts)
+    }
+    async fn admission_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        self.profile.admission_of(tenant, person, id).await
+    }
+}
+
+/// AEGIS ADR-140 D6: a waiting call on a profile whose connection is no
+/// longer usable when its person approves it is refused, and nothing is sent;
+/// the person's other connection of the server does not stand in for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_call_on_a_profile_uses_only_the_connection_the_profile_names() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let (mut h, approvals) = approving_github_harness(&url, &tls, &vault, None).await;
+    let chosen = github_bindings(&vault, &h.tenant).await;
+    let profiles = Arc::new(GithubProfileUntil {
+        profile: GithubProfile {
+            id: uuid::Uuid::new_v4(),
+            binding: chosen,
+        },
+        unusable: std::sync::atomic::AtomicBool::new(false),
+    });
+    h.service = h.service.with_profiles(profiles.clone());
+    let token = h.interactive_session().await;
+    let meta = json!({ "profile": profiles.profile.id.to_string() });
+    let answer = h
+        .route_with_meta(&token, PUSH_FILES, Some(meta))
+        .await
+        .expect("the gate answers");
+    assert_eq!(answer["status"], "approval_pending", "{answer}");
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+
+    profiles
+        .unusable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let decided = approve_once(&h, &approvals, &row).await;
+    let sent = credentials_received(&stub);
+    assert!(sent.is_empty(), "the approved call sent {sent:?}");
+    assert!(
+        decided.error.is_some(),
+        "the approved call was not answered as refused"
+    );
+}
+
+/// [`AcmeProfile`], which stops naming its server when a test says so.
+struct AcmeProfileUntil {
+    profile: AcmeProfile,
+    dropped: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for AcmeProfileUntil {
+    async fn contexts_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        if self.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(serde_json::Map::new());
+        }
+        self.profile.contexts_of(tenant, person, id).await
+    }
+    async fn admission_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        self.profile.admission_of(tenant, person, id).await
+    }
+}
+
+/// AEGIS ADR-140 D6: a waiting call of a person's own server, made on a
+/// profile, runs on their yes while the profile still names the server, and
+/// is refused, with nothing sent, once it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_own_server_call_runs_only_while_its_profile_names_the_server() {
+    use crate::domain::own_mcp::OwnMcpListing;
+    for still_named in [true, false] {
+        let stub = StubGateway::new(vec![], remote_result());
+        let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+        let vault = Vault::new("https://token.example.test/token");
+        let listing: Arc<dyn OwnMcpListing> = Arc::new(OneToolListing);
+        assert!(vault.service.set_own_mcp_listing(Arc::downgrade(&listing)));
+        let approvals = approval_store();
+        let mut h = harness(Setup {
+            ca: Some(tls.ca_path.clone()),
+            credentials: Some(vault.service.clone()),
+            approvals: Some(approvals.0.clone()),
+            ..Setup::gateway(&url)
+        })
+        .await;
+        h.service.admit_own_servers(CONTEXT);
+        let server = store_acme(&vault, &h.tenant, USER, "whoami").await;
+        let profiles = Arc::new(AcmeProfileUntil {
+            profile: AcmeProfile {
+                id: uuid::Uuid::new_v4(),
+                binding: server.id,
+                tools: vec!["acme.*"],
+            },
+            dropped: std::sync::atomic::AtomicBool::new(false),
+        });
+        h.service = h.service.with_profiles(profiles.clone());
+        let token = h.interactive_session().await;
+        let meta = json!({ "profile": profiles.profile.id.to_string() });
+        let answer = h
+            .route_with_meta(&token, "acme.search", Some(meta))
+            .await
+            .expect("the gate answers");
+        assert_eq!(answer["status"], "approval_pending", "{answer}");
+        let row = the_stored_row(&approvals.1, &h.tenant).await;
+
+        profiles
+            .dropped
+            .store(!still_named, std::sync::atomic::Ordering::SeqCst);
+        let decided = approve_once(&h, &approvals, &row).await;
+        let sent = stub.received.lock().unwrap().tools.len();
+        assert_eq!(
+            (sent, decided.error.is_none()),
+            (usize::from(still_named), still_named),
+            "the profile names the server: {still_named}; error: {:?}",
+            decided.error
+        );
+    }
+}
+
+/// A workload's binding that stands at every call.
+struct Standing;
+
+#[async_trait]
+impl crate::application::workload_session::WorkloadSessions for Standing {
+    async fn standing(
+        &self,
+        _: &TenantId,
+        _: &crate::domain::workload_identity_exchange::WorkloadInitiator,
+    ) -> crate::application::workload_session::WorkloadStanding {
+        crate::application::workload_session::WorkloadStanding::Stands
+    }
+}
+
+/// `USER`'s profile that lists every tool of `SERVER` and names no
+/// connection of it.
+struct ServerWithoutConnection;
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for ServerWithoutConnection {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        Ok(serde_json::Map::new())
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: crate::domain::profile::ToolAllowList(vec![
+                crate::domain::profile::ToolPattern::parse(&format!("{SERVER}.*")).unwrap(),
+            ]),
+            families: vec![SERVER.to_string()],
+        })
+    }
+    async fn owner_of(&self, _: &TenantId, _: uuid::Uuid) -> Option<String> {
+        Some(USER.to_string())
+    }
+}
+
+/// AEGIS ADR-140 D6, ADR-164 W6: a workload's call that carries no choice is
+/// held to the connections its profile names. A connection kept under the
+/// workload's own subject, which the profile does not name, is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workloads_call_without_a_choice_uses_only_what_its_profile_names() {
+    let stub = StubGateway::new(vec![], remote_result());
+    let (url, tls, _shutdown) = serve_tls(stub.clone()).await;
+    let vault = Vault::new("https://token.example.test/token");
+    let mut h = remote_harness(&url, &tls, &vault, vec!["*"]).await;
+    h.service = h
+        .service
+        .with_workload_sessions(Arc::new(Standing))
+        .with_profiles(Arc::new(ServerWithoutConnection));
+    let workload = crate::domain::workload_identity_exchange::WorkloadInitiator {
+        binding: crate::domain::workload_identity_exchange::MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: json!({}),
+    };
+    let sub = workload.subject(&h.tenant);
+    vault
+        .bind(
+            &h.tenant,
+            &sub,
+            SERVER,
+            CredentialType::Secret,
+            &[("value", MARKER)],
+            &[],
+        )
+        .await;
+    let token = format!("token-{}", uuid::Uuid::new_v4());
+    let session = crate::domain::seal_session::SealSession::new(
+        AgentId::new(),
+        ExecutionId::new(),
+        vec![],
+        token.clone(),
+        security_context(&["*"]),
+        h.tenant.clone(),
+    )
+    .with_principal_metadata(Some(sub.clone()), Some(sub.clone()), None, None)
+    .with_caller_identity_kind(Some(workload.identity(&sub, &h.tenant).identity_kind))
+    .with_attesting_credential(crate::domain::seal_session::AttestingCredential::Workload {
+        profile: uuid::Uuid::new_v4(),
+        binding: workload.binding.id,
+    })
+    .with_workload(workload);
+    h.sessions.save(session).await.unwrap();
+
+    let answer = h
+        .route_with_meta(&token, &format!("{SERVER}.pages.read"), None)
+        .await;
+    let sent = credentials_received(&stub);
+    assert!(sent.is_empty(), "the workload's call sent {sent:?}");
+    let refusal = answer
+        .expect_err("a connection the profile does not name was used")
+        .refusal();
+    assert_eq!(refusal.code, "CREDENTIAL_BINDING_REQUIRED");
+}
+
+/// The families a profile governs when a connection it names is gone: the
+/// mail and calendar tools', and each registered remote server's.
+#[tokio::test]
+async fn the_connection_families_are_mail_calendar_and_every_registered_server() {
+    let h = harness(Setup {
+        remote_servers: vec![GITHUB.to_string(), CARBON_FORGE.to_string()],
+        ..Setup::gateway("https://gateway.example.test")
+    })
+    .await;
+    assert_eq!(
+        crate::application::profile_service::ProfileOwnServers::connection_families(&h.service),
+        vec!["mail", "calendar", GITHUB, CARBON_FORGE]
+    );
+}
+
 /// Clause 1: a gated call of an execution with a record stores no contexts,
 /// though its `_meta` names a binding; its record governs, at the call and
 /// at the re-run.
@@ -7231,15 +7543,13 @@ async fn an_own_server_of_another_account_is_neither_listed_nor_called() {
     );
 }
 
-/// AEGIS ADR-158 R14, Zaru ADR-0085 W3 and W4: a conversation in a team
-/// workspace acts in the team's tenant, and the person's personal own
-/// server, kept in their personal tenant, is still theirs there: the
-/// conversation lists it and the invoke route calls it. Another member's
-/// personal server, chosen by its binding, is not listed, and no call or
-/// listing carries its credential.
+/// Zaru ADR-0085 W3, S5 and S6: a conversation in a team workspace acts in
+/// the team's tenant, and the own server the person added in that team for
+/// themselves alone is listed and called there. Another member's in the same
+/// team, and the person's own of their own workspace, each chosen by its
+/// binding, are not listed, and no call or listing carries their credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and_no_other_members()
-{
+async fn a_team_conversation_lists_and_calls_only_the_own_server_added_in_the_team() {
     use crate::domain::own_mcp::OwnMcpListing;
 
     let team_tenant = crate::domain::team::TeamSlug::new(crate::domain::team::TeamId::new())
@@ -7261,15 +7571,10 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and
     .await;
     h.service.admit_own_servers(CONTEXT);
     let personal = TenantId::for_consumer_user(USER).unwrap();
-    let own = store_acme(&vault, &personal, USER, "whoami").await;
+    let own = store_acme(&vault, &team_tenant, USER, "whoami").await;
     always_allow(&policies, &team_tenant, "acme.whoami", &own.id).await;
-    let others = store_acme(
-        &vault,
-        &TenantId::for_consumer_user("user-2").unwrap(),
-        "user-2",
-        "theirs",
-    )
-    .await;
+    let others = store_acme(&vault, &team_tenant, "user-2", "theirs").await;
+    let elsewhere = store_acme(&vault, &personal, USER, "elsewhere").await;
     let token = h
         .session_for(AgentId::new(), ExecutionId::new(), PLAN_PATTERNS)
         .await;
@@ -7282,14 +7587,14 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and
     assert_eq!(
         names(&listed),
         vec!["acme.whoami"],
-        "the person's personal server was not listed in the team conversation"
+        "the server added in the team was not listed in the team conversation"
     );
     if let Err(e) = h
         .route_with_meta(&token, "acme.whoami", meta(&own.id))
         .await
     {
         panic!(
-            "the person's personal server was refused in the team conversation: {} {}",
+            "the server added in the team was refused in the team conversation: {} {}",
             e.refusal().code,
             e.refusal().message
         );
@@ -7304,41 +7609,46 @@ async fn a_team_conversation_lists_and_calls_the_persons_own_personal_server_and
     );
 
     let dialled = own_server_listings(&stub).len();
-    let listed = h
-        .list_with_meta(&token, meta(&others.id), "team-other")
-        .await
-        .expect("the team conversation lists");
-    assert!(
-        !names(&listed).iter().any(|name| name.starts_with("acme.")),
-        "another member's personal server was listed: {:?}",
-        names(&listed)
-    );
-    // Naming the other member's binding never reaches it: the call is
-    // refused, or runs with the person's own binding, never with theirs.
-    let _ = h
-        .service
-        .invoke_tool_with_meta(
-            &RouteEnvelope {
-                token: token.clone().into(),
-                tool: "acme.theirs".to_string(),
-                args: json!({ "query": "q", "_own_mcp_binding": others.id.0.to_string() }),
-                nonce: uuid::Uuid::new_v4().to_string(),
-            },
-            meta(&others.id).as_ref(),
-        )
-        .await;
-    assert!(
-        stub.received.lock().unwrap().tools.iter().all(|call| call
-            .credential_headers
-            .iter()
-            .all(|header| !(header.name == "X-Own" && header.value == "theirs"))),
-        "another member's personal server was called with their credential"
-    );
-    assert_eq!(
-        own_server_listings(&stub).len(),
-        dialled,
-        "another member's personal server was listed through the gateway"
-    );
+    for (whose, binding, value) in [
+        ("another member's", &others, "theirs"),
+        ("the person's own workspace's", &elsewhere, "elsewhere"),
+    ] {
+        let listed = h
+            .list_with_meta(&token, meta(&binding.id), &format!("team-{value}"))
+            .await
+            .expect("the team conversation lists");
+        assert!(
+            !names(&listed).iter().any(|name| name.starts_with("acme.")),
+            "{whose} server was listed: {:?}",
+            names(&listed)
+        );
+        // Naming that binding never reaches it: the call is refused, or runs
+        // with the one added in the team, never with this one.
+        let _ = h
+            .service
+            .invoke_tool_with_meta(
+                &RouteEnvelope {
+                    token: token.clone().into(),
+                    tool: format!("acme.{value}"),
+                    args: json!({ "query": "q", "_own_mcp_binding": binding.id.0.to_string() }),
+                    nonce: uuid::Uuid::new_v4().to_string(),
+                },
+                meta(&binding.id).as_ref(),
+            )
+            .await;
+        assert!(
+            stub.received.lock().unwrap().tools.iter().all(|call| call
+                .credential_headers
+                .iter()
+                .all(|header| !(header.name == "X-Own" && header.value == value))),
+            "{whose} server was called with its credential"
+        );
+        assert_eq!(
+            own_server_listings(&stub).len(),
+            dialled,
+            "{whose} server was listed through the gateway"
+        );
+    }
 }
 
 /// AEGIS ADR-137 R6, R8 (own-server-tools-intermittent, Zaru conversation

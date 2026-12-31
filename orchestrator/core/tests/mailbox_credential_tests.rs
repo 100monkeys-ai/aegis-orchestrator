@@ -1253,6 +1253,17 @@ async fn an_oauth_mailbox_answers_its_access_token_for_xoauth2_never_the_value_f
         ),
         MailAuth::Password(_) => panic!("an OAuth mailbox answered a password"),
     }
+
+    // Zaru ADR-0085 S5: it works in the workspace it was added in only.
+    let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    assert!(
+        c.h.service
+            .tool_mailbox(&actor(&team), &id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a mailbox of the person's own workspace was used in a team's"
+    );
 }
 
 #[tokio::test]

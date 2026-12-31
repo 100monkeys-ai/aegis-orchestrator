@@ -1418,6 +1418,15 @@ impl ToolInvocationService {
             _ => (call_profile, call_contexts),
         };
 
+        // 4b3. AEGIS ADR-140 D6: a call on a profile reaches a server only
+        // through a connection the profile names, whatever dispatches it. A
+        // call that carries no choice at all names none.
+        let call_contexts = if call_profile.is_some() || key_profile.is_some() {
+            Some(call_contexts.unwrap_or_default().named_only())
+        } else {
+            call_contexts
+        };
+
         // 4c. Zaru ADR-0069 D1, D3, D4: a call for a family its person has
         // not connected is refused before anything runs; an absent `mailbox`
         // or `account` resolves to the person's own, which the answer names.
@@ -1623,8 +1632,10 @@ impl ToolInvocationService {
     /// - The person's own chat turn (the person's session token, a call
     ///   carrying the turn's choice in `_meta.contexts`) that chose nothing
     ///   for the family is refused with the sentence for a family connected
-    ///   but not chosen, and the family's `needs`. A call with no choice at
-    ///   all, and one on a profile, keep their rule.
+    ///   but not chosen, and the family's `needs`. A turn on a profile that
+    ///   names no usable connection of the family is refused
+    ///   `CONNECTION_NOT_IN_PROFILE`, with `needs` naming that profile's page
+    ///   (AEGIS ADR-140 D6). A call with no choice at all keeps its rule.
     ///
     /// Answers the call's profile and contexts, as they then stand.
     async fn bound_by_attestation(
@@ -1643,7 +1654,8 @@ impl ToolInvocationService {
         SealSessionError,
     > {
         use crate::application::credential_service::{
-            connection_key, connection_needs, not_chosen_sentence, KEY_REACHES_NONE,
+            connection_key, connection_needs, not_chosen_sentence, not_in_profile_sentence,
+            KEY_REACHES_NONE,
         };
         use crate::domain::execution::ServerChoice;
         use crate::domain::seal_session::{AttestingCredential, RefusalNeeds};
@@ -1701,6 +1713,13 @@ impl ToolInvocationService {
                 Ok((call_profile, call_contexts))
             }
             AttestingCredential::Interactive => {
+                if let Some(profile) = call_profile.filter(|_| not_given(&call_contexts)) {
+                    let sentence = not_in_profile_sentence(self.server_display_name(key));
+                    return Err(SealSessionError::NotFound(sentence.clone()).answered(
+                        CallerAnswer::ConnectionNotInProfile(sentence)
+                            .needing(RefusalNeeds::profile(Some(profile))),
+                    ));
+                }
                 if call_profile.is_none() && call_contexts.is_some() && not_given(&call_contexts) {
                     return Err(super::gateway::binding_required_needing(
                         not_chosen_sentence(self.server_display_name(key)),

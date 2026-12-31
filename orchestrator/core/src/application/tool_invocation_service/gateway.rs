@@ -794,6 +794,7 @@ impl ToolInvocationService {
             for id in &chosen {
                 let Some(binding) = named.iter().find(|b| &b.id == id) else {
                     tracing::warn!(server = %server, binding = %binding_digits(id), "a chosen binding is not an active credential of the person's for the server; its tools are not listed");
+                    unlisted.push(not_usable_here(server, id, tenant_id));
                     continue;
                 };
                 let bound = match self
@@ -956,7 +957,11 @@ impl ToolInvocationService {
                 .await
             {
                 Ok(Some(server)) => bound.push(server),
-                Ok(None) => {}
+                Ok(None) => {
+                    if let ContextChoice::Binding(id) = context {
+                        unlisted.push(not_usable_here(server, &id, tenant_id));
+                    }
+                }
                 Err(e) => {
                     if let ContextChoice::Binding(id) = context {
                         unlisted.push(unlisted_server(server, &id, &e));
@@ -2822,6 +2827,22 @@ fn connection_not_usable_sentence(server: &str, tenant_id: &TenantId) -> String 
     )
 }
 
+/// `server`'s chosen binding `binding` as unlisted because a session acting
+/// in `tenant_id` may not use it (Zaru ADR-0085 S3).
+fn not_usable_here(
+    server: &str,
+    binding: &crate::domain::credential::CredentialBindingId,
+    tenant_id: &TenantId,
+) -> UnlistedServer {
+    UnlistedServer {
+        server: server.to_string(),
+        binding_id: binding.0.to_string(),
+        code: CONNECTION_NOT_USABLE_HERE.to_string(),
+        message: connection_not_usable_sentence(server, tenant_id),
+        retry_after_seconds: None,
+    }
+}
+
 /// `server`'s binding `binding` as unlisted, by `error`: an upstream refusal
 /// carries the gateway's own sentence for the person's server (AEGIS ADR-137
 /// R6: "The '`server`' server is limiting requests.", or the generic upstream
@@ -3424,6 +3445,15 @@ impl crate::application::profile_service::ProfileOwnServers for ToolInvocationSe
         let family = binding.provider.as_str();
         self.own_server_family(&format!("{family}.tool"))
             .map(str::to_string)
+    }
+
+    fn connection_families(&self) -> Vec<String> {
+        use crate::application::profile_service::{CALENDAR_FAMILY, MAIL_FAMILY};
+        [MAIL_FAMILY, CALENDAR_FAMILY]
+            .into_iter()
+            .map(str::to_string)
+            .chain(self.remote_tool_servers.iter().cloned())
+            .collect()
     }
 
     async fn own_server_tools(

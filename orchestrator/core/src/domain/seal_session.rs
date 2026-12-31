@@ -250,6 +250,11 @@ pub enum CallerAnswer {
     /// A tool the chosen profile does not admit (403 `TOOL_NOT_IN_PROFILE`,
     /// AEGIS ADR-140 D7; Zaru ADR-0070 D1 (d)): the sentence alone.
     ToolNotInProfile(String),
+    /// The profile chosen for a conversation names no usable connection of
+    /// the tool's family, which the person has connected (403
+    /// `CONNECTION_NOT_IN_PROFILE`, AEGIS ADR-140 D6): the sentence alone. A
+    /// code of its own, so a reader tells it from a run with no profile.
+    ConnectionNotInProfile(String),
     /// A tool only an operator may call, called by a caller who is not one
     /// (403 `OPERATOR_ONLY`, AEGIS security-audits/014 §5, fix B): the
     /// sentence names the tool.
@@ -702,6 +707,9 @@ impl CallerAnswer {
                 EXECUTION_BOUND_SESSION_MESSAGE.to_string(),
             ),
             Self::ToolNotInProfile(m) => SealRefusal::policy(403, "TOOL_NOT_IN_PROFILE", m.clone()),
+            Self::ConnectionNotInProfile(m) => {
+                SealRefusal::policy(403, "CONNECTION_NOT_IN_PROFILE", m.clone())
+            }
             Self::OperatorOnly(m) => SealRefusal::policy(403, "OPERATOR_ONLY", m.clone()),
             Self::RunNetworkNarrowed(m) => {
                 SealRefusal::policy(403, "RUN_NETWORK_NARROWED", m.clone())
@@ -1801,6 +1809,16 @@ mod tests {
                 "policy_violation",
                 false,
                 message,
+            ),
+            (
+                answered(CallerAnswer::ConnectionNotInProfile(
+                    "The profile does not name your GitHub.".into(),
+                )),
+                403,
+                "CONNECTION_NOT_IN_PROFILE",
+                "policy_violation",
+                false,
+                "The profile does not name your GitHub.",
             ),
             (
                 answered(CallerAnswer::CredentialRejected {
