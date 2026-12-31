@@ -248,25 +248,28 @@ fn run_cli(runtime: &Runtime, args: &[&str]) -> (bool, String) {
     (out.status.success(), text.trim().to_string())
 }
 
-/// ADR-169, Update of 2026-12-23, "services separated" (zaru ITEM-1858): on
-/// a real engine, a container on one service network of a run cannot open a
-/// port of a container on another. One on the same network can, which shows
-/// that the port was open and the probe works.
-async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
+/// On a real engine, a container on the first of `places`, each a run and one
+/// of its networks, has a port that no container on another of them can open.
+/// One on the same network can, which shows that the port was open and the
+/// probe works.
+async fn only_its_own_network_opens_a_port(
+    runtime: Runtime,
+    test: &str,
+    places: &[(uuid::Uuid, RunNetworkKind)],
+) {
     let Some(provider) = runtime.provider(test).await else {
         return;
     };
-    let execution = uuid::Uuid::new_v4();
     let mut networks = Vec::new();
-    for kind in [RunNetworkKind::Services, RunNetworkKind::FurtherServices(2)] {
+    for (execution, kind) in places {
         networks.push(
             provider
-                .create(execution, kind, None)
+                .create(*execution, *kind, None)
                 .await
-                .unwrap_or_else(|e| panic!("{test}: a service network was not created: {e}")),
+                .unwrap_or_else(|e| panic!("{test}: a run network was not created: {e}")),
         );
     }
-    let server = format!("aegis-test-{}", execution.simple());
+    let server = format!("aegis-test-{}", uuid::Uuid::new_v4().simple());
     let (started, said) = run_cli(
         &runtime,
         &[
@@ -319,7 +322,10 @@ async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
         )
     };
     let beside = fetch(&networks[0]);
-    let apart = fetch(&networks[1]);
+    let apart: Vec<_> = networks[1..]
+        .iter()
+        .map(|network| (&network.name, fetch(network)))
+        .collect();
     run_cli(&runtime, &["rm", "-f", &server]);
     for network in &networks {
         provider.destroy(network).await.ok();
@@ -330,12 +336,56 @@ async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
         "{test}: the server was not reached on its own network: {}",
         beside.1
     );
-    assert!(
-        !apart.0 && !apart.1.contains("SERVED"),
-        "{test}: a service opened another's port on {}: {}",
-        runtime.cli(),
-        apart.1
-    );
+    for (network, (reached, said)) in apart {
+        assert!(
+            !reached && !said.contains("SERVED"),
+            "{test}: a container on {network} opened the port on {}: {said}",
+            runtime.cli()
+        );
+    }
+}
+
+/// ADR-169, Update of 2026-12-23, "services separated" (zaru ITEM-1858): a
+/// service shares no network with another of its run.
+async fn a_service_cannot_open_anothers_port(runtime: Runtime, test: &str) {
+    let run = uuid::Uuid::new_v4();
+    let places = [
+        (run, RunNetworkKind::Services),
+        (run, RunNetworkKind::FurtherServices(2)),
+    ];
+    only_its_own_network_opens_a_port(runtime, test, &places).await;
+}
+
+/// ADR-169 D1: of two runs that are up at once, neither network of the one
+/// carries a container of the other, and a run's step shares no network with
+/// its service.
+async fn a_run_cannot_reach_another(runtime: Runtime, test: &str) {
+    let (run, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let places = [
+        (run, RunNetworkKind::Steps),
+        (run, RunNetworkKind::Services),
+        (other, RunNetworkKind::Steps),
+        (other, RunNetworkKind::Services),
+    ];
+    only_its_own_network_opens_a_port(runtime, test, &places).await;
+}
+
+#[tokio::test]
+async fn on_docker_two_runs_up_at_once_cannot_reach_each_other() {
+    a_run_cannot_reach_another(
+        Runtime::Docker,
+        "on_docker_two_runs_up_at_once_cannot_reach_each_other",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn on_rootless_podman_two_runs_up_at_once_cannot_reach_each_other() {
+    a_run_cannot_reach_another(
+        Runtime::Podman,
+        "on_rootless_podman_two_runs_up_at_once_cannot_reach_each_other",
+    )
+    .await;
 }
 
 #[tokio::test]
