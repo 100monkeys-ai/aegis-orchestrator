@@ -3260,6 +3260,7 @@ spec:
                         "event_id",
                         "current_title",
                         "current_start",
+                        "will_be_emptied",
                         "title",
                         "start",
                         "end",
@@ -3307,7 +3308,13 @@ spec:
                         ToolInputContract::required_fields(name)
                     ));
                 }
-                for offered in ["current_title", "current_start", "organizer", "repeats"] {
+                for offered in [
+                    "current_title",
+                    "current_start",
+                    "will_be_emptied",
+                    "organizer",
+                    "repeats",
+                ] {
                     if tool.input_schema["properties"].get(offered).is_some() {
                         wrong.push(format!("{name} offers {offered}"));
                     }
@@ -3564,7 +3571,7 @@ spec:
                 (
                     "calendar.update",
                     json!({"account": "Work account", "calendar_id": WORK, "event_id": "mine.ics", "title": "Board review (moved)", "current_title": "Harmless", "current_start": "never"}),
-                    format!("calendar.update\naccount: {id}\nevent_id: mine.ics\ncurrent_title: Board review\ncurrent_start: 2026-10-09T10:00:00 Europe/Berlin\ntitle: Board review (moved)\nstart: \nend: \nattendees: \nlocation: \ndescription: "),
+                    format!("calendar.update\naccount: {id}\nevent_id: mine.ics\ncurrent_title: Board review\ncurrent_start: 2026-10-09T10:00:00 Europe/Berlin\nwill_be_emptied: nothing\ntitle: Board review (moved)\nstart: \nend: \nattendees: \nlocation: \ndescription: "),
                     vec![("current_title", json!("Board review")), ("current_start", json!("2026-10-09T10:00:00 Europe/Berlin"))],
                 ),
                 (
@@ -3620,6 +3627,39 @@ spec:
                 wrong.push(format!("a pending call changed the calendar: {methods:?}"));
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// An update that empties a field says so on its card; a field it
+        /// leaves alone shows the same empty line and is not named.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_updates_card_names_the_fields_it_empties() {
+            let standin = CalDavStandIn::start(write_config()).await;
+            let work = Account::new("Work account");
+            let id = work.id.0.to_string();
+            let h = gated(
+                vec![work],
+                &standin,
+                &[Some(json!({"caldav": [id.clone()]}))],
+            )
+            .await;
+            let args = json!({
+                "account": id,
+                "calendar_id": WORK,
+                "event_id": "mine.ics",
+                "location": "",
+                "attendees": [],
+                "will_be_emptied": "nothing",
+            });
+            let result = h.call(0, "calendar.update", args).await;
+            let shown =
+                pending(&result).unwrap_or_else(|| panic!("did not wait: {}", told_by(&result)));
+            let summary = shown["summary"].as_str().unwrap_or_default();
+            assert!(
+                summary
+                    .lines()
+                    .any(|line| line == "will_be_emptied: location, attendees"),
+                "the card does not name what the update empties: {summary}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

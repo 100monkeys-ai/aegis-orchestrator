@@ -1454,7 +1454,8 @@ impl ToolRouter {
     /// JSON schema for the calendar writes (AEGIS ADR-138 K6, K7a). Every
     /// one takes `account` and `calendar_id`; update, delete and respond an
     /// `event_id`. The values the admission reads from the event before the
-    /// gate (`current_title`, `current_start`, and for delete and respond
+    /// gate (`current_title`, `current_start`, `will_be_emptied`, and for
+    /// delete and respond
     /// `title`, `start`, `end`, `attendees`, `organizer`, `repeats`) are not
     /// offered.
     fn schema_calendar_write(shape: CalendarShape) -> Value {

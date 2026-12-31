@@ -31,7 +31,8 @@
 //! **The admission before the gate** (K7a). [`CalendarTools::admit`] checks
 //! the account and the arguments, and for update, delete and respond reads
 //! the event and answers the values the person reads on the card
-//! (`current_title`, `current_start`; `title`, `start`, `end`, `attendees`;
+//! (`current_title`, `current_start`, and `will_be_emptied`, the fields an
+//! update empties; `title`, `start`, `end`, `attendees`;
 //! `title`, `start`, `organizer`, `repeats`) and the `ETag` it read as
 //! `etag`, which the dispatch writes over the model's. A stored call run on
 //! its person's approval reads the event again and writes with `If-Match`
@@ -636,6 +637,28 @@ impl Changes {
     fn is_empty(&self) -> bool {
         *self == Changes::default()
     }
+
+    /// The fields this update empties, as its card names them: an empty line
+    /// on the card is as well a field left as it is.
+    fn emptied(&self) -> String {
+        let blank = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
+        let fields: Vec<&str> = [
+            ("location", blank(&self.location)),
+            ("description", blank(&self.description)),
+            (
+                "attendees",
+                self.attendees.as_ref().is_some_and(Vec::is_empty),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, emptied)| emptied.then_some(name))
+        .collect();
+        if fields.is_empty() {
+            "nothing".to_string()
+        } else {
+            fields.join(", ")
+        }
+    }
 }
 
 /// A title: one line of at most [`TITLE_MAX_CHARS`] characters, not empty
@@ -1183,6 +1206,7 @@ async fn admitted_event(
                     "current_start",
                     json!(event.start().as_ref().map(time_shown)),
                 ),
+                ("will_be_emptied", json!(changes.emptied())),
                 ("etag", json!(read.etag)),
             ])
         }

@@ -535,6 +535,7 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "event_id",
             "current_title",
             "current_start",
+            "will_be_emptied",
             "title",
             "start",
             "end",
