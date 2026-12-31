@@ -134,6 +134,9 @@ pub struct StoreTrajectoryPatternCommand {
     pub task_signature: String,
     pub steps: Vec<TrajectoryStepCommand>,
     pub success_score: f64,
+    /// The tenant of the execution that took the trajectory, which Cortex
+    /// stores and searches it under.
+    pub tenant_id: String,
 }
 
 #[async_trait]

@@ -376,7 +376,8 @@ impl CortexPatternPort for CortexGrpcClient {
                 )
                 .collect(),
             success_score: request.success_score,
-            tenant_id: String::new(),
+            // Cortex partitions trajectories by tenant.
+            tenant_id: request.tenant_id,
         };
 
         CortexGrpcClient::store_trajectory_pattern(self, proto_request)
@@ -511,11 +512,15 @@ pub(crate) mod cortex_bearer_tests {
                 ..Default::default()
             }))
         }
+        /// Records the tenant a trajectory is stored as.
         async fn store_trajectory_pattern(
             &self,
-            _: tonic::Request<StoreTrajectoryPatternRequest>,
+            request: tonic::Request<StoreTrajectoryPatternRequest>,
         ) -> Result<tonic::Response<StoreTrajectoryPatternResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented("not used by this test"))
+            *self.seen.lock().unwrap() = Some(request.get_ref().tenant_id.clone());
+            Ok(tonic::Response::new(
+                StoreTrajectoryPatternResponse::default(),
+            ))
         }
         async fn get_pattern(
             &self,
@@ -712,6 +717,46 @@ pub(crate) mod cortex_bearer_tests {
         let waits = [1, 2, 3, 4, 5, 6, 7, 8, 1000].map(|n| wait_after(n).as_secs());
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(wait_after(0), ASK_EVERY);
+    }
+
+    /// A trajectory is sent with the tenant its command names. (The command is
+    /// read from JSON so that this test names the tenant whatever fields the
+    /// command has.)
+    #[tokio::test]
+    async fn a_trajectory_is_sent_as_its_tenants() {
+        use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = RecordingCortex { seen: seen.clone() };
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(CortexServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let client =
+            CortexGrpcClient::new(format!("http://{addr}"), None).expect("a well-formed address");
+        // Nothing is stored before Cortex has answered (memoryless mode).
+        assert!(client.ask().await, "the stand-in service did not answer");
+        let command: StoreTrajectoryPatternCommand = serde_json::from_value(serde_json::json!({
+            "task_signature": "task: write a file",
+            "steps": [{"tool_name": "write_file", "arguments_json": "{}", "order_index": 0}],
+            "success_score": 0.9,
+            "tenant_id": "tenant-a",
+        }))
+        .expect("a trajectory command");
+
+        CortexPatternPort::store_trajectory_pattern(&client, command)
+            .await
+            .expect("served");
+
+        assert_eq!(
+            seen.lock().unwrap().clone().as_deref(),
+            Some("tenant-a"),
+            "the trajectory does not name its tenant"
+        );
     }
 
     /// A call from the Cortex client carries the API key, exactly as

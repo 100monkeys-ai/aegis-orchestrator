@@ -2718,6 +2718,50 @@ mod tests {
         )
     }
 
+    /// Hands on every trajectory it is given to store.
+    struct RecordingCortexPort(tokio::sync::mpsc::UnboundedSender<StoreTrajectoryPatternCommand>);
+
+    #[async_trait]
+    impl CortexPatternPort for RecordingCortexPort {
+        async fn store_trajectory_pattern(
+            &self,
+            request: StoreTrajectoryPatternCommand,
+        ) -> anyhow::Result<()> {
+            let _ = self.0.send(request);
+            Ok(())
+        }
+    }
+
+    /// A trajectory is stored with the tenant whose execution took it.
+    #[tokio::test]
+    async fn a_trajectory_is_stored_as_its_executions_tenants() {
+        let mut exec = make_parent_execution(AgentId::new());
+        exec.tenant_id = CoreTenantId::new("other-tenant".to_string()).unwrap();
+        exec.start_iteration("try".to_string()).unwrap();
+        exec.store_iteration_trajectory(
+            1,
+            vec![crate::domain::execution::TrajectoryStep {
+                tool_name: "fs.write".to_string(),
+                arguments_json: "{}".to_string(),
+                status: "succeeded".to_string(),
+                result_json: None,
+                error: None,
+            }],
+        )
+        .unwrap();
+        let (sender, mut stored) = tokio::sync::mpsc::unbounded_channel();
+        let cortex: Option<Arc<dyn CortexPatternPort>> =
+            Some(Arc::new(RecordingCortexPort(sender)));
+
+        StandardExecutionService::store_trajectory_in_cortex(&cortex, &exec);
+
+        let command = tokio::time::timeout(std::time::Duration::from_secs(5), stored.recv())
+            .await
+            .expect("no trajectory was stored within 5 s")
+            .expect("no trajectory was stored");
+        assert_eq!(command.tenant_id, "other-tenant");
+    }
+
     /// `RefinementApplied` carries the refinement recorded on the failed
     /// iteration (its `code_changes`) where there is one, and the empty diff
     /// as before where there is none.
@@ -15980,6 +16024,7 @@ impl StandardExecutionService {
                             task_signature,
                             steps,
                             success_score: score,
+                            tenant_id: exec.tenant_id.to_string(),
                         };
 
                         let cortex_clone = cortex.clone();
