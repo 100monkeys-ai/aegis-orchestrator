@@ -52,9 +52,9 @@ pub enum TeamServiceError {
     /// The caller's tier does not permit team creation (Free rejected).
     #[error("tier does not permit team creation: {0:?}")]
     TierNotPermitted(TenantTier),
-    /// The caller's *personal* tier does not meet the minimum required to
-    /// own a colony at the requested tier (ADR-111 §Tier Gating).
-    #[error("personal tier {personal:?} cannot own a colony at {requested:?}; upgrade to Business or Enterprise")]
+    /// The caller's own subscription does not pay for a colony at the
+    /// requested tier (ADR-111 §Tier Gating).
+    #[error("your own plan, {personal:?}, cannot own a colony at {requested:?}; a colony needs its owner's own Business or Enterprise plan")]
     PersonalTierTooLow {
         personal: TenantTier,
         requested: TenantTier,
@@ -465,19 +465,21 @@ impl StandardTeamService {
 #[async_trait]
 impl TeamService for StandardTeamService {
     async fn provision_team(&self, cmd: ProvisionTeamCommand) -> Result<Team, TeamServiceError> {
-        // ADR-111 §Tier Gating: the caller's personal effective tier must meet
-        // the colony-ownership floor. This is the authoritative gate; the UI
+        // ADR-111 §Tier Gating: the caller's own subscription, not a tier a
+        // team they are a member of gives them, must be Business or
+        // Enterprise, and at least the tier they ask for: a team's tier is
+        // its owner's. This is the authoritative gate; the UI
         // hides ineligible options but the server is the source of truth.
         if let Some(svc) = &self.effective_tier_service {
             let personal = svc
-                .compute_effective_tier(&cmd.owner_user_id)
+                .own_tier(&cmd.owner_user_id)
                 .await
                 .map_err(|e| {
                     TeamServiceError::Repository(RepositoryError::Unknown(format!(
-                        "effective_tier: {e}"
+                        "own_tier: {e}"
                     )))
                 })?;
-            if !personal.allows_colony() {
+            if !personal.allows_colony() || cmd.tier > personal {
                 return Err(TeamServiceError::PersonalTierTooLow {
                     personal,
                     requested: cmd.tier,
@@ -1285,6 +1287,9 @@ mod tests {
         async fn recompute_for_team(&self, _team_id: &TeamId) -> Result<(), EffectiveTierError> {
             Ok(())
         }
+        async fn own_tier(&self, _user_id: &str) -> Result<TenantTier, EffectiveTierError> {
+            Ok(self.0)
+        }
         async fn compute_effective_tier(
             &self,
             _user_id: &str,
@@ -1837,14 +1842,63 @@ mod tests {
         );
     }
 
+    /// A person whose own subscription is `own`, and whom a team they are a
+    /// member of raises to `effective`.
+    struct MemberOfATeam {
+        own: TenantTier,
+        effective: TenantTier,
+    }
+
+    #[async_trait]
+    impl EffectiveTierService for MemberOfATeam {
+        async fn recompute_for_user(
+            &self,
+            _user_id: &str,
+        ) -> Result<TenantTier, EffectiveTierError> {
+            Ok(self.effective)
+        }
+        async fn recompute_for_team(&self, _team_id: &TeamId) -> Result<(), EffectiveTierError> {
+            Ok(())
+        }
+        async fn own_tier(&self, _user_id: &str) -> Result<TenantTier, EffectiveTierError> {
+            Ok(self.own)
+        }
+        async fn compute_effective_tier(
+            &self,
+            _user_id: &str,
+        ) -> Result<TenantTier, EffectiveTierError> {
+            Ok(self.effective)
+        }
+    }
+
+    /// ADR-111: the owner's own subscription sets the team's tier. What
+    /// another team gives them does not, and a Business subscription does not
+    /// make an Enterprise team.
     #[tokio::test]
-    async fn provision_team_allows_business_personal_for_enterprise_team() {
-        let svc = build_service_with_personal(TenantTier::Business);
-        let team = svc
-            .provision_team(cmd(TenantTier::Enterprise))
-            .await
-            .expect("business personal must allow enterprise colony");
-        assert_eq!(team.tier, TenantTier::Enterprise);
+    async fn a_team_is_created_on_its_owners_own_subscription() {
+        use TenantTier::{Business, Enterprise, Free, Pro};
+        for (own, effective, requested, created) in [
+            (Free, Business, Business, false),
+            (Pro, Enterprise, Business, false),
+            (Business, Business, Enterprise, false),
+            (Business, Enterprise, Enterprise, false),
+            (Business, Business, Business, true),
+            (Enterprise, Enterprise, Enterprise, true),
+            (Enterprise, Enterprise, Business, true),
+        ] {
+            let mut svc = build_service();
+            svc.effective_tier_service = Some(Arc::new(MemberOfATeam { own, effective }));
+            let answer = svc.provision_team(cmd(requested)).await;
+            let refused = matches!(
+                &answer,
+                Err(TeamServiceError::PersonalTierTooLow { personal, .. }) if *personal == own
+            );
+            assert_eq!(
+                (answer.is_ok(), refused),
+                (created, !created),
+                "own {own:?}, effective {effective:?}, requested {requested:?}: {answer:?}"
+            );
+        }
     }
 
     fn build_service_with_invitations(

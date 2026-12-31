@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration};
 use reqwest::Method;
 
-use crate::daemon::handlers::billing::paid_or_given;
+use crate::daemon::handlers::billing::reconcile_teams_of_subscription;
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, operator, send, serve, service_account, tenant_user,
 };
@@ -137,6 +137,9 @@ impl EffectiveTierService for Recomputes {
     async fn recompute_for_team(&self, _: &TeamId) -> Result<(), EffectiveTierError> {
         *self.0.lock().unwrap() += 1;
         Ok(())
+    }
+    async fn own_tier(&self, _: &str) -> Result<TenantTier, EffectiveTierError> {
+        Ok(TenantTier::Free)
     }
     async fn compute_effective_tier(&self, _: &str) -> Result<TenantTier, EffectiveTierError> {
         Ok(TenantTier::Free)
@@ -354,7 +357,7 @@ impl BillingRepository for Given {
         &self,
         _: &TenantId,
     ) -> Result<Option<TenantSubscription>, RepositoryError> {
-        unreachable!()
+        Ok(None)
     }
     async fn get_subscription_by_customer(
         &self,
@@ -398,29 +401,24 @@ impl BillingRepository for Given {
     }
 }
 
-/// The payment ends while the given plan holds: the team goes on. Without
-/// one it is suspended, and a plan that cannot be read decides nothing.
+/// A billing event of a team with a given plan: the team is open, whatever
+/// was paid (G5). Without one a suspended team stays suspended, and a plan
+/// that cannot be read decides nothing.
 #[tokio::test]
-async fn a_team_with_a_given_plan_is_not_suspended_when_the_payment_ends() {
+async fn a_given_plan_keeps_a_team_open_at_a_billing_event() {
     let served = Served::new(TeamStatus::Active, false).await;
     served.ask(Method::PUT, enterprise(20), "admin").await;
     let held = served.grants.given.lock().unwrap()[0].clone();
     let tenant = held.tenant_id.clone();
-    for (given, expected) in [
-        (Some(held), TeamStatus::Active),
-        (None, TeamStatus::Suspended),
+    for (store, read, expected) in [
+        (Given(None, true), true, TeamStatus::Suspended),
+        (Given(None, false), false, TeamStatus::Suspended),
+        (Given(Some(held), true), true, TeamStatus::Active),
     ] {
-        let store = Given(given, true);
-        let tier = paid_or_given(&store, &tenant, &TenantTier::Free)
-            .await
-            .unwrap();
+        served.team.0.lock().unwrap().status = TeamStatus::Suspended;
         let (team, tiers) = (served.team.as_ref(), served.recomputes.as_ref());
-        reconcile_team_suspension_with(team, tiers, &tenant, &tier, None)
-            .await
-            .unwrap();
+        let done = reconcile_teams_of_subscription(team, &store, tiers, &tenant, None).await;
+        assert_eq!(done.is_ok(), read);
         assert_eq!(served.status(), expected);
     }
-
-    let unread = paid_or_given(&Given(None, false), &tenant, &TenantTier::Free).await;
-    assert!(unread.is_err());
 }

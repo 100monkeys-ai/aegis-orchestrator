@@ -25,6 +25,7 @@ use serde_json::json;
 use stripe::StripeRequest;
 use tracing::{error, info, warn};
 
+use aegis_orchestrator_core::application::person_tier::paid_tier_of_team;
 use aegis_orchestrator_core::application::tenant_provisioning::ProvisioningError;
 use aegis_orchestrator_core::domain::billing::{
     SubscriptionStatus, SubscriptionTerms, TenantSubscription,
@@ -3397,8 +3398,8 @@ impl std::fmt::Display for Unfinished {
 /// What follows once a plan is stored.
 #[async_trait::async_trait]
 trait PlanFollows: Send + Sync {
-    /// The person's sign-in carries the tier, and a team is open or suspended
-    /// as the tier allows. May be done again.
+    /// The person's sign-in carries the tier, and a suspended team that is
+    /// paid for again goes on. May be done again.
     async fn follow(
         &self,
         tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
@@ -3417,10 +3418,10 @@ impl PlanFollows for AppState {
         tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
         tier: &TenantTier,
     ) -> Result<(), Unfinished> {
-        // Both are tried: a sign-in that fails leaves no team open.
+        // Both are tried: a sign-in that fails leaves no team suspended.
         let sign_in = sync_tier(self, tenant_id, tier).await;
-        let team = reconcile_team_suspension(self, tenant_id, tier).await;
-        sign_in.and(team)
+        let teams = reconcile_team_suspension(self, tenant_id).await;
+        sign_in.and(teams)
     }
 
     async fn tell_of_payment(&self, notice: &PaymentNotice) -> Result<(), Unfinished> {
@@ -4094,8 +4095,9 @@ async fn handle_subscription_changed(
     keep_terms(billing_repo, &sub.tenant_id, subscription_id, obj).await?;
 
     // The new tier reaches the person's sign-in at once (e.g. Pro → Business
-    // upgrades via the Stripe portal), and a team whose tier dropped below
-    // Business is suspended.
+    // upgrades via the Stripe portal), and a suspended team that is paid for
+    // again goes on. One that no longer is stays open until the daily job
+    // closes it (ADR-111, E3).
     events.follows.follow(&sub.tenant_id, &tier).await?;
 
     // ADR-111 §Billing Model: a team's seat_count follows its members, a
@@ -4319,7 +4321,8 @@ async fn handle_subscription_ended(
         .await
         .map_err(Unfinished::at("storing the end of a subscription"))?;
 
-    // Free cannot own a team, so its team is suspended.
+    // Free cannot own a team; its teams stay open until the daily job closes
+    // them (ADR-111, E3).
     events.follows.follow(&sub.tenant_id, &tier).await?;
 
     info!(
@@ -4330,70 +4333,115 @@ async fn handle_subscription_ended(
     Ok(())
 }
 
-/// Reconcile team colony status against the (possibly new) subscription tier.
+/// What an event of a stored subscription changes for the teams it pays for
+/// ([`reconcile_teams_of_subscription`]).
 ///
-/// When `tenant_id` is a team tenant (`t-{uuid}`):
-///
-/// - If `tier` no longer allows a colony (below Business) and the team is
-///   currently `Active`, suspend it.
-/// - If `tier` allows a colony and the team is currently `Suspended`, resume
-///   it.
-/// - In either case, recompute all member effective tiers so the shared
-///   ceiling tracks the new colony state immediately.
-///
-/// A plan an operator gave the team counts as `tier` does where it is higher,
-/// so such a team is not suspended (ADR-111, Update
-/// `plan-by-hand-2026-12-23`, G5). When that plan cannot be read, the team is
-/// left as it is and the event is not finished.
-///
-/// No-op for non-team tenants, and tolerant of the team_repo /
-/// effective_tier_service being unconfigured (degraded mode).
+/// Tolerant of the repositories or the effective_tier_service being
+/// unconfigured (degraded mode).
 async fn reconcile_team_suspension(
     state: &AppState,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
-    tier: &TenantTier,
 ) -> Result<(), Unfinished> {
-    let (Some(team_repo), Some(service)) = (
+    let (Some(team_repo), Some(billing_repo), Some(service)) = (
         state.team_repo.as_ref(),
+        state.billing_repo.as_ref(),
         state.effective_tier_service.as_ref(),
     ) else {
         return Ok(());
     };
-    if !tenant_id.is_team() {
-        return Ok(());
-    }
-    let tier = match &state.billing_repo {
-        Some(repo) => paid_or_given(repo.as_ref(), tenant_id, tier)
-            .await
-            .map_err(Unfinished::at("reading a team's given plan"))?,
-        None => *tier,
-    };
     // Look up the cached customer id (for the orphan event); fine to pass
     // empty string if we can't resolve it — the drift event only requires
     // the tenant id to be actionable.
-    let cached_customer = match &state.billing_repo {
-        Some(repo) => repo
-            .get_subscription(tenant_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|s| s.stripe_customer_id)
-            .unwrap_or_default(),
-        None => String::new(),
-    };
-    reconcile_team_suspension_with(
+    let cached_customer = billing_repo
+        .get_subscription(tenant_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.stripe_customer_id)
+        .unwrap_or_default();
+    reconcile_teams_of_subscription(
         team_repo.as_ref(),
+        billing_repo.as_ref(),
         service.as_ref(),
         tenant_id,
-        &tier,
         Some((&state.event_bus, &cached_customer)),
     )
     .await
 }
 
+/// Hold each team that the subscription of `tenant_id` pays for to what pays
+/// for it now (ADR-111 clauses 1 and 6): every team of an owner when the
+/// subscription is a person's, the one team when it is a team's own.
+///
+/// A suspended team resumes when its owner's own subscription, its own, or a
+/// plan an operator gave it (Update `plan-by-hand-2026-12-23`, G5) pays for
+/// it. A team nothing pays for stays open: the daily job stores the day and
+/// suspends it on the fifteenth (Update `a-plan-ends-2026-12-23`, E1 to E3).
+/// When what pays cannot be read, a team is left as it is and the event is
+/// not finished. Every team is tried before a failure is answered.
+pub(crate) async fn reconcile_teams_of_subscription(
+    team_repo: &dyn TeamRepository,
+    billing_repo: &dyn BillingRepository,
+    service: &dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+    notify: Option<(
+        &Arc<aegis_orchestrator_core::infrastructure::event_bus::EventBus>,
+        &str,
+    )>,
+) -> Result<(), Unfinished> {
+    let step = "looking up the teams a subscription pays for";
+    let teams = if tenant_id.is_team() {
+        let team = team_repo
+            .find_by_tenant_id(tenant_id)
+            .await
+            .map_err(Unfinished::at(step))?;
+        if team.is_none() {
+            // A subscription without its team, which this reports.
+            let free = TenantTier::Free;
+            return reconcile_team_suspension_with(team_repo, service, tenant_id, &free, notify)
+                .await;
+        }
+        team.into_iter().collect()
+    } else if let Some(owner) = consumer_tenant_id_to_user_sub(tenant_id) {
+        team_repo
+            .find_by_owner(&owner)
+            .await
+            .map_err(Unfinished::at(step))?
+    } else {
+        return Ok(());
+    };
+    let mut done = Ok(());
+    for team in &teams {
+        let held = match tier_held_by(billing_repo, team).await {
+            Ok(tier) => {
+                let tenant_id = &team.tenant_id;
+                reconcile_team_suspension_with(team_repo, service, tenant_id, &tier, notify).await
+            }
+            Err(unread) => Err(unread),
+        };
+        done = done.and(held);
+    }
+    done
+}
+
+/// The highest tier that pays for `team` now, a given plan included; Free
+/// when nothing does.
+async fn tier_held_by(
+    billing_repo: &dyn BillingRepository,
+    team: &aegis_orchestrator_core::domain::team::Team,
+) -> Result<TenantTier, Unfinished> {
+    let paid = paid_tier_of_team(billing_repo, team)
+        .await
+        .map_err(Unfinished::at("reading what pays for a team"))?
+        .unwrap_or(TenantTier::Free);
+    paid_or_given(billing_repo, &team.tenant_id, &paid)
+        .await
+        .map_err(Unfinished::at("reading a team's given plan"))
+}
+
 /// The higher of `paid` and the plan an operator gave the team, while it
 /// holds.
-pub(crate) async fn paid_or_given(
+async fn paid_or_given(
     billing_repo: &dyn BillingRepository,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
     paid: &TenantTier,
@@ -4416,9 +4464,10 @@ fn announce_team_events(
     }
 }
 
-/// Core suspension reconciliation — parameterised by the collaborators so
-/// unit tests can exercise the full state transition without constructing an
-/// [`AppState`].
+/// Resume the team of `tenant_id` when `tier` pays for one again, and
+/// recompute its members' tiers. It suspends none (ADR-111, Update
+/// `a-plan-ends-2026-12-23`, E3). Parameterised by the collaborators so unit
+/// tests can exercise it without constructing an [`AppState`].
 pub(crate) async fn reconcile_team_suspension_with(
     team_repo: &dyn aegis_orchestrator_core::domain::team::TeamRepository,
     service: &dyn aegis_orchestrator_core::application::effective_tier_service::EffectiveTierService,
@@ -4434,21 +4483,7 @@ pub(crate) async fn reconcile_team_suspension_with(
     }
     match team_repo.find_by_tenant_id(tenant_id).await {
         Ok(Some(mut team)) => {
-            let allows = tier.allows_colony();
-            let should_suspend = !allows && team.status == TeamStatus::Active;
-            let should_resume = allows && team.status == TeamStatus::Suspended;
-            if should_suspend {
-                if let Err(e) = team.suspend() {
-                    warn!(error = %e, team_id = %team.id, "failed to suspend team");
-                } else {
-                    team_repo
-                        .save(&team)
-                        .await
-                        .map_err(Unfinished::at("storing a suspended team"))?;
-                    info!(team_id = %team.id, "colony suspended");
-                    announce_team_events(&mut team, notify.map(|(bus, _)| bus));
-                }
-            } else if should_resume {
+            if tier.allows_colony() && team.status == TeamStatus::Suspended {
                 if let Err(e) = team.resume() {
                     warn!(error = %e, team_id = %team.id, "failed to resume team");
                 } else {
@@ -4461,7 +4496,7 @@ pub(crate) async fn reconcile_team_suspension_with(
                 }
             }
             // Either way, recompute all member tiers so the shared ceiling
-            // tracks the new colony state.
+            // tracks what pays for the team now.
             service
                 .recompute_for_team(&team.id)
                 .await
@@ -4470,7 +4505,7 @@ pub(crate) async fn reconcile_team_suspension_with(
         Ok(None) => {
             // Orphan subscription: the billing row references a team tenant
             // whose team aggregate no longer exists. This is a hard data
-            // integrity issue — nothing to suspend or recompute — so we
+            // integrity issue — nothing to resume or recompute — so we
             // surface it via a structured drift event and never attempt
             // downstream calls that would fail anyway.
             tracing::error!(
@@ -4615,8 +4650,8 @@ fn consumer_tenant_id_to_user_sub(
 /// the legacy [`sync_tier_to_keycloak`] path since enterprise realms have a
 /// different identity model and are unaffected by the colony-tier model.
 ///
-/// A team has no realm: its members' tiers are recomputed with its
-/// suspension ([`reconcile_team_suspension`]).
+/// A team has no realm: its members' tiers are recomputed with its status
+/// ([`reconcile_team_suspension`]).
 async fn sync_tier(
     state: &AppState,
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
@@ -5622,8 +5657,8 @@ mod tests {
     // of the AppState helper used from `handle_subscription_updated` and
     // `handle_subscription_deleted`. The full webhook path is exercised in
     // the middleware tests; here we pin the state transition so a regression
-    // that dropped the suspend/resume logic (or wired it up on the wrong
-    // tier boundary) is caught by a unit test.
+    // that dropped the resume, wired it up on the wrong tier boundary, or
+    // suspended a team at a billing event is caught by a unit test.
 
     mod colony_suspension {
         use super::super::*;
@@ -5742,6 +5777,9 @@ mod tests {
                 self.recomputed.lock().unwrap().push(*team_id);
                 Ok(())
             }
+            async fn own_tier(&self, _user_id: &str) -> Result<TenantTier, EffectiveTierError> {
+                Ok(TenantTier::Free)
+            }
             async fn compute_effective_tier(
                 &self,
                 _user_id: &str,
@@ -5757,8 +5795,10 @@ mod tests {
             team
         }
 
+        /// ADR-111, Update `a-plan-ends-2026-12-23`, E3: a billing event
+        /// suspends no team. The daily job does, on the fifteenth day.
         #[tokio::test]
-        async fn subscription_downgrade_to_pro_suspends_team_colony() {
+        async fn subscription_downgrade_to_pro_leaves_the_team_open() {
             let team_repo = std::sync::Arc::new(InMemoryTeamRepo::default());
             let service = std::sync::Arc::new(RecordingTierService::default());
             let team = mk_active_business_team();
@@ -5777,14 +5817,14 @@ mod tests {
             .unwrap();
 
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
-            assert_eq!(reloaded.status, TeamStatus::Suspended);
+            assert_eq!(reloaded.status, TeamStatus::Active);
             assert_eq!(service.recomputed.lock().unwrap().as_slice(), &[team_id]);
         }
 
         #[tokio::test]
-        async fn subscription_deleted_suspends_team_colony() {
-            // Deletion lands as Free at the billing layer — same effect: below
-            // Business → colony suspended.
+        async fn subscription_deleted_leaves_the_team_open() {
+            // Deletion lands as Free at the billing layer. The team stays
+            // open until the daily job closes it (E3).
             let team_repo = std::sync::Arc::new(InMemoryTeamRepo::default());
             let service = std::sync::Arc::new(RecordingTierService::default());
             let team = mk_active_business_team();
@@ -5803,7 +5843,7 @@ mod tests {
             .unwrap();
 
             let reloaded = team_repo.get(&tenant_id).expect("team persisted");
-            assert_eq!(reloaded.status, TeamStatus::Suspended);
+            assert_eq!(reloaded.status, TeamStatus::Active);
             assert_eq!(service.recomputed.lock().unwrap().as_slice(), &[team_id]);
         }
 
@@ -5833,14 +5873,17 @@ mod tests {
             assert_eq!(service.recomputed.lock().unwrap().as_slice(), &[team_id]);
         }
 
-        /// ADR-111: a suspension and a resumption are each announced once,
-        /// after they are saved; a tier that changes nothing, and a change
-        /// that was not saved, announce nothing.
+        /// ADR-111: a resumption is announced once, after it is saved; a tier
+        /// that changes nothing, and a change that was not saved, announce
+        /// nothing.
         #[tokio::test]
         async fn a_status_change_is_announced_once_it_is_saved() {
             let team_repo = InMemoryTeamRepo::default();
             let service = RecordingTierService::default();
-            let team = mk_active_business_team();
+            let mut team = mk_active_business_team();
+            team.suspend().unwrap();
+            let _ = team.take_events();
+            let suspended = team.clone();
             let tenant_id = team.tenant_id.clone();
             let team_id = team.id;
             team_repo.insert(team);
@@ -5848,16 +5891,13 @@ mod tests {
             let mut events = bus.subscribe();
 
             for (tier, change) in [
-                (
-                    TenantTier::Pro,
-                    Some((TeamStatus::Active, TeamStatus::Suspended)),
-                ),
                 (TenantTier::Pro, None),
                 (
                     TenantTier::Business,
                     Some((TeamStatus::Suspended, TeamStatus::Active)),
                 ),
                 (TenantTier::Business, None),
+                (TenantTier::Pro, None),
             ] {
                 reconcile_team_suspension_with(
                     &team_repo,
@@ -5883,6 +5923,7 @@ mod tests {
                 assert!(more.is_err(), "announced beside it: {more:?}");
             }
 
+            team_repo.insert(suspended);
             team_repo
                 .saves_fail
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5890,7 +5931,7 @@ mod tests {
                 &team_repo,
                 &service,
                 &tenant_id,
-                &TenantTier::Pro,
+                &TenantTier::Business,
                 Some((&bus, "cus_test")),
             )
             .await;
@@ -5900,23 +5941,25 @@ mod tests {
         }
 
         /// ADR-081, Update of 2026-12-13: the status the request path
-        /// remembers is forgotten when billing suspends the team, not when
+        /// remembers is forgotten when billing resumes the team, not when
         /// its time is up.
         #[tokio::test]
-        async fn a_suspension_is_forgotten_by_the_request_path_at_once() {
+        async fn a_resumption_reaches_the_request_path_at_once() {
             use aegis_orchestrator_core::application::request_context_cache::{
                 forget_on_team_events, TeamAccessCache,
             };
             let team_repo = InMemoryTeamRepo::default();
             let service = RecordingTierService::default();
-            let team = mk_active_business_team();
+            let mut team = mk_active_business_team();
+            team.suspend().unwrap();
+            let _ = team.take_events();
             let tenant_id = team.tenant_id.clone();
             let bus = std::sync::Arc::new(EventBus::new(16));
             let cache =
                 std::sync::Arc::new(TeamAccessCache::new(std::time::Duration::from_secs(3600)));
             cache.remember_colony(
                 &tenant_id,
-                Some((team.id, TeamStatus::Active)),
+                Some((team.id, TeamStatus::Suspended)),
                 cache.generation(),
             );
             team_repo.insert(team);
@@ -5926,7 +5969,7 @@ mod tests {
                 &team_repo,
                 &service,
                 &tenant_id,
-                &TenantTier::Pro,
+                &TenantTier::Business,
                 Some((&bus, "cus_test")),
             )
             .await
@@ -5941,7 +5984,7 @@ mod tests {
             assert_eq!(
                 cache.colony(&tenant_id),
                 None,
-                "the status read before the suspension is still remembered"
+                "the status read before the resumption is still remembered"
             );
         }
 
@@ -5983,6 +6026,9 @@ mod tests {
                 }
                 Ok(())
             }
+            async fn own_tier(&self, _user_id: &str) -> Result<TenantTier, EffectiveTierError> {
+                Ok(TenantTier::Free)
+            }
             async fn compute_effective_tier(
                 &self,
                 _user_id: &str,
@@ -5997,23 +6043,117 @@ mod tests {
         async fn a_team_stays_stored_when_its_recompute_fails() {
             let team_repo = InMemoryTeamRepo::default();
             let service = UnreachedTiers(true.into());
-            let team = mk_active_business_team();
+            let mut team = mk_active_business_team();
+            team.suspend().unwrap();
+            let _ = team.take_events();
             let tenant_id = team.tenant_id.clone();
             team_repo.insert(team);
-            let free = TenantTier::Free;
+            let paid = TenantTier::Business;
 
             let first =
-                reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &free, None).await;
+                reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &paid, None).await;
             assert!(first.is_err(), "the failure is told");
             let kept = team_repo.get(&tenant_id).expect("team persisted");
-            assert_eq!(kept.status, TeamStatus::Suspended);
+            assert_eq!(kept.status, TeamStatus::Active);
 
             service.0.store(false, std::sync::atomic::Ordering::SeqCst);
-            reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &free, None)
+            reconcile_team_suspension_with(&team_repo, &service, &tenant_id, &paid, None)
                 .await
                 .unwrap();
             let kept = team_repo.get(&tenant_id).expect("team persisted");
-            assert_eq!(kept.status, TeamStatus::Suspended);
+            assert_eq!(kept.status, TeamStatus::Active);
+        }
+
+        const OWNER: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+
+        /// A subscription of `tenant` at `tier`, in `status`.
+        fn subscription(
+            tenant: &TenantId,
+            (tier, status): (TenantTier, SubscriptionStatus),
+        ) -> TenantSubscription {
+            let now = chrono::Utc::now();
+            TenantSubscription {
+                tenant_id: tenant.clone(),
+                stripe_customer_id: "cus_test".to_string(),
+                stripe_subscription_id: Some("sub_test".to_string()),
+                tier,
+                status,
+                current_period_end: None,
+                cancel_at_period_end: false,
+                created_at: now,
+                updated_at: now,
+                seat_count: 1,
+                user_sub: None,
+            }
+        }
+
+        /// ADR-111: a suspended team resumes when its owner's own
+        /// subscription, or its own, pays for it again, and that is announced.
+        /// A billing event suspends none (Update `a-plan-ends-2026-12-23`,
+        /// E3). Another person's team is not touched.
+        #[tokio::test]
+        async fn a_team_follows_what_pays_for_it() {
+            use SubscriptionStatus::{Active, Canceled, PastDue};
+            use TenantTier::{Business, Enterprise, Free, Pro};
+            let up = TeamStatus::Active;
+            let down = TeamStatus::Suspended;
+            // The owner's subscription, the team's own, before, after.
+            for (owners, own, before, after) in [
+                ((Pro, Active), None, up, up),
+                ((Free, Canceled), None, up, up),
+                ((Business, PastDue), None, up, up),
+                ((Pro, Active), None, down, down),
+                ((Business, PastDue), None, down, down),
+                ((Business, Active), None, down, up),
+                ((Enterprise, Active), None, down, up),
+                ((Free, Canceled), Some((Business, Active)), down, up),
+                ((Business, Active), Some((Free, Canceled)), down, up),
+                ((Pro, Active), Some((Free, Canceled)), up, up),
+            ] {
+                let case = format!("{owners:?}, {own:?}, {before:?}");
+                let team_repo = InMemoryTeamRepo::default();
+                let billing_repo = super::webhook_self_healing::InMemoryBillingRepo::default();
+                let service = RecordingTierService::default();
+                let mut team = mk_active_business_team();
+                team.owner_user_id = OWNER.to_string();
+                team.status = before;
+                let (team_tenant, team_id) = (team.tenant_id.clone(), team.id);
+                team_repo.insert(team);
+                let mut other = mk_active_business_team();
+                other.status = down;
+                let others = other.tenant_id.clone();
+                team_repo.insert(other);
+                let owner = TenantId::for_consumer_user(OWNER).unwrap();
+                billing_repo.insert(subscription(&owner, owners));
+                // The event is the owner's, or the team's own where it has one.
+                let mut event = owner;
+                if let Some(own) = own {
+                    billing_repo.insert(subscription(&team_tenant, own));
+                    event = team_tenant.clone();
+                }
+                let bus = std::sync::Arc::new(EventBus::new(16));
+                let mut events = bus.subscribe();
+
+                reconcile_teams_of_subscription(
+                    &team_repo,
+                    &billing_repo,
+                    &service,
+                    &event,
+                    Some((&bus, "cus_test")),
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(team_repo.get(&team_tenant).unwrap().status, after, "{case}");
+                assert_eq!(team_repo.get(&others).unwrap().status, down, "{case}");
+                let announced = matches!(
+                    events.try_recv(),
+                    Ok(DomainEvent::Team(TeamEvent::StatusChanged { .. }))
+                );
+                assert_eq!(announced, before != after, "{case}");
+                let recomputed = service.recomputed.lock().unwrap().clone();
+                assert_eq!(recomputed, [team_id], "{case}");
+            }
         }
 
         // ── Anti-fragility regression tests ───────────────────────────────

@@ -230,11 +230,22 @@ pub trait EffectiveTierService: Send + Sync {
     /// all were tried. An id that is no person's is passed over.
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError>;
 
+    /// The tier of the person's own subscription, without their teams'. It
+    /// decides whether they may own a team (ADR-111).
+    async fn own_tier(&self, user_id: &str) -> Result<TenantTier, EffectiveTierError>;
+
     /// Compute the caller's effective tier (max of personal subscription tier
     /// and active colony memberships) without writing to Keycloak. Used by
     /// authorization checks that must read the tier without forcing a sync.
     async fn compute_effective_tier(&self, user_id: &str)
         -> Result<TenantTier, EffectiveTierError>;
+}
+
+fn unread(e: PersonTierError) -> EffectiveTierError {
+    match e {
+        PersonTierError::NotAPerson(id) => EffectiveTierError::NotAPerson(id),
+        other => EffectiveTierError::Repository(other.to_string()),
+    }
 }
 
 pub struct StandardEffectiveTierService {
@@ -283,6 +294,12 @@ impl EffectiveTierService for StandardEffectiveTierService {
         Ok(effective)
     }
 
+    async fn own_tier(&self, user_id: &str) -> Result<TenantTier, EffectiveTierError> {
+        crate::application::person_tier::own_tier(self.billing_repo.as_ref(), user_id)
+            .await
+            .map_err(unread)
+    }
+
     /// Compute (but do not sync) the effective tier for `user_id`: the one
     /// rule every limit also reads, [`crate::application::person_tier`].
     async fn compute_effective_tier(
@@ -296,10 +313,7 @@ impl EffectiveTierService for StandardEffectiveTierService {
             user_id,
         )
         .await
-        .map_err(|e| match e {
-            PersonTierError::NotAPerson(id) => EffectiveTierError::NotAPerson(id),
-            other => EffectiveTierError::Repository(other.to_string()),
-        })
+        .map_err(unread)
     }
 
     async fn recompute_for_team(&self, team_id: &TeamId) -> Result<(), EffectiveTierError> {
@@ -783,6 +797,59 @@ mod tests {
         let svc = build_service(team_repo, membership_repo, billing_repo, tier_sync.clone());
         let out = svc.recompute_for_user(USER_ID).await.unwrap();
         assert_eq!(out, TenantTier::Enterprise);
+    }
+
+    /// ADR-111: a team's tier is its owner's. An Enterprise team whose owner
+    /// went down to Business gives its members Business; while nothing pays
+    /// for it, they keep the tier the team was created at.
+    #[tokio::test]
+    async fn a_team_gives_its_members_its_owners_tier() {
+        use SubscriptionStatus::{Active, Canceled, PastDue};
+        use TenantTier::{Business, Enterprise};
+        for (tier, status, expected) in [
+            (Business, Active, Business),
+            (Enterprise, Active, Enterprise),
+            (Business, PastDue, Enterprise),
+            (Business, Canceled, Enterprise),
+        ] {
+            let team_repo = Arc::new(FakeTeamRepo::default());
+            let membership_repo = Arc::new(FakeMembershipRepo::default());
+            let billing_repo = Arc::new(FakeBillingRepo::default());
+            let owner = "aaaaaaaa-1111-2222-3333-444444444444";
+            let mut team = mk_team(Enterprise, TeamStatus::Active);
+            team.owner_user_id = owner.to_string();
+            membership_repo.insert(mk_active_membership(team.id, USER_ID));
+            team_repo.save(&team).await.unwrap();
+            let owners = TenantId::for_consumer_user(owner).unwrap();
+            billing_repo.set(&owners, tier, status.clone());
+            let svc = build_service(
+                team_repo,
+                membership_repo,
+                billing_repo,
+                Arc::new(RecordingTierSync::default()),
+            );
+            let out = svc.compute_effective_tier(USER_ID).await.unwrap();
+            assert_eq!(out, expected, "owner {tier:?}, {status:?}");
+        }
+    }
+
+    /// ADR-111: what a person has through a team is not their own.
+    #[tokio::test]
+    async fn a_persons_own_tier_leaves_their_teams_out() {
+        let team_repo = Arc::new(FakeTeamRepo::default());
+        let membership_repo = Arc::new(FakeMembershipRepo::default());
+        let team = mk_team(TenantTier::Business, TeamStatus::Active);
+        membership_repo.insert(mk_active_membership(team.id, USER_ID));
+        team_repo.save(&team).await.unwrap();
+        let svc = build_service(
+            team_repo,
+            membership_repo,
+            Arc::new(FakeBillingRepo::default()),
+            Arc::new(RecordingTierSync::default()),
+        );
+        let effective = svc.compute_effective_tier(USER_ID).await.unwrap();
+        assert_eq!(effective, TenantTier::Business);
+        assert_eq!(svc.own_tier(USER_ID).await.unwrap(), TenantTier::Free);
     }
 
     /// Regression for Phase 1.4: when the Keycloak user is gone, the

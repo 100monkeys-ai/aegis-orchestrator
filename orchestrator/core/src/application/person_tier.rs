@@ -10,7 +10,8 @@
 //!
 //! The rule is ADR-111 Phase 3's effective tier: the highest of the person's
 //! own subscription (their `u-{hex}` tenant's, when Active or Trialing) and
-//! the tier of every active team they are an active member of. So a limit
+//! the tier of every active team they are an active member of, which is what
+//! its owner's own subscription, or its own, pays for. So a limit
 //! set by a Business team reaches its members' personal workspaces. A plan an
 //! operator gave the team counts for its members as a paid one does (ADR-111,
 //! Update `plan-by-hand-2026-12-23`, G5).
@@ -40,7 +41,7 @@ use async_trait::async_trait;
 
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
 use crate::domain::repository::RepositoryError;
-use crate::domain::team::{MembershipRepository, TeamId, TeamRepository, TeamStatus};
+use crate::domain::team::{MembershipRepository, Team, TeamId, TeamRepository, TeamStatus};
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::repositories::BillingRepository;
@@ -194,12 +195,7 @@ pub(crate) async fn effective_tier(
     billing_repo: &dyn BillingRepository,
     user_id: &str,
 ) -> Result<TenantTier, PersonTierError> {
-    let personal_tenant = TenantId::for_consumer_user(user_id)
-        .map_err(|e| PersonTierError::NotAPerson(format!("{user_id}: {e}")))?;
-    let mut effective = match billing_repo.get_subscription(&personal_tenant).await? {
-        Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
-        _ => TenantTier::Free,
-    };
+    let mut effective = own_tier(billing_repo, user_id).await?;
     for membership in membership_repo.find_active_for_user(user_id).await? {
         let Some(team) = team_repo.find_by_id(&membership.team_id).await? else {
             continue; // a dangling membership
@@ -207,12 +203,50 @@ pub(crate) async fn effective_tier(
         if team.status != TeamStatus::Active {
             continue;
         }
-        effective = effective.max(team.tier);
+        // A team nothing pays for keeps the tier it was created at until the
+        // daily job suspends it (ADR-111, Update `a-plan-ends-2026-12-23`).
+        let paid = paid_tier_of_team(billing_repo, &team).await?;
+        effective = effective.max(paid.unwrap_or(team.tier));
         if let Some(given) = billing_repo.given_plan(&team.tenant_id).await? {
             effective = effective.max(given.tier);
         }
     }
     Ok(effective)
+}
+
+/// The tier of the person's own subscription while it is active, else Free.
+pub(crate) async fn own_tier(
+    billing_repo: &dyn BillingRepository,
+    user_id: &str,
+) -> Result<TenantTier, PersonTierError> {
+    let personal_tenant = TenantId::for_consumer_user(user_id)
+        .map_err(|e| PersonTierError::NotAPerson(format!("{user_id}: {e}")))?;
+    Ok(match billing_repo.get_subscription(&personal_tenant).await? {
+        Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
+        _ => TenantTier::Free,
+    })
+}
+
+/// The tier that is paid for `team` now (ADR-111; aegis-architecture Q-3):
+/// the higher of its owner's own active Business or Enterprise subscription
+/// and its own. `None` when neither pays for a team. A plan an operator gave
+/// it is not in it.
+pub async fn paid_tier_of_team(
+    billing_repo: &dyn BillingRepository,
+    team: &Team,
+) -> Result<Option<TenantTier>, RepositoryError> {
+    // An owner without a person's id has no subscription of their own.
+    let owners = TenantId::for_consumer_user(&team.owner_user_id).ok();
+    let mut paid = None;
+    for tenant_id in owners.iter().chain([&team.tenant_id]) {
+        let tier = billing_repo
+            .get_subscription(tenant_id)
+            .await?
+            .filter(|sub| sub.status.is_active_or_trialing() && sub.tier.allows_colony())
+            .map(|sub| sub.tier);
+        paid = paid.max(tier);
+    }
+    Ok(paid)
 }
 
 /// A tenant tier as the Zaru tier a person's limits are read for. The
