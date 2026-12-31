@@ -2686,14 +2686,17 @@ use crate::infrastructure::aegis_runtime_proto::{
     FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
 };
 
-/// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`.
+/// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`,
+/// as the FUSE transport: the host's FUSE daemon is its one caller.
 pub struct FsalGrpcService {
     fsal: Arc<crate::domain::fsal::AegisFSAL>,
 }
 
 impl FsalGrpcService {
     pub fn new(fsal: Arc<crate::domain::fsal::AegisFSAL>) -> Self {
-        Self { fsal }
+        Self {
+            fsal: Arc::new(fsal.for_transport(crate::domain::events::TransportType::Fuse)),
+        }
     }
 
     /// The path rules a call is held to: its execution's registration of the

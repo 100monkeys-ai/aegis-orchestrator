@@ -25,7 +25,7 @@
 //! - **Purpose:** Regression tests for persistent volume authorisation
 
 use aegis_orchestrator_core::application::nfs_gateway::{NfsVolumeRegistry, VolumeRegistration};
-use aegis_orchestrator_core::domain::events::StorageEvent;
+use aegis_orchestrator_core::domain::events::{StorageEvent, TransportType};
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::fsal::{
     AegisFSAL, EventPublisher, FsalAccessPolicy, FsalError,
@@ -54,6 +54,17 @@ impl EventPublisher for NoEvents {
     async fn publish_storage_event(&self, _: StorageEvent) {}
 }
 
+/// Keeps the transport each event names.
+#[derive(Default)]
+struct Transports(parking_lot::Mutex<Vec<Option<TransportType>>>);
+
+#[async_trait]
+impl EventPublisher for Transports {
+    async fn publish_storage_event(&self, event: StorageEvent) {
+        self.0.lock().push(event.transport());
+    }
+}
+
 fn all_paths() -> FsalAccessPolicy {
     FsalAccessPolicy {
         read: vec!["/**".to_string()],
@@ -76,6 +87,11 @@ impl Fixture {
     }
 
     async fn owned_by(ownership: VolumeOwnership) -> Self {
+        Self::publishing(ownership, Arc::new(NoEvents)).await
+    }
+
+    /// Its storage events go to `events`.
+    async fn publishing(ownership: VolumeOwnership, events: Arc<dyn EventPublisher>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut volume = Volume::new(
             "git-repo-binding".to_string(),
@@ -100,7 +116,7 @@ impl Fixture {
             Arc::new(LocalHostStorageProvider::new(root.path()).unwrap()),
             repository as Arc<dyn VolumeRepository>,
             Arc::new(RwLock::new(HashMap::new())),
-            Arc::new(NoEvents),
+            events,
         )
         .with_volume_context_lookup(Arc::new(registry.clone()));
 
@@ -247,6 +263,38 @@ async fn a_run_is_admitted_to_its_own_volume() {
         )
         .await;
     assert!(result.is_ok(), "the run was refused its volume: {result:?}");
+}
+
+/// The host's FUSE daemon is the file service's one caller, so what it does is
+/// recorded as done over FUSE, as with the mounts core serves itself (AEGIS
+/// ADR-107 D8).
+#[tokio::test]
+async fn what_the_file_service_does_is_recorded_as_done_over_fuse() {
+    let run = uuid::Uuid::new_v4();
+    let events = Arc::new(Transports::default());
+    let fixture = Fixture::publishing(VolumeOwnership::workflow(run), events.clone()).await;
+    let step = ExecutionId::new();
+    fixture.register_in(step, Some(run), all_paths());
+
+    let listed = FsalGrpcService::new(fixture.fsal.clone())
+        .readdir(tonic::Request::new(FsalReaddirRequest {
+            execution_id: step.0.to_string(),
+            volume_id: fixture.volume_id.0.to_string(),
+            path: "/".to_string(),
+            policy: Some(ProtoPolicy {
+                read_paths: vec!["/**".to_string()],
+                write_paths: Vec::new(),
+            }),
+            workflow_execution_id: run.to_string(),
+        }))
+        .await;
+    assert!(listed.is_ok(), "the listing was refused: {listed:?}");
+    let seen = events.0.lock().clone();
+    assert!(!seen.is_empty(), "the listing was not recorded");
+    assert!(
+        seen.iter().all(|t| *t == Some(TransportType::Fuse)),
+        "{seen:?}"
+    );
 }
 
 /// The file service holds a registered execution to the path rules of its
