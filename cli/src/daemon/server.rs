@@ -16,8 +16,6 @@
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-const DEFAULT_ORCHESTRATOR_URL: &str = "http://localhost:8088";
-
 // Type alias for repository tuple to avoid clippy "very complex type" lint
 type RepositoryTuple = (
     Arc<dyn AgentRepository>,
@@ -1385,17 +1383,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!("Initializing Docker runtime...");
 
-    // Resolve the orchestrator URL, supporting `env:VAR_NAME` syntax and a shared default.
-    fn resolve_orchestrator_url(config: &NodeConfigManifest) -> String {
-        resolve_env_value(config.spec.runtime.orchestrator_url.expose()).unwrap_or_else(|e| {
-            tracing::warn!("Failed to resolve orchestrator URL: {}. Using default.", e);
-            DEFAULT_ORCHESTRATOR_URL.to_string()
-        })
-    }
-
-    // Resolve orchestrator URL (supports env:VAR_NAME syntax via resolve_env_value)
-    let orchestrator_url = resolve_orchestrator_url(&config);
-
     // Resolve NFS server host (supports env:VAR_NAME syntax) - ADR-036
     // Note: The Docker daemon relies on this to mount volumes from the host environment.
     let nfs_server_host = config
@@ -1415,27 +1402,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         });
 
-    // Resolve Docker network mode (supports env:VAR_NAME syntax)
-    let network_mode = config
-        .spec
-        .runtime
-        .container_network_mode
-        .as_ref()
-        .and_then(|nm| match resolve_env_value(nm) {
-            Ok(resolved) if !resolved.is_empty() => Some(resolved),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::debug!(
-                    "Failed to resolve Docker network mode: {}. Using no explicit Docker network.",
-                    e
-                );
-                None
-            }
-        });
-
-    // The network git steps run on, never the agents' one (AEGIS ADR-136
-    // G12; supports env:VAR_NAME). Absent or empty, they run on the step
-    // runner's default network; the engine logs so when it is built.
+    // The network git steps run on (AEGIS ADR-136 G12; supports
+    // env:VAR_NAME). Absent or empty, they have none; the engine logs so when
+    // it is built.
     let git_step_network = config
         .spec
         .storage
@@ -1447,7 +1416,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             Ok(_) => None,
             Err(e) => {
                 tracing::warn!(
-                    "Failed to resolve spec.storage.git.step_network: {}. Git steps use the default network.",
+                    "Failed to resolve spec.storage.git.step_network: {}. Git steps have no network.",
                     e
                 );
                 None
@@ -1860,8 +1829,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ContainerRuntime::new(aegis_orchestrator_core::infrastructure::runtime::ContainerRuntimeConfig {
             bootstrap_script: config.spec.runtime.bootstrap_script.clone(),
             socket_path: config.spec.runtime.container_socket_path.clone(),
-            network_mode: network_mode.clone(),
-            orchestrator_url,
             nfs_server_host: nfs_server_host.clone(),
             nfs_port: config.spec.runtime.nfs_port,
             nfs_mountport: config.spec.runtime.nfs_mountport,
@@ -3012,7 +2979,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             docker_for_steps,
             step_image_manager,
             aegis_orchestrator_core::infrastructure::container_step_runner::ContainerStepRunnerConfig {
-                network_mode: network_mode.clone(),
+                // A step that is not placed on its run's network has none.
+                network_mode: Some("none".to_string()),
                 fuse_daemon: fuse_daemon.clone(),
                 fuse_mount_prefix: fuse_mount_prefix.clone(),
                 fuse_mount_client: fuse_mount_client.clone(),
@@ -3245,7 +3213,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     if let Some(runs) = run_container_step_use_case.proposed_runs() {
         state_services.set_proposed_runs(runs);
     }
-    // AEGIS ADR-169 D8: every step is placed on its run's step network.
+    // AEGIS ADR-169 D8, D9: every step and every agent is placed on its run's
+    // step network, where an agent is served this node's dispatch endpoint.
+    let dispatch = {
+        use aegis_orchestrator_core::infrastructure::network_layer::agents::dispatch_address;
+        match &config.spec.network {
+            Some(network) => dispatch_address(&network.bind_address, network.port),
+            None => dispatch_address("127.0.0.1", port),
+        }
+        .map_err(anyhow::Error::msg)?
+    };
     let image_build_networks = crate::daemon::run_networks::wire(
         config.spec.network_layer.as_ref(),
         config.spec.security_contexts.as_ref(),
@@ -3260,6 +3237,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         &run_container_step_use_case,
         &state_services,
         &edge_runs_here,
+        crate::daemon::run_networks::Agents {
+            runtime: runtime.clone(),
+            executions: execution_repo.clone(),
+            agents: agent_repo.clone(),
+            dispatch,
+        },
     )
     .await?;
     info!("Container step runner initialized");

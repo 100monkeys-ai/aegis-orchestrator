@@ -4,9 +4,8 @@
 //! Update of 2026-12-19, item 1).
 //!
 //! At a run's first container the layer creates its two internal networks,
-//! the step network and the service network, each in a /28 of the node's
-//! pool, and attaches the network layer to both at the subnet's second
-//! host:
+//! the step network in a /26 of the node's pool and the service network in a
+//! /28, and attaches the network layer to both at the subnet's second host:
 //!
 //! - on a containerised orchestrator its own container (or its pod's infra
 //!   container) joins them, and the frontends listen in-process on its two
@@ -129,6 +128,9 @@ pub struct RunNetworkLayer {
     /// How the node terminates TLS (D3). Unset, a `tls: terminate` rule is
     /// refused.
     termination: std::sync::OnceLock<NodeTermination>,
+    /// The orchestrator's own REST listener, whose dispatch endpoint agents
+    /// are served (D9).
+    dispatch: std::sync::OnceLock<SocketAddr>,
     runs: tokio::sync::Mutex<HashMap<uuid::Uuid, Arc<Run>>>,
     /// The networks a process that has since died left, by run, until their
     /// run comes back or they are removed (zaru ITEM-1946). Their subnets are
@@ -261,16 +263,45 @@ impl RunNetworkLayer {
             internal,
             sink,
             termination: std::sync::OnceLock::new(),
+            dispatch: std::sync::OnceLock::new(),
             runs: tokio::sync::Mutex::new(HashMap::new()),
             left: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Whether the node names the public addresses of its own servers, which
-    /// a container open to any public host needs (AEGIS ADR-169, Update of
-    /// 2026-12-24, item 5).
-    pub fn names_own_addresses(&self) -> bool {
-        self.internal.names_own_addresses()
+    /// Serve agents the dispatch endpoint of the orchestrator that listens at
+    /// `address`. Wired once at startup, before any run; a second call is
+    /// ignored.
+    pub fn set_dispatch(&self, address: SocketAddr) {
+        let _ = self.dispatch.set(address);
+    }
+
+    /// Whether the layer binds a container to `policy`, where a rule of it is
+    /// for any public host: the node names the public addresses of its own
+    /// servers, and the rule takes no port but 443 and 80 (AEGIS ADR-169,
+    /// Update of 2026-12-24, items 1 and 5). Asked wherever a container is
+    /// bound, whatever its caller asked before.
+    pub fn check_open(&self, policy: &NetworkPolicy) -> Result<(), String> {
+        if policy.admits_any_public_host() && !self.internal.names_own_addresses() {
+            return Err(
+                "a rule for any public host is refused on this node: spec.network_layer.own_addresses names no public address of its operator's servers"
+                    .to_string(),
+            );
+        }
+        policy.any_public_host_refusal().map_or(Ok(()), Err)
+    }
+
+    /// Whether `execution_id` has networks this process made or took up.
+    pub async fn has_run(&self, execution_id: uuid::Uuid) -> bool {
+        self.runs.lock().await.contains_key(&execution_id)
+    }
+
+    /// Whether no container of `execution_id` is placed on its step network,
+    /// as for a run with no networks.
+    pub async fn vacant(&self, execution_id: uuid::Uuid) -> bool {
+        let runs = self.runs.lock().await;
+        runs.get(&execution_id)
+            .is_none_or(|run| !run.is_taken(&run.steps))
     }
 
     /// Keep every run network the engine holds now out of other runs' way:
@@ -413,7 +444,34 @@ impl RunNetworkLayer {
         binding: ContainerBinding,
         wait: Duration,
     ) -> Result<Placement, RunNetworkError> {
-        let placed = self.place_bound(execution_id, kind, binding, wait).await;
+        let placed = self
+            .place_bound(execution_id, kind, binding, wait, false)
+            .await;
+        if let Err(error) = &placed {
+            crate::application::container_step_metrics::run_network_failed(execution_id, error);
+        }
+        placed
+    }
+
+    /// Place an agent of `execution_id` on its step network, as
+    /// [`Self::place`] places a step, and serve it the orchestrator's
+    /// dispatch endpoint. Only a sidecar attachment takes agents (AEGIS
+    /// ADR-169, Update of 2026-12-23, agents on the run network, item 1).
+    pub async fn place_agent(
+        &self,
+        execution_id: uuid::Uuid,
+        binding: ContainerBinding,
+        wait: Duration,
+    ) -> Result<Placement, RunNetworkError> {
+        if matches!(self.attachment, NalAttachment::Container { .. }) {
+            return Err(RunNetworkError::Refused(
+                "an agent starts only on a node whose network layer is a sidecar: spec.network_layer.attach.sidecar is not configured"
+                    .to_string(),
+            ));
+        }
+        let placed = self
+            .place_bound(execution_id, RunNetworkKind::Steps, binding, wait, true)
+            .await;
         if let Err(error) = &placed {
             crate::application::container_step_metrics::run_network_failed(execution_id, error);
         }
@@ -426,7 +484,10 @@ impl RunNetworkLayer {
         kind: RunNetworkKind,
         binding: ContainerBinding,
         wait: Duration,
+        agent: bool,
     ) -> Result<Placement, RunNetworkError> {
+        self.check_open(&binding.policy)
+            .map_err(RunNetworkError::Refused)?;
         let run = self.run(execution_id).await?;
         let hold = match kind {
             RunNetworkKind::Steps => Some(Self::step_address(execution_id, &run, wait).await?),
@@ -465,6 +526,9 @@ impl RunNetworkLayer {
         let nal_address = subnet.nal_address();
         run.nal
             .bind_container_at(IpAddr::V4(address), binding, nal_address);
+        if agent {
+            run.nal.serve_dispatch(IpAddr::V4(address));
+        }
         if let Err(e) = self.listen(&run).await {
             self.release(execution_id, address).await;
             return Err(e);
@@ -579,6 +643,8 @@ impl RunNetworkLayer {
         address: Ipv4Addr,
         binding: ContainerBinding,
     ) -> Result<(), RunNetworkError> {
+        self.check_open(&binding.policy)
+            .map_err(RunNetworkError::Refused)?;
         let run = {
             let mut runs = self.runs.lock().await;
             match runs.get(&execution_id) {
@@ -729,7 +795,10 @@ impl RunNetworkLayer {
         execution_id: uuid::Uuid,
         kind: RunNetworkKind,
     ) -> Result<RunNetwork, RunNetworkError> {
-        let subnet = self.pool.allocate().ok_or(RunNetworkError::PoolSpent)?;
+        let subnet = self
+            .pool
+            .allocate(kind)
+            .ok_or(RunNetworkError::PoolSpent)?;
         match self.provider.create(execution_id, kind, Some(subnet)).await {
             Ok(network) => Ok(network),
             Err(e) => {
@@ -943,6 +1012,9 @@ impl RunNetworkLayer {
                 return Err(e);
             }
         };
+        if let Some(address) = self.dispatch.get() {
+            nal.set_dispatch(*address);
+        }
         // The run's CA is made with the run, and goes with it (D3). Without
         // one, a terminate rule's step is refused before its container.
         if let Some(node) = self.termination.get() {

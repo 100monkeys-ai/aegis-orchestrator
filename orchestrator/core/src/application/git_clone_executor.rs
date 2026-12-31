@@ -88,7 +88,7 @@ pub struct EphemeralCliEngine {
     image: String,
     paths: EphemeralCliPaths,
     /// The network every git step runs on (`spec.storage.git.step_network`);
-    /// absent, the step runner's default network.
+    /// absent, none.
     step_network: Option<String>,
     /// One git step per volume at a time: the volume registry holds one
     /// registration per volume, and the first step to end would otherwise
@@ -100,10 +100,9 @@ pub struct EphemeralCliEngine {
 }
 
 /// What the daemon logs at start when no network is configured for git
-/// steps: they then run on the runner's default network, the agents' one,
-/// which reaches no git host.
-pub const GIT_STEPS_ON_AGENT_NETWORK: &str =
-    "git steps run on the agents' network and cannot reach a git host";
+/// steps: they then have none, and reach no git host.
+pub const GIT_STEPS_WITHOUT_NETWORK: &str =
+    "git steps have no network and cannot reach a git host";
 
 /// The refusal of a push from a volume to a remote other than `origin`
 /// (AEGIS ADR-136 G11a).
@@ -257,13 +256,13 @@ impl EphemeralCliEngine {
     }
 
     /// Run every git step on `network` (`spec.storage.git.step_network`).
-    /// Absent or empty, a step runs on the step runner's default network,
-    /// and this logs [`GIT_STEPS_ON_AGENT_NETWORK`] (AEGIS ADR-136 G12,
+    /// Absent or empty, a step has no network, and this logs
+    /// [`GIT_STEPS_WITHOUT_NETWORK`] (AEGIS ADR-136 G12,
     /// G12a). The daemon calls it once, at start.
     pub fn with_step_network(mut self, network: Option<String>) -> Self {
         let network = network.filter(|n| !n.trim().is_empty());
         if network.is_none() {
-            warn!("{GIT_STEPS_ON_AGENT_NETWORK}");
+            warn!("{GIT_STEPS_WITHOUT_NETWORK}");
         }
         self.step_network = network;
         self

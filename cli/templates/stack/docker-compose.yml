@@ -148,7 +148,7 @@ services:
       # -----------------------------------------------------------------------
       # Database connection URL (referenced by spec.database.url)
       - AEGIS_DATABASE_URL=postgresql://aegis:aegis@postgres:5432/aegis
-      # Docker network for agent containers (referenced by spec.runtime.container_network_mode)
+      # The network git steps run on (referenced by spec.storage.git.step_network)
       - AEGIS_CONTAINER_NETWORK=${AEGIS_CONTAINER_NETWORK:-aegis-network}
       # Agent bootstrap orchestrator callback URL (referenced by spec.runtime.orchestrator_url)
       - AEGIS_ORCHESTRATOR_URL=${AEGIS_ORCHESTRATOR_URL:-http://aegis-runtime:8088}
@@ -189,6 +189,9 @@ services:
       - aegis-runtime-data:/app/data
       - aegis-platform-temporal-worker:/app/platform/temporal-worker
       - ./local-volumes:/tmp/aegis-volumes
+      # Each run's network layer sockets, which its sidecar mounts too: the
+      # same path here as on the host (spec.network_layer.attach.sidecar).
+      - /run/aegis/nal:/run/aegis/nal
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8088/health"]
       interval: 10s

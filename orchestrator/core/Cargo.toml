@@ -57,6 +57,7 @@ test = [
     { name = "model_step_start_event_tests", path = "tests/model_step_start_event_tests.rs", test = false },
     { name = "model_step_tests", path = "tests/model_step_tests.rs", test = false },
     { name = "network_decision_tests", path = "tests/network_decision_tests.rs", test = false },
+    { name = "network_layer_agents", path = "tests/network_layer_agents.rs", test = false },
     { name = "network_layer_forwarder", path = "tests/network_layer_forwarder.rs", test = false },
     { name = "network_layer_frontends", path = "tests/network_layer_frontends.rs", test = false },
     { name = "network_layer_terminate", path = "tests/network_layer_terminate.rs", test = false },

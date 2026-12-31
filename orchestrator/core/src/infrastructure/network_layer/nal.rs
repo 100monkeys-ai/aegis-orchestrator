@@ -28,7 +28,7 @@ use crate::domain::network_event::{NetworkEvent, NetworkEventContext, NetworkEve
 use crate::domain::network_policy::{NetworkPolicy, Protocol, TlsMode};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -39,6 +39,26 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 /// The port of the CONNECT and forward proxy, named in each container's
 /// `HTTP_PROXY` and `HTTPS_PROXY`.
 pub const PROXY_PORT: u16 = 3128;
+/// The port the orchestrator's dispatch endpoint is served on, to agents
+/// alone (D9, Amended 2026-12-23): an agent's `AEGIS_ORCHESTRATOR_URL`.
+pub const DISPATCH_PORT: u16 = 3129;
+/// The orchestrator's routes an agent's container calls: the dispatch
+/// endpoint, and SEAL's attestation and invocation (ADR-088).
+const DISPATCH_ROUTES: [&str; 3] = [
+    "/v1/dispatch-gateway",
+    "/v1/seal/attest",
+    "/v1/seal/invoke",
+];
+/// The headers the network layer keeps from the orchestrator: a connection
+/// carries one request, and no container says who it was forwarded for.
+const DISPATCH_DROPPED_HEADERS: [&str; 6] = [
+    "connection",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
 /// The longest an HTTP request head may be before it is refused.
 const MAX_HEAD: usize = 16 * 1024;
 /// How long the network layer waits for an upstream to accept.
@@ -101,6 +121,8 @@ pub enum Frontend {
     Stream,
     /// DNS over TCP.
     Dns,
+    /// The orchestrator's dispatch endpoint, for an agent.
+    Dispatch,
 }
 
 /// One container of the run, as its source address binds it.
@@ -128,6 +150,10 @@ struct Inner {
     /// The network layer's address on each bound container's own network,
     /// where it is not `nal_address`: a service's, on the service network.
     answers: RwLock<HashMap<IpAddr, Ipv4Addr>>,
+    /// The bound containers that are agents.
+    agents: RwLock<HashSet<IpAddr>>,
+    /// The orchestrator's own REST listener. Unset, no agent reaches it.
+    dispatch: std::sync::OnceLock<SocketAddr>,
     resolver: Arc<dyn Resolver>,
     dialer: Arc<dyn Dialer>,
     internal: InternalHosts,
@@ -152,6 +178,8 @@ impl RunNal {
                 nal_address,
                 containers: RwLock::new(HashMap::new()),
                 answers: RwLock::new(HashMap::new()),
+                agents: RwLock::new(HashSet::new()),
+                dispatch: std::sync::OnceLock::new(),
                 resolver,
                 dialer,
                 internal,
@@ -166,6 +194,19 @@ impl RunNal {
     /// before any container is bound; a second call is ignored.
     pub fn set_termination(&self, termination: RunTermination) {
         let _ = self.inner.termination.set(Arc::new(termination));
+    }
+
+    /// Serve the orchestrator's dispatch endpoint, at its own listener
+    /// `address`, on [`DISPATCH_PORT`]. Set once, before any container is
+    /// bound; a second call is ignored.
+    pub fn set_dispatch(&self, address: SocketAddr) {
+        let _ = self.inner.dispatch.set(address);
+    }
+
+    /// The bound container at `source` is an agent: it is served the
+    /// dispatch endpoint until it is unbound.
+    pub fn serve_dispatch(&self, source: IpAddr) {
+        self.inner.agents.write().insert(source);
     }
 
     /// The run's CA certificate, in PEM, for the container at `source`; none
@@ -221,6 +262,7 @@ impl RunNal {
     pub fn unbind_container(&self, source: IpAddr) {
         self.inner.containers.write().remove(&source);
         self.inner.answers.write().remove(&source);
+        self.inner.agents.write().remove(&source);
     }
 
     /// The network layer's address as the container at `source` reaches it.
@@ -299,8 +341,9 @@ impl RunNal {
     // ─── Ports ──────────────────────────────────────────────────────────
 
     /// The frontend the network layer serves `source` on `port`, as its
-    /// own policy asks: DNS on 53, the proxy on [`PROXY_PORT`], then each of
-    /// its rules' protocol on the rule's ports.
+    /// own policy asks: DNS on 53, the proxy on [`PROXY_PORT`], the dispatch
+    /// endpoint on [`DISPATCH_PORT`] for an agent, then each of its rules'
+    /// protocol on the rule's ports.
     pub fn frontend_for(&self, source: IpAddr, port: u16) -> Option<Frontend> {
         if port == 53 {
             return Some(Frontend::Dns);
@@ -308,17 +351,25 @@ impl RunNal {
         if port == PROXY_PORT {
             return Some(Frontend::Proxy);
         }
+        if port == DISPATCH_PORT && self.inner.agents.read().contains(&source) {
+            return Some(Frontend::Dispatch);
+        }
         frontend_of(&self.binding(source)?.policy, port)
     }
 
     /// Every port the run's bound containers need the network layer to
-    /// listen on: DNS (UDP and TCP), the proxy, and each rule's ports.
+    /// listen on: DNS (UDP and TCP), the proxy, the dispatch endpoint and
+    /// each rule's ports. The dispatch port is listened on in every run, so
+    /// that a step that tries it is denied on the record.
     pub fn listens(&self) -> std::collections::BTreeSet<Listen> {
         let mut listens = std::collections::BTreeSet::from([
             Listen::Udp(53),
             Listen::Tcp(53),
             Listen::Tcp(PROXY_PORT),
         ]);
+        if self.inner.dispatch.get().is_some() {
+            listens.insert(Listen::Tcp(DISPATCH_PORT));
+        }
         for binding in self.inner.containers.read().values() {
             for port in policy_ports(&binding.policy) {
                 listens.insert(Listen::Tcp(port));
@@ -412,6 +463,7 @@ impl RunNal {
         };
         match frontend {
             Frontend::Dns => self.handle_dns_tcp(stream, source).await,
+            Frontend::Dispatch => self.handle_dispatch(stream, &binding).await,
             Frontend::Tls => {
                 let Ok((hello, read)) = read_client_hello(&mut stream, Vec::new()).await else {
                     self.denied(&binding, None, port, Some(Protocol::Tls), DenyReason::NoSni);
@@ -455,6 +507,60 @@ impl RunNal {
                 self.carry(stream, &binding, decision, Vec::new()).await;
             }
         }
+    }
+
+    /// One request of an agent to the orchestrator: to one of
+    /// [`DISPATCH_ROUTES`], and the only one its connection carries.
+    async fn handle_dispatch<S>(&self, mut stream: S, binding: &ContainerBinding)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let Some(address) = self.inner.dispatch.get().copied() else {
+            self.denied(binding, None, DISPATCH_PORT, None, DenyReason::NotInPolicy);
+            return;
+        };
+        let Ok(head) = read_head(&mut stream).await else {
+            return;
+        };
+        let Some(request) = one_request(&head) else {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        };
+        let line = head_line(&head);
+        let target = line.split(' ').nth(1).unwrap_or_default();
+        let path = target.split('?').next().unwrap_or_default();
+        if !DISPATCH_ROUTES.contains(&path) {
+            self.denied(
+                binding,
+                Some("the orchestrator".to_string()),
+                DISPATCH_PORT,
+                Some(Protocol::Http),
+                DenyReason::NotInPolicy,
+            );
+            refuse_http(
+                &mut stream,
+                Some("the orchestrator"),
+                DISPATCH_PORT,
+                DenyReason::NotInPolicy,
+            )
+            .await;
+            return;
+        }
+        self.splice(
+            stream,
+            binding,
+            "the dispatch endpoint".to_string(),
+            "the orchestrator".to_string(),
+            address.ip(),
+            address.port(),
+            Some(Protocol::Http),
+            TlsMode::Passthrough,
+            request,
+        )
+        .await;
     }
 
     async fn handle_dns_tcp<S>(&self, mut stream: S, source: IpAddr)
@@ -947,6 +1053,42 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u8>> 
         }
         head.extend_from_slice(&buf[..n]);
     }
+}
+
+/// `read`, a request's head and what was read past it, as the one request of
+/// its connection: `Connection: close` ahead of every other header, and none
+/// of [`DISPATCH_DROPPED_HEADERS`]. `None` when a line of the head ends at a
+/// bare newline, which a server may read as the end of another request.
+fn one_request(read: &[u8]) -> Option<Vec<u8>> {
+    let (head, body) = read.split_at(find_head_end(read)?);
+    let bare = head
+        .iter()
+        .enumerate()
+        .any(|(i, byte)| *byte == b'\n' && (i == 0 || head[i - 1] != b'\r'));
+    if bare {
+        return None;
+    }
+    let head = std::str::from_utf8(head).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request = format!("{}\r\nConnection: close\r\n", lines.next()?);
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (name, _) = line.split_once(':')?;
+        // A header folded over a second line has no name of its own there.
+        if name.trim() != name {
+            return None;
+        }
+        if !DISPATCH_DROPPED_HEADERS
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        {
+            request.push_str(line);
+            request.push_str("\r\n");
+        }
+    }
+    request.push_str("\r\n");
+    let mut request = request.into_bytes();
+    request.extend_from_slice(body);
+    Some(request)
 }
 
 fn find_head_end(head: &[u8]) -> Option<usize> {

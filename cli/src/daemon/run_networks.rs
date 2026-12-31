@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The daemon's run network layer (AEGIS ADR-169 D2, D5, D7, D8).
 //!
-//! A node configures `spec.network_layer`, and every ContainerRun step of
-//! one of its runs is then placed on the run's step network under its
-//! policy, bounded by the context recorded on the run. A run's networks
-//! are removed when the run completes, fails or is cancelled. A node with
-//! no `network_layer` gives its steps no network layer, and every step is
-//! refused at its start, naming why.
+//! A node configures `spec.network_layer`, and every ContainerRun step and
+//! every agent of one of its runs is then placed on the run's step network
+//! under its policy, bounded by the context recorded on the run. An agent no
+//! workflow run started has a run network of its own. A run's networks are
+//! removed when the run completes, fails or is cancelled. A node with no
+//! `network_layer` refuses every step and every agent at its start, naming
+//! why.
 //!
 //! A run on an edge host has the same network layer, whose networks and
 //! sidecar the host makes ([`PlacedNetworks`]).
@@ -20,7 +21,8 @@ use aegis_orchestrator_core::application::run_container_step::{
     RunContainerStepUseCase, StepNetworks,
 };
 use aegis_orchestrator_core::application::state_services::StateServicesUseCase;
-use aegis_orchestrator_core::domain::events::WorkflowEvent;
+use aegis_orchestrator_core::domain::events::{ExecutionEvent, WorkflowEvent};
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::harness::HarnessRepository;
 use aegis_orchestrator_core::domain::network_decision::{InternalHosts, NetworkCeiling};
 use aegis_orchestrator_core::domain::network_event::{NetworkEvent, NetworkEventSink};
@@ -30,7 +32,7 @@ use aegis_orchestrator_core::domain::node_config::{
     NalAttachConfig, NetworkLayerConfig, SecurityContextDefinition,
 };
 use aegis_orchestrator_core::domain::repository::{
-    WorkflowExecutionRepository, WorkflowRepository,
+    AgentRepository, ExecutionRepository, WorkflowExecutionRepository, WorkflowRepository,
 };
 use aegis_orchestrator_core::infrastructure::cluster::run_records_repo::PgRunRecords;
 use aegis_orchestrator_core::infrastructure::edge::edge_runs::EdgeRuns;
@@ -41,6 +43,7 @@ use aegis_orchestrator_core::infrastructure::event_bus::{
     DomainEvent, EventBus, EventBusError, EventReceiver,
 };
 use aegis_orchestrator_core::infrastructure::image_build::NoStepNetworks;
+use aegis_orchestrator_core::infrastructure::network_layer::agents::RunAgentNetworks;
 use aegis_orchestrator_core::infrastructure::network_layer::nal::SystemResolver;
 use aegis_orchestrator_core::infrastructure::network_layer::run::{NalAttachment, RunNetworkLayer};
 use aegis_orchestrator_core::infrastructure::network_layer::steps::{
@@ -50,6 +53,7 @@ use aegis_orchestrator_core::infrastructure::network_layer::terminate::NodeTermi
 use aegis_orchestrator_core::infrastructure::network_layer::{
     EngineRunNetworkProvider, EngineSidecars,
 };
+use aegis_orchestrator_core::infrastructure::runtime::ContainerRuntime;
 use anyhow::{anyhow, Context, Result};
 use bollard::Docker;
 use sqlx::{PgPool, Row};
@@ -322,8 +326,18 @@ pub async fn run_network_layer(
     )))
 }
 
-/// Give `steps` the node's run network layer, and end each run's networks
-/// when it ends. Nothing with no `network_layer`. A run that `edge_runs` has
+/// What the node's agents are placed with.
+pub struct Agents {
+    pub runtime: Arc<ContainerRuntime>,
+    pub executions: Arc<dyn ExecutionRepository>,
+    pub agents: Arc<dyn AgentRepository>,
+    /// The orchestrator's own REST listener, whose dispatch endpoint the
+    /// network layer serves them.
+    pub dispatch: std::net::SocketAddr,
+}
+
+/// Give `steps` and `agents` the node's run network layer, and end each run's
+/// networks when it ends. Nothing with no `network_layer`. A run that `edge_runs` has
 /// on an edge host is given its networks there. Answers the step networks an
 /// image build's `RUN` containers join (AEGIS ADR-174 D5), always this node's
 /// own: with no `network_layer`, none, so only a build with no network runs.
@@ -341,16 +355,24 @@ pub async fn wire(
     steps: &Arc<RunContainerStepUseCase>,
     services: &Arc<StateServicesUseCase>,
     edge_runs: &EdgeRunsHere,
+    agents: Agents,
 ) -> Result<Arc<dyn StepNetworks>> {
-    // AEGIS ADR-169 D8: no network layer, no step.
+    // AEGIS ADR-169 D8: no network layer, no step and no agent.
     let Some(config) = config else {
         warn!(
-            "spec.network_layer is not configured: every ContainerRun step on this node is \
-             refused at its start"
+            "spec.network_layer is not configured: every agent and every ContainerRun step on \
+             this node is refused at its start"
         );
         return Ok(Arc::new(NoStepNetworks));
     };
+    if matches!(config.attach, NalAttachConfig::Container { .. }) {
+        error!(
+            "spec.network_layer.attach is not a sidecar: every agent on this node is refused at \
+             its start"
+        );
+    }
     let layer = run_network_layer(config, docker, engine_socket).await?;
+    layer.set_dispatch(agents.dispatch);
     // zaru ITEM-1946: the networks of runs the last process did not end are
     // on the engine still, so none of their subnets is given to another run.
     match layer.claim_left().await {
@@ -382,7 +404,7 @@ pub async fn wire(
             error!(
                 contexts = ?open,
                 "allow_any_public_host is not in force: spec.network_layer.own_addresses names \
-                 no address, so every step open to any public host is refused"
+                 no address, so every step and agent open to any public host is refused"
             );
         }
     }
@@ -392,11 +414,23 @@ pub async fn wire(
     let run_contexts: Arc<dyn RunContexts> = Arc::new(HarnessRunContexts::new(
         Arc::new(RecordRunContexts::new(
             executions.clone(),
-            workflows,
+            workflows.clone(),
             db.cloned(),
         )),
         harnesses,
     ));
+    // D9: an agent runs on this node, so its network is here also where its
+    // run's steps are on an edge host.
+    let agent_networks = Arc::new(RunAgentNetworks::new(
+        layer.clone(),
+        presets.clone(),
+        ceilings.clone(),
+        run_contexts.clone(),
+        agents.executions,
+        agents.agents,
+        workflows,
+    ));
+    agents.runtime.set_agent_networks(agent_networks.clone());
     let hosted = Arc::new(
         RunStepNetworks::new(
             layer.clone(),
@@ -445,14 +479,22 @@ pub async fn wire(
     // before it.
     {
         let steps = steps.clone();
+        let agent_networks = agent_networks.clone();
         tokio::spawn(async move {
             let every = aegis_orchestrator_core::application::git_repo_service::RECONCILE_EVERY;
             loop {
                 tokio::time::sleep(every).await;
                 steps.sweep_left().await;
+                agent_networks.sweep().await;
             }
         });
     }
+    let mut executions_ended = RunEnds::of_executions(event_bus);
+    tokio::spawn(async move {
+        while let Some(execution) = executions_ended.next().await {
+            agent_networks.execution_ended(ExecutionId(execution)).await;
+        }
+    });
     // An end this node did not hear is found on the run's record. Harness
     // children and image builds have networks too and end their own: only
     // workflow runs are asked about.
@@ -480,31 +522,63 @@ pub async fn wire(
             // So is a step's container the last process left.
             ended_steps.remove_left_of(run).await;
             networks.end_run(run).await;
+            // Where the run was on an edge host, its agents' network is here.
+            layer.end_run(run).await;
         }
     });
     info!("Run network layer initialized");
     Ok(image_builds)
 }
 
-/// The ends of workflow runs, those that peers relay included: a run's
-/// steps and its end can be on different nodes (AEGIS ADR-152 D3).
-struct RunEnds(EventReceiver);
+/// The ends of workflow runs, or of agent executions, those that peers relay
+/// included: a run's steps and its end can be on different nodes (AEGIS
+/// ADR-152 D3).
+struct RunEnds {
+    events: EventReceiver,
+    /// The run that an event says has ended.
+    ended: fn(&DomainEvent) -> Option<uuid::Uuid>,
+}
 
 impl RunEnds {
     fn of(event_bus: &EventBus) -> Self {
-        Self(event_bus.subscribe_cluster_wide())
-    }
-
-    /// The next run that ended; `None` once the bus is closed.
-    async fn next(&mut self) -> Option<uuid::Uuid> {
-        loop {
-            match self.0.recv().await {
-                Ok(DomainEvent::Workflow(
+        Self {
+            events: event_bus.subscribe_cluster_wide(),
+            ended: |event| match event {
+                DomainEvent::Workflow(
                     WorkflowEvent::WorkflowExecutionCompleted { execution_id, .. }
                     | WorkflowEvent::WorkflowExecutionFailed { execution_id, .. }
                     | WorkflowEvent::WorkflowExecutionCancelled { execution_id, .. },
-                )) => return Some(execution_id.0),
-                Ok(_) | Err(EventBusError::Lagged(_)) | Err(EventBusError::Empty) => continue,
+                ) => Some(execution_id.0),
+                _ => None,
+            },
+        }
+    }
+
+    fn of_executions(event_bus: &EventBus) -> Self {
+        Self {
+            events: event_bus.subscribe_cluster_wide(),
+            ended: |event| match event {
+                DomainEvent::Execution(
+                    ExecutionEvent::ExecutionCompleted { execution_id, .. }
+                    | ExecutionEvent::ExecutionFailed { execution_id, .. }
+                    | ExecutionEvent::ExecutionCancelled { execution_id, .. }
+                    | ExecutionEvent::ExecutionTimedOut { execution_id, .. },
+                ) => Some(execution_id.0),
+                _ => None,
+            },
+        }
+    }
+
+    /// The next one that ended; `None` once the bus is closed.
+    async fn next(&mut self) -> Option<uuid::Uuid> {
+        loop {
+            match self.events.recv().await {
+                Ok(event) => {
+                    if let Some(run) = (self.ended)(&event) {
+                        return Some(run);
+                    }
+                }
+                Err(EventBusError::Lagged(_) | EventBusError::Empty) => {}
                 Err(_) => return None,
             }
         }
@@ -514,7 +588,8 @@ impl RunEnds {
 #[cfg(test)]
 mod tests {
     use super::{sidecar_user_for, RunEnds};
-    use aegis_orchestrator_core::domain::events::WorkflowEvent;
+    use aegis_orchestrator_core::domain::agent::AgentId;
+    use aegis_orchestrator_core::domain::events::{ExecutionEvent, WorkflowEvent};
     use aegis_orchestrator_core::domain::execution::ExecutionId;
     use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventOrigin};
 
@@ -542,6 +617,31 @@ mod tests {
         assert_eq!(ends.next().await, Some(here.0));
         assert_eq!(ends.next().await, Some(there.0));
         assert_eq!(ends.next().await, None, "the bus is closed");
+    }
+
+    /// An agent that no workflow run started has a run network of its own,
+    /// which goes at its execution's end.
+    #[tokio::test]
+    async fn an_execution_s_end_is_heard_apart_from_a_workflow_run_s() {
+        let bus = EventBus::new(16);
+        let mut runs = RunEnds::of(&bus);
+        let mut executions = RunEnds::of_executions(&bus);
+        let (run, execution) = (ExecutionId::new(), ExecutionId::new());
+        bus.publish_workflow_event(WorkflowEvent::WorkflowExecutionCancelled {
+            execution_id: run,
+            cancelled_at: chrono::Utc::now(),
+        });
+        bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
+            execution_id: execution,
+            agent_id: AgentId::new(),
+            reason: None,
+            cancelled_at: chrono::Utc::now(),
+        });
+        drop(bus);
+        assert_eq!(runs.next().await, Some(run.0));
+        assert_eq!(runs.next().await, None);
+        assert_eq!(executions.next().await, Some(execution.0));
+        assert_eq!(executions.next().await, None);
     }
 
     /// AEGIS ADR-169 D8: the sidecar is this build's own image. CI publishes

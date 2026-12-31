@@ -5,14 +5,16 @@
 //! Implements the [`crate::domain::runtime::AgentRuntime`] domain trait using
 //! a Docker-compatible container runtime (Docker or Podman) via `bollard`.
 //! Provides container lifecycle management with configurable resource limits,
-//! network policies, and NFS volume mounts.
+//! and NFS volume mounts, each container on its run's network (ADR-169).
 //!
 //! ⚠️ Phase 1 — Docker/Podman runtime only. Firecracker microVM
 //! isolation is deferred to Phase 2 (ADR-003).
 //!
 //! ## Responsibilities
 //! - Pull or reuse agent container image
-//! - Apply `ResourceLimits` (CPU, memory) and `NetworkPolicy` (iptables allowlist)
+//! - Apply `ResourceLimits` (CPU, memory)
+//! - Attach the container to its run's network alone, at the address
+//!   [`AgentNetworks`] gives it
 //! - Mount volumes via NFS (orchestrator-side NFS Server Gateway — ADR-036)
 //! - Stream container stdout/stderr to the execution event bus
 //! - Destroy container on execution completion or cancellation
@@ -35,8 +37,8 @@
 use crate::domain::agent_output::{AgentOutput, AgentOutputLimits};
 use crate::domain::events::ImageManagementEvent;
 use crate::domain::runtime::{
-    AgentRuntime, ContainerEngineKind, InstanceId, InstanceStatus, ResourceLimits, RuntimeConfig,
-    RuntimeError, TaskInput, TaskOutput,
+    AgentNetworks, AgentPlacement, AgentRuntime, ContainerEngineKind, InstanceId, InstanceStatus,
+    ResourceLimits, RuntimeConfig, RuntimeError, TaskInput, TaskOutput,
 };
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::{
@@ -429,8 +431,11 @@ pub struct ManagedAgentContainer {
 pub struct ContainerRuntime {
     docker: Docker,
     bootstrap_script_path: PathBuf, // Store as PathBuf for better path handling
-    network_mode: Option<String>,
-    orchestrator_url: String,
+    /// Where agents are placed. Unset on a node with no network layer, which
+    /// starts no agent (ADR-169 D9, Amended 2026-12-23).
+    agent_networks: std::sync::OnceLock<Arc<dyn AgentNetworks>>,
+    /// Each running container's place on its run's network, by container ID.
+    placements: RwLock<HashMap<String, AgentPlacement>>,
     nfs_server_host: Option<String>, // NFS server hostname for volume mounts (ADR-036)
     nfs_port: u16,
     nfs_mountport: u16,
@@ -482,8 +487,6 @@ pub struct ContainerRuntime {
 pub struct ContainerRuntimeConfig {
     pub bootstrap_script: String,
     pub socket_path: Option<String>,
-    pub network_mode: Option<String>,
-    pub orchestrator_url: String,
     pub nfs_server_host: Option<String>,
     pub nfs_port: u16,
     pub nfs_mountport: u16,
@@ -515,8 +518,6 @@ impl ContainerRuntime {
         let ContainerRuntimeConfig {
             bootstrap_script,
             socket_path,
-            network_mode,
-            orchestrator_url,
             nfs_server_host,
             nfs_port,
             nfs_mountport,
@@ -603,8 +604,8 @@ impl ContainerRuntime {
         Ok(Self {
             docker,
             bootstrap_script_path: bootstrap_path,
-            network_mode,
-            orchestrator_url,
+            agent_networks: std::sync::OnceLock::new(),
+            placements: RwLock::new(HashMap::new()),
             nfs_server_host,
             nfs_port,
             nfs_mountport,
@@ -620,6 +621,20 @@ impl ContainerRuntime {
             agent_resource_defaults,
             agent_output_limits,
         })
+    }
+
+    /// Place every agent through `networks`. Wired once at startup, before
+    /// any agent; a second call is ignored.
+    pub fn set_agent_networks(&self, networks: Arc<dyn AgentNetworks>) {
+        let _ = self.agent_networks.set(networks);
+    }
+
+    /// Give back the place of a container that is gone.
+    async fn release_placement(&self, container_id: &str) {
+        let placement = self.placements.write().await.remove(container_id);
+        if let (Some(placement), Some(networks)) = (placement, self.agent_networks.get()) {
+            networks.release_agent(&placement).await;
+        }
     }
 
     /// Engine detected at startup; used by callers and tests that need to
@@ -1230,18 +1245,37 @@ impl ContainerRuntime {
     }
 }
 
-#[async_trait]
-impl AgentRuntime for ContainerRuntime {
-    #[tracing::instrument(
-        skip_all,
-        fields(execution_id = %config.execution_id, image = %config.image)
-    )]
-    async fn spawn(&self, config: RuntimeConfig) -> Result<InstanceId, RuntimeError> {
-        info!(target: "runtime_spawn", step = "spawn_enter", "spawn called");
+/// An agent's place until its container runs. Dropped before then, by an
+/// error or because the start was abandoned, it is given back.
+struct UnusedPlacement {
+    networks: Arc<dyn AgentNetworks>,
+    placement: Option<AgentPlacement>,
+}
 
-        // Validate isolation mode first
-        config.validate_isolation()?;
+impl UnusedPlacement {
+    async fn give_back(mut self) {
+        if let Some(placement) = self.placement.take() {
+            self.networks.release_agent(&placement).await;
+        }
+    }
+}
 
+impl Drop for UnusedPlacement {
+    fn drop(&mut self) {
+        if let Some(placement) = self.placement.take() {
+            let networks = self.networks.clone();
+            tokio::spawn(async move { networks.release_agent(&placement).await });
+        }
+    }
+}
+
+impl ContainerRuntime {
+    /// Create and start the agent's container at `placement`.
+    async fn spawn_at(
+        &self,
+        config: RuntimeConfig,
+        placement: &AgentPlacement,
+    ) -> Result<InstanceId, RuntimeError> {
         let image = config.image.clone();
 
         // Ensure the image is available locally (ADR-045); publish lifecycle events.
@@ -1336,13 +1370,10 @@ impl AgentRuntime for ContainerRuntime {
 
         let mut host_config = bollard::models::HostConfig {
             mounts: None, // Will be set below if volumes are specified (ADR-036: NFS volume mounts)
-            network_mode: self.network_mode.clone(), // Optional Docker network (None = default)
-            // ADR-027: Allow containers to reach host services (LLM APIs, orchestrator proxy) via
-            // host.docker.internal (required on macOS/Windows; Linux uses host-gateway mapping)
-            extra_hosts: Some(vec![
-                "host.docker.internal:host-gateway".to_string(),
-                "host.containers.internal:host-gateway".to_string(),
-            ]),
+            // Its run's network alone, with the network layer for its DNS
+            // and no extra hosts (ADR-169 D8, D9).
+            network_mode: Some(placement.endpoint.network.clone()),
+            dns: Some(vec![placement.endpoint.nal_address.to_string()]),
             ..Default::default()
         };
 
@@ -1782,8 +1813,13 @@ impl AgentRuntime for ContainerRuntime {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
 
-        // Add orchestrator URL for agent bootstrap script to call LLM proxy
-        env_vars.push(format!("AEGIS_ORCHESTRATOR_URL={}", self.orchestrator_url));
+        // Where the agent finds the orchestrator and the proxy: the network
+        // layer's address on its run's network, whatever the manifest says.
+        for (name, value) in &placement.env {
+            let named = format!("{name}=");
+            env_vars.retain(|var| !var.starts_with(&named));
+            env_vars.push(format!("{named}{value}"));
+        }
 
         // Enable bootstrap.py verbose mode only on the operator's explicit
         // word, never from the log level.
@@ -1792,12 +1828,20 @@ impl AgentRuntime for ContainerRuntime {
             debug!("Enabled bootstrap.py verbose mode (AEGIS_BOOTSTRAP_DEBUG=true)");
         }
 
-        let container_config = agent_container_body(
+        let mut container_config = agent_container_body(
             image.clone(),
             env_vars,
             Self::managed_container_labels(&config, self.engine.kind()),
             host_config,
         );
+        container_config.networking_config = Some(bollard::models::NetworkingConfig {
+            endpoints_config: Some(HashMap::from([(
+                placement.endpoint.network.clone(),
+                crate::infrastructure::network_layer::endpoint_settings(Some(
+                    placement.endpoint.address,
+                )),
+            )])),
+        });
 
         // Create the container
         info!(target: "runtime_spawn", step = "create_container", "creating container");
@@ -1917,6 +1961,56 @@ impl AgentRuntime for ContainerRuntime {
         }
 
         Ok(InstanceId::new(id))
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for ContainerRuntime {
+    #[tracing::instrument(
+        skip_all,
+        fields(execution_id = %config.execution_id, image = %config.image)
+    )]
+    async fn spawn(&self, config: RuntimeConfig) -> Result<InstanceId, RuntimeError> {
+        info!(target: "runtime_spawn", step = "spawn_enter", "spawn called");
+
+        // Validate isolation mode first
+        config.validate_isolation()?;
+
+        // aegis-platform-deployment's podman/networks/core-places-agents.sh
+        // looks for this sentence in the binary, to tell a runtime that needs
+        // no agent network from an earlier one: change both together.
+        let networks = self.agent_networks.get().ok_or_else(|| {
+            RuntimeError::SpawnFailed(
+                "this node has no spec.network_layer, so it starts no agent (AEGIS ADR-169)"
+                    .to_string(),
+            )
+        })?;
+        let placement = networks
+            .place_agent(config.execution_id)
+            .await
+            .map_err(|refusal| {
+                RuntimeError::SpawnFailed(format!(
+                    "the agent was not placed on its run's network: {refusal}"
+                ))
+            })?;
+        let mut unused = UnusedPlacement {
+            networks: networks.clone(),
+            placement: Some(placement.clone()),
+        };
+        match self.spawn_at(config, &placement).await {
+            Ok(id) => {
+                self.placements
+                    .write()
+                    .await
+                    .insert(id.as_str().to_string(), placement);
+                unused.placement = None;
+                Ok(id)
+            }
+            Err(error) => {
+                unused.give_back().await;
+                Err(error)
+            }
+        }
     }
 
     async fn execute(&self, id: &InstanceId, input: TaskInput) -> Result<TaskOutput, RuntimeError> {
@@ -2095,6 +2189,7 @@ impl AgentRuntime for ContainerRuntime {
                 container_id = id.as_str(),
                 "Container already in removing/dead state; skipping additional remove call"
             );
+            self.release_placement(id.as_str()).await;
             return Ok(());
         }
 
@@ -2250,6 +2345,7 @@ impl AgentRuntime for ContainerRuntime {
             }
         }
 
+        self.release_placement(id.as_str()).await;
         info!("Terminated agent container: {}", id.as_str());
         Ok(())
     }
@@ -3504,8 +3600,6 @@ mod tests {
         let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
             bootstrap_script: bootstrap.display().to_string(),
             socket_path: Some(socket.display().to_string()),
-            network_mode: None,
-            orchestrator_url: "http://127.0.0.1:9".to_string(),
             nfs_server_host: None,
             nfs_port: 2049,
             nfs_mountport: 2049,
@@ -3520,6 +3614,8 @@ mod tests {
         .await
         .unwrap();
 
+        let networks = std::sync::Arc::new(OneRunNetwork::default());
+        runtime.set_agent_networks(networks.clone());
         let mut config = sample_runtime_config();
         let execution_id = config.execution_id.0.to_string();
         config.volumes = vec![workspace_mount(mounted), workspace_mount(failing)];
@@ -3559,6 +3655,84 @@ mod tests {
             vec![(execution_id, mounted.0.to_string())],
             "the volume already mounted is unmounted"
         );
+        assert_eq!(
+            networks.released(),
+            1,
+            "an agent that did not start gives its address back"
+        );
+    }
+
+    /// Places every agent at one address of one run network.
+    #[derive(Default)]
+    struct OneRunNetwork(std::sync::atomic::AtomicUsize);
+
+    impl OneRunNetwork {
+        fn released(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::runtime::AgentNetworks for OneRunNetwork {
+        async fn place_agent(
+            &self,
+            execution_id: ExecutionId,
+        ) -> Result<crate::domain::runtime::AgentPlacement, String> {
+            Ok(crate::domain::runtime::AgentPlacement {
+                run: execution_id.0,
+                endpoint: crate::domain::runtime::RunEndpoint {
+                    network: "aegis-run-1".to_string(),
+                    address: "10.200.0.3".parse().unwrap(),
+                    nal_address: "10.200.0.2".parse().unwrap(),
+                },
+                env: vec![(
+                    "AEGIS_ORCHESTRATOR_URL".to_string(),
+                    "http://10.200.0.2:3129".to_string(),
+                )],
+            })
+        }
+
+        async fn release_agent(&self, _: &crate::domain::runtime::AgentPlacement) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// AEGIS ADR-169 D9 as amended 2026-12-23 (zaru ITEM-905): no network
+    /// layer, no agent.
+    #[tokio::test]
+    async fn an_agent_is_refused_on_a_node_with_no_network_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let bootstrap = dir.path().join("bootstrap.py");
+        std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+        let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            nfs_server_host: None,
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        })
+        .await
+        .unwrap();
+
+        let refused =
+            crate::domain::runtime::AgentRuntime::spawn(&runtime, sample_runtime_config())
+                .await
+                .expect_err("no agent starts with no network of its run's");
+
+        assert!(
+            refused.to_string().contains("spec.network_layer"),
+            "{refused}"
+        );
+        assert!(creates.lock().unwrap().is_empty());
     }
 
     /// An engine that creates a container and sees at its volumes' paths a
@@ -3642,8 +3816,6 @@ mod tests {
             let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
                 bootstrap_script: bootstrap.display().to_string(),
                 socket_path: Some(socket.display().to_string()),
-                network_mode: None,
-                orchestrator_url: "http://127.0.0.1:9".to_string(),
                 nfs_server_host: None,
                 nfs_port: 2049,
                 nfs_mountport: 2049,
@@ -3663,6 +3835,7 @@ mod tests {
             })
             .await
             .unwrap();
+            runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
             let volume = VolumeId::new();
             let mut config = sample_runtime_config();
             let execution_id = config.execution_id.0.to_string();
@@ -3841,8 +4014,6 @@ mod tests {
         let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
             bootstrap_script: bootstrap.display().to_string(),
             socket_path: Some(socket.display().to_string()),
-            network_mode: None,
-            orchestrator_url: "http://127.0.0.1:9".to_string(),
             nfs_server_host: Some("10.0.0.5".to_string()),
             nfs_port: 2049,
             nfs_mountport: 2049,
@@ -3856,6 +4027,9 @@ mod tests {
         })
         .await
         .unwrap();
+
+        let networks = std::sync::Arc::new(OneRunNetwork::default());
+        runtime.set_agent_networks(networks.clone());
 
         // The remote path the execution service gives an OpenDAL volume.
         let volume_id = VolumeId::new();
@@ -3916,6 +4090,27 @@ mod tests {
                 .is_some_and(|o| o.starts_with("addr=10.0.0.5,")),
             "the volume is the orchestrator's NFS export: {mount}"
         );
+
+        // AEGIS ADR-169 D8, D9: the agent is on its run's network alone, at
+        // the address it was given, with the network layer for its DNS and
+        // its orchestrator, and no extra hosts.
+        let host = &body["HostConfig"];
+        assert_eq!(host["NetworkMode"], "aegis-run-1", "{host}");
+        assert_eq!(host["Dns"], serde_json::json!(["10.200.0.2"]), "{host}");
+        assert!(host["ExtraHosts"].is_null(), "{host}");
+        assert_eq!(
+            body["NetworkingConfig"]["EndpointsConfig"]["aegis-run-1"]["IPAMConfig"]["IPv4Address"],
+            "10.200.0.3",
+            "{body}"
+        );
+        let urls: Vec<&str> = env
+            .iter()
+            .filter_map(|v| v.as_str()?.strip_prefix("AEGIS_ORCHESTRATOR_URL="))
+            .collect();
+        assert_eq!(urls, ["http://10.200.0.2:3129"]);
+        // The stand-in starts no container, so the agent gave its address
+        // back.
+        assert_eq!(networks.released(), 1);
     }
 
     /// A Docker Engine API stand-in that starts a container and keeps each
@@ -3989,8 +4184,6 @@ mod tests {
             let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
                 bootstrap_script: bootstrap.display().to_string(),
                 socket_path: Some(socket.display().to_string()),
-                network_mode: None,
-                orchestrator_url: "http://127.0.0.1:9".to_string(),
                 nfs_server_host: None,
                 nfs_port: 2049,
                 nfs_mountport: 2049,
@@ -4006,6 +4199,7 @@ mod tests {
             })
             .await
             .unwrap();
+            runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
             let mut config = sample_runtime_config();
             config.image = "ghcr.io/example/custom:v1".to_string();
             config.bootstrap_path = bootstrap_path.map(str::to_string);
@@ -4103,8 +4297,6 @@ mod tests {
         let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
             bootstrap_script: bootstrap.display().to_string(),
             socket_path: Some(socket.display().to_string()),
-            network_mode: None,
-            orchestrator_url: "http://127.0.0.1:9".to_string(),
             nfs_server_host: None,
             nfs_port: 2049,
             nfs_mountport: 2049,
@@ -4118,6 +4310,7 @@ mod tests {
         })
         .await
         .unwrap();
+        runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
         let mut config = sample_runtime_config();
         config.bootstrap_path = bootstrap_path;
         crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
@@ -4275,8 +4468,6 @@ mod tests {
         let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
             bootstrap_script: bootstrap.display().to_string(),
             socket_path: Some(socket.display().to_string()),
-            network_mode: None,
-            orchestrator_url: "http://127.0.0.1:9".to_string(),
             nfs_server_host: None,
             nfs_port: 2049,
             nfs_mountport: 2049,

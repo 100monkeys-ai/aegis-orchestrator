@@ -790,6 +790,30 @@ pub struct RunEndpoint {
     pub nal_address: std::net::Ipv4Addr,
 }
 
+/// An agent's place on its run's network (AEGIS ADR-169 D9 as amended
+/// 2026-12-23).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlacement {
+    /// The run: the agent's workflow run, or its root execution.
+    pub run: uuid::Uuid,
+    pub endpoint: RunEndpoint,
+    /// What the container's environment names of the network layer: the
+    /// orchestrator's address on it and its proxy.
+    pub env: Vec<(String, String)>,
+}
+
+/// Places agents on their run's network. A runtime that has none starts no
+/// agent.
+#[async_trait]
+pub trait AgentNetworks: Send + Sync {
+    /// Give the agent of `execution_id` an address on its run's network,
+    /// bound to the policy it runs under before its container starts. The
+    /// refusal is a sentence.
+    async fn place_agent(&self, execution_id: ExecutionId) -> Result<AgentPlacement, String>;
+    /// Take the address back, once the container is gone.
+    async fn release_agent(&self, placement: &AgentPlacement);
+}
+
 /// Result of a successfully completed container step (ADR-050).
 #[derive(Debug, Clone)]
 pub struct ContainerStepResult {

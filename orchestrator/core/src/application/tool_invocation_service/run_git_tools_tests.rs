@@ -1268,8 +1268,6 @@ async fn credential_seen_by_the_container(planted: bool) -> Vec<String> {
         crate::infrastructure::runtime::ContainerRuntimeConfig {
             bootstrap_script: bootstrap.display().to_string(),
             socket_path: Some(socket.display().to_string()),
-            network_mode: None,
-            orchestrator_url: "http://127.0.0.1:9".to_string(),
             nfs_server_host: Some("10.0.0.5".to_string()),
             nfs_port: 2049,
             nfs_mountport: 2049,
@@ -1284,6 +1282,7 @@ async fn credential_seen_by_the_container(planted: bool) -> Vec<String> {
     )
     .await
     .unwrap();
+    runtime.set_agent_networks(Arc::new(OneRunNetwork));
 
     let mut agent = harness.agent.clone();
     let spec = &mut agent.manifest.spec;
@@ -2332,6 +2331,29 @@ impl VolumeService for HostVolumes {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+/// Places every agent at one address of one run network.
+struct OneRunNetwork;
+
+#[async_trait]
+impl crate::domain::runtime::AgentNetworks for OneRunNetwork {
+    async fn place_agent(
+        &self,
+        execution_id: ExecutionId,
+    ) -> Result<crate::domain::runtime::AgentPlacement, String> {
+        Ok(crate::domain::runtime::AgentPlacement {
+            run: execution_id.0,
+            endpoint: crate::domain::runtime::RunEndpoint {
+                network: "aegis-run-1".to_string(),
+                address: "10.200.0.3".parse().unwrap(),
+                nal_address: "10.200.0.2".parse().unwrap(),
+            },
+            env: Vec::new(),
+        })
+    }
+
+    async fn release_agent(&self, _: &crate::domain::runtime::AgentPlacement) {}
 }
 
 struct NoStorageEvents;

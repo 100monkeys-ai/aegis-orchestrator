@@ -1153,7 +1153,7 @@ fn logged_while_building(network: Option<String>) -> Vec<String> {
 
 #[test]
 fn an_absent_step_network_logs_the_start_up_line() {
-    let line = "WARN git steps run on the agents' network and cannot reach a git host";
+    let line = "WARN git steps have no network and cannot reach a git host";
     for absent in [None, Some(String::new())] {
         let logged = logged_while_building(absent.clone());
         assert!(

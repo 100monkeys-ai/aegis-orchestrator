@@ -121,8 +121,6 @@ def _candidate_urls() -> list:
     env_url = os.environ.get("AEGIS_ORCHESTRATOR_URL", "").rstrip("/")
     if env_url:
         candidates.append(env_url)
-    candidates.append("http://host.docker.internal:8088")
-    candidates.append("http://host.containers.internal:8088")
     seen = set()
     result = []
     for u in candidates:
@@ -498,11 +496,7 @@ def main():
     # -- SEAL attestation (optional) ------------------------------------------
     seal_client = None
     if SEAL_ENABLED:
-        orchestrator_url = (
-            _candidate_urls()[0]
-            if _candidate_urls()
-            else "http://host.docker.internal:8088"
-        )
+        orchestrator_url = os.environ.get("AEGIS_ORCHESTRATOR_URL", "")
         seal_client = SealClient(
             orchestrator_url=orchestrator_url,
             agent_id=agent_id,

@@ -52,7 +52,6 @@ use crate::domain::execution::{
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::iam::UserIdentity;
-use crate::domain::node_config::resolve_env_value;
 use crate::domain::repository::{ExecutionListRow, ExecutionRepository, ExecutionsOf};
 use crate::domain::runtime::{platform_fault_of_a_run, RuntimeError};
 use crate::domain::supervisor::{
@@ -14856,23 +14855,8 @@ impl StandardExecutionService {
             dispatch_grant.token().to_string(),
         );
 
-        // Inject Orchestrator URL
-        // Resolve from config (supports env:VAR_NAME), fallback to host.docker.internal
-        let orchestrator_url =
-            resolve_env_value(self.config.spec.runtime.orchestrator_url.expose())
-                .ok()
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| {
-                    let port = self
-                        .config
-                        .spec
-                        .network
-                        .as_ref()
-                        .map(|n| n.port)
-                        .unwrap_or(8088);
-                    format!("http://host.docker.internal:{port}")
-                });
-        env.insert("AEGIS_ORCHESTRATOR_URL".to_string(), orchestrator_url);
+        // The runtime adds AEGIS_ORCHESTRATOR_URL: the network layer's address
+        // on the run's network, known once the agent is placed (ADR-169 D9).
 
         // bootstrap.py waits on the dispatch gateway with no timeout (ADR-040),
         // so no bound is passed to it: the supervisor bounds the iteration and
@@ -16107,21 +16091,6 @@ impl ExecutionService for StandardExecutionService {
             crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
             dispatch_grant.token().to_string(),
         );
-        let orchestrator_url =
-            resolve_env_value(self.config.spec.runtime.orchestrator_url.expose())
-                .ok()
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| {
-                    let port = self
-                        .config
-                        .spec
-                        .network
-                        .as_ref()
-                        .map(|n| n.port)
-                        .unwrap_or(8088);
-                    format!("http://host.docker.internal:{port}")
-                });
-        env.insert("AEGIS_ORCHESTRATOR_URL".to_string(), orchestrator_url);
 
         // Inject model alias so bootstrap.py routes this child agent's LLM calls to the
         // model the node configuration maps that alias to (`spec.llm_providers`).

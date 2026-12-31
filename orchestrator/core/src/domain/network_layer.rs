@@ -50,6 +50,14 @@ impl RunNetworkKind {
             RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => "aegis-svc",
         }
     }
+
+    /// The size of its subnet.
+    fn subnet_prefix(self) -> u8 {
+        match self {
+            RunNetworkKind::Steps => STEP_SUBNET_PREFIX,
+            RunNetworkKind::Services | RunNetworkKind::FurtherServices(_) => SERVICE_SUBNET_PREFIX,
+        }
+    }
 }
 
 /// One network of one run: internal, with no route off the host.
@@ -170,29 +178,34 @@ impl std::fmt::Display for Subnet {
     }
 }
 
-/// The node's pool of run subnets (`spec.network_layer.subnet_pool`): a /28
-/// per run network (ADR-169 D8), handed out and taken back.
+/// The size of a run's step network. A parent agent holds its address while
+/// it waits for a child, so a wide run needs more than a /28 has (ADR-169,
+/// Update of 2026-12-23, agents on the run network, item 6).
+pub const STEP_SUBNET_PREFIX: u8 = 26;
+/// The size of a service network.
+pub const SERVICE_SUBNET_PREFIX: u8 = 28;
+/// The smallest pool that holds one run's step and service network.
+pub const SMALLEST_POOL_PREFIX: u8 = 25;
+
+/// The node's pool of run subnets (`spec.network_layer.subnet_pool`): a /26
+/// for a step network and a /28 for a service network (ADR-169 D8), handed
+/// out and taken back.
 #[derive(Debug)]
 pub struct SubnetPool {
     pool: Subnet,
-    block_prefix: u8,
+    /// The pool's /28s that are in use, by their place in it.
     in_use: Mutex<BTreeSet<u32>>,
 }
 
-/// The size of each run network's subnet.
-pub const RUN_SUBNET_PREFIX: u8 = 28;
-
 impl SubnetPool {
-    /// The pool `pool`, cut into /28s.
     pub fn new(pool: Subnet) -> Result<Self, String> {
-        if pool.prefix > RUN_SUBNET_PREFIX {
+        if pool.prefix > SMALLEST_POOL_PREFIX {
             return Err(format!(
-                "spec.network_layer.subnet_pool {pool} is smaller than one /{RUN_SUBNET_PREFIX}"
+                "spec.network_layer.subnet_pool {pool} is smaller than the /{SMALLEST_POOL_PREFIX} one run's networks need"
             ));
         }
         Ok(Self {
             pool,
-            block_prefix: RUN_SUBNET_PREFIX,
             in_use: Mutex::new(BTreeSet::new()),
         })
     }
@@ -202,45 +215,57 @@ impl SubnetPool {
         self.pool
     }
 
-    fn blocks(&self) -> u32 {
-        1u32 << (self.block_prefix - self.pool.prefix)
-    }
-
-    /// The next free subnet, or `None` when the pool is spent.
-    pub fn allocate(&self) -> Option<Subnet> {
+    /// The next free subnet of `kind`'s size, or `None` when the pool has
+    /// none left.
+    pub fn allocate(&self, kind: RunNetworkKind) -> Option<Subnet> {
+        let prefix = kind.subnet_prefix();
         let mut in_use = self.in_use.lock();
-        let index = (0..self.blocks()).find(|i| !in_use.contains(i))?;
-        in_use.insert(index);
-        Some(self.block(index))
+        let (subnet, blocks) = (0..1u32 << (prefix - self.pool.prefix))
+            .map(|index| Subnet {
+                base: self.pool.host(index << (32 - prefix)),
+                prefix,
+            })
+            .filter_map(|subnet| Some((subnet, self.blocks_of(subnet)?)))
+            .find(|(_, blocks)| !blocks.clone().any(|block| in_use.contains(&block)))?;
+        in_use.extend(blocks);
+        Some(subnet)
     }
 
     /// Mark `subnet` in use, as a network the runtime already holds is.
+    /// False, and nothing marked, when it is not the pool's or part of it is
+    /// in use.
     pub fn claim(&self, subnet: Subnet) -> bool {
-        let Some(index) = self.index_of(subnet) else {
+        let Some(blocks) = self.blocks_of(subnet) else {
             return false;
         };
-        self.in_use.lock().insert(index)
+        let mut in_use = self.in_use.lock();
+        if blocks.clone().any(|block| in_use.contains(&block)) {
+            return false;
+        }
+        in_use.extend(blocks);
+        true
     }
 
     /// Give `subnet` back.
     pub fn release(&self, subnet: Subnet) {
-        if let Some(index) = self.index_of(subnet) {
-            self.in_use.lock().remove(&index);
+        if let Some(blocks) = self.blocks_of(subnet) {
+            let mut in_use = self.in_use.lock();
+            for block in blocks {
+                in_use.remove(&block);
+            }
         }
     }
 
-    fn block(&self, index: u32) -> Subnet {
-        Subnet {
-            base: Ipv4Addr::from(u32::from(self.pool.base) + (index << (32 - self.block_prefix))),
-            prefix: self.block_prefix,
-        }
-    }
-
-    fn index_of(&self, subnet: Subnet) -> Option<u32> {
-        if subnet.prefix != self.block_prefix || !self.pool.contains(subnet.base) {
+    /// The pool's /28s that `subnet` is made of; `None` for one that is not
+    /// of the pool.
+    fn blocks_of(&self, subnet: Subnet) -> Option<std::ops::Range<u32>> {
+        let sizes = self.pool.prefix..=SERVICE_SUBNET_PREFIX;
+        if !sizes.contains(&subnet.prefix) || !self.pool.contains(subnet.base) {
             return None;
         }
-        Some((u32::from(subnet.base) - u32::from(self.pool.base)) >> (32 - self.block_prefix))
+        let offset = u32::from(subnet.base) - u32::from(self.pool.base);
+        let first = offset >> (32 - SERVICE_SUBNET_PREFIX);
+        Some(first..first + (1u32 << (SERVICE_SUBNET_PREFIX - subnet.prefix)))
     }
 }
 
@@ -263,6 +288,11 @@ pub enum RunNetworkError {
         addresses: usize,
         waited_secs: u64,
     },
+    /// The network layer does not bind the container, in a sentence that says
+    /// why. It is the container's policy or the node's configuration, not the
+    /// runtime.
+    #[error("{0}")]
+    Refused(String),
     /// The run ended while a step of it waited for an address.
     #[error("the run ended while the step waited for an address on run network {0}")]
     RunEnded(String),
@@ -377,5 +407,52 @@ mod tests {
         assert_eq!(containers.last(), Some(&Ipv4Addr::new(10, 89, 0, 30)));
         assert!(!containers.contains(&subnet.gateway()));
         assert!(!containers.contains(&subnet.nal_address()));
+    }
+
+    /// A parent agent holds its address while it waits for a child, so a
+    /// run's step network takes a /26 (AEGIS ADR-169, Update of 2026-12-23,
+    /// agents on the run network, item 6).
+    #[test]
+    fn a_step_network_takes_a_26_and_a_service_network_a_28() {
+        let pool = SubnetPool::new(Subnet::parse("10.89.0.0/24").unwrap()).unwrap();
+        let mut given = Vec::new();
+        for _ in 0..3 {
+            let steps = pool.allocate(RunNetworkKind::Steps).unwrap();
+            let services = pool.allocate(RunNetworkKind::Services).unwrap();
+            assert_eq!((steps.prefix, services.prefix), (26, 28));
+            assert_eq!(steps.container_addresses().count(), 60);
+            assert_eq!(services.container_addresses().count(), 12);
+            given.extend([steps, services]);
+        }
+        for (i, one) in given.iter().enumerate() {
+            for other in &given[i + 1..] {
+                assert!(
+                    !one.contains(other.base) && !other.contains(one.base),
+                    "{one} and {other} overlap"
+                );
+            }
+        }
+        assert_eq!(pool.allocate(RunNetworkKind::Steps), None);
+        pool.release(given[0]);
+        assert_eq!(pool.allocate(RunNetworkKind::Steps), Some(given[0]));
+    }
+
+    #[test]
+    fn a_subnet_the_engine_holds_is_claimed_whole_and_given_to_no_run() {
+        let pool = SubnetPool::new(Subnet::parse("10.89.0.0/25").unwrap()).unwrap();
+        // A step network made before the step network took a /26.
+        assert!(pool.claim(Subnet::parse("10.89.0.16/28").unwrap()));
+        assert!(!pool.claim(Subnet::parse("10.89.0.0/26").unwrap()));
+        assert_eq!(
+            pool.allocate(RunNetworkKind::Steps),
+            Some(Subnet::parse("10.89.0.64/26").unwrap())
+        );
+        assert!(!pool.claim(Subnet::parse("10.90.0.0/28").unwrap()));
+    }
+
+    #[test]
+    fn a_pool_that_holds_no_run_is_refused() {
+        let why = SubnetPool::new(Subnet::parse("10.89.0.0/26").unwrap()).unwrap_err();
+        assert!(why.contains("10.89.0.0/26") && why.contains("/25"), "{why}");
     }
 }

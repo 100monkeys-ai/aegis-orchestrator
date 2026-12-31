@@ -156,17 +156,9 @@ impl RunStepNetworks {
             .any_public_host_grant(&context, workflow_id)
             .await?;
         let bounded = ceiling.bound(&context, granted, &expanded)?;
-        // AEGIS ADR-169, Update of 2026-12-24, items 4 and 5: held here too,
-        // for a grant and for a manifest already stored.
-        if bounded.admits_any_public_host() && !self.layer.names_own_addresses() {
-            return Err(
-                "a rule for any public host is refused on this node: spec.network_layer.own_addresses names no public address of its operator's servers"
-                    .to_string(),
-            );
-        }
-        if let Some(refusal) = bounded.any_public_host_refusal() {
-            return Err(refusal);
-        }
+        // Before any secret of the step is read; the layer asks again where
+        // it binds the container.
+        self.layer.check_open(&bounded)?;
         self.layer
             .check_termination(tenant_id, run, &bounded)
             .await?;
@@ -569,8 +561,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// The container addresses of a run's /28 step network.
-    const ADDRESSES: usize = 12;
+    /// The container addresses of a run's /26 step network.
+    const ADDRESSES: usize = 60;
 
     /// A container engine whose networks are only their names.
     struct NamedNetworks;
@@ -1140,7 +1132,7 @@ mod tests {
         }
     }
 
-    /// The layer of one process on `engine`, whose pool holds 16 networks.
+    /// The layer of one process on `engine`, whose pool holds sixteen /28s.
     fn layer_on(engine: &Arc<JoinedNetworks>, run_root: &tempfile::TempDir) -> RunNetworkLayer {
         RunNetworkLayer::new(
             engine.clone(),
@@ -1215,7 +1207,7 @@ mod tests {
         assert_eq!(next.network, second.network);
     }
 
-    /// The pool holds 16 networks and eight runs of three services take 32,
+    /// The pool holds sixteen /28s and eight runs of three services take 56,
     /// so each run gives all of its own back at its end.
     #[tokio::test]
     async fn a_runs_end_gives_every_service_network_back() {
@@ -1305,9 +1297,9 @@ mod tests {
 
         restarted.end_run(run).await;
         assert!(engine.kept.0.lock().is_empty(), "a network was left");
-        // All 16 networks of the pool: one for steps, one for each service.
+        // The whole pool, sixteen /28s: four for steps, one for each service.
         let next = uuid::Uuid::new_v4();
-        for _ in 0..15 {
+        for _ in 0..12 {
             place_a_service(&restarted, next).await;
         }
     }
@@ -1352,8 +1344,9 @@ mod tests {
         let scrape = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let node = node(Arc::new(CiRuns));
-        // Sixteen subnets, two for each run.
-        for _ in 0..8 {
+        // The pool has room for the step networks of four runs, and the
+        // service networks of the first three are in the place of the fourth.
+        for _ in 0..3 {
             place(&node.networks, uuid::Uuid::new_v4()).await.unwrap();
         }
         assert!(!scrape.render().contains("aegis_run_network_failures_total"));
@@ -1378,12 +1371,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fifteen_steps_on_twelve_addresses_all_run_twelve_at_a_time_and_none_is_refused() {
+    async fn more_steps_than_addresses_all_run_in_turn_and_none_is_refused() {
         let node = node(Arc::new(CiRuns));
         let run = uuid::Uuid::new_v4();
         let running = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
-        let steps: Vec<_> = (0..15)
+        // Three more steps than the run's step network has addresses.
+        let steps: Vec<_> = (0..ADDRESSES + 3)
             .map(|_| {
                 let (networks, running, most) =
                     (node.networks.clone(), running.clone(), most.clone());
@@ -1470,7 +1464,7 @@ mod tests {
             .await
             .expect_err("no address comes free");
         assert!(
-            sentence.contains("all 12 container addresses") && sentence.contains("within 3540s"),
+            sentence.contains("all 60 container addresses") && sentence.contains("within 3540s"),
             "{sentence}"
         );
     }

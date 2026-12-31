@@ -769,13 +769,6 @@ pub struct RuntimeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_socket_path: Option<String>,
 
-    /// Container network to attach agent containers to (e.g., "aegis-network", "bridge")
-    /// If None, uses the runtime's default network behavior
-    /// Supports env:VAR_NAME syntax for environment variable substitution
-    /// Default: None (no explicit network)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container_network_mode: Option<String>,
-
     /// Orchestrator URL for agent containers to call back to
     /// Used by agent bootstrap scripts to reach the LLM proxy endpoint
     /// Supports env:VAR_NAME syntax for environment variable substitution
@@ -881,7 +874,6 @@ impl Default for RuntimeConfig {
             bootstrap_script: default_bootstrap_script(),
             default_isolation: default_isolation_mode(),
             container_socket_path: None,
-            container_network_mode: None,
             orchestrator_url: default_orchestrator_url(),
             nfs_server_host: None,
             nfs_port: default_nfs_port(),
@@ -1188,7 +1180,8 @@ impl Default for StorageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkLayerConfig {
-    /// The pool each run's two networks take a /28 from, as `a.b.c.d/n`.
+    /// The pool each run takes a /26 and a /28 from, as `a.b.c.d/n`: a /25 or
+    /// larger.
     pub subnet_pool: String,
     /// How the network layer joins a run's networks: a one-key map naming
     /// the attachment, as ADR-169 D8 writes it (`{container: {...}}`), not
@@ -1258,10 +1251,9 @@ impl NetworkLayerConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitStorageConfig {
     /// The container network every git step (clone, fetch, commit, push,
-    /// diff on a volume that is not a host directory) runs on, never the
-    /// agents' network. Supports `env:VAR_NAME`. Absent or empty, a git step
-    /// runs on the step runner's default network, which reaches no git host
-    /// when that is the agents' network (AEGIS ADR-136 G12).
+    /// diff on a volume that is not a host directory) runs on. Supports
+    /// `env:VAR_NAME`. Absent or empty, a git step has no network and reaches
+    /// no git host (AEGIS ADR-136 G12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_network: Option<String>,
 }

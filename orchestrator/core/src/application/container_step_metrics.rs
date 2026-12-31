@@ -89,6 +89,8 @@ pub(crate) fn run_network_failed(run: uuid::Uuid, error: &RunNetworkError) {
         RunNetworkError::NoAddressFree { .. } => "no_address_free",
         RunNetworkError::RunEnded(_) => "run_ended",
         RunNetworkError::Runtime(_) => "runtime",
+        // Told to its run alone, as a context's refusal is.
+        RunNetworkError::Refused(_) => return,
     };
     count(RUN_NETWORK_FAILURES_METRIC, "cause", cause);
     tracing::error!(%run, cause, %error, "a container was not placed on its run's network");

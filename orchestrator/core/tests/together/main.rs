@@ -127,6 +127,8 @@ mod model_step_start_event_tests;
 mod model_step_tests;
 #[path = "../network_decision_tests.rs"]
 mod network_decision_tests;
+#[path = "../network_layer_agents.rs"]
+mod network_layer_agents;
 #[path = "../network_layer_forwarder.rs"]
 mod network_layer_forwarder;
 #[path = "../network_layer_frontends.rs"]

@@ -1196,6 +1196,8 @@ impl ConfigWizard {
     backend: "seaweedfs"
     seaweedfs:
       filer_url: "http://seaweedfs-filer:8888"
+    git:
+      step_network: "env:AEGIS_CONTAINER_NETWORK"
 "#
         } else {
             r#"
@@ -1203,6 +1205,8 @@ impl ConfigWizard {
     backend: "local_host"
     local_host:
       mount_point: "/tmp/aegis-volumes"
+    git:
+      step_network: "env:AEGIS_CONTAINER_NETWORK"
 "#
         };
         let seal_gateway_section = if components.seal_gateway {
@@ -1301,13 +1305,23 @@ spec:
 {llm_section}
 {builtin_dispatchers_section}
   runtime:
-    container_network_mode: "env:AEGIS_CONTAINER_NETWORK"
     orchestrator_url: "env:AEGIS_ORCHESTRATOR_URL"
     nfs_server_host: "env:AEGIS_NFS_HOST"
 
   network:
     bind_address: "{bind_address}"
     port: {api_port}
+
+  # The network layer every agent and container step runs behind (ADR-169).
+  # Without it this node starts neither. A run takes a /26 and a /28 of the
+  # pool; change the pool if it overlaps a network of yours. The run root is
+  # mounted at the same path in the runtime's container.
+  network_layer:
+    subnet_pool: "172.30.0.0/16"
+    attach:
+      sidecar:
+        image: "ghcr.io/100monkeys-ai/aegis-runtime:{image_tag}"
+        run_root: "/run/aegis/nal"
 
   # Mutual TLS between AEGIS's own services: the temporal worker publishes
   # run events here with its platform certificate. Without OpenBao, the
@@ -1451,6 +1465,8 @@ COMPOSE_PROFILES={profiles}
 {additional_provider_env}
 
 # ─── AEGIS Runtime Networking ─────────────────────────────────────────────────
+# The network git steps (clone, fetch, push) run on. Agents and container
+# steps run on networks of their run's own.
 AEGIS_CONTAINER_NETWORK={docker_network}
 AEGIS_ORCHESTRATOR_URL={orchestrator_url}
 
@@ -1937,6 +1953,53 @@ mod tests {
     /// every chat model entry must carry or the node refuses to start: every
     /// model entry `aegis init` renders carries a positive bound, and every
     /// rendered `llm_providers` block validates.
+    /// A node with no `spec.network_layer` refuses every agent (AEGIS
+    /// ADR-169 D9 as amended 2026-12-23; zaru ITEM-905), so `aegis init`
+    /// writes one, and mounts its run root at the same path in the runtime's
+    /// container as on the host.
+    #[test]
+    fn the_rendered_stack_has_a_network_layer_its_agents_run_on() {
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let components = SelectedComponents {
+            temporal: true,
+            storage: false,
+            seal_gateway: false,
+            ollama_llm: false,
+            observability: false,
+            llm: LlmChoice::Anthropic,
+        };
+        let rendered =
+            wizard.render_aegis_config(&alias_test_config(false), &components, "test-tag");
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&rendered).expect("rendered configuration parses");
+        let layer: aegis_orchestrator_core::domain::node_config::NetworkLayerConfig =
+            serde_yaml::from_value(doc["spec"]["network_layer"].clone())
+                .expect("the rendered spec.network_layer parses");
+        layer
+            .validate()
+            .expect("the rendered spec.network_layer validates");
+        let sidecar = &doc["spec"]["network_layer"]["attach"]["sidecar"];
+        assert_eq!(
+            sidecar["image"].as_str(),
+            Some("ghcr.io/100monkeys-ai/aegis-runtime:test-tag")
+        );
+        let run_root = sidecar["run_root"].as_str().expect("a run root");
+
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../templates/stack/docker-compose.yml"))
+                .expect("the compose template parses");
+        let mounted = format!("{run_root}:{run_root}");
+        assert!(
+            compose["services"]["aegis-runtime"]["volumes"]
+                .as_sequence()
+                .expect("the runtime mounts volumes")
+                .iter()
+                .any(|volume| volume.as_str() == Some(mounted.as_str())),
+            "the runtime mounts {run_root} where the engine finds it"
+        );
+        assert!(doc["spec"]["runtime"]["container_network_mode"].is_null());
+    }
+
     /// The stack `aegis init` renders runs the platform listener (AEGIS
     /// ADR-171) with its CA key in the runtime's data volume, which the
     /// compose template mounts there and keeps across restarts.

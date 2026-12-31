@@ -1,5 +1,8 @@
 //! Run networks on a Docker-API engine, Docker or Podman (AEGIS ADR-169 D8).
 
+pub mod agents;
+#[cfg(test)]
+mod agents_tests;
 pub mod dns;
 pub mod forwarder;
 pub mod nal;

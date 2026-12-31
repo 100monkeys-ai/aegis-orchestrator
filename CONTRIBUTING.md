@@ -280,8 +280,6 @@ async fn test_container_runtime_spawn() {
     let runtime = ContainerRuntime::new(ContainerRuntimeConfig {
         bootstrap_script: "assets/bootstrap.py".to_string(),
         socket_path: None,
-        network_mode: None,
-        orchestrator_url: "http://localhost:8088".to_string(),
         nfs_server_host: None,
         nfs_port: 2049,
         nfs_mountport: 2049,
