@@ -2749,6 +2749,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         event_bus.clone(),
         workflow_execution_repo.clone(),
     ));
+    temporal_event_listener.set_workflows(workflow_repo.clone());
 
     // AEGIS ADR-169 D5: a run's start event says what its presets stood for.
     if let Some(layer) = &config.spec.network_layer {
@@ -8184,6 +8185,15 @@ models:
             .find("NodeConfigManifest::load_or_default(")
             .expect("start_daemon loads its configuration");
         assert!(given < loads);
+    }
+
+    /// aa ITEM-448: without the workflows the listener refuses every child
+    /// run, so the daemon gives them to it, read from its own source.
+    #[test]
+    fn the_daemon_gives_the_listener_the_workflows() {
+        let source = include_str!("server.rs");
+        let wiring = concat!("temporal_event_listener", ".set_workflows(workflow_repo.clone());");
+        assert_eq!(source.matches(wiring).count(), 1);
     }
 
     /// AEGIS ADR-147 Update execution-token-2026-10-17 X4: the daemon gives

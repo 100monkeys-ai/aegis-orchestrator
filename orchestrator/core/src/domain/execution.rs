@@ -52,6 +52,10 @@ use thiserror::Error;
 /// ```
 pub const MAX_RECURSIVE_DEPTH: u8 = 3;
 
+/// How many sub-workflow runs a run that nothing else started may have below
+/// it, on all levels together. A run that has ended still counts.
+pub const MAX_CHILD_RUNS: u32 = 100;
+
 /// Recursive execution tracking
 ///
 /// Tracks parent-child execution relationships for nested agent calls.
@@ -329,6 +333,10 @@ pub const PROFILE_NOT_ADMITTED_IN_CONVERSATION: &str =
 /// profile is the intersection of its profile and these. Like `profile`, it
 /// is the platform's: the input schema and the rendered prompt never see it.
 pub const PROFILE_BOUNDS_INPUT_KEY: &str = "profile_bounds";
+
+/// The reserved key of a workflow run's input that holds the network it was
+/// narrowed to. Anything under it narrows the run, readable or not.
+pub const RUN_NETWORK_INPUT_KEY: &str = "run_network";
 
 /// The refusal of a `profile_bounds` that is not a list of profile ids.
 pub const PROFILE_BOUNDS_SHAPE: &str = "'profile_bounds' must be a list of profile ids";

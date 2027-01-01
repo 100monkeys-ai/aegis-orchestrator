@@ -126,6 +126,19 @@ fn takes_files_from_a_lane(input: &Value) -> bool {
     }
 }
 
+/// The lane `input` names: its run's own, for its pipeline or for its files,
+/// or the one it was started from.
+pub fn lane_named(input: &Value) -> Option<&str> {
+    let lane_of = |key: &str| input.get(key)?.get("lane")?.as_str();
+    let of_its_files = || {
+        let trees = input.get(TREES_INPUT_KEY)?.as_array()?;
+        trees.iter().find_map(|tree| tree.get("lane")?.as_str())
+    };
+    lane_of(CARBON_PIPELINE_INPUT_KEY)
+        .or_else(of_its_files)
+        .or_else(|| lane_of(STARTED_FROM_INPUT_KEY))
+}
+
 /// Whether `input`, a run's input, marks the run proposed, or says that a
 /// proposed run or a shadow run started it: a shadow run is held to a proposed
 /// run's rules (Carbon Forge ADR-0229 D1.3).

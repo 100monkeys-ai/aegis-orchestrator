@@ -469,6 +469,7 @@ fn workflow_run(
         initiating_user_sub: Some("u-starter".to_string()),
         initiating_identity_kind: None,
         security_context_name: "aegis-system-operator".to_string(),
+        parent_execution_id: None,
         running_states: Vec::new(),
         edge_id: None,
     }

@@ -4230,6 +4230,12 @@ pub struct WorkflowExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
 
+    /// The run whose Subworkflow state started this one (AEGIS ADR-065; aa
+    /// ITEM-448; migration 213): written once, when the child is recorded,
+    /// and `None` for every other run. A listing does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_execution_id: Option<ExecutionId>,
+
     /// The security context the run started under (AEGIS ADR-169 D2 and
     /// its Update of 2026-12-19; migration 104): every step's network policy
     /// is bounded by it, read from here alone.
@@ -4254,6 +4260,7 @@ impl WorkflowExecution {
             tenant_id: TenantId::default(),
             status: ExecutionStatus::Running,
             current_state: initial_state,
+            parent_execution_id: None,
             running_states: Vec::new(),
             edge_id: None,
             blackboard: Blackboard::new(),

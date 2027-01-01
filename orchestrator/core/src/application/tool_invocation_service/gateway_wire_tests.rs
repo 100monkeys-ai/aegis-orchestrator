@@ -859,6 +859,7 @@ async fn harness(setup: Setup) -> Harness {
                 initiating_user_sub: Some(USER.to_string()),
                 initiating_identity_kind: None,
                 security_context_name: "aegis-system-operator".to_string(),
+                parent_execution_id: None,
                 running_states: Vec::new(),
                 edge_id: None,
             };
@@ -1853,6 +1854,7 @@ async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
             initiating_user_sub: Some(USER.to_string()),
             initiating_identity_kind: None,
             security_context_name: "aegis-system-operator".to_string(),
+            parent_execution_id: None,
             running_states: Vec::new(),
             edge_id: None,
         };
@@ -2425,6 +2427,7 @@ spec:
         initiating_user_sub: Some(USER.to_string()),
         initiating_identity_kind: None,
         security_context_name: "zaru-business".to_string(),
+        parent_execution_id: None,
         running_states: Vec::new(),
         edge_id: None,
     };

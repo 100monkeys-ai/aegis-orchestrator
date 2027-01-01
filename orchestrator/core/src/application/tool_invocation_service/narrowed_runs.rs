@@ -9,15 +9,11 @@
 //! fetches, or changes what a later run does.
 
 use super::ToolInvocationService;
-use crate::domain::execution::ExecutionId;
+use crate::domain::execution::{ExecutionId, RUN_NETWORK_INPUT_KEY};
 use crate::domain::harness::{HarnessExecutionId, HarnessRepository};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use std::sync::Arc;
-
-/// The reserved key of a workflow run's input that holds the network it was
-/// narrowed to. Anything under it narrows the run, readable or not.
-const RUN_NETWORK_INPUT_KEY: &str = "run_network";
 
 /// How many executions are read from a call's own up to its workflow run.
 const MAX_LEVELS: usize = 32;

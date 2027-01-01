@@ -60,6 +60,7 @@ use crate::application::complete_workflow_execution::{
     StandardCompleteWorkflowExecutionUseCase,
 };
 use crate::application::ended_runs::{EngineClose, EngineEnd};
+use crate::application::subworkflow_runs::{SubworkflowRefused, SubworkflowRuns};
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::execution_event_receipt::MissingEvents;
@@ -78,6 +79,21 @@ const EVENT_TYPE_CONTAINER_RUN_STARTED: &str = "ContainerRunStarted";
 const EVENT_TYPE_CONTAINER_RUN_COMPLETED: &str = "ContainerRunCompleted";
 const EVENT_TYPE_CONTAINER_RUN_FAILED: &str = "ContainerRunFailed";
 const EVENT_TYPE_WORKFLOW_CONCURRENCY_WAITING: &str = "WorkflowConcurrencyWaiting";
+pub(crate) const EVENT_TYPE_SUBWORKFLOW_TRIGGERED: &str = "SubworkflowTriggered";
+
+/// Where the failures of children nobody waited for stand in their parent's
+/// events: after every row the orchestrator numbers by its time, and below
+/// 2^53, which a JSON reader still holds exactly.
+const CHILD_FAILURES_START: i64 = 4_000_000_000_000_000;
+
+/// The place of `child`'s failure among them: always the same, so it is
+/// stored once however often the child's end is handled.
+fn child_failure_sequence(child: ExecutionId) -> i64 {
+    let places = CHILD_FAILURES_START.unsigned_abs();
+    // Of a random id these are random bits.
+    let place = child.0.as_u64_pair().1 % places;
+    CHILD_FAILURES_START.saturating_add_unsigned(place)
+}
 
 /// Canonical file name used to store validation feedback artifacts produced by refinement
 /// workflows.
@@ -742,6 +758,9 @@ pub struct TemporalEventListener {
     /// The workflows and the node's network presets, for a run's start event;
     /// unset, a start event names no preset.
     network_presets: std::sync::OnceLock<(Arc<dyn WorkflowRepository>, PresetCatalog)>,
+    /// Records the child run of a Subworkflow state (aa ITEM-448); unset,
+    /// every child is refused.
+    subworkflows: std::sync::OnceLock<SubworkflowRuns>,
 }
 
 impl TemporalEventListener {
@@ -754,7 +773,43 @@ impl TemporalEventListener {
             execution_repository,
             execution_tokens: std::sync::OnceLock::new(),
             network_presets: std::sync::OnceLock::new(),
+            subworkflows: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Read the workflows a Subworkflow state may start from `workflows`.
+    /// Wired once at startup; a second call is ignored.
+    pub fn set_workflows(&self, workflows: Arc<dyn WorkflowRepository>) {
+        let _ = self.subworkflows.set(SubworkflowRuns::new(
+            self.execution_repository.clone(),
+            workflows,
+        ));
+    }
+
+    /// Record the child run a `SubworkflowTriggered` event tells of, under
+    /// the run the event belongs to (aa ITEM-448). A child recorded already
+    /// is left as it is; [`SubworkflowRefused`] when the run may not start it,
+    /// or the event does not say which one it is.
+    pub async fn record_subworkflow(&self, payload: &TemporalEventPayload) -> Result<()> {
+        let event = TemporalEventMapper::to_domain_event(payload)
+            .map_err(|e| SubworkflowRefused(format!("This sub-workflow cannot be started: {e}.")))?;
+        let WorkflowEvent::SubworkflowTriggered {
+            parent_execution_id,
+            child_execution_id,
+            child_workflow_id,
+            ..
+        } = event
+        else {
+            return Err(anyhow!("{} starts no sub-workflow", payload.event_type));
+        };
+        let Some(subworkflows) = self.subworkflows.get() else {
+            return Err(
+                SubworkflowRefused("Sub-workflows cannot be started here.".to_string()).into(),
+            );
+        };
+        subworkflows
+            .record(parent_execution_id, child_execution_id, child_workflow_id)
+            .await
     }
 
     /// Keep with each run's start event what the presets its workflow names
@@ -1013,6 +1068,114 @@ impl TemporalEventListener {
         }))
     }
 
+    /// End the record of `parent`'s child run as failed, when the child told
+    /// no end of its own: it may have failed before its first event (aa
+    /// ITEM-448).
+    async fn end_failed_child(
+        &self,
+        parent: ExecutionId,
+        child: ExecutionId,
+        payload: &TemporalEventPayload,
+    ) -> Result<()> {
+        let Some(tenant_id) = self
+            .execution_repository
+            .find_tenant_id_by_execution(parent)
+            .await
+            .context("Failed to resolve workflow execution tenant")?
+        else {
+            return Ok(());
+        };
+        let recorded = self
+            .execution_repository
+            .find_by_id_for_tenant(&tenant_id, child)
+            .await
+            .context("Failed to load the sub-workflow's run")?;
+        let ended = recorded.is_none_or(|run| {
+            run.parent_execution_id != Some(parent)
+                || matches!(
+                    run.status,
+                    ExecutionStatus::Completed
+                        | ExecutionStatus::Failed
+                        | ExecutionStatus::Cancelled
+                )
+        });
+        if ended {
+            return Ok(());
+        }
+        StandardCompleteWorkflowExecutionUseCase::new(
+            self.execution_repository.clone(),
+            self.event_bus.clone(),
+        )
+        .complete_execution_for_tenant(
+            &tenant_id,
+            CompleteWorkflowExecutionRequest {
+                execution_id: child.to_string(),
+                status: CompletionStatus::Failed,
+                final_blackboard: None,
+                final_output: None,
+                error_reason: payload.error.clone(),
+                artifacts: None,
+                final_state: None,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Store the failure of `child` in the events of the run that started it
+    /// without waiting for it (AEGIS ADR-065 D5), and answer the event to
+    /// publish. The worker tells it to a run that waits, and nobody else would
+    /// tell this one, which may have ended. `None` for any other run, and
+    /// where `end` is no failure.
+    async fn store_unwaited_failure(
+        &self,
+        child: &crate::domain::workflow::WorkflowExecution,
+        end: &WorkflowEvent,
+    ) -> Result<Option<WorkflowEvent>> {
+        const MODE: &str = "fire_and_forget";
+        let (Some(parent), WorkflowEvent::WorkflowExecutionFailed { reason, failed_at, .. }) =
+            (child.parent_execution_id, end)
+        else {
+            return Ok(None);
+        };
+        let child_id = child.id.to_string();
+        let started = self
+            .execution_repository
+            .find_step_events(parent)
+            .await
+            .context("Failed to read how a sub-workflow was started")?
+            .into_iter()
+            .find(|event| {
+                event.event_type == EVENT_TYPE_SUBWORKFLOW_TRIGGERED
+                    && event.payload["child_execution_id"] == child_id
+                    && event.payload["mode"] == MODE
+            });
+        let Some(started) = started else {
+            return Ok(None);
+        };
+        let state = started.payload["parent_state_name"].as_str();
+        let sequence = child_failure_sequence(child.id);
+        let failed = TemporalEventPayload {
+            event_type: "SubworkflowFailed".to_string(),
+            execution_id: parent.to_string(),
+            temporal_sequence_number: sequence,
+            error: Some(reason.to_string()),
+            child_execution_id: Some(child_id),
+            mode: Some(MODE.to_string()),
+            parent_state_name: state.map(str::to_string),
+            timestamp: failed_at.to_rfc3339(),
+            ..Default::default()
+        };
+        self.persist_workflow_event(parent, sequence, failed.event_type.clone(), &failed, None)
+            .await?;
+        Ok(Some(WorkflowEvent::SubworkflowFailed {
+            parent_execution_id: parent,
+            child_execution_id: child.id,
+            reason: reason.to_string(),
+            failed_at: *failed_at,
+        }))
+    }
+
     async fn reconcile_terminal_workflow_event(
         &self,
         execution_id: ExecutionId,
@@ -1083,7 +1246,11 @@ impl TemporalEventListener {
             let untold = end_told_by(domain_event).as_ref() == Some(&current.status)
                 && !self.ended_by_another(execution_id, payload).await?;
             if untold {
+                let failure = self.store_unwaited_failure(&current, domain_event).await?;
                 self.event_bus.publish_workflow_event(domain_event.clone());
+                if let Some(failure) = failure {
+                    self.event_bus.publish_workflow_event(failure);
+                }
             }
             tracing::info!(
                 execution_id = %execution_id.0,
@@ -1094,6 +1261,10 @@ impl TemporalEventListener {
             );
             return Ok(());
         }
+
+        // Stored before the child's end is written, so an event that fails in
+        // between tells it when it comes again.
+        let failure_to_tell = self.store_unwaited_failure(&current, domain_event).await?;
 
         let completion_request = match domain_event {
             WorkflowEvent::WorkflowExecutionCompleted { .. } => CompleteWorkflowExecutionRequest {
@@ -1140,6 +1311,9 @@ impl TemporalEventListener {
         )
         .complete_execution_for_tenant(&tenant_id, completion_request)
         .await?;
+        if let Some(failure) = failure_to_tell {
+            self.event_bus.publish_workflow_event(failure);
+        }
 
         Ok(())
     }
@@ -1412,6 +1586,12 @@ impl TemporalEventListener {
             return Ok(payload.execution_id.clone());
         }
 
+        // The worker starts the child once this event is answered, and the
+        // child's own events are taken only for a recorded run.
+        if payload.event_type == EVENT_TYPE_SUBWORKFLOW_TRIGGERED {
+            self.record_subworkflow(&payload).await?;
+        }
+
         // Step 1: Map external event to domain event (ACL)
         let domain_event = TemporalEventMapper::to_domain_event(&payload)
             .context("Failed to map Temporal event to domain event")
@@ -1494,6 +1674,13 @@ impl TemporalEventListener {
             }
             WorkflowEvent::WorkflowStateExited { state_name, .. } => {
                 self.keep_running(execution_id_obj, state_name, false)
+                    .await?;
+                self.event_bus.publish_workflow_event(domain_event.clone());
+            }
+            WorkflowEvent::SubworkflowFailed {
+                child_execution_id, ..
+            } => {
+                self.end_failed_child(execution_id_obj, *child_execution_id, &payload)
                     .await?;
                 self.event_bus.publish_workflow_event(domain_event.clone());
             }

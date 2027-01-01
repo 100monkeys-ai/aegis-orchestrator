@@ -482,6 +482,17 @@ pub fn is_told(
         && texts.iter().any(|text| *text == value || in_full(text))
 }
 
+/// Whether `group`, the concurrency group of a whole run of `workflow` that
+/// another run started, is told to every reader of the run. [`is_told`] tells
+/// every whole run's group, because a run's input is there before its steps.
+/// This run's input comes from the steps of the run that started it, so its
+/// group is told only where `workflow` writes it out.
+pub fn childs_group_is_told(workflow: Option<&Workflow>, group: &str) -> bool {
+    workflow
+        .and_then(|workflow| workflow.spec.concurrency.as_ref())
+        .is_some_and(|written| written.group == group && !written.group.contains("{{"))
+}
+
 /// The run `execution` with every step of `workflow`, what its `events` say
 /// of each, and the `tries` of its containers. It holds none of the run's
 /// input or blackboard as such. An `error`, and the `step` and `image` of a

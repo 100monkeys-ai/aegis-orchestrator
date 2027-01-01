@@ -12,11 +12,9 @@ use super::context_args::put_started_from;
 use super::ToolInvocationService;
 use crate::application::host_state_service::HostStateError;
 use crate::domain::execution::{ExecutionId, STARTED_FROM_INPUT_KEY};
-use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
 use crate::domain::iam::TenantScope;
-use crate::domain::proposed_run::{carries_lane_code, is_proposed};
+use crate::domain::proposed_run::{carries_lane_code, is_proposed, lane_named};
 use crate::domain::repository::RepositoryError;
-use crate::domain::run_tree::TREES_INPUT_KEY;
 use crate::domain::seal_session::SealSessionError;
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::VolumeId;
@@ -185,19 +183,6 @@ impl Origin {
         };
         Some(json!({ "as": held_as, "run": run, "lane": lane_named(&self.input) }))
     }
-}
-
-/// The lane `input` names: its run's own, for its pipeline or for its files,
-/// or the one it was started from.
-fn lane_named(input: &Value) -> Option<&str> {
-    let lane_of = |key: &str| input.get(key)?.get("lane")?.as_str();
-    let of_its_files = || {
-        let trees = input.get(TREES_INPUT_KEY)?.as_array()?;
-        trees.iter().find_map(|tree| tree.get("lane")?.as_str())
-    };
-    lane_of(CARBON_PIPELINE_INPUT_KEY)
-        .or_else(of_its_files)
-        .or_else(|| lane_of(STARTED_FROM_INPUT_KEY))
 }
 
 /// The run on a lane, as a card names it. The lane's name is its author's

@@ -149,6 +149,7 @@ fn workflow_run(
     let now = Utc::now();
     WorkflowExecution {
         initiating_identity_kind: kind,
+        parent_execution_id: None,
         running_states: Vec::new(),
         edge_id: None,
         workload_initiator: workload,

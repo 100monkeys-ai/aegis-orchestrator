@@ -1425,6 +1425,16 @@ pub trait WorkflowRepository: Send + Sync {
     }
 }
 
+/// What became of a child run that was to be recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildSaved {
+    Saved,
+    /// A run with this id is recorded already. Nothing was changed.
+    AlreadyThere,
+    /// As many runs as allowed are recorded. Nothing was changed.
+    LimitReached,
+}
+
 /// Repository interface for WorkflowExecution aggregates
 /// One repository per aggregate root (Workflow Execution Context)
 #[async_trait]
@@ -1434,6 +1444,23 @@ pub trait WorkflowExecutionRepository: Send + Sync {
         tenant_id: &TenantId,
         execution: &crate::domain::workflow::WorkflowExecution,
     ) -> Result<(), RepositoryError>;
+
+    /// Record the new run `child`, unless `at_most` runs were recorded this
+    /// way below `first`, the run at the top of its tree. Counted and recorded
+    /// in one step, so children told of at the same moment cannot pass the
+    /// limit together. The default refuses: a store that cannot count records
+    /// no child.
+    async fn save_child_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+        _first: ExecutionId,
+        _child: &crate::domain::workflow::WorkflowExecution,
+        _at_most: u32,
+    ) -> Result<ChildSaved, RepositoryError> {
+        Err(RepositoryError::Unknown(
+            "this store records no child runs".to_string(),
+        ))
+    }
 
     async fn find_by_id_for_tenant(
         &self,

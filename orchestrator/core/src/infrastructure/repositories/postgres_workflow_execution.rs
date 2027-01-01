@@ -54,7 +54,7 @@
 
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
 use crate::domain::repository::{
-    RepositoryError, WorkflowExecutionRepository, WorkflowRunListRow, WorkflowRunsOf,
+    ChildSaved, RepositoryError, WorkflowExecutionRepository, WorkflowRunListRow, WorkflowRunsOf,
     LISTED_INTENT_CHARS,
 };
 use crate::domain::tenant::TenantId;
@@ -84,6 +84,15 @@ fn recorded_seal_attestation(
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The run that started a sub-workflow's run (aa ITEM-448; migration 213).
+/// A query that does not select it reads none.
+fn recorded_parent(row: &sqlx::postgres::PgRow) -> Option<ExecutionId> {
+    row.try_get::<Option<uuid::Uuid>, _>("parent_execution_id")
+        .ok()
+        .flatten()
+        .map(ExecutionId)
 }
 
 /// The states a row records as running (AEGIS ADR-015, Update of
@@ -140,6 +149,7 @@ fn workflow_execution_from_row(
     WorkflowExecution {
         workload_initiator: recorded_workload(row),
         seal_attestation: recorded_seal_attestation(row),
+        parent_execution_id: recorded_parent(row),
         id: ExecutionId(row.get("id")),
         workflow_id: WorkflowId(row.get("workflow_id")),
         tenant_id: tenant_id.clone(),
@@ -212,6 +222,16 @@ impl PostgresWorkflowExecutionRepository {
         execution: &WorkflowExecution,
         only_over: Option<Vec<&'static str>>,
     ) -> Result<bool, RepositoryError> {
+        Self::upsert_on(&self.pool, tenant_id, execution, only_over).await
+    }
+
+    /// [`Self::upsert`] on `executor`: the pool, or an open transaction.
+    async fn upsert_on(
+        executor: impl sqlx::PgExecutor<'_>,
+        tenant_id: &TenantId,
+        execution: &WorkflowExecution,
+        only_over: Option<Vec<&'static str>>,
+    ) -> Result<bool, RepositoryError> {
         let input_json = serde_json::to_value(&execution.input)
             .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
 
@@ -245,7 +265,8 @@ impl PostgresWorkflowExecutionRepository {
                 final_output,
                 started_at, last_transition_at, completed_at,
                 initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation,
-                security_context_name, acknowledged_open_secrets, edge_id
+                security_context_name, acknowledged_open_secrets, edge_id,
+                parent_execution_id
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -257,7 +278,7 @@ impl PostgresWorkflowExecutionRepository {
                 $15, $16, $17, $18,
                 $19,
                 COALESCE((SELECT w.acknowledged_open_secrets FROM workflows w WHERE w.id = $3), '{}'),
-                $20
+                $20, $21
             )
             ON CONFLICT (id) DO UPDATE SET
                 workflow_id = EXCLUDED.workflow_id,
@@ -294,10 +315,11 @@ impl PostgresWorkflowExecutionRepository {
                     WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN '{}'::text[]
                     ELSE workflow_executions.running_states
                 END
-                -- The context the run started under is never changed, nor is
-                -- what its version's registration had acknowledged by then.
+                -- Never changed: the context the run started under, the run
+                -- that started it, and what its version's registration had
+                -- acknowledged by then.
             WHERE workflow_executions.tenant_id = EXCLUDED.tenant_id
-              AND ($21::text[] IS NULL OR workflow_executions.status = ANY($21))
+              AND ($22::text[] IS NULL OR workflow_executions.status = ANY($22))
             "#,
         )
         .bind(execution.id.0)
@@ -341,8 +363,9 @@ impl PostgresWorkflowExecutionRepository {
         )
         .bind(&execution.security_context_name)
         .bind(execution.edge_id)
+        .bind(execution.parent_execution_id.map(|parent| parent.0))
         .bind(only_over)
-        .execute(&self.pool)
+        .execute(executor)
         .await
         .map_err(|e| {
             RepositoryError::Database(format!("Failed to save workflow execution: {e}"))
@@ -387,6 +410,52 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         }
 
         Ok(())
+    }
+
+    async fn save_child_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        first: ExecutionId,
+        child: &WorkflowExecution,
+        at_most: u32,
+    ) -> Result<ChildSaved, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        // Locked until the commit, so the tree's children come one after the
+        // other (migration 214). A return before it leaves everything as it was.
+        let counted: Option<i32> = sqlx::query_scalar(
+            "SELECT child_runs FROM workflow_executions WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_str())
+        .bind(first.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let counted = counted
+            .ok_or_else(|| RepositoryError::NotFound(format!("workflow execution {first}")))?;
+        let there: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflow_executions WHERE id = $1)")
+                .bind(child.id.0)
+                .fetch_one(&mut *tx)
+                .await?;
+        if there {
+            return Ok(ChildSaved::AlreadyThere);
+        }
+        if i64::from(counted) >= i64::from(at_most) {
+            return Ok(ChildSaved::LimitReached);
+        }
+        sqlx::query(
+            "UPDATE workflow_executions SET child_runs = child_runs + 1 WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_str())
+        .bind(first.0)
+        .execute(&mut *tx)
+        .await?;
+        // Another tree's child, or a started run, may have taken the id since
+        // it was looked for: then nothing of this is kept.
+        if !Self::upsert_on(&mut *tx, tenant_id, child, Some(Vec::new())).await? {
+            return Ok(ChildSaved::AlreadyThere);
+        }
+        tx.commit().await?;
+        Ok(ChildSaved::Saved)
     }
 
     async fn add_running_state(
@@ -526,7 +595,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at, last_transition_at, initiating_user_sub,
                 initiating_identity_kind, workload_initiator, seal_attestation,
                 running_states, edge_id,
-                security_context_name
+                security_context_name, parent_execution_id
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -598,6 +667,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             Ok(Some(WorkflowExecution {
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
+                parent_execution_id: recorded_parent(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -708,6 +778,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             executions.push(WorkflowExecution {
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
+                parent_execution_id: recorded_parent(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -804,6 +875,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             executions.push(WorkflowExecution {
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
+                parent_execution_id: recorded_parent(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -935,6 +1007,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                        'state_name', event_payload->'state_name',
                        'parent_state_name', event_payload->'parent_state_name',
                        'child_execution_id', event_payload->'child_execution_id',
+                       'mode', event_payload->'mode',
                        'error', event_payload->'error',
                        'output', jsonb_build_object(
                            'status', event_payload->'output'->'status',
@@ -1298,6 +1371,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             executions.push(WorkflowExecution {
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
+                parent_execution_id: recorded_parent(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -1531,6 +1605,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             executions.push(WorkflowExecution {
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
+                parent_execution_id: recorded_parent(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id,

@@ -13,7 +13,9 @@ use aegis_orchestrator_core::domain::events::ExecutionEvent;
 use aegis_orchestrator_core::domain::git_repo::TreeReset;
 use aegis_orchestrator_core::domain::runtime::StepUse;
 use aegis_orchestrator_core::domain::secrets::RedactedUrl;
-use aegis_orchestrator_core::domain::workflow::{StateName, Workflow, WorkflowExecution};
+use aegis_orchestrator_core::domain::workflow::{
+    ConcurrencyGroup, StateName, Workflow, WorkflowExecution,
+};
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
 
 /// What the fixture's step printed.
@@ -82,6 +84,11 @@ fn run() -> WorkflowExecution {
     run
 }
 
+/// The run `id`, which no other run started.
+fn run_as(id: ExecutionId) -> WorkflowExecution {
+    WorkflowExecution { id, ..run() }
+}
+
 fn run_read_by(scopes: &ScopeGuard) -> Value {
     let answer = run_answer(&run(), Some("ci".to_string()), None, Vec::new(), None);
     run_for(scopes, answer)
@@ -144,8 +151,7 @@ fn logs_read_by(scopes: &ScopeGuard) -> Value {
     let workflow = workflow();
     logs_answer(
         scopes,
-        run,
-        workflow.id,
+        &run_as(run),
         Some(&workflow),
         Some("ci"),
         None,
@@ -332,8 +338,7 @@ fn every_field_of_an_event_is_told_or_is_output() {
     let workflow = workflow();
     let answer = logs_answer(
         &reads(),
-        run,
-        workflow.id,
+        &run_as(run),
         Some(&workflow),
         Some("ci"),
         None,
@@ -367,8 +372,7 @@ fn event_read_by(scopes: &ScopeGuard, payload: Value) -> (Value, Vec<String>) {
     let run = ExecutionId::new();
     let answer = logs_answer(
         scopes,
-        run,
-        workflow.id,
+        &run_as(run),
         Some(&workflow),
         Some("ci"),
         None,
@@ -641,6 +645,59 @@ fn the_group_of_the_whole_run_is_told_to_every_reader() {
     assert!(group(None, None));
     assert!(!group(Some("TEST"), Some(&workflow())));
     assert!(!is_told(None, Some("TEST"), Rendered::Group, "deploy"));
+}
+
+/// The input of a run that another run started comes from that run's steps, so
+/// the group filled in from it may hold what one of them put out: it is told
+/// where the workflow writes it out.
+#[test]
+fn the_group_of_a_child_run_is_told_where_its_workflow_writes_it_out() {
+    let filled_in = "deploy-{{input.target}}";
+    for (written, held, child, told) in [
+        (Some("deploy"), "deploy", true, true),
+        (Some("deploy"), PRINTED, true, false),
+        (Some(filled_in), PRINTED, true, false),
+        (None, PRINTED, true, false),
+        (Some(filled_in), PRINTED, false, true),
+    ] {
+        let mut workflow = workflow();
+        workflow.spec.concurrency = written.map(|group| ConcurrencyGroup {
+            group: group.to_string(),
+            cancel_in_progress: false,
+        });
+        let mut run = run();
+        run.parent_execution_id = child.then(ExecutionId::new);
+        let waiting = TemporalEventPayload {
+            event_type: "WorkflowConcurrencyWaiting".to_string(),
+            execution_id: run.id.to_string(),
+            group: Some(held.to_string()),
+            holder_execution_id: Some(ExecutionId::new().to_string()),
+            timestamp: "2026-12-31T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        for (scopes, told) in [(reads(), told), (reads_with_output(), true)] {
+            let page = WorkflowLogPage {
+                records: vec![WorkflowExecutionEventRecord {
+                    sequence: 1,
+                    event_type: waiting.event_type.clone(),
+                    state_name: None,
+                    iteration_number: None,
+                    payload: serde_json::to_value(&waiting).unwrap(),
+                    recorded_at: chrono::Utc::now(),
+                }],
+                total: 1,
+                limit: 50,
+                offset: 0,
+                has_more: false,
+            };
+            let answer = logs_answer(&scopes, &run, Some(&workflow), Some("ci"), None, page);
+            let group = answer["events"][0]["details"]["group"].as_str();
+            assert_eq!(group, told.then_some(held), "{written:?}, a child: {child}");
+            assert_eq!(answer.to_string().contains(held), told, "{answer}");
+            let left_out = answer["left_out"]["fields"].to_string();
+            assert_eq!(left_out.contains("\"group\""), !told, "{left_out}");
+        }
+    }
 }
 
 #[test]

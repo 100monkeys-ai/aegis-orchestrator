@@ -19,7 +19,7 @@ use aegis_orchestrator_core::application::correlated_activity_stream::stored_rep
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
-use aegis_orchestrator_core::application::run_steps::{is_told, Rendered};
+use aegis_orchestrator_core::application::run_steps::{childs_group_is_told, is_told, Rendered};
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
@@ -876,6 +876,26 @@ fn take_out_rendered(
     }
 }
 
+/// Take the group of the whole run out of `event`, of a run of `workflow` that
+/// another run started, if not every reader is told it, and add its field to
+/// `fields`.
+fn take_out_childs_group(
+    event: &mut serde_json::Value,
+    workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
+    fields: &mut Vec<&'static str>,
+) {
+    let told = match event["group"].as_str() {
+        None => true,
+        Some(group) => childs_group_is_told(workflow, group),
+    };
+    if !told {
+        take_out(event, &["group"]);
+        if !fields.contains(&"group") {
+            fields.push("group");
+        }
+    }
+}
+
 /// Take the names of the paths a repository's reset removed out of `event`, if
 /// it is the row of one, and add their field to `fields`: a step may have made
 /// and named them. The row keeps how many there were.
@@ -1622,14 +1642,13 @@ pub(crate) async fn read_workflow_log_page(
 }
 
 /// What `GET /v1/workflows/executions/{id}/logs` answers a caller with
-/// `scopes` of one page of the events of a run of `workflow`, which each
+/// `scopes` of one page of the events of `run`, a run of `workflow`, which each
 /// event names as `workflow_name`. Without [`OUTPUT_SCOPE`] each event is
 /// read without its output, so its message holds none either, and `left_out`
 /// says so.
 fn logs_answer(
     scopes: &ScopeGuard,
-    execution_id: ExecutionId,
-    workflow_id: WorkflowId,
+    run: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
     workflow: Option<&aegis_orchestrator_core::domain::workflow::Workflow>,
     workflow_name: Option<&str>,
     temporal_linkage: Option<&WorkflowExecutionTemporalLinkage>,
@@ -1647,6 +1666,9 @@ fn logs_answer(
                 let state = event["state_name"].as_str().map(str::to_string);
                 let state = state.as_deref();
                 take_out_rendered(event, &EVENT_RENDERED, workflow, state, &mut fields);
+                if run.parent_execution_id.is_some() && state.is_none() {
+                    take_out_childs_group(event, workflow, &mut fields);
+                }
                 let parent = event["parent_state_name"].as_str().map(str::to_string);
                 let parent = parent.as_deref();
                 let rendered = &EVENT_RENDERED_BY_PARENT;
@@ -1656,8 +1678,8 @@ fn logs_answer(
             }
             let mut view = workflow_log_event_from_record(
                 record,
-                execution_id,
-                workflow_id,
+                run.id,
+                run.workflow_id,
                 workflow_name.map(str::to_string),
                 temporal_linkage,
             );
@@ -1673,7 +1695,7 @@ fn logs_answer(
         })
         .collect();
     let mut answer = serde_json::json!({
-        "execution_id": execution_id.0,
+        "execution_id": run.id.0,
         "count": events.len(),
         "events": events,
         "total": page.total,
@@ -1752,8 +1774,7 @@ pub(crate) async fn get_workflow_logs_handler(
             StatusCode::OK,
             Json(logs_answer(
                 &scope_guard,
-                execution.id,
-                execution.workflow_id,
+                &execution,
                 workflow.as_ref(),
                 workflow_name.as_deref(),
                 temporal_linkage.as_ref(),

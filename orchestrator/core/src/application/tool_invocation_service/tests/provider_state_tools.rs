@@ -693,6 +693,7 @@ async fn a_workflows_plan_calls_no_tool_of_a_version_not_approved() {
             initiating_user_sub: Some(ALICE.to_string()),
             initiating_identity_kind: None,
             security_context_name: context.to_string(),
+            parent_execution_id: None,
             running_states: Vec::new(),
         };
         runs.save_for_tenant(&tenant, &run).await.unwrap();
@@ -1140,6 +1141,7 @@ async fn a_provider_state_apply_step_in_a_team_is_its_owners_or_an_admins() {
             initiating_user_sub: person.map(str::to_string),
             initiating_identity_kind: None,
             security_context_name: "aegis-system-operator".to_string(),
+            parent_execution_id: None,
             running_states: Vec::new(),
             edge_id: None,
         };

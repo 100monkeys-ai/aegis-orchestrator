@@ -193,6 +193,7 @@ async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
         last_transition_at: now,
         initiating_user_sub: Some(sub.to_string()),
         initiating_identity_kind: None,
+        parent_execution_id: None,
         running_states: Vec::new(),
         edge_id: None,
         workload_initiator: None,

@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::application::subworkflow_runs::SubworkflowRefused;
 use crate::domain::events::ContainerRunEvent;
 use crate::domain::execution::ExecutionId;
 use crate::domain::execution_event_receipt::{Claim, ExecutionEventReceipts, OutputChunk};
@@ -25,7 +26,7 @@ use crate::domain::repository::WorkflowExecutionRepository;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::temporal_event_listener::{
     EventDeadlineExceeded, InvalidEvent, TemporalEventListener, TemporalEventPayload,
-    TEMPORAL_EVENT_DEADLINE,
+    EVENT_TYPE_SUBWORKFLOW_TRIGGERED, TEMPORAL_EVENT_DEADLINE,
 };
 
 /// How long a claim stands unapplied before another caller may take it
@@ -142,6 +143,17 @@ impl ExecutionEventIntake {
             receipts.claim(execution, sequence, CLAIM_STALE_AFTER)
         };
         match claim.await.map_err(|e| IntakeError::Store(e.to_string()))? {
+            // A refused child run is counted as applied (below), so what is
+            // asked again is answered from the records again, never let by.
+            Claim::Applied if event.event_type == EVENT_TYPE_SUBWORKFLOW_TRIGGERED => {
+                return match self.listener.record_subworkflow(&event).await {
+                    Ok(()) => Ok(Applied::Repeated),
+                    Err(e) if e.is::<SubworkflowRefused>() => {
+                        Err(IntakeError::Refused(e.to_string()))
+                    }
+                    Err(e) => Err(IntakeError::Store(format!("{e:#}"))),
+                };
+            }
             Claim::Applied => return Ok(Applied::Repeated),
             Claim::InFlight => return Err(IntakeError::InFlight { sequence }),
             Claim::Ahead => return Err(IntakeError::Ahead { sequence }),
@@ -176,6 +188,16 @@ impl ExecutionEventIntake {
                     .await
                     .map_err(|e| IntakeError::Store(e.to_string()))?;
                 Ok(Applied::First)
+            }
+            // The run goes on without the child: it tells how it went with the
+            // next sequence, which waits for this one to be applied.
+            Err(e) if e.is::<SubworkflowRefused>() => {
+                self.receipts
+                    .applied(execution, sequence)
+                    .await
+                    .map_err(|e| IntakeError::Store(e.to_string()))?;
+                tracing::warn!(execution_id = %execution, sequence, error = %e, "child run refused");
+                Err(IntakeError::Refused(e.to_string()))
             }
             Err(e) => {
                 self.give_back(execution, sequence).await;

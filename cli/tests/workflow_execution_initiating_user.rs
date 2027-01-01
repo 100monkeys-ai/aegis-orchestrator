@@ -15,7 +15,9 @@
 //! from the gate exit's output and drops the rest of a state's output.
 
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
-use aegis_orchestrator_core::domain::repository::{GatedRunsPage, WorkflowExecutionRepository};
+use aegis_orchestrator_core::domain::repository::{
+    ChildSaved, GatedRunsPage, WorkflowExecutionRepository,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     Blackboard, StateName, WorkflowExecution, WorkflowId,
@@ -155,6 +157,7 @@ fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
         initiating_user_sub: starter.map(str::to_string),
         initiating_identity_kind: None,
         security_context_name: "aegis-system-operator".to_string(),
+        parent_execution_id: None,
         running_states: Vec::new(),
         edge_id: None,
     }
@@ -234,6 +237,109 @@ async fn the_starters_identity_kind_round_trips_and_a_later_save_without_one_lea
         .unwrap()
         .expect("stored");
     assert_eq!(read.initiating_identity_kind, Some(kind));
+    db.remove().await;
+}
+
+/// Migration 213 (aa ITEM-448): a child run's parent round-trips, no later
+/// save changes it, and a run from before the migration has none.
+#[tokio::test]
+async fn a_childs_parent_round_trips_and_is_never_changed() {
+    let Some(db) = TestDb::create(None).await else {
+        return;
+    };
+    db.apply(213).await;
+    let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let tenant = TenantId::new(TENANT).unwrap();
+    let workflow = insert_workflow(&db.pool).await;
+    let parent = execution(workflow, Some("u-starter"));
+    repo.save_for_tenant(&tenant, &parent).await.unwrap();
+    let mut child = execution(workflow, Some("u-starter"));
+    child.parent_execution_id = Some(parent.id);
+    repo.save_for_tenant(&tenant, &child).await.unwrap();
+    for changed in [None, Some(ExecutionId::new())] {
+        child.parent_execution_id = changed;
+        repo.save_for_tenant(&tenant, &child).await.unwrap();
+        let read = repo
+            .find_by_id_for_tenant(&tenant, child.id)
+            .await
+            .unwrap()
+            .expect("stored");
+        assert_eq!(read.parent_execution_id, Some(parent.id));
+    }
+    let read = repo
+        .find_by_id_for_tenant(&tenant, parent.id)
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(read.parent_execution_id, None);
+    db.remove().await;
+}
+
+/// Migration 214 (aa ITEM-537): children told of at the same moment get no
+/// more places than there are, whichever connection asks.
+#[tokio::test]
+async fn runs_below_a_started_run_are_counted_one_at_a_time() {
+    let Some(db) = TestDb::create(None).await else {
+        return;
+    };
+    db.apply(214).await;
+    let tenant = TenantId::new(TENANT).unwrap();
+    let workflow = insert_workflow(&db.pool).await;
+    let first = execution(workflow, Some("u-starter"));
+    let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    repo.save_for_tenant(&tenant, &first).await.unwrap();
+    let child = || {
+        let mut run = execution(workflow, Some("u-starter"));
+        run.parent_execution_id = Some(first.id);
+        run
+    };
+    let save = |run: WorkflowExecution, at_most: u32| {
+        let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+        let (tenant, first) = (tenant.clone(), first.id);
+        tokio::spawn(async move {
+            repo.save_child_for_tenant(&tenant, first, &run, at_most)
+                .await
+                .unwrap()
+        })
+    };
+
+    let at_once: Vec<_> = (0..8).map(|_| save(child(), 3)).collect();
+    let mut answers = Vec::new();
+    for answer in at_once {
+        answers.push(answer.await.unwrap());
+    }
+    let of = |what: ChildSaved| answers.iter().filter(|a| **a == what).count();
+    assert_eq!((of(ChildSaved::Saved), of(ChildSaved::LimitReached)), (3, 5));
+    let recorded = || async {
+        let row = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM workflow_executions WHERE parent_execution_id = $1) AS runs, \
+             (SELECT child_runs FROM workflow_executions WHERE id = $1) AS counted",
+        )
+        .bind(first.id.0)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        (row.get::<i64, _>("runs"), row.get::<i32, _>("counted"))
+    };
+    assert_eq!(recorded().await, (3, 3));
+
+    // One child told of twice at the same moment takes one place.
+    let twice = child();
+    let told = [save(twice.clone(), 5), save(twice, 5)];
+    let mut answers = Vec::new();
+    for answer in told {
+        answers.push(answer.await.unwrap());
+    }
+    assert!(
+        answers.contains(&ChildSaved::Saved) && answers.contains(&ChildSaved::AlreadyThere),
+        "{answers:?}"
+    );
+    assert_eq!(recorded().await, (4, 4));
+
+    // A later save of the started run does not start the count again.
+    repo.save_for_tenant(&tenant, &first).await.unwrap();
+    assert_eq!(save(child(), 4).await.unwrap(), ChildSaved::LimitReached);
+    assert_eq!(recorded().await, (4, 4));
     db.remove().await;
 }
 

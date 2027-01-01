@@ -1338,6 +1338,8 @@ impl crate::domain::repository::WorkflowExecutionRepository
             stored.running_states = previous.running_states.clone();
             // A run stays on the edge host it was placed on (migration 158).
             stored.edge_id = previous.edge_id.or(stored.edge_id);
+            // The run that started it is never changed (migration 213).
+            stored.parent_execution_id = previous.parent_execution_id;
         }
         if matches!(
             stored.status,
@@ -1349,6 +1351,44 @@ impl crate::domain::repository::WorkflowExecutionRepository
         }
         tenant_executions.insert(execution.id, stored);
         Ok(())
+    }
+
+    async fn save_child_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+        first: crate::domain::execution::ExecutionId,
+        child: &crate::domain::workflow::WorkflowExecution,
+        at_most: u32,
+    ) -> Result<crate::domain::repository::ChildSaved, RepositoryError> {
+        use crate::domain::repository::ChildSaved;
+        let mut executions = self.executions.write().unwrap();
+        if executions.values().any(|runs| runs.contains_key(&child.id)) {
+            return Ok(ChildSaved::AlreadyThere);
+        }
+        let runs = executions.entry(tenant_id.clone()).or_default();
+        if !runs.contains_key(&first) {
+            return Err(RepositoryError::NotFound(format!(
+                "workflow execution {first}"
+            )));
+        }
+        let below = runs
+            .values()
+            .filter(|run| {
+                let mut above = run.parent_execution_id;
+                while let Some(id) = above {
+                    if id == first {
+                        return true;
+                    }
+                    above = runs.get(&id).and_then(|run| run.parent_execution_id);
+                }
+                false
+            })
+            .count();
+        if below >= at_most as usize {
+            return Ok(ChildSaved::LimitReached);
+        }
+        runs.insert(child.id, child.clone());
+        Ok(ChildSaved::Saved)
     }
 
     async fn add_running_state(
@@ -2291,6 +2331,7 @@ mod tests {
             initiating_user_sub: None,
             initiating_identity_kind: None,
             security_context_name: "aegis-system-operator".to_string(),
+            parent_execution_id: None,
             running_states: Vec::new(),
             edge_id: None,
         }
