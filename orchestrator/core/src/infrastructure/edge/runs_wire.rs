@@ -66,6 +66,9 @@ impl TryFrom<wire::SocketFrame> for Frame {
             Wire::Credit(bytes) => Act::Credit(bytes),
             Wire::Finish(_) => Act::Finish,
             Wire::Abort(_) => Act::Abort,
+            // One file of an ended container. This build orders no path of a
+            // container, so no edge has one to send.
+            Wire::OpenFile(_) => return Err("no file of a container was asked for".to_string()),
         };
         Ok(Self {
             connection: frame.connection,
@@ -86,6 +89,8 @@ impl From<FromEdge> for wire::FromEdge {
                 stderr: end.stderr.into_bytes(),
                 duration_ms: end.duration_ms,
                 error: end.error.unwrap_or_default(),
+                // This build's order asks for no path of the container.
+                files: Vec::new(),
             }),
         };
         Self {

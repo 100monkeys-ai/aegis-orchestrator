@@ -673,6 +673,15 @@ pub(crate) mod cortex_bearer_tests {
         ) -> Result<tonic::Response<TriggerPruningResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("not used by this test"))
         }
+        async fn remove_tenant(
+            &self,
+            _: tonic::Request<crate::infrastructure::aegis_cortex_proto::RemoveTenantRequest>,
+        ) -> Result<
+            tonic::Response<crate::infrastructure::aegis_cortex_proto::RemoveTenantResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("not used by this test"))
+        }
         async fn get_metrics(
             &self,
             _: tonic::Request<GetMetricsRequest>,

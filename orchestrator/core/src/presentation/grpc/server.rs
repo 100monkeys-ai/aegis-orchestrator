@@ -1486,6 +1486,9 @@ impl AegisRuntime for AegisRuntimeService {
                 cache_restored_key: output.files.restored_key.unwrap_or_default(),
                 cache_saved: output.files.cache_saved,
                 artifacts_kept: output.files.artifacts_kept,
+                network: Some(
+                    crate::infrastructure::network_layer::wire::summary_to_wire(output.network),
+                ),
             })),
             Err(error) => Err(container_step_status(error)),
         }

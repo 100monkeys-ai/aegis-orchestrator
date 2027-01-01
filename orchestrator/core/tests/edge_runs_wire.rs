@@ -299,6 +299,45 @@ fn a_message_that_cannot_be_read_is_refused() {
     assert!(ToEdge::try_from(wire::ToEdge { message }).is_err());
 }
 
+/// aegis-proto at the cut `proto-links-3` (aegis-architecture ITEM-457): an
+/// edge may open a connection that carries a file of an ended container, and
+/// name what became of each ordered path. This build orders no path, so it
+/// takes no such connection, and it reads an end that names files as any other.
+#[test]
+fn a_file_of_an_ended_container_is_not_taken() {
+    use wire::{from_edge, socket_frame};
+    let file = wire::SocketFrame {
+        connection: 1,
+        act: Some(socket_frame::Act::OpenFile(wire::OpenFile {
+            container_id: Uuid::new_v4().to_string(),
+            path: 0,
+        })),
+    };
+    let message = Some(from_edge::Message::Socket(file));
+    assert!(FromEdge::try_from(wire::FromEdge { message }).is_err());
+
+    let step = Uuid::new_v4();
+    let ended = wire::ContainerEnded {
+        container_id: step.to_string(),
+        files: vec![wire::EndedFile {
+            absent: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let message = Some(from_edge::Message::ContainerEnded(ended));
+    let read = FromEdge::try_from(wire::FromEdge { message });
+    let expected = FromEdge::ContainerEnded(ContainerEnd {
+        step,
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        duration_ms: 0,
+        error: None,
+    });
+    assert_eq!(read, Ok(expected));
+}
+
 /// ADR-117, Update of 2026-12-24: to open a run's stream a host signs the
 /// label, a zero byte and then the ticket, never the ticket alone.
 #[test]

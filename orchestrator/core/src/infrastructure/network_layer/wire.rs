@@ -6,6 +6,7 @@
 //! validation a manifest's goes through, so a sender can never pass a rule
 //! a manifest could not declare.
 
+use crate::domain::network_event::NetworkSummary;
 use crate::domain::network_policy::{
     EgressRuleSpec, EgressTarget, HostPattern, NetworkPolicy, NetworkPolicySpec, Protocol,
     SecretInjection, TlsMode,
@@ -124,6 +125,17 @@ pub fn policy_to_wire(policy: &NetworkPolicy) -> wire::NetworkPolicy {
     }
 }
 
+/// What the network layer carried and refused for a step's container, as the
+/// step's response carries it (AEGIS ADR-169 D11). It is the summary the
+/// step's output shows: no refused name in it holds one of the step's secrets.
+pub fn summary_to_wire(summary: NetworkSummary) -> wire::StepNetworkSummary {
+    wire::StepNetworkSummary {
+        allowed: summary.allowed,
+        denied: summary.denied,
+        denied_further: summary.denied_further,
+    }
+}
+
 /// The wire form of a domain policy as JSON, in the request's own field
 /// names with enums by name: what the Temporal worker sends on a step's
 /// request as it reads it, field for field (AEGIS ADR-169 D10, Batch 2).
@@ -176,4 +188,25 @@ pub fn policy_wire_json(policy: &NetworkPolicy) -> serde_json::Value {
         .map(|peer| json!({"service": peer.service, "ports": peer.ports}))
         .collect();
     json!({ "egress": egress, "peers": peers })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_to_wire;
+    use crate::domain::network_event::NetworkSummary;
+
+    /// AEGIS ADR-169 D11: a step's response says what the network layer
+    /// carried and refused for its container, field for field.
+    #[test]
+    fn a_steps_network_summary_goes_on_the_wire_field_for_field() {
+        let summary = NetworkSummary {
+            allowed: 3,
+            denied: vec!["example.com:443".to_string(), "example.org".to_string()],
+            denied_further: 2,
+        };
+        let sent = summary_to_wire(summary);
+        assert_eq!(sent.allowed, 3);
+        assert_eq!(sent.denied, ["example.com:443", "example.org"]);
+        assert_eq!(sent.denied_further, 2);
+    }
 }
