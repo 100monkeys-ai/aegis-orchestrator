@@ -144,8 +144,21 @@ impl OfferMailer for KeptMail {
     }
 }
 
+/// The service as every node builds it, with nothing switched.
+fn as_built(pool: &PgPool, mail: &Arc<KeptMail>, bus: &Arc<EventBus>) -> OwnershipTransferService {
+    OwnershipTransferService::new(
+        Arc::new(PgOwnershipOfferRepository::new(pool.clone())),
+        Arc::new(PgTeamRepository::new(pool.clone())),
+        Arc::new(PgMembershipRepository::new(pool.clone())),
+        Arc::new(PostgresBillingRepository::new(pool.clone())),
+        None,
+        Some(mail.clone()),
+        bus.clone(),
+    )
+}
+
 /// A team of `OWNER` with the members `HEIR` and `ADMIN`, in a database of
-/// its own.
+/// its own. Its `service` hands teams over.
 struct World {
     server: PgPool,
     name: String,
@@ -189,15 +202,7 @@ impl World {
         }
         let bus = Arc::new(EventBus::with_default_capacity());
         let mail = Arc::new(KeptMail::default());
-        let service = OwnershipTransferService::new(
-            Arc::new(PgOwnershipOfferRepository::new(pool.clone())),
-            Arc::new(PgTeamRepository::new(pool.clone())),
-            Arc::new(PgMembershipRepository::new(pool.clone())),
-            Arc::new(PostgresBillingRepository::new(pool.clone())),
-            None,
-            Some(mail.clone()),
-            bus.clone(),
-        );
+        let service = as_built(&pool, &mail, &bus).switched(true);
         Some(Self {
             server,
             name,
@@ -336,6 +341,48 @@ async fn subscription(pool: &PgPool, tenant: &str, tier: &str, status: &str) {
 async fn heir_has(world: &World, tier: &str, status: &str) {
     tenant(&world.pool, "u-heirsub").await;
     subscription(&world.pool, "u-heirsub", tier, status).await;
+}
+
+/// A node hands no team over unless that is switched on. An offer and an
+/// acceptance are refused, also of an offer that waits already and by a
+/// receiver who could pay: nobody is mailed, the team stays its owner's, and
+/// no bill is owed or told to Stripe.
+#[tokio::test]
+async fn as_built_no_team_is_handed_over_and_no_bill_changes() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    heir_has(&world, "business", "active").await;
+    world.offer().await;
+    let mailed = world.mail.mails.lock().unwrap().len();
+    let off = as_built(&world.pool, &world.mail, &world.bus);
+    let team = &world.team.id;
+
+    let offered = off.offer(team, OWNER, ADMIN).await;
+    assert!(
+        matches!(offered, Err(OwnershipError::NotAvailable)),
+        "{offered:?}"
+    );
+    let accepted = off.accept(team, HEIR).await;
+    assert!(
+        matches!(accepted, Err(OwnershipError::NotAvailable)),
+        "{accepted:?}"
+    );
+    for who in [OWNER, HEIR] {
+        let seen = off.view(team, who).await;
+        assert!(
+            matches!(seen, Err(OwnershipError::NotAvailable)),
+            "{who}: {seen:?}"
+        );
+    }
+
+    assert_eq!(world.mail.mails.lock().unwrap().len(), mailed);
+    assert_eq!(world.last_offer().await, OfferStatus::Pending);
+    world.assert_as_it_was("switched off").await;
+    let due = Utc::now() + Duration::seconds(5);
+    assert_eq!(world.drain().drain_once(due).await.unwrap().claimed, 0);
+    assert!(world.stripe.was_told_nothing());
+    world.remove().await;
 }
 
 /// T1, T2: the Owner alone offers, to another active member. The receiver is

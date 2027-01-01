@@ -8,6 +8,8 @@
 //! acceptance is one transaction. Stripe is told after it, by
 //! [`team_bill_outbox`](super::team_bill_outbox), so a fault there undoes
 //! nothing.
+//!
+//! Whether teams are handed over at all is [`HANDED_OVER`].
 
 use std::sync::Arc;
 
@@ -27,9 +29,17 @@ use crate::domain::tenant::TenantId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::repositories::BillingRepository;
 
+/// Whether teams are handed over. While this is `false` an offer and an
+/// acceptance are refused and no offer is shown, so no owner changes and no
+/// bill of a handover is ever owed. `true` switches all of it on; the web
+/// client follows what the server answers.
+pub const HANDED_OVER: bool = false;
+
 /// Why a handover's step was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum OwnershipError {
+    #[error("handing a team to another member is not available yet; nothing was changed")]
+    NotAvailable,
     #[error("only the team's owner can offer it or withdraw an offer")]
     NotOwner,
     #[error("no offer of this team waits for your answer")]
@@ -119,6 +129,8 @@ struct OwnPlan {
 }
 
 pub struct OwnershipTransferService {
+    /// [`HANDED_OVER`], unless a caller switched it.
+    on: bool,
     offers: Arc<dyn OwnershipOfferRepository>,
     teams: Arc<dyn TeamRepository>,
     memberships: Arc<dyn MembershipRepository>,
@@ -142,6 +154,7 @@ impl OwnershipTransferService {
         event_bus: Arc<EventBus>,
     ) -> Self {
         Self {
+            on: HANDED_OVER,
             offers,
             teams,
             memberships,
@@ -149,6 +162,19 @@ impl OwnershipTransferService {
             tiers,
             mailer,
             event_bus,
+        }
+    }
+
+    /// The same service with handovers switched on or off.
+    pub fn switched(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+
+    fn available(&self) -> Result<(), OwnershipError> {
+        match self.on {
+            true => Ok(()),
+            false => Err(OwnershipError::NotAvailable),
         }
     }
 
@@ -161,6 +187,7 @@ impl OwnershipTransferService {
         caller: &str,
         to_user_id: &str,
     ) -> Result<Offered, OwnershipError> {
+        self.available()?;
         let team = self.team_of_owner(team_id, caller).await?;
         active(&team)?;
         if to_user_id == caller
@@ -220,6 +247,7 @@ impl OwnershipTransferService {
         team_id: &TeamId,
         caller: &str,
     ) -> Result<OwnershipOffer, OwnershipError> {
+        self.available()?;
         let team = self.team(team_id).await?;
         active(&team)?;
         let mut offer = self.waiting_for(team_id, caller).await?;
@@ -260,6 +288,7 @@ impl OwnershipTransferService {
         team_id: &TeamId,
         caller: &str,
     ) -> Result<Option<OwnershipView>, OwnershipError> {
+        self.available()?;
         let team = self.team(team_id).await?;
         let now = Utc::now();
         self.lapse(now).await?;

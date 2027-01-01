@@ -76,6 +76,16 @@ async fn a_refusal_names_what_is_missing() {
     }
 }
 
+/// While no team is handed over, a person is told so in plain words.
+#[tokio::test]
+async fn a_handover_that_is_switched_off_is_said_to_be_not_available_yet() {
+    let (status, body) = told(OwnershipError::NotAvailable).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"], "handover_not_available");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("not available yet"), "{message}");
+}
+
 /// A fault of the store is a 500 that does not say how the store failed.
 #[tokio::test]
 async fn a_fault_of_the_store_is_not_told_in_its_words() {

@@ -14,7 +14,9 @@
 //!   receiver answers.
 //!
 //! A suspended team's requests never get here: the tenant middleware answers
-//! them 402.
+//! them 402. While no team is handed over, the offer, its acceptance and what
+//! is shown of it answer 503 `handover_not_available`, and the web client then
+//! offers no handover.
 
 use std::sync::Arc;
 
@@ -135,6 +137,7 @@ fn refused(status: StatusCode, error: &str, message: impl std::fmt::Display) -> 
 
 fn refusal(error: OwnershipError) -> Response {
     let (status, code) = match &error {
+        OwnershipError::NotAvailable => (StatusCode::SERVICE_UNAVAILABLE, "handover_not_available"),
         OwnershipError::NotOwner => (StatusCode::FORBIDDEN, "owner_only"),
         OwnershipError::NoOffer => (StatusCode::NOT_FOUND, "no_offer"),
         OwnershipError::NotAMember => (StatusCode::BAD_REQUEST, "not_a_member"),
