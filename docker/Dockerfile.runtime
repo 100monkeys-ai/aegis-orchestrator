@@ -122,9 +122,11 @@ ARG CONTAINER_RUNTIME_GID=989
 # volume mounts: an empty volume takes its owner from
 # this folder, so the runtime (uid 10000) can write there. The entrypoint
 # mends a volume that already has another owner.
+# /app/data is where the local stack mounts the runtime's own volume, which
+# holds the platform CA's key: with no folder here it would be root's.
 RUN groupadd -g ${CONTAINER_RUNTIME_GID} container-runtime || true && \
     useradd -m -u 10000 -G container-runtime aegis && \
-    mkdir -p /app/platform/temporal-worker && \
+    mkdir -p /app/data /app/platform/temporal-worker && \
     chown -R aegis:aegis /app && \
     chmod +x /usr/local/bin/runtime-entrypoint.sh
 

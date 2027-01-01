@@ -8,7 +8,12 @@
 # root: the runtime could not write to it, and the worker, finding no
 # certificate, never stayed up (zaru ITEM-1866).
 #
-# The entrypoint runs whole, with /app/platform moved to a scratch folder and
+# It gives aegis the folder of the runs' sockets, /run/aegis/nal, too. That one
+# is the host's, made by the container engine as root, and made again after a
+# restart of the machine, which empties /run: aegis could make no run's folder
+# in it, and every agent failed (aegis-architecture ITEM-710).
+#
+# The entrypoint runs whole, with both paths moved to a scratch folder and
 # the commands that need root replaced by ones that record their calls.
 
 setup() {
@@ -17,10 +22,13 @@ setup() {
   docker="$BATS_TEST_DIRNAME/../../docker"
   platform="$dir/platform"
   volume="$platform/temporal-worker"
+  # Not made here: a stack that mounts no such folder has none.
+  nal="$dir/run-aegis-nal"
   export CALLS="$dir/calls"
   : >"$CALLS"
   mkdir -p "$dir/bin" "$volume"
-  sed "s|/app/platform|$platform|g" "$docker/runtime-entrypoint.sh" >"$dir/entrypoint.sh"
+  sed -e "s|/app/platform|$platform|g" -e "s|/run/aegis/nal|$nal|g" \
+    "$docker/runtime-entrypoint.sh" >"$dir/entrypoint.sh"
   # aegis is AEGIS_UID:AEGIS_GID, and the entrypoint runs as RUN_UID.
   export AEGIS_UID=54321 AEGIS_GID=54321 RUN_UID=0
   cat >"$dir/bin/id" <<'SH'
@@ -35,7 +43,7 @@ SH
   cat >"$dir/bin/chown" <<'SH'
 #!/bin/sh
 echo "chown $*" >>"$CALLS"
-case "$*" in *temporal-worker*) exit "${CHOWN_STATUS:-0}" ;; esac
+case "$*" in *temporal-worker* | *run-aegis-nal*) exit "${CHOWN_STATUS:-0}" ;; esac
 SH
   # Asked to run `true`, it answers whether the container has the right.
   cat >"$dir/bin/setpriv" <<'SH'
@@ -108,6 +116,61 @@ platform_chowns() {
   [[ "$(tail -n 1 "$CALLS")" == *" setpriv "* ]]
 }
 
+# The recorded owner changes of the folder of the runs' sockets.
+nal_chowns() {
+  grep "^chown .*$nal" "$CALLS" || true
+}
+
+@test "the folder of the runs' sockets is given to aegis, again after the machine restarted" {
+  mkdir "$nal"
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [ "$(nal_chowns)" = "chown -h 54321:54321 $nal" ]
+  [[ "$(tail -n 1 "$CALLS")" == *" setpriv "* ]]
+
+  # /run is emptied, and the engine makes the folder again, as root.
+  rmdir "$nal"
+  mkdir "$nal"
+  : >"$CALLS"
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [ "$(nal_chowns)" = "chown -h 54321:54321 $nal" ]
+}
+
+@test "the folder of the runs' sockets is left alone when it is aegis's, a link, or not there" {
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$(nal_chowns)" ]
+
+  mkdir "$dir/outside"
+  ln -s "$dir/outside" "$nal"
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$(nal_chowns)" ]
+
+  rm "$nal"
+  mkdir "$nal"
+  AEGIS_UID="$(stat -c %u "$nal")"
+  AEGIS_GID="$(stat -c %g "$nal")"
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$(nal_chowns)" ]
+}
+
+@test "a folder of the runs' sockets that cannot be given is named, and the runtime still starts" {
+  mkdir "$nal"
+  export CHOWN_STATUS=1
+  run sh "$dir/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not give $nal"* ]]
+  [[ "$(tail -n 1 "$CALLS")" == *" setpriv "* ]]
+}
+
+@test "the local stack mounts the folder the entrypoint gives to aegis, at the host's path" {
+  grep -q '^      - /run/aegis/nal:/run/aegis/nal$' "$docker/../cli/templates/stack/docker-compose.yml"
+  grep -q '/run/aegis/nal' "$docker/runtime-entrypoint.sh"
+}
+
 # The runtime listens on 53 and on the ports a run's network rules name, in
 # its container's own network, where ports below 1024 are root's.
 @test "the runtime is aegis, with the right to listen below 1024 and no other" {
@@ -125,12 +188,17 @@ platform_chowns() {
   [[ "$output" == *"this container has no NET_BIND_SERVICE"* ]]
 }
 
-@test "every runtime image has the worker's volume folder, made before /app is given to aegis" {
+# A volume takes its owner from the image's folder it mounts over, and is
+# root's where the image has none. The local stack keeps the platform CA's key
+# in /app/data, and the runtime does not start when it cannot write it there.
+@test "every runtime image has the folders of the stack's volumes, made before /app is given to aegis" {
   for file in Dockerfile.runtime Dockerfile.runtime-slim; do
-    made="$(grep -n 'mkdir -p .*/app/platform/temporal-worker' "$docker/$file" | cut -d: -f1)"
     given="$(grep -n 'chown -R aegis:aegis /app ' "$docker/$file" | cut -d: -f1)"
-    [ -n "$made" ]
     [ -n "$given" ]
-    [ "$made" -lt "$given" ]
+    for folder in /app/data /app/platform/temporal-worker; do
+      made="$(grep -n "mkdir -p .*$folder " "$docker/$file" | cut -d: -f1)"
+      [ -n "$made" ]
+      [ "$made" -lt "$given" ]
+    done
   done
 }

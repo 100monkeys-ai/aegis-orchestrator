@@ -339,7 +339,9 @@ impl ConfigWizard {
 
     fn collect_advanced_config(&self, components: &SelectedComponents) -> Result<AdvancedConfig> {
         // Audit 002 §4.27: default bind is loopback. Operators must explicitly
-        // change this AND configure TLS to expose the daemon externally.
+        // change this AND configure TLS to expose the daemon externally. The
+        // stack's compose file opens it inside the runtime's container only
+        // (AEGIS_HOST), and publishes each port on the host's loopback.
         let defaults = AdvancedConfig {
             node_type: "hybrid".to_string(),
             bind_address: "127.0.0.1".to_string(),
@@ -1245,6 +1247,8 @@ impl ConfigWizard {
                 r#"
     metrics:
       enabled: true
+      # Inside the container; its port is published on the host's 127.0.0.1.
+      bind_address: "0.0.0.0"
       port: {port}
       path: "{path}""#,
                 port = config.advanced.metrics_port,
@@ -1308,6 +1312,8 @@ spec:
     orchestrator_url: "env:AEGIS_ORCHESTRATOR_URL"
     nfs_server_host: "env:AEGIS_NFS_HOST"
 
+  # The address the aegis CLI on this machine calls. In its container the
+  # runtime listens on AEGIS_HOST of docker-compose.yml in place of 127.0.0.1.
   network:
     bind_address: "{bind_address}"
     port: {api_port}
@@ -2269,8 +2275,8 @@ mod tests {
     }
 
     /// aegis-architecture ITEM-232: the stack `aegis init` writes (and
-    /// `aegis update` rewrites) publishes every port on the loopback, as the
-    /// daemon's own config binds it (`bind_address` 127.0.0.1).
+    /// `aegis update` rewrites) publishes every port on the loopback: inside
+    /// its container the runtime listens on every interface, without TLS.
     #[test]
     fn the_stack_template_publishes_every_port_on_the_loopback_only() {
         let compose: serde_yaml::Value =

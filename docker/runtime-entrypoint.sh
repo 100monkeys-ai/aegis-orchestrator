@@ -52,6 +52,26 @@ fi
 # Ensure FUSE mount directory is writable by aegis user
 chown aegis:aegis /tmp/aegis-fuse-mounts 2>/dev/null || true
 
+# Give folder $1 to aegis. One that is aegis's already is left as it is, and a
+# link is not followed. $2 says what comes of it when that cannot be done.
+give_to_aegis() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    return 0
+  fi
+  aegis_owner="$(id -u aegis):$(id -g aegis)"
+  owner="$(stat -c '%u:%g' "$1" 2>/dev/null || echo unknown)"
+  if [ "$owner" = "$aegis_owner" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "runtime-entrypoint: not started as root, so $1 (owner $owner) cannot be given to aegis ($aegis_owner): $2" >&2
+  elif chown -h "$aegis_owner" "$1"; then
+    echo "runtime-entrypoint: $1 (owner $owner) now belongs to aegis ($aegis_owner)" >&2
+  else
+    echo "runtime-entrypoint: could not give $1 (owner $owner) to aegis ($aegis_owner): $2" >&2
+  fi
+}
+
 # Each folder of /app/platform is one platform service's volume, where the
 # runtime writes that service's certificate as aegis (AEGIS ADR-171 U3). A
 # volume another image's container mounted first, as the temporal worker's
@@ -64,25 +84,17 @@ give_platform_volumes() {
     echo "runtime-entrypoint: /app/platform is a link, so no platform volume is given to aegis" >&2
     return 0
   fi
-  aegis_owner="$(id -u aegis):$(id -g aegis)"
   for volume in /app/platform/*; do
-    if [ -L "$volume" ] || [ ! -d "$volume" ]; then
-      continue
-    fi
-    owner="$(stat -c '%u:%g' "$volume" 2>/dev/null || echo unknown)"
-    if [ "$owner" = "$aegis_owner" ]; then
-      continue
-    fi
-    if [ "$(id -u)" -ne 0 ]; then
-      echo "runtime-entrypoint: not started as root, so $volume (owner $owner) cannot be given to aegis ($aegis_owner): its service gets no certificate" >&2
-    elif chown -h "$aegis_owner" "$volume"; then
-      echo "runtime-entrypoint: $volume (owner $owner) now belongs to aegis ($aegis_owner)" >&2
-    else
-      echo "runtime-entrypoint: could not give $volume (owner $owner) to aegis ($aegis_owner): its service gets no certificate" >&2
-    fi
+    give_to_aegis "$volume" "its service gets no certificate"
   done
 }
 give_platform_volumes
+
+# The local stack mounts the host's folder for the runs' sockets here, at the
+# same path (spec.network_layer.attach.sidecar.run_root). The container engine
+# makes it as root, and again after a restart of the machine, which empties
+# /run; the runtime makes each run's folder in it as aegis.
+give_to_aegis /run/aegis/nal "no agent and no container step can start"
 
 # Run the runtime in the foreground as aegis, as tini's own child: tini's
 # signals reach it directly, and it has the whole stop time to end in.

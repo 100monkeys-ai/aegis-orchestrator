@@ -142,6 +142,13 @@ services:
       # The log level is spec.observability.logging.level of
       # aegis-config.yaml; a RUST_LOG set here would go before it.
       - AEGIS_CONFIG_PATH=/app/aegis-config.yaml
+      # Listen on the container's own network, where the other services and the
+      # ports published below reach it. In aegis-config.yaml bind_address stays
+      # 127.0.0.1, the address the aegis CLI on the host calls. There is no TLS
+      # here, which the runtime has to be told is meant: keep every published
+      # port on 127.0.0.1, because this stack asks nobody to sign in.
+      - AEGIS_HOST=0.0.0.0
+      - AEGIS_NETWORK_ALLOW_INSECURE_BIND=true
       # -----------------------------------------------------------------------
       # Environment variables below are referenced by aegis-config.yaml via
       # the "env:VAR_NAME" syntax. The actual service configuration (database,
@@ -192,6 +199,8 @@ services:
       - ./local-volumes:/tmp/aegis-volumes
       # Each run's network layer sockets, which its sidecar mounts too: the
       # same path here as on the host (spec.network_layer.attach.sidecar).
+      # Docker makes the folder as root, again after a restart of the machine;
+      # the image's entrypoint gives it to the runtime's user at each start.
       - /run/aegis/nal:/run/aegis/nal
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8088/health"]
