@@ -472,19 +472,17 @@ impl StandardStartWorkflowExecutionUseCase {
         let Some(tenants) = self.tenants.get() else {
             return Ok(());
         };
-        let tenant = tenants
-            .find_by_slug(tenant_id)
-            .await
-            .context("The workspace's status could not be read, so the run was not started")?;
-        match tenant.map(|tenant| tenant.status) {
-            Some(crate::domain::tenancy::TenantStatus::Suspended) => {
-                Err(crate::domain::execution::ExecutionError::Refused(
-                    crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
-                )
-                .into())
-            }
-            _ => Ok(()),
+        let suspended =
+            crate::application::tenant_standing::is_suspended_now(tenants.as_ref(), tenant_id)
+                .await
+                .context("The workspace's status could not be read, so the run was not started")?;
+        if suspended {
+            return Err(crate::domain::execution::ExecutionError::Refused(
+                crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
+            )
+            .into());
         }
+        Ok(())
     }
 
     /// Place a run whose steps name a runner through `places` (DEC-117 clause

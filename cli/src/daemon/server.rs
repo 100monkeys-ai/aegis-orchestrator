@@ -2770,6 +2770,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
     }
 
+    if let Some(pool) = db_pool.as_ref() {
+        temporal_event_listener.set_tenants(Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(pool.clone()),
+        ));
+    }
+
     // AEGIS ADR-169 D5: a run's start event says what its presets stood for.
     if let Some(layer) = &config.spec.network_layer {
         use aegis_orchestrator_core::domain::network_policy::PresetCatalog;
@@ -8221,6 +8227,15 @@ models:
     fn the_daemon_gives_the_listener_the_limits_on_runs() {
         let source = include_str!("server.rs");
         let wiring = concat!("temporal_event_listener", ".set_run_charges(");
+        assert_eq!(source.matches(wiring).count(), 1);
+    }
+
+    /// ADR-073 §6: a child run is a start like any other, so the daemon gives
+    /// the listener the registry of tenants, read from its own source.
+    #[test]
+    fn the_daemon_gives_the_listener_the_tenants() {
+        let source = include_str!("server.rs");
+        let wiring = concat!("temporal_event_listener", ".set_tenants(");
         assert_eq!(source.matches(wiring).count(), 1);
     }
 

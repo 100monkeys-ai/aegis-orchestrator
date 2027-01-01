@@ -9,7 +9,8 @@
 //! workload with the claims its token signed, the security context, and the
 //! profile, contexts and lane that bound it. The event only names the child's
 //! id and its workflow. The child counts against the limits on workflow runs
-//! as a run that its person starts does (ADR-065, Update of 2027-01-01).
+//! as a run that its person starts does (ADR-065, Update of 2027-01-01), and
+//! like any start it is refused in a suspended workspace (ADR-073 §6).
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use chrono::Utc;
 
 use crate::application::execution::rate_limited_person;
 use crate::application::start_workflow_execution::{RunCharges, StartCharge};
+use crate::application::tenant_standing::is_suspended_now;
 use crate::domain::deploy_environment::RunOrigin;
 use crate::domain::execution::{
     ExecutionId, ExecutionStatus, ProfileChain, CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY,
@@ -29,8 +31,9 @@ use crate::domain::iam::UserIdentity;
 use crate::domain::proposed_run::{carries_lane_code, lane_named, HeldRun};
 use crate::domain::rate_limit::RateLimitExceeded;
 use crate::domain::repository::{
-    ArchivedTarget, ChildSaved, WorkflowExecutionRepository, WorkflowRepository,
+    ArchivedTarget, ChildSaved, TenantRepository, WorkflowExecutionRepository, WorkflowRepository,
 };
+use crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{
     Blackboard, InputChooser, Workflow, WorkflowExecution, WorkflowId, WorkflowScope,
@@ -77,12 +80,15 @@ impl SubworkflowRuns {
     /// when the parent may not start it, or its limit on runs is used up.
     /// The child is charged through `charges` once it may start, and costs
     /// nothing when it is not recorded; without `charges` nothing is counted.
+    /// Its workspace's status is read in `tenants`; without them, as on a node
+    /// with no database, no workspace is suspended.
     pub async fn record(
         &self,
         parent: ExecutionId,
         child: ExecutionId,
         workflow_id: WorkflowId,
         charges: Option<&RunCharges>,
+        tenants: Option<&dyn TenantRepository>,
     ) -> Result<()> {
         let tenant = self
             .owner(parent)
@@ -102,6 +108,14 @@ impl SubworkflowRuns {
             ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
         ) {
             return Err(refused("A run that has ended starts no sub-workflow."));
+        }
+        if let Some(tenants) = tenants {
+            let suspended = is_suspended_now(tenants, &tenant).await.context(
+                "The workspace's status could not be read, so the sub-workflow was not started",
+            )?;
+            if suspended {
+                return Err(refused(TENANT_SUSPENDED_MESSAGE));
+            }
         }
         // Such a run is checked against its own workflow only (Carbon Forge
         // ADR-0217 D2.4).

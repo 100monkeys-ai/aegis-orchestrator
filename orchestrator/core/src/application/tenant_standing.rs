@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use super::request_context_cache::TeamAccessCache;
-use crate::domain::repository::TenantRepository;
+use crate::domain::repository::{RepositoryError, TenantRepository};
 use crate::domain::tenancy::TenantStatus;
 use crate::domain::tenant::TenantId;
 
@@ -25,6 +25,16 @@ pub enum TenantRefusal {
     /// The registry could not be read: never answered as if the tenant were
     /// open.
     Unread,
+}
+
+/// Whether `tenant_id` is suspended, read from the registry now: what each
+/// start of a run asks.
+pub async fn is_suspended_now(
+    tenants: &dyn TenantRepository,
+    tenant_id: &TenantId,
+) -> Result<bool, RepositoryError> {
+    let tenant = tenants.find_by_slug(tenant_id).await?;
+    Ok(tenant.is_some_and(|tenant| tenant.status == TenantStatus::Suspended))
 }
 
 /// The tenant registry, and which tenants were found open a moment ago.

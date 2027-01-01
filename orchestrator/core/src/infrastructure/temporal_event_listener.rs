@@ -765,6 +765,9 @@ pub struct TemporalEventListener {
     /// What each child run is charged through (ADR-072); unset, as on a node
     /// that limits no runs, none is counted.
     run_charges: std::sync::OnceLock<RunCharges>,
+    /// The registry a child run's start reads its tenant's status in (ADR-073
+    /// §6); unset, as on a node with no database, no tenant is suspended.
+    tenants: std::sync::OnceLock<Arc<dyn crate::domain::repository::TenantRepository>>,
 }
 
 impl TemporalEventListener {
@@ -779,7 +782,14 @@ impl TemporalEventListener {
             network_presets: std::sync::OnceLock::new(),
             subworkflows: std::sync::OnceLock::new(),
             run_charges: std::sync::OnceLock::new(),
+            tenants: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Start no child run in a tenant that `tenants` holds as suspended.
+    /// Wired once at startup; a second call is ignored.
+    pub fn set_tenants(&self, tenants: Arc<dyn crate::domain::repository::TenantRepository>) {
+        let _ = self.tenants.set(tenants);
     }
 
     /// Charge each child run through `charges`, as the run a person starts is.
@@ -824,6 +834,7 @@ impl TemporalEventListener {
                 child_execution_id,
                 child_workflow_id,
                 self.run_charges.get(),
+                self.tenants.get().map(|tenants| tenants.as_ref()),
             )
             .await
     }

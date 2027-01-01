@@ -6,7 +6,8 @@
 //! and the child acts for the same person within the same limits. Runs nest
 //! at most three deep, counted from the records, and a run that nothing else
 //! started has at most [`MAX_CHILD_RUNS`] below it (aa ITEM-537). Each child
-//! counts against the limits on workflow runs as a run a person starts does.
+//! counts against the limits on workflow runs as a run a person starts does,
+//! and none starts in a suspended workspace (ADR-073 §6).
 
 use aegis_orchestrator_core::application::execution_events::{
     Applied, ExecutionEventIntake, IntakeError,
@@ -20,8 +21,9 @@ use aegis_orchestrator_core::domain::rate_limit::{
     RateLimitPolicyResolver, RateLimitResourceType, RateLimitScope, RateLimitWindow,
 };
 use aegis_orchestrator_core::domain::repository::{
-    WorkflowExecutionRepository, WorkflowRepository,
+    RepositoryError, TenantRepository, WorkflowExecutionRepository, WorkflowRepository,
 };
+use aegis_orchestrator_core::domain::tenancy::{Tenant, TenantStatus};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     InputChooser, StateKind, StateName, Workflow, WorkflowExecution, WorkflowMetadata,
@@ -211,7 +213,43 @@ impl RateLimitEnforcer for Hour {
     }
 }
 
+/// The registry of tenants: every one is open until `suspended` is set, and
+/// none can be read while `unread` is.
+#[derive(Default)]
+struct Registry {
+    suspended: AtomicBool,
+    unread: AtomicBool,
+}
+
+#[async_trait]
+impl TenantRepository for Registry {
+    async fn find_by_slug(&self, slug: &TenantId) -> Result<Option<Tenant>, RepositoryError> {
+        if self.unread.load(Ordering::SeqCst) {
+            return Err(RepositoryError::Database("no answer".to_string()));
+        }
+        let name = slug.as_str().to_string();
+        let mut tenant = Tenant::new(slug.clone(), name.clone(), name.clone(), name);
+        if self.suspended.load(Ordering::SeqCst) {
+            tenant.suspend();
+        }
+        Ok(Some(tenant))
+    }
+
+    async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
+    async fn insert(&self, _: &Tenant) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
+    async fn update_status(&self, _: &TenantId, _: &TenantStatus) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
 struct Fixture {
+    registry: Arc<Registry>,
     runs: Arc<InMemoryWorkflowExecutionRepository>,
     workflows: Arc<InMemoryWorkflowRepository>,
     bus: Arc<EventBus>,
@@ -272,6 +310,8 @@ impl Fixture {
         let bus = Arc::new(EventBus::new(64));
         let listener = Arc::new(TemporalEventListener::new(bus.clone(), runs.clone()));
         listener.set_workflows(workflows.clone());
+        let registry = Arc::new(Registry::default());
+        listener.set_tenants(registry.clone());
         if let Some(hour) = hour {
             listener.set_run_charges(RunCharges::new(hour.clone(), hour));
         }
@@ -282,6 +322,7 @@ impl Fixture {
             bus.clone(),
         );
         Self {
+            registry,
             runs,
             workflows,
             bus,
@@ -1171,6 +1212,53 @@ async fn a_child_whose_limit_cannot_be_counted_is_asked_for_again() {
     assert!(f.run(child).await.is_none());
 
     hour.broken.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.starts(f.root, 1, child, &f.child).await,
+        Ok(Applied::First)
+    );
+    assert_eq!(hour.counts(), (1, 1));
+}
+
+/// In a suspended workspace a run that is still under way starts no child, and
+/// the refused child costs nothing. Once the workspace is open again the next
+/// one starts.
+#[tokio::test]
+async fn a_child_is_not_started_in_a_suspended_workspace() {
+    let hour = Hour::of(10);
+    let f = Fixture::charged_to(&hour).await;
+    let before = ExecutionId::new();
+    f.starts(f.root, 1, before, &f.child).await.unwrap();
+
+    f.registry.suspended.store(true, Ordering::SeqCst);
+    let refused = ExecutionId::new();
+    let sentence = refusal(f.starts(f.root, 2, refused, &f.child).await);
+    assert!(sentence.contains("suspended"), "{sentence}");
+    assert!(f.run(refused).await.is_none(), "nothing is recorded");
+    assert_eq!(hour.counts(), (1, 1), "a refused child costs nothing");
+    // One that is on record already is no new start.
+    f.starts(f.root, 3, before, &f.child).await.unwrap();
+
+    f.registry.suspended.store(false, Ordering::SeqCst);
+    let after = ExecutionId::new();
+    f.starts(f.root, 4, after, &f.child).await.unwrap();
+    assert!(f.run(after).await.is_some());
+    assert_eq!(hour.counts(), (2, 2));
+}
+
+/// A status that cannot be read starts nothing and refuses nothing for good:
+/// the worker tells of the child again.
+#[tokio::test]
+async fn a_child_whose_workspaces_status_cannot_be_read_is_asked_for_again() {
+    let hour = Hour::of(10);
+    let f = Fixture::charged_to(&hour).await;
+    let child = ExecutionId::new();
+    f.registry.unread.store(true, Ordering::SeqCst);
+    let answer = f.starts(f.root, 1, child, &f.child).await;
+    assert!(matches!(answer, Err(IntakeError::Store(_))), "{answer:?}");
+    assert!(f.run(child).await.is_none());
+    assert_eq!(hour.counts(), (0, 0));
+
+    f.registry.unread.store(false, Ordering::SeqCst);
     assert_eq!(
         f.starts(f.root, 1, child, &f.child).await,
         Ok(Applied::First)
