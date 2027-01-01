@@ -29,7 +29,7 @@ use clap::Args;
 use colored::Colorize;
 
 use super::init::compose::ComposeRunner;
-use super::init::download::fetch_stack;
+use super::init::download::{fetch_stack, publish_node_ports};
 use crate::output::{structured_output_unsupported, OutputFormat};
 
 #[derive(Args)]
@@ -329,7 +329,35 @@ fn load_stack_env(dir: &Path) {
     }
 }
 
+/// The metrics and the cluster port that the stack's own `aegis-config.yaml`
+/// switches on: the file the compose file mounts into the runtime, whatever
+/// configuration the command itself was given. A stack without the file has
+/// neither; one that cannot be read is an error, so that no port is lost
+/// without a word.
+fn configured_node_ports(dir: &Path) -> Result<(Option<u16>, Option<u16>)> {
+    let path = dir.join("aegis-config.yaml");
+    if !path.exists() {
+        return Ok((None, None));
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let spec = NodeConfigManifest::from_yaml_str(&text)
+        .with_context(|| format!("Failed to parse {}", path.display()))?
+        .spec;
+    let metrics_port = spec
+        .observability
+        .and_then(|observability| observability.metrics)
+        .filter(|metrics| metrics.enabled)
+        .map(|metrics| metrics.port);
+    let cluster_port = spec
+        .cluster
+        .filter(|cluster| cluster.enabled)
+        .map(|cluster| cluster.cluster_grpc_port);
+    Ok((metrics_port, cluster_port))
+}
+
 pub(crate) async fn refresh_compose(dir: &Path, image_tag: &str, dry_run: bool) -> Result<()> {
+    let (metrics_port, cluster_port) = configured_node_ports(dir)?;
     let stack = fetch_stack(image_tag).await?;
     if dry_run {
         println!(
@@ -338,7 +366,8 @@ pub(crate) async fn refresh_compose(dir: &Path, image_tag: &str, dry_run: bool) 
             image_tag
         );
     } else {
-        std::fs::write(dir.join("docker-compose.yml"), &stack.docker_compose)
+        let compose = publish_node_ports(&stack.docker_compose, metrics_port, cluster_port);
+        std::fs::write(dir.join("docker-compose.yml"), compose)
             .context("Failed to rewrite docker-compose.yml")?;
         println!("  {} docker-compose.yml updated", "✓".green());
     }
@@ -453,6 +482,141 @@ mod tests {
         let updated =
             NodeConfigManifest::from_yaml_file(&config_path).expect("load updated config");
         assert_eq!(updated.spec.image_tag.as_deref(), Some("new-tag"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Write a stack into `dir` as `aegis init --yes` does.
+    async fn init_stack(dir: &Path) {
+        use crate::commands::init::components::{LlmChoice, SelectedComponents};
+        use crate::commands::init::configure::ConfigWizard;
+
+        let stack = fetch_stack("old-tag").await.expect("the stack files");
+        let components = SelectedComponents {
+            temporal: true,
+            storage: false,
+            seal_gateway: false,
+            ollama_llm: true,
+            observability: false,
+            llm: LlmChoice::Ollama,
+        };
+        ConfigWizard::new(true, dir.to_path_buf(), None)
+            .configure(
+                "old-tag",
+                &components,
+                &stack.docker_compose,
+                &stack.runtime_registry,
+                &stack.seal_gateway_config,
+            )
+            .expect("the stack is written");
+    }
+
+    /// Change the stack's `aegis-config.yaml`.
+    fn edit_config(dir: &Path, edit: impl FnOnce(&mut serde_yaml::Value)) {
+        let path = dir.join("aegis-config.yaml");
+        let text = fs::read_to_string(&path).expect("read the configuration");
+        let mut config = serde_yaml::from_str(&text).expect("the configuration parses");
+        edit(&mut config);
+        let text = serde_yaml::to_string(&config).expect("the configuration serializes");
+        fs::write(&path, text).expect("write the configuration");
+    }
+
+    /// The ports the stack's compose file publishes for the runtime.
+    fn runtime_ports(dir: &Path) -> Vec<String> {
+        let text = fs::read_to_string(dir.join("docker-compose.yml")).expect("read compose");
+        let compose: serde_yaml::Value = serde_yaml::from_str(&text).expect("compose parses");
+        compose["services"]["aegis-runtime"]["ports"]
+            .as_sequence()
+            .expect("the runtime publishes ports")
+            .iter()
+            .map(|port| port.as_str().expect("a quoted port").to_string())
+            .collect()
+    }
+
+    // aegis-architecture ITEM-712: `aegis up` and `aegis update` write the
+    // compose file anew, and the stack keeps the ports it published.
+
+    #[tokio::test]
+    async fn a_refreshed_stack_publishes_the_ports_init_published() {
+        let dir = temp_dir();
+        init_stack(&dir).await;
+        let written_by_init = runtime_ports(&dir);
+        assert!(
+            written_by_init.contains(&"127.0.0.1:9091:9091".to_string()),
+            "{written_by_init:?}"
+        );
+
+        refresh_compose(&dir, "new-tag", false)
+            .await
+            .expect("refresh compose");
+        assert_eq!(runtime_ports(&dir), written_by_init);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_stack_publishes_the_metrics_and_cluster_ports_of_its_configuration() {
+        let dir = temp_dir();
+        init_stack(&dir).await;
+        edit_config(&dir, |config| {
+            config["spec"]["observability"]["metrics"]["port"] = 9191.into();
+            config["spec"]["cluster"] =
+                serde_yaml::from_str("{enabled: true, role: hybrid, cluster_grpc_port: 50156}")
+                    .expect("a cluster block");
+        });
+
+        refresh_compose(&dir, "new-tag", false)
+            .await
+            .expect("refresh compose");
+        let ports = runtime_ports(&dir);
+        assert!(
+            ports.contains(&"127.0.0.1:9191:9191".to_string()),
+            "{ports:?}"
+        );
+        assert!(ports.contains(&"50156:50156".to_string()), "{ports:?}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_stack_publishes_no_port_its_configuration_has_switched_off() {
+        let dir = temp_dir();
+        init_stack(&dir).await;
+        edit_config(&dir, |config| {
+            config["spec"]["observability"]["metrics"]["enabled"] = false.into();
+        });
+
+        refresh_compose(&dir, "new-tag", false)
+            .await
+            .expect("refresh compose");
+        let ports = runtime_ports(&dir);
+        assert!(
+            !ports.iter().any(|port| port.ends_with(":9091")),
+            "{ports:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_configuration_that_cannot_be_read_leaves_the_compose_file_as_it_was() {
+        let dir = temp_dir();
+        init_stack(&dir).await;
+        let compose_path = dir.join("docker-compose.yml");
+        let before = fs::read_to_string(&compose_path).expect("read compose");
+        fs::write(dir.join("aegis-config.yaml"), "spec: [").expect("break the configuration");
+
+        let refused = refresh_compose(&dir, "new-tag", false)
+            .await
+            .expect_err("its ports are not known");
+        assert!(
+            format!("{refused:#}").contains("aegis-config.yaml"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&compose_path).expect("read compose"),
+            before
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

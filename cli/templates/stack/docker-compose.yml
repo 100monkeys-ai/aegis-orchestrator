@@ -155,14 +155,14 @@ services:
       # temporal, cortex) lives in aegis-config.yaml — NOT here.
       # -----------------------------------------------------------------------
       # Database connection URL (referenced by spec.database.url)
-      - AEGIS_DATABASE_URL=postgresql://aegis:aegis@postgres:5432/aegis
+      - AEGIS_DATABASE_URL=${AEGIS_DATABASE_URL:-postgresql://aegis:aegis@postgres:5432/aegis}
       # The network git steps run on (referenced by spec.storage.git.step_network)
       - AEGIS_CONTAINER_NETWORK=${AEGIS_CONTAINER_NETWORK:-aegis-network}
       # Agent bootstrap orchestrator callback URL (referenced by spec.runtime.orchestrator_url)
       - AEGIS_ORCHESTRATOR_URL=${AEGIS_ORCHESTRATOR_URL:-http://aegis-runtime:8088}
-      # NFS Server hostname for volume mounts (accessed by the Docker daemon on the host, not the container network).
-      # See .env.example for platform-specific values.
-      # - AEGIS_NFS_HOST=${AEGIS_NFS_HOST}
+      # NFS Server hostname for volume mounts (accessed by the Docker daemon on the host, not the container network;
+      # referenced by spec.runtime.nfs_server_host). See .env for platform-specific values.
+      - AEGIS_NFS_HOST=${AEGIS_NFS_HOST:-127.0.0.1}
       # Keep agent container after execution (for debugging)
       - AEGIS_KEEP_CONTAINER=${AEGIS_KEEP_CONTAINER:-false}
       # Orchestrator SEAL token signing key (PEM with \n escapes from .env)
@@ -173,14 +173,22 @@ services:
       - AEGIS_SEAL_PREVIOUS_PRIVATE_KEY=${AEGIS_SEAL_PREVIOUS_PRIVATE_KEY:-}
       # Local-host storage mount point — must match the bind-mount target below
       - AEGIS_LOCAL_HOST_MOUNT_POINT=/tmp/aegis-volumes
-      # LLM provider API keys (referenced by spec.llm_providers[*].api_key)
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # LLM provider API keys (referenced by spec.llm_providers[*].api_key):
+      # one for each provider `aegis init` offers, empty when .env has none
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_COMPATIBLE_API_KEY=${OPENAI_COMPATIBLE_API_KEY:-}
+      # SEAL tooling gateway's gRPC address (referenced by spec.seal_gateway.url)
+      - SEAL_GATEWAY_URL=${SEAL_GATEWAY_URL:-http://aegis-seal-gateway:50055}
       # OpenBao Secret ID for AppRole authentication (referenced by spec.openbao.approle)
       - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-test-secret-id}
       # OTLP External Logging (ADR-057)
       - AEGIS_OTLP_ENDPOINT=${AEGIS_OTLP_ENDPOINT}
       # Cluster gRPC Port (ADR-059)
       - AEGIS_CLUSTER_PORT=${AEGIS_CLUSTER_PORT:-50056}
+      # Cluster enrolment token (referenced by spec.cluster.controller.token)
+      - AEGIS_CLUSTER_TOKEN=${AEGIS_CLUSTER_TOKEN:-}
     ports:
       - "127.0.0.1:8088:8088"   # AEGIS HTTP API
       - "127.0.0.1:50051:50051" # gRPC for worker activities

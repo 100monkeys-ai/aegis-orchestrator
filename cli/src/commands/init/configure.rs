@@ -23,6 +23,7 @@ use rsa::RsaPrivateKey;
 use uuid::Uuid;
 
 use super::components::{LlmChoice, SelectedComponents};
+use super::download::publish_node_ports;
 use crate::commands::private_file::write_private;
 
 /// The resolved configuration values collected during the wizard.
@@ -288,30 +289,14 @@ impl ConfigWizard {
         let aegis_config_content = self.render_aegis_config(&node_config, components, tag);
         let env_content = self.render_env(&node_config, components)?;
 
-        let metrics_port_expose = if node_config.advanced.enable_metrics {
-            // On the loopback, as every port in the template (ITEM-232).
-            format!(
-                "- \"127.0.0.1:{port}:{port}\"",
-                port = node_config.advanced.metrics_port
-            )
-        } else {
-            String::new()
-        };
-        let compose_content =
-            compose_content.replace("# {{AEGIS_METRICS_PORT_EXPOSE}}", &metrics_port_expose);
-
-        // The cluster port (ADR-059) stays on every interface: other nodes
-        // dial it, and only when the operator enables clustering.
-        let cluster_port_expose = if node_config.advanced.enable_cluster {
-            format!(
-                "- \"{port}:{port}\"",
-                port = node_config.advanced.cluster_grpc_port
-            )
-        } else {
-            String::new()
-        };
-        let compose_content =
-            compose_content.replace("# {{AEGIS_CLUSTER_PORT_EXPOSE}}", &cluster_port_expose);
+        let advanced = &node_config.advanced;
+        let compose_content = publish_node_ports(
+            compose_content,
+            advanced.enable_metrics.then_some(advanced.metrics_port),
+            advanced
+                .enable_cluster
+                .then_some(advanced.cluster_grpc_port),
+        );
 
         std::fs::write(&config_path, &aegis_config_content)
             .with_context(|| format!("Failed to write {}", config_path.display()))?;
@@ -2029,6 +2014,85 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e}\n{rendered}"));
             assert!(unread.is_empty(), "{unread:?}");
         }
+    }
+
+    /// Every variable a text value of `value` names as `env:NAME`.
+    fn env_references(value: &serde_yaml::Value, out: &mut std::collections::BTreeSet<String>) {
+        match value {
+            serde_yaml::Value::String(text) => {
+                if let Some(name) = text.strip_prefix("env:") {
+                    out.insert(name.to_string());
+                }
+            }
+            serde_yaml::Value::Mapping(map) => map.values().for_each(|v| env_references(v, out)),
+            serde_yaml::Value::Sequence(seq) => seq.iter().for_each(|v| env_references(v, out)),
+            _ => {}
+        }
+    }
+
+    /// aegis-architecture ITEM-712: a variable that the written configuration
+    /// names resolves inside the runtime's container only when the compose
+    /// file hands it over from `.env`.
+    #[test]
+    fn the_runtime_is_given_every_variable_the_configuration_names() {
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../templates/stack/docker-compose.yml"))
+                .expect("the compose template parses");
+        let given: std::collections::BTreeMap<&str, &str> = compose["services"]["aegis-runtime"]
+            ["environment"]
+            .as_sequence()
+            .expect("the runtime has an environment")
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .and_then(|entry| entry.split_once('='))
+                    .expect("NAME=value")
+            })
+            .collect();
+
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let mut named = std::collections::BTreeSet::new();
+        for llm in [
+            LlmChoice::Ollama,
+            LlmChoice::OpenAI,
+            LlmChoice::Anthropic,
+            LlmChoice::Gemini,
+            LlmChoice::OpenAICompatible,
+        ] {
+            for everything in [false, true] {
+                let mut config = alias_test_config(everything);
+                config.advanced.enable_otlp_logging = everything;
+                config.advanced.enable_cluster = everything;
+                let components = SelectedComponents {
+                    temporal: everything,
+                    storage: everything,
+                    seal_gateway: everything,
+                    ollama_llm: false,
+                    observability: everything,
+                    llm: llm.clone(),
+                };
+                let rendered = wizard.render_aegis_config(&config, &components, "test-tag");
+                let doc: serde_yaml::Value =
+                    serde_yaml::from_str(&rendered).expect("rendered configuration parses");
+                env_references(&doc, &mut named);
+            }
+        }
+        assert!(named.contains("OPENAI_COMPATIBLE_API_KEY"), "{named:?}");
+
+        let missing: Vec<_> = named
+            .iter()
+            .filter(|name| {
+                !given.get(name.as_str()).is_some_and(|value| {
+                    value.starts_with(&format!("${{{name}}}"))
+                        || value.starts_with(&format!("${{{name}:-"))
+                })
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the compose file does not hand these on from .env: {missing:?}"
+        );
     }
 
     /// The stack `aegis init` renders runs the platform listener (AEGIS
