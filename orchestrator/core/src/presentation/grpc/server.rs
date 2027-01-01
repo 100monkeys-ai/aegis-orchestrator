@@ -757,6 +757,36 @@ impl AegisRuntime for AegisRuntimeService {
             ));
         }
 
+        // An id the request names is read, or the call is refused: text that
+        // is no id is never taken as none, so the run, the workspace and each
+        // attachment the caller named are the ones the agent starts with
+        // (aegis-architecture ITEM-632). Read before anything is looked up.
+        let workflow_execution_id =
+            parse_optional_wf_id(req.workflow_execution_id.as_deref().unwrap_or_default())?;
+        let workspace_volume_id = req
+            .workspace_volume_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| parse_uuid_field(id, "workspace_volume_id"))
+            .transpose()?
+            .map(crate::domain::shared_kernel::VolumeId);
+        let mut attachments = Vec::with_capacity(req.attachments.len());
+        for a in &req.attachments {
+            let volume_uuid = parse_uuid_field(&a.volume_id, "AttachmentRef.volume_id")?;
+            // Reject negative size loudly: silent coercion to 0 hides client
+            // bugs.
+            let size = u64::try_from(a.size)
+                .map_err(|_| Status::invalid_argument("AttachmentRef.size must be non-negative"))?;
+            attachments.push(crate::domain::execution::AttachmentRef {
+                volume_id: crate::domain::shared_kernel::VolumeId(volume_uuid),
+                path: a.path.clone(),
+                name: a.name.clone(),
+                mime_type: a.mime_type.clone(),
+                size,
+                sha256: a.sha256.clone(),
+            });
+        }
+
         // Parse agent_id — accept UUID or human-readable name (resolved via agent_service)
         let agent_id = if let Ok(id) = AgentId::from_string(&req.agent_id) {
             id
@@ -812,11 +842,7 @@ impl AegisRuntime for AegisRuntimeService {
         let input = ExecutionInput {
             intent: resolved_intent,
             input: serde_json::Value::Object(input_payload),
-            workspace_volume_id: req
-                .workspace_volume_id
-                .filter(|s| !s.is_empty())
-                .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-                .map(crate::domain::shared_kernel::VolumeId),
+            workspace_volume_id,
             workspace_volume_mount_path: req
                 .workspace_volume_mount_path
                 .filter(|s| !s.is_empty())
@@ -826,34 +852,8 @@ impl AegisRuntime for AegisRuntimeService {
             // the start resolves; the request's is never taken (AEGIS
             // ITEM-176).
             workspace_remote_path: None,
-            workflow_execution_id: req
-                .workflow_execution_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| uuid::Uuid::parse_str(s).ok()),
-            attachments: {
-                let mut refs = Vec::with_capacity(req.attachments.len());
-                for a in &req.attachments {
-                    // Skip attachments with malformed volume_id (defensive: pre-existing
-                    // behavior preserved). Reject negative size loudly — silent
-                    // coercion to 0 hides client bugs.
-                    let Ok(volume_uuid) = uuid::Uuid::parse_str(&a.volume_id) else {
-                        continue;
-                    };
-                    let size = u64::try_from(a.size).map_err(|_| {
-                        Status::invalid_argument("AttachmentRef.size must be non-negative")
-                    })?;
-                    refs.push(crate::domain::execution::AttachmentRef {
-                        volume_id: crate::domain::shared_kernel::VolumeId(volume_uuid),
-                        path: a.path.clone(),
-                        name: a.name.clone(),
-                        mime_type: a.mime_type.clone(),
-                        size,
-                        sha256: a.sha256.clone(),
-                    });
-                }
-                refs
-            },
+            workflow_execution_id,
+            attachments,
         };
 
         // Channel for streaming events
@@ -1332,6 +1332,10 @@ impl AegisRuntime for AegisRuntimeService {
             .map(str::to_string);
         let req = request.into_inner();
         let (read_only_root_filesystem, run_as_user) = container_run_security(&req);
+        // The run the step names is read before anything else of the step:
+        // text that is no id is refused, never taken as none
+        // (aegis-architecture ITEM-632).
+        let workflow_execution_id = parse_optional_wf_id(&req.workflow_execution_id)?;
 
         let use_case = self
             .run_container_step_use_case
@@ -1435,11 +1439,7 @@ impl AegisRuntime for AegisRuntimeService {
                 .map_err(|refusal| {
                     Status::invalid_argument(format!("the step's network: {refusal}"))
                 })?,
-            workflow_execution_id: if req.workflow_execution_id.is_empty() {
-                None
-            } else {
-                uuid::Uuid::parse_str(&req.workflow_execution_id).ok()
-            },
+            workflow_execution_id,
             tenant_id,
             cache: req.cache.map(|c| crate::domain::workflow::StepCache {
                 key: c.key,
@@ -6241,6 +6241,40 @@ mod tests {
             }
         }
 
+        /// A container step that names its run by text that is no id is
+        /// refused, naming the field; one that names none, or a run that can
+        /// be read, is read whole and reaches the node's step runner, which
+        /// this service has none of (aegis-architecture ITEM-632).
+        #[tokio::test]
+        async fn a_container_step_naming_a_run_that_cannot_be_read_is_refused() {
+            let service = service(worker_service_account(), None);
+            let step = |workflow_execution_id: &str| {
+                with_token(ExecuteContainerRunRequest {
+                    execution_id: uuid::Uuid::new_v4().to_string(),
+                    state_name: "BUILD".to_string(),
+                    workflow_execution_id: workflow_execution_id.to_string(),
+                    ..Default::default()
+                })
+            };
+
+            let refused = service
+                .execute_container_run(step("deploy-6c1f0b52-not-an-id"))
+                .await
+                .expect_err("a run id that cannot be read is refused");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+            assert!(
+                refused.message().contains("workflow_execution_id"),
+                "{}",
+                refused.message()
+            );
+
+            let run = uuid::Uuid::new_v4().to_string();
+            for readable in ["", run.as_str()] {
+                let answer = service.execute_container_run(step(readable)).await;
+                assert_eq!(code(&answer), Some(tonic::Code::Unavailable), "{readable:?}");
+            }
+        }
+
         #[tokio::test]
         async fn a_user_starting_state_services_is_refused() {
             let service = service(consumer_user(), None);
@@ -6611,6 +6645,158 @@ mod tests {
             ] {
                 let refused = refusal(caller, named, named).await;
                 assert!(refused.is_none(), "{refused:?}");
+            }
+        }
+
+        /// `caller`'s run of a new agent, with what `request` names: the
+        /// agent, and the refusal if there is one.
+        async fn start(
+            caller: UserIdentity,
+            request: ExecuteAgentRequest,
+        ) -> (AgentId, Option<Status>) {
+            let agent_id = AgentId::new();
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(MayExecute(StaticIdentityProvider { identity: caller })),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth);
+            let mut request = Request::new(ExecuteAgentRequest {
+                agent_id: agent_id.0.to_string(),
+                input: "hello".to_string(),
+                ..request
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            let refused = service.execute_agent(request).await.err();
+            (agent_id, refused)
+        }
+
+        /// Whether a run of `agent_id` started within `wait`.
+        async fn started(agent_id: &AgentId, wait: Duration) -> bool {
+            timeout(wait, async {
+                loop {
+                    let found = STARTED_IN
+                        .lock()
+                        .expect("STARTED_IN mutex poisoned")
+                        .iter()
+                        .any(|(started, _)| started.0 == agent_id.0);
+                    if found {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        fn attachment(volume_id: &str) -> AttachmentRef {
+            AttachmentRef {
+                volume_id: volume_id.to_string(),
+                path: "notes.txt".to_string(),
+                name: "notes.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size: 1,
+                sha256: None,
+            }
+        }
+
+        /// An id that is named and cannot be read is never taken as none:
+        /// the call is refused, naming the field, and no run starts
+        /// (aegis-architecture ITEM-632).
+        #[tokio::test]
+        async fn the_worker_naming_an_id_that_cannot_be_read_is_refused() {
+            let unreadable = "deploy-6c1f0b52-not-an-id";
+            let mut wrong = Vec::new();
+            for (field, request) in [
+                (
+                    "workflow_execution_id",
+                    ExecuteAgentRequest {
+                        workflow_execution_id: Some(unreadable.to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "workspace_volume_id",
+                    ExecuteAgentRequest {
+                        workspace_volume_id: Some(unreadable.to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "AttachmentRef.volume_id",
+                    ExecuteAgentRequest {
+                        attachments: vec![attachment(unreadable)],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "AttachmentRef.volume_id",
+                    ExecuteAgentRequest {
+                        attachments: vec![
+                            attachment(&uuid::Uuid::new_v4().to_string()),
+                            attachment(""),
+                        ],
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let (agent_id, refused) = start(worker(), request).await;
+                match refused {
+                    None => wrong.push(format!("{field}: the call was served")),
+                    Some(refused) => {
+                        if refused.code() != tonic::Code::InvalidArgument
+                            || !refused.message().contains(field)
+                        {
+                            wrong.push(format!("{field}: answered {refused:?}"));
+                        }
+                    }
+                }
+                if started(&agent_id, Duration::from_millis(100)).await {
+                    wrong.push(format!("{field}: a run started"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// A field left out or empty names nothing, and an id that can be
+        /// read is taken: the run starts.
+        #[tokio::test]
+        async fn the_worker_naming_no_id_or_one_that_can_be_read_starts_the_run() {
+            let id = uuid::Uuid::new_v4().to_string();
+            for request in [
+                ExecuteAgentRequest::default(),
+                ExecuteAgentRequest {
+                    workflow_execution_id: Some(String::new()),
+                    workspace_volume_id: Some(String::new()),
+                    ..Default::default()
+                },
+                ExecuteAgentRequest {
+                    workflow_execution_id: Some(id.clone()),
+                    workspace_volume_id: Some(id.clone()),
+                    attachments: vec![attachment(&id)],
+                    ..Default::default()
+                },
+            ] {
+                let named = format!("{request:?}");
+                let (agent_id, refused) = start(worker(), request).await;
+                assert!(refused.is_none(), "{named}: {refused:?}");
+                assert!(
+                    started(&agent_id, Duration::from_secs(5)).await,
+                    "{named}: no run started"
+                );
             }
         }
     }
