@@ -168,14 +168,11 @@ const DATABASE_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const READINESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 use aegis_orchestrator_core::{
     application::{
-        agent::AgentLifecycleService,
-        execution::ExecutionService,
-        execution::StandardExecutionService,
-        lifecycle::StandardAgentLifecycleService,
+        agent::AgentLifecycleService, execution::ExecutionService,
+        execution::StandardExecutionService, lifecycle::StandardAgentLifecycleService,
         register_workflow::StandardRegisterWorkflowUseCase,
         start_workflow_execution::StandardStartWorkflowExecutionUseCase,
-        validation_service::ValidationService,
-        CorrelatedActivityStreamService,
+        validation_service::ValidationService, CorrelatedActivityStreamService,
     },
     domain::{
         cluster::{

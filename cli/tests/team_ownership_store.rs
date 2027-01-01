@@ -585,7 +585,10 @@ async fn an_acceptance_moves_the_role_and_both_bills_though_stripe_fails_at_firs
     world.stripe.down.store(false, Ordering::SeqCst);
     let due = start + Duration::from_std(FIRST_BACKOFF).unwrap();
     assert_eq!(drain.drain_once(due).await.unwrap().completed, 1);
-    assert_eq!(*world.stripe.cancelled.lock().unwrap(), [team.clone()]);
+    assert_eq!(
+        *world.stripe.cancelled.lock().unwrap(),
+        std::slice::from_ref(&team)
+    );
     assert_eq!(
         *world.stripe.lowered.lock().unwrap(),
         [("u-ownersub".to_string(), 0)]

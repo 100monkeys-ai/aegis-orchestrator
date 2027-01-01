@@ -988,7 +988,7 @@ mod tests {
     #[tokio::test]
     async fn state_get_names_an_older_version_and_the_one_to_compare_against() {
         let (fake, session) = serve(Gate::Open).await;
-        let parsed = Cli::try_parse_from(&["host-state", "get", "web", "--version", "2"]).unwrap();
+        let parsed = Cli::try_parse_from(["host-state", "get", "web", "--version", "2"]).unwrap();
         let older = act(&session, Family::Host, parsed.command, EVERY)
             .await
             .unwrap();
@@ -996,7 +996,7 @@ mod tests {
             lines(Family::Host, &older),
             vec!["web  v3  active  4 resources"]
         );
-        let parsed = Cli::try_parse_from(&[
+        let parsed = Cli::try_parse_from([
             "provider-state",
             "get",
             "dns",
@@ -1038,7 +1038,7 @@ mod tests {
             (Family::Provider, "aegis.provider_state.get"),
         ] {
             let (fake, session) = serve(Gate::Open).await;
-            let parsed = Cli::try_parse_from(&["state", "versions", "web"]).unwrap();
+            let parsed = Cli::try_parse_from(["state", "versions", "web"]).unwrap();
             let listed = act(&session, family, parsed.command, EVERY).await.unwrap();
             assert_eq!(listed["name"], "web", "{listed}");
             assert!(listed.get("host_state").is_none(), "{listed}");
