@@ -228,7 +228,7 @@ impl PeerProber {
     /// - `database_unreachable_from_this_node`: its lease has run out, and
     ///   for a whole lease more its rounds found a peer that still renews;
     /// - `secret_store_unusable_on_this_node`: its own secret store has been
-    ///   locked or silent for [`SECRET_STORE_LOST_AFTER`], and all that time
+    ///   locked or silent for `SECRET_STORE_LOST_AFTER`, and all that time
     ///   its rounds found a peer whose own answers.
     ///
     /// When the database is away for everybody, every node's lease runs out

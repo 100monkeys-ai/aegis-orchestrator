@@ -9,7 +9,7 @@ pub enum ToolScope {
     Needs(&'static [ApiScope]),
     /// No key may call it, whatever it holds.
     NoKey,
-    /// Nothing: its area is written in [`LEFT_OUT`].
+    /// Nothing: its area is written in `LEFT_OUT`.
     LeftOut,
     /// Nothing says.
     Unmapped,

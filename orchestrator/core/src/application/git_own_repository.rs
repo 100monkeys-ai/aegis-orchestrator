@@ -1,5 +1,5 @@
 //! The repositories in-process (libgit2) git calls work on: a tree's own,
-//! made in a [`CloneFolder`] and opened by [`open_tree`] alone, and the one a
+//! made in a `CloneFolder` and opened by `open_tree` alone, and the one a
 //! call to a remote runs from.
 //!
 //! A fetch or a push of a working tree needs that tree's objects and refs,

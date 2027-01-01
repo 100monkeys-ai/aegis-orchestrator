@@ -453,7 +453,7 @@ mod tests {
 
     fn registry(tenants: &[(&str, TenantStatus)]) -> Arc<dyn TenantRepository> {
         let tenants = tenants.iter().map(|(slug, status)| {
-            let id = TenantId::from_realm_slug(slug).unwrap();
+            let id = TenantId::from_realm_slug(*slug).unwrap();
             let mut tenant = Tenant::new(id, slug.to_string(), slug.to_string(), slug.to_string());
             tenant.status = status.clone();
             tenant

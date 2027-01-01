@@ -23,7 +23,7 @@
 //!   * On `Shutdown`: drain then exit.
 //!
 //! Reconnect uses the configured `stream_reconnect_backoff_secs` schedule,
-//! with a random part on top ([`ReconnectDelays`]).
+//! with a random part on top (`ReconnectDelays`).
 
 use aegis_orchestrator_core::domain::node_config::ClosedContext;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;

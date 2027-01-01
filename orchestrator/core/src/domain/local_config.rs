@@ -5,7 +5,7 @@
 //!
 //! The file can hold a literal credential anywhere, and the name of a field
 //! does not tell. So a value is hidden unless its place is one of
-//! [`SETTINGS`] or [`ADDRESSES`]: a setting nobody added there is hidden, not
+//! `SETTINGS` or `ADDRESSES`: a setting nobody added there is hidden, not
 //! shown. The file is cleaned when it is read, and its text is not kept.
 //!
 //! - Switches (`true`, `false`) and empty values are shown everywhere.

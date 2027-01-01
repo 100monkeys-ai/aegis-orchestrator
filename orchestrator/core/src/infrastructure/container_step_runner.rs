@@ -3209,6 +3209,7 @@ mod tests {
         let call = StepCall {
             call: "call-7",
             attempt: 1,
+            ends_at: None,
         };
         let labels = step_labels(
             "dead",

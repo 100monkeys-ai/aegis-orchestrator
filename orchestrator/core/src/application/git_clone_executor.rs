@@ -35,7 +35,7 @@
 //!   `.git/config` or message of git's holds it. Text from git is redacted
 //!   (`redact_git_output`) before it is stored or shown.
 //! - Sparse checkout — libgit2 knows none, so after every checkout in
-//!   process [`SparseCone`] takes the files outside the sparse paths out of
+//!   process `SparseCone` takes the files outside the sparse paths out of
 //!   the tree and marks them in the index as not checked out.
 
 use std::collections::HashMap;
@@ -2422,7 +2422,7 @@ impl GitCloneExecutor {
 
     /// Clone the `binding` into `target_dir` at its [`GitRef`] and return the
     /// HEAD commit SHA on success. The tree is made beside `target_dir` and
-    /// moved there whole ([`CloneFolder`]); a `target_dir` that holds anything
+    /// moved there whole (`CloneFolder`); a `target_dir` that holds anything
     /// is refused and left as it is.
     ///
     /// - `credential` is `None` for public repos. When `Some`, it is

@@ -63,7 +63,7 @@ pub(crate) fn target_env(
     }
 }
 
-/// `api_target_from` with the environment [`target_env`] answers.
+/// `api_target_from` with the environment `target_env` answers.
 pub fn api_target(explicit_host: Option<&str>, explicit_port: Option<u16>) -> (String, u16) {
     let environment = target_env(env::aegis_key().is_some(), env::aegis_env(), || {
         active_profile().ok().flatten().map(|p| p.env)

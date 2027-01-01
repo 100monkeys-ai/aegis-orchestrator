@@ -529,11 +529,14 @@ async fn an_execution_below_the_runs_agent_works_on_the_runs_repository() {
     let second = below(&first);
     let third = below(&second);
     let calling = [("a child", second.id), ("a child's child", third.id)];
-    harness.service.execution_service = Arc::new(Executions(HashMap::from([
-        (first.id, first),
-        (second.id, second),
-        (third.id, third),
-    ])));
+    harness.service.execution_service = Arc::new(Executions {
+        given: HashMap::from([
+            (first.id, first),
+            (second.id, second),
+            (third.id, third),
+        ]),
+        started: std::sync::OnceLock::new(),
+    });
     for (who, id) in calling {
         harness.execution = id;
         let status = harness

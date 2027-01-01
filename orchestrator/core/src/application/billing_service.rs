@@ -83,7 +83,7 @@ pub trait BillingService: Send + Sync {
     /// with `seat_count = 1`. Returns the newly minted `stripe_customer_id`.
     ///
     /// The subscription starts in
-    /// [`SubscriptionStatus::None`](crate::domain::billing::SubscriptionStatus::None)
+    /// [`SubscriptionStatus::None`]
     /// with no `stripe_subscription_id` — the owner must complete the Stripe
     /// Checkout flow to attach a paid subscription to the Customer.
     async fn provision_team_customer(
@@ -96,7 +96,7 @@ pub trait BillingService: Send + Sync {
 
     /// Cancel the Stripe subscription of a deleted team's own (if any) at
     /// once, with no refund, and store it as
-    /// [`SubscriptionStatus::Canceled`](crate::domain::billing::SubscriptionStatus::Canceled).
+    /// [`SubscriptionStatus::Canceled`].
     /// Done again, or for a team with no running subscription, it does
     /// nothing.
     async fn cancel_team_subscription(

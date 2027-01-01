@@ -171,7 +171,7 @@ fn add_texts(value: &Value, held: &mut Vec<String>) {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut before = None;
+        let mut before: Option<&Place> = None;
         for place in self.places.iter().rev() {
             match (before, place) {
                 (None, Place::Field(name) | Place::Entry(name)) => f.write_str(name)?,

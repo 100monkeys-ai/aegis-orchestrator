@@ -174,7 +174,7 @@ async fn named_tenant(
 /// registry (ADR-073 §6); `None` when it may, and on a node with no registry.
 /// No path is open in a suspended tenant, billing included: an operator
 /// closed it, and only an operator opens it. A team's own suspension, which
-/// a payment ends, is another question ([`colony_refusal`]).
+/// a payment ends, is another question (`colony_refusal`).
 pub async fn tenant_refusal(
     state: &TenantMiddlewareState,
     tenant_id: &TenantId,
@@ -1467,7 +1467,7 @@ pub(crate) mod tests {
 
     fn registry(tenants: &[(&str, TenantStatus)]) -> Option<Arc<dyn TenantRepository>> {
         let tenants = tenants.iter().map(|(slug, status)| {
-            let id = TenantId::from_realm_slug(slug).unwrap();
+            let id = TenantId::from_realm_slug(*slug).unwrap();
             let mut tenant = Tenant::new(id, slug.to_string(), slug.to_string(), slug.to_string());
             tenant.status = status.clone();
             tenant
