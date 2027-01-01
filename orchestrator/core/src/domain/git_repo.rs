@@ -73,16 +73,31 @@ impl std::fmt::Display for GitRepoBindingId {
 /// - [`GitRef::Branch`] — tracks HEAD of the branch; refresh fetches and fast-forwards.
 /// - [`GitRef::Tag`] — fixed tag; refresh is a no-op unless the tag was force-pushed.
 /// - [`GitRef::Commit`] — pinned to exact SHA; refresh is always a no-op after clone.
+/// - [`GitRef::DefaultBranch`] — nobody named a ref: the repository's own
+///   default branch. The first clone asks the remote for it and makes it a
+///   [`GitRef::Branch`] ([`GitRepoBinding::keep_default_branch`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitRef {
     Branch(String),
     Tag(String),
     Commit(String),
+    DefaultBranch {},
 }
 
 impl Default for GitRef {
     fn default() -> Self {
-        Self::Branch("main".to_string())
+        Self::DefaultBranch {}
+    }
+}
+
+impl GitRef {
+    /// The branch, tag or commit it names; `None` when nobody named one and
+    /// no clone has learned the branch's name yet.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Branch(name) | Self::Tag(name) | Self::Commit(name) => Some(name),
+            Self::DefaultBranch {} => None,
+        }
     }
 }
 
@@ -255,6 +270,9 @@ pub struct GitRepoBinding {
     pub credential_binding_id: Option<CredentialBindingId>,
     pub repo_url: SensitiveUrl,
     pub git_ref: GitRef,
+    /// The remote's default branch, as the last clone or refresh of a branch
+    /// learned it; `None` until one has.
+    pub remote_default_branch: Option<String>,
     pub sparse_paths: Option<Vec<String>>,
     pub volume_id: VolumeId,
     pub label: String,
@@ -336,6 +354,7 @@ impl GitRepoBinding {
             credential_binding_id,
             repo_url: repo_url.clone(),
             git_ref: git_ref.clone(),
+            remote_default_branch: None,
             sparse_paths,
             volume_id,
             label,
@@ -376,6 +395,31 @@ impl GitRepoBinding {
     pub fn with_shallow(mut self, shallow: bool) -> Self {
         self.shallow = shallow;
         self
+    }
+
+    /// Keep the remote's default branch as a clone or a refresh learned it. A
+    /// binding made without a ref is on that branch from here on; a ref that
+    /// somebody named stays.
+    pub fn keep_default_branch(&mut self, learned: Option<String>) {
+        let Some(name) = learned else {
+            return;
+        };
+        if self.git_ref == (GitRef::DefaultBranch {}) {
+            self.git_ref = GitRef::Branch(name.clone());
+        }
+        self.remote_default_branch = Some(name);
+    }
+
+    /// Whether the binding is on the repository's own default branch. Until a
+    /// clone or a refresh has learned which one that is, it is taken to be
+    /// `main`, as it was for every binding before the remote was asked.
+    pub fn is_on_default_branch(&self) -> bool {
+        let default = self.remote_default_branch.as_deref().unwrap_or("main");
+        match &self.git_ref {
+            GitRef::DefaultBranch {} => true,
+            GitRef::Branch(name) => name == default,
+            GitRef::Tag(_) | GitRef::Commit(_) => false,
+        }
     }
 
     /// Transition `Pending → Cloning`. Emits [`GitRepoEvent::CloneStarted`].
@@ -1033,21 +1077,22 @@ pub enum RequestedRepository {
 }
 
 /// A repository named by its URL: `{"url": "<repository URL>", "ref":
-/// "<branch>"?, "branch": "<work branch>"?, "history": "full"?}`, `ref`
-/// `main` when not given (AEGIS ADR-141 F2a). `"history": "full"` clones
+/// "<branch>"?, "branch": "<work branch>"?, "history": "full"?}`, without a
+/// `ref` the repository's own default branch (AEGIS ADR-141 F2a, ADR-081's
+/// Update of 2026-12-31). `"history": "full"` clones
 /// every commit, for a run that reads the history (AEGIS ADR-157 Updates,
 /// L1); without it the clone is shallow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryByUrl {
     pub url: String,
-    pub git_ref: String,
+    pub git_ref: Option<String>,
     pub branch: Option<String>,
     pub full_history: bool,
 }
 
 /// Read a `repositories` value as a caller may give it: every entry G3
 /// admits, and beside them entries naming a repository by `url` with an
-/// optional `ref` (a branch name, default `main`) and `branch`. An entry
+/// optional `ref` (a branch name) and `branch`. An entry
 /// naming both `binding_id` and `url`, a URL that is not an `https://` or
 /// `git@host:path` one or that carries user info, or anything else answers
 /// [`REPOSITORIES_SHAPE`].
@@ -1106,7 +1151,7 @@ fn parse_repository_by_url(
     };
     Ok(RepositoryByUrl {
         url,
-        git_ref: branch_name("ref")?.unwrap_or_else(|| "main".to_string()),
+        git_ref: branch_name("ref")?,
         branch: branch_name("branch")?,
         full_history,
     })
@@ -1404,11 +1449,6 @@ mod tests {
     }
 
     #[test]
-    fn git_ref_default_is_main_branch() {
-        assert_eq!(GitRef::default(), GitRef::Branch("main".to_string()));
-    }
-
-    #[test]
     fn new_binding_is_pending_with_created_event() {
         let mut binding = sample_binding();
         assert_eq!(binding.status, GitRepoStatus::Pending);
@@ -1603,9 +1643,9 @@ mod tests {
     }
 
     /// AEGIS ADR-141 F2a: an entry naming a repository by URL is admitted
-    /// beside one naming a binding, its ref `main` when not given.
+    /// beside one naming a binding, with no ref when none is given.
     #[test]
-    fn a_repository_named_by_url_is_admitted_with_its_ref_defaulting_to_main() {
+    fn a_repository_named_by_url_is_admitted_with_the_ref_it_gives_or_none() {
         let value = serde_json::json!([
             { "binding_id": RUN_BINDING },
             { "url": "https://github.com/100monkeys-ai/aegis-examples.git" },
@@ -1618,13 +1658,13 @@ mod tests {
             [
                 RequestedRepository::Url(RepositoryByUrl {
                     url: "https://github.com/100monkeys-ai/aegis-examples.git".to_string(),
-                    git_ref: "main".to_string(),
+                    git_ref: None,
                     branch: None,
                     full_history: false,
                 }),
                 RequestedRepository::Url(RepositoryByUrl {
                     url: "git@github.com:100monkeys-ai/zaru-client.git".to_string(),
-                    git_ref: "develop".to_string(),
+                    git_ref: Some("develop".to_string()),
                     branch: Some("feature/x".to_string()),
                     full_history: false,
                 }),
@@ -1763,6 +1803,11 @@ mod tests {
             (
                 GitRef::Commit("0123abc".to_string()),
                 serde_json::json!({ "Commit": "0123abc" }),
+            ),
+            // An object as well, so a reader that looks for a key in it can.
+            (
+                GitRef::DefaultBranch {},
+                serde_json::json!({ "DefaultBranch": {} }),
             ),
         ] {
             assert_eq!(serde_json::to_value(&git_ref).unwrap(), wire, "{git_ref:?}");

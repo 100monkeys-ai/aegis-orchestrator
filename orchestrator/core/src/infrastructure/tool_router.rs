@@ -1993,7 +1993,7 @@ impl ToolRouter {
                                     },
                                     "ref": {
                                         "type": "string",
-                                        "description": "Optional branch the run starts from and lands on. Default: main."
+                                        "description": "Optional branch the run starts from and lands on. Default: the repository's own default branch."
                                     },
                                     "branch": {
                                         "type": "string",

@@ -9,7 +9,7 @@
 //! - Domain-event emission at every transition
 //! - [`GitRepoTierLimits::for_tier`] resolution per [`ZaruTier`]
 //! - [`validate_repo_url`] URL allow-list (HTTPS + git@ only, no IP hosts)
-//! - [`GitRef::default`] returns `Branch("main")`
+//! - [`GitRef::default`] is the repository's own default branch
 
 use aegis_orchestrator_core::domain::git_repo::{
     validate_repo_url, CloneStrategy, GitRef, GitRepoBinding, GitRepoEvent, GitRepoStatus,
@@ -44,8 +44,37 @@ fn make_binding() -> GitRepoBinding {
 // ============================================================================
 
 #[test]
-fn git_ref_default_is_branch_main() {
-    assert_eq!(GitRef::default(), GitRef::Branch("main".to_string()));
+fn git_ref_default_is_the_repositorys_own_default_branch() {
+    assert_eq!(GitRef::default(), GitRef::DefaultBranch {});
+    assert_eq!(GitRef::default().name(), None);
+}
+
+/// The name the first clone learns becomes the ref of a binding made without
+/// one; a branch somebody named stays, and what was learned is kept beside it.
+#[test]
+fn what_a_clone_learns_names_only_a_ref_nobody_named() {
+    let mut unnamed = make_binding();
+    assert!(unnamed.is_on_default_branch());
+    unnamed.keep_default_branch(None);
+    assert_eq!(unnamed.git_ref, GitRef::DefaultBranch {});
+    unnamed.keep_default_branch(Some("trunk".to_string()));
+    assert_eq!(unnamed.git_ref, GitRef::Branch("trunk".to_string()));
+    assert!(unnamed.is_on_default_branch());
+
+    let mut named = make_binding();
+    named.git_ref = GitRef::Branch("main".to_string());
+    assert!(named.is_on_default_branch(), "taken for it until it is known");
+    named.keep_default_branch(Some("trunk".to_string()));
+    assert_eq!(named.git_ref, GitRef::Branch("main".to_string()));
+    assert!(!named.is_on_default_branch());
+
+    for pinned in [
+        GitRef::Tag("main".to_string()),
+        GitRef::Commit("0123abc".to_string()),
+    ] {
+        named.git_ref = pinned;
+        assert!(!named.is_on_default_branch(), "{:?}", named.git_ref);
+    }
 }
 
 // ============================================================================
@@ -71,7 +100,7 @@ fn new_binding_emits_binding_created_event() {
                 repo_url.as_str(),
                 "https://github.com/octocat/Hello-World.git"
             );
-            assert_eq!(*git_ref, GitRef::Branch("main".to_string()));
+            assert_eq!(*git_ref, GitRef::DefaultBranch {});
             assert_eq!(*volume_id, binding.volume_id);
         }
         other => panic!("expected BindingCreated, got {other:?}"),

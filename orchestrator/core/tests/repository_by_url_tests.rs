@@ -13,6 +13,9 @@
 //! |---|---|
 //! | The person's binding of that URL and ref is reused, first | `a_url_with_a_binding_of_that_url_and_ref_reuses_it_before_any_credential_is_read` |
 //! | None: made from the one GitHub credential, cloned, then prepared | `a_url_with_no_binding_is_bound_with_the_persons_one_github_credential_and_cloned` |
+//! | No ref named: the repository's own default branch | `a_url_naming_no_ref_is_cloned_at_the_repositorys_own_default_branch` |
+//! | No ref named: the binding on that branch is reused, one on main is not | `a_url_naming_no_ref_reuses_the_binding_on_the_default_branch_alone` |
+//! | A repository that names no default branch | `a_url_naming_no_ref_of_a_repository_without_a_default_branch_is_refused` |
 //! | No active GitHub credential | `a_url_is_refused_when_the_person_has_no_active_github_credential` |
 //! | Two active GitHub credentials | `a_url_is_refused_when_the_person_has_two_active_github_credentials` |
 //! | A URL the credential cannot reach: refused, its binding kept Failed with the reason | `a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_keeps_its_binding_failed_with_it` |
@@ -955,6 +958,102 @@ async fn a_url_with_no_binding_is_bound_with_the_persons_one_github_credential_a
         .unwrap_or_else(|e| panic!("the made binding was not prepared for the run: {e:?}"));
     assert_eq!(prepared[0].label.as_deref(), Some("repo"));
     assert_eq!(prepared[0].git_ref.as_deref(), Some("main"));
+}
+
+/// A repository without a `main`, named with no ref, is cloned at its own
+/// default branch; the binding is then on that branch by its name, for the
+/// run, for a refresh and for the next run.
+#[tokio::test]
+async fn a_url_naming_no_ref_is_cloned_at_the_repositorys_own_default_branch() {
+    let fx = fixture().await;
+    git(&fx.bare, &["branch", "-m", "main", "team/trunk"]);
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let named = || fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![github]));
+
+    let entries = named()
+        .await
+        .unwrap_or_else(|e| panic!("a repository without a main was refused: {e:?}"));
+
+    let binding = fx.bindings.get(&entries[0].binding_id);
+    assert_eq!(binding.git_ref, GitRef::Branch("team/trunk".to_string()));
+    assert_eq!(binding.remote_default_branch.as_deref(), Some("team/trunk"));
+    assert_eq!(binding.status, GitRepoStatus::Ready);
+    assert_eq!(
+        binding.last_commit_sha.as_deref(),
+        Some(git(&fx.bare, &["rev-parse", "refs/heads/team/trunk"]).as_str())
+    );
+    let tree = fx.workspace.join("repo");
+    assert_eq!(
+        git(&tree, &["symbolic-ref", "--short", "HEAD"]),
+        "team/trunk"
+    );
+
+    fx.service
+        .refresh_repo(&binding.id, &fx.tenant, PERSON)
+        .await
+        .unwrap_or_else(|e| panic!("the refresh failed: {e:?}"));
+    let again = named()
+        .await
+        .unwrap_or_else(|e| panic!("the next run was refused: {e:?}"));
+    assert_eq!(again[0].binding_id, binding.id);
+    assert_eq!(fx.bindings.all().len(), 1, "a second binding was made");
+
+    let prepared = fx
+        .service
+        .prepare_for_run(&fx.tenant, Some(PERSON), uuid::Uuid::new_v4(), &entries)
+        .await
+        .unwrap_or_else(|e| panic!("the binding was not prepared for the run: {e:?}"));
+    assert_eq!(prepared[0].git_ref.as_deref(), Some("team/trunk"));
+}
+
+/// A binding on a `main` that is known not to be the repository's default
+/// branch does not stand for "no ref named"; the one on the default branch
+/// does. A run that names `main` still gets `main`.
+#[tokio::test]
+async fn a_url_naming_no_ref_reuses_the_binding_on_the_default_branch_alone() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let on_main = fx.existing_binding(URL, "main", "repo-main").await;
+    let on_trunk = fx.existing_binding(URL, "trunk", "repo").await;
+    for id in [on_main, on_trunk] {
+        let mut binding = fx.bindings.get(&id);
+        binding.keep_default_branch(Some("trunk".to_string()));
+        fx.bindings.save(&binding).await.unwrap();
+    }
+
+    for (entry, wanted) in [
+        (json!({ "url": URL }), on_trunk),
+        (json!({ "url": URL, "ref": "main" }), on_main),
+    ] {
+        let entries = fx
+            .resolve(json!([entry]), ServerChoice::Bindings(vec![github]))
+            .await
+            .unwrap_or_else(|e| panic!("{entry}: {e:?}"));
+        assert_eq!(entries[0].binding_id, wanted, "{entry}");
+    }
+    assert_eq!(fx.runner.steps(), 0, "a git step ran for a reused binding");
+}
+
+#[tokio::test]
+async fn a_url_naming_no_ref_of_a_repository_without_a_default_branch_is_refused() {
+    let fx = fixture().await;
+    git(&fx.bare, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+    let github = fx.credential("github", CredentialStatus::Active).await;
+
+    let sentence = refusal(
+        fx.resolve(
+            json!([{ "url": URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await,
+    );
+
+    assert!(
+        sentence.contains(
+            "the repository names no default branch; name a branch, a tag or a commit"
+        ),
+        "{sentence}"
+    );
 }
 
 /// A second commit on the bare repository's main, so a shallow clone and a

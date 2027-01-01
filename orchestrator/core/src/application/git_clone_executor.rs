@@ -57,7 +57,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::{AegisFSAL, FsalAccessPolicy};
 use crate::domain::git_host_keys::{host_keys_for, known_hosts_file, SshHostKey};
 use crate::domain::git_repo::{
-    CloneStrategy, GitRef, GitRepoBinding, RunTreePreparation, TreeReset,
+    is_branch_name, CloneStrategy, GitRef, GitRepoBinding, RunTreePreparation, TreeReset,
 };
 use crate::domain::run_hold::GitStepLocks;
 use crate::domain::runtime::{
@@ -209,6 +209,27 @@ pub struct Reached<T> {
     pub remote_used: Option<RedactedUrl>,
 }
 
+/// What a clone or a refresh answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched<T> {
+    pub answer: T,
+    /// As [`Reached`] carries it.
+    pub remote_used: Option<RedactedUrl>,
+    /// The remote's default branch, asked for a branch and for a ref nobody
+    /// named. `None` when it was not asked, or the remote named none.
+    pub default_branch: Option<String>,
+}
+
+/// The refusal of a clone for which nobody named a ref, when the remote names
+/// no default branch either.
+const NO_DEFAULT_BRANCH: &str =
+    "the repository names no default branch; name a branch, a tag or a commit";
+
+/// The refusal of work on a tree whose binding was made without a ref and
+/// was never cloned.
+pub(crate) const DEFAULT_BRANCH_NOT_KNOWN: &str =
+    "the repository's default branch is not known before its first clone";
+
 /// The address libgit2 resolved `remote` to when it was looked up.
 pub(crate) fn address_used(remote: &git2::Remote<'_>) -> Option<RedactedUrl> {
     let url = remote.url().ok()?;
@@ -315,7 +336,7 @@ impl EphemeralCliEngine {
         volume: &Volume,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         let (clone_url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&clone_url, credential.as_ref());
         // Refused here, before a container starts, when an SSH host has no
@@ -347,9 +368,10 @@ impl EphemeralCliEngine {
             )
             .await?;
         let answer = head_sha(&result, &secrets)?;
-        Ok(Reached {
+        Ok(Fetched {
             answer,
             remote_used,
+            default_branch: default_branch_printed(&result),
         })
     }
 
@@ -362,7 +384,7 @@ impl EphemeralCliEngine {
         binding: &GitRepoBinding,
         volume: &Volume,
         credential: Option<ResolvedCredential>,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         let (url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&url, credential.as_ref());
         let host_keys = host_keys_for(&url, &binding.ssh_host_keys).map_err(CloneError::Git)?;
@@ -391,9 +413,10 @@ impl EphemeralCliEngine {
             )
             .await?;
         let answer = head_sha(&result, &secrets)?;
-        Ok(Reached {
+        Ok(Fetched {
             answer,
             remote_used,
+            default_branch: default_branch_printed(&result),
         })
     }
 
@@ -1000,6 +1023,17 @@ fn head_sha(
     Ok(sha)
 }
 
+/// The remote's default branch as a clone or a refresh step printed it.
+fn default_branch_printed(result: &ContainerStepResult) -> Option<String> {
+    result
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(DEFAULT_BRANCH_LINE))
+        .next_back()
+        .filter(|name| is_branch_name(name))
+        .map(str::to_string)
+}
+
 /// A git step's script and what it is handed on standard input.
 struct GitStep {
     script: String,
@@ -1174,6 +1208,17 @@ const WHOLE_HISTORY: &str = "--depth=2147483647";
 /// The start of the line a step prints on standard error with the address
 /// git resolved `origin` to.
 const REMOTE_LINE: &str = "git step remote: ";
+
+/// The start of the line a clone or a refresh step prints on standard output
+/// with the remote's default branch.
+const DEFAULT_BRANCH_LINE: &str = "default branch: ";
+
+/// The commands that set `default` to the branch the remote's HEAD names, as
+/// `ls-remote --symref` wrote it to the step's file `head`; empty when it
+/// names none, or one git would take for an option.
+const READ_DEFAULT_BRANCH: &str =
+    "default=$(sed -n 's#^ref: refs/heads/\\(.*\\)[[:space:]]HEAD$#\\1#p' \"$scratch/head\")\n\
+     case \"$default\" in -*) default= ;; esac\n";
 
 /// The commands that make the step's own repository, `$own`: a bare one in
 /// the step's directory, sharing the objects and refs of the tree the script
@@ -1367,6 +1412,10 @@ pub const CHECKOUT_BATCH: usize = 100;
 ///   the remote as `git clone --filter=blob:limit=10M` leaves them; a
 ///   commit the tree does not hold is fetched with the whole history of
 ///   every branch and tag, since it can be behind all of them;
+/// - for a ref nobody named, the remote is asked first which branch is its
+///   default one, and that one is taken; for a named branch it is asked
+///   afterwards, and a remote that does not say fails nothing. Its name is
+///   printed after [`DEFAULT_BRANCH_LINE`];
 /// - the binding's sparse paths, when it has any, are set before anything
 ///   is written, so nothing outside them ever is;
 /// - every path whose index entry differs from the ref's is checked out,
@@ -1422,7 +1471,16 @@ fn sync_step(
         s.push_str("depth=\n");
     }
     let fetch = format!("g{git_options} fetch --quiet $depth --filter=blob:limit=10M origin");
+    let ask = format!("g{git_options} ls-remote --symref origin HEAD >\"$scratch/head\"");
+    s.push_str("default=\n");
     match git_ref {
+        GitRef::DefaultBranch {} => s.push_str(&format!(
+            "{ask}\n\
+             {READ_DEFAULT_BRANCH}\
+             if [ -z \"$default\" ]; then echo '{NO_DEFAULT_BRANCH}' >&2; exit 1; fi\n\
+             {fetch} \"+refs/heads/$default:refs/remotes/origin/$default\"\n\
+             target=$(g{OWN} rev-parse --verify \"refs/remotes/origin/$default^{{commit}}\")\n"
+        )),
         GitRef::Branch(name) => {
             s.push_str(&format!(
                 "{fetch} {}\n",
@@ -1431,6 +1489,10 @@ fn sync_step(
             s.push_str(&format!(
                 "target=$(g{OWN} rev-parse --verify {})\n",
                 shell_escape(&format!("refs/remotes/origin/{name}^{{commit}}"))
+            ));
+            s.push_str(&format!(
+                "if {ask} 2>/dev/null; then :; else : >\"$scratch/head\"; fi\n\
+                 {READ_DEFAULT_BRANCH}"
             ));
         }
         GitRef::Tag(name) => {
@@ -1502,18 +1564,29 @@ fn sync_step(
     s.push_str(&format!(
         "xargs -0 -r -n {batch} git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false --literal-pathspecs checkout --quiet --force \"$target\" -- < \"$scratch/todo\"\n"
     ));
-    match git_ref {
-        GitRef::Branch(name) if on_branch => {
-            let upstream = shell_escape(&format!("origin/{name}"));
-            let name = shell_escape(name);
-            s.push_str(&format!(
-                "g checkout --quiet --force -B {name} \"$target\"\n\
-                 g branch --quiet --set-upstream-to={upstream} {name}\n"
-            ));
-        }
-        _ => s.push_str("g checkout --quiet --force --detach \"$target\"\n"),
+    // The branch and its upstream, as words of the script.
+    let stand_on = match git_ref {
+        GitRef::Branch(name) if on_branch => Some((
+            shell_escape(name),
+            shell_escape(&format!("origin/{name}")),
+        )),
+        GitRef::DefaultBranch {} if on_branch => Some((
+            "\"$default\"".to_string(),
+            "\"origin/$default\"".to_string(),
+        )),
+        _ => None,
+    };
+    match stand_on {
+        Some((name, upstream)) => s.push_str(&format!(
+            "g checkout --quiet --force -B {name} \"$target\"\n\
+             g branch --quiet --set-upstream-to={upstream} {name}\n"
+        )),
+        None => s.push_str("g checkout --quiet --force --detach \"$target\"\n"),
     }
-    s.push_str("g rev-parse HEAD\n");
+    s.push_str(&format!(
+        "if [ -n \"$default\" ]; then printf '{DEFAULT_BRANCH_LINE}%s\\n' \"$default\"; fi\n\
+         g rev-parse HEAD\n"
+    ));
     Ok(GitStep { script: s, stdin })
 }
 
@@ -1647,6 +1720,9 @@ fn work_branch_step(
                  g{git_options} fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; fi\n"
             ));
             s.push_str(&format!("target=$(g{OWN} rev-parse --verify {commit})\n"));
+        }
+        GitRef::DefaultBranch {} => {
+            return Err(CloneError::Git(DEFAULT_BRANCH_NOT_KNOWN.to_string()))
         }
     }
     s.push_str(&format!("branch={}\n", shell_escape(branch)));
@@ -2205,6 +2281,7 @@ impl From<std::io::Error> for CloneError {
 /// Never serialized, never logged, never returned to the caller. Scoped
 /// tightly to the executor's call stack and dropped as soon as the git
 /// operation completes.
+#[derive(Clone)]
 pub enum ResolvedCredential {
     /// HTTPS Personal Access Token. Uses `"x-access-token"` as the
     /// libgit2 username by default (GitHub fine-grained PAT convention).
@@ -2360,7 +2437,7 @@ impl GitCloneExecutor {
         target_dir: &Path,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
         let secrets = remote_secrets(&repo_url, credential.as_ref());
         let host_keys = host_keys_for(&repo_url, &binding.ssh_host_keys)
@@ -2375,7 +2452,7 @@ impl GitCloneExecutor {
             "cloning git repository (libgit2)"
         );
 
-        let cloned = tokio::task::spawn_blocking(move || -> Result<Reached<String>, CloneError> {
+        let cloned = tokio::task::spawn_blocking(move || -> Result<Fetched<String>, CloneError> {
             blocking_clone(
                 &repo_url,
                 &target_dir,
@@ -2408,7 +2485,7 @@ impl GitCloneExecutor {
         volume: &Volume,
         credential: Option<ResolvedCredential>,
         shallow: bool,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         self.engine()?
             .clone_into_volume(binding, volume, credential, shallow)
             .await
@@ -2423,7 +2500,7 @@ impl GitCloneExecutor {
         binding: &GitRepoBinding,
         volume: &Volume,
         credential: Option<ResolvedCredential>,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         self.engine()?
             .fetch_and_checkout_in_volume(binding, volume, credential)
             .await
@@ -2570,7 +2647,7 @@ impl GitCloneExecutor {
         binding: &GitRepoBinding,
         target_dir: &Path,
         credential: Option<ResolvedCredential>,
-    ) -> Result<Reached<String>, CloneError> {
+    ) -> Result<Fetched<String>, CloneError> {
         let target_dir: PathBuf = target_dir.to_path_buf();
         let git_ref = binding.git_ref.clone();
         let (repo_url, credential) = clone_credential(binding.repo_url.expose(), credential);
@@ -2579,7 +2656,7 @@ impl GitCloneExecutor {
             .map_err(|m| CloneError::Git(m).of_remote(&binding.repo_url))?;
         let sparse = SparseCone::of(binding.sparse_paths.as_deref());
 
-        tokio::task::spawn_blocking(move || -> Result<Reached<String>, CloneError> {
+        tokio::task::spawn_blocking(move || -> Result<Fetched<String>, CloneError> {
             blocking_fetch_and_checkout(
                 &repo_url,
                 &target_dir,
@@ -2872,7 +2949,8 @@ fn is_scp_like(repo_url: &str) -> bool {
 }
 
 /// Run the libgit2 clone on the calling (blocking) thread. The tree is left
-/// on the branch when `git_ref` is one, as the git step's clone leaves it.
+/// on the branch when `git_ref` is one or nobody named a ref, as the git step's
+/// clone leaves it.
 fn blocking_clone(
     repo_url: &str,
     target_dir: &Path,
@@ -2881,7 +2959,7 @@ fn blocking_clone(
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
     shallow: bool,
-) -> Result<Reached<String>, CloneError> {
+) -> Result<Fetched<String>, CloneError> {
     // Ensure parent exists.
     if let Some(parent) = target_dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2895,7 +2973,12 @@ fn blocking_clone(
         host_keys,
         shallow,
     )?;
-    if let GitRef::Branch(name) = git_ref {
+    let on_branch = match git_ref {
+        GitRef::Branch(name) => Some(name.as_str()),
+        GitRef::DefaultBranch {} => cloned.default_branch.as_deref(),
+        GitRef::Tag(_) | GitRef::Commit(_) => None,
+    };
+    if let Some(name) = on_branch {
         put_on_branch(&open_tree(made.path())?, name)?;
     }
     made.become_tree(target_dir)?;
@@ -2912,7 +2995,7 @@ fn make_tree(
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
     shallow: bool,
-) -> Result<(CloneFolder, Reached<String>), CloneError> {
+) -> Result<(CloneFolder, Fetched<String>), CloneError> {
     let made = CloneFolder::beside(target_dir)?;
     sparse.record(&Repository::init(made.path())?)?;
     let fetched = fetch_into_tree(
@@ -2983,7 +3066,7 @@ fn blocking_fetch_and_checkout(
     sparse: &SparseCone,
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
-) -> Result<Reached<String>, CloneError> {
+) -> Result<Fetched<String>, CloneError> {
     if !is_not_made_yet(target_dir)? {
         return fetch_into_tree(
             repo_url,
@@ -3018,10 +3101,11 @@ fn fetch_into_tree(
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
     shallow: bool,
-) -> Result<Reached<String>, CloneError> {
-    let Reached {
+) -> Result<Fetched<String>, CloneError> {
+    let Fetched {
         answer: target_oid,
         remote_used,
+        default_branch,
     } = fetch_from_own(
         repo_url,
         target_dir,
@@ -3038,15 +3122,46 @@ fn fetch_into_tree(
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))?;
     sparse.narrow(&repo)?;
 
-    Ok(Reached {
+    Ok(Fetched {
         answer: target_oid.to_string(),
         remote_used,
+        default_branch,
     })
+}
+
+/// The branch `found` names, unless it is none a tree can be put on.
+fn branch_found(found: Result<git2::Buf, git2::Error>) -> Option<String> {
+    let found = found.ok()?;
+    let name = std::str::from_utf8(&found)
+        .ok()?
+        .strip_prefix("refs/heads/")?;
+    is_branch_name(name).then(|| name.to_string())
+}
+
+/// Ask the remote of `own` for its default branch, in a connection of its
+/// own, before anything is fetched.
+fn ask_default_branch(
+    own: &OwnRepository,
+    repo: &Repository,
+    repo_url: &str,
+    credential: Option<ResolvedCredential>,
+    host_keys: Option<Vec<SshHostKey>>,
+) -> Result<Option<String>, CloneError> {
+    let mut callbacks = RemoteCallbacks::new();
+    if let Some(keys) = host_keys {
+        check_ssh_host_key(&mut callbacks, keys);
+    }
+    let _ssh_guard = configure_credentials(&mut callbacks, credential, repo_url)?;
+    let mut remote = own.remote(repo)?;
+    let connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None)?;
+    let found = branch_found(connection.default_branch());
+    Ok(found)
 }
 
 /// Fetch `git_ref` from `repo_url` into the tree's objects and refs, from a
 /// repository of the call's own ([`OwnRepository`]), and answer the commit it
-/// names. With `shallow`, only the last commit of a branch or a tag.
+/// names. With `shallow`, only the last commit of a branch or a tag. For a ref
+/// nobody named, that is the remote's default branch.
 fn fetch_from_own(
     repo_url: &str,
     target_dir: &Path,
@@ -3054,9 +3169,23 @@ fn fetch_from_own(
     credential: Option<ResolvedCredential>,
     host_keys: Option<Vec<SshHostKey>>,
     shallow: bool,
-) -> Result<Reached<Oid>, CloneError> {
+) -> Result<Fetched<Oid>, CloneError> {
     let own = OwnRepository::beside(target_dir, repo_url)?;
     let repo = own.open()?;
+
+    let mut default_branch = None;
+    let asked;
+    let git_ref = match git_ref {
+        GitRef::DefaultBranch {} => {
+            let name =
+                ask_default_branch(&own, &repo, repo_url, credential.clone(), host_keys.clone())?
+                    .ok_or_else(|| CloneError::Git(NO_DEFAULT_BRANCH.to_string()))?;
+            default_branch = Some(name.clone());
+            asked = GitRef::Branch(name);
+            &asked
+        }
+        named => named,
+    };
 
     let mut callbacks = RemoteCallbacks::new();
     if let Some(keys) = host_keys {
@@ -3076,11 +3205,10 @@ fn fetch_from_own(
             GitRef::Commit(_) if repo.is_shallow() => {
                 fetch_opts.depth(i32::MAX);
             }
-            GitRef::Commit(_) => {}
             GitRef::Branch(_) | GitRef::Tag(_) if shallow => {
                 fetch_opts.depth(1);
             }
-            GitRef::Branch(_) | GitRef::Tag(_) => {}
+            _ => {}
         }
     }
 
@@ -3093,6 +3221,7 @@ fn fetch_from_own(
             "+refs/heads/*:refs/remotes/origin/*".to_string(),
             "+refs/tags/*:refs/tags/*".to_string(),
         ],
+        GitRef::DefaultBranch {} => return Err(CloneError::Git(NO_DEFAULT_BRANCH.to_string())),
     };
 
     // For commit pins, skip the fetch if the commit is already present.
@@ -3110,6 +3239,10 @@ fn fetch_from_own(
         remote.fetch(&refspec_refs, Some(&mut fetch_opts), None)?;
         own.keep_shallow()?;
         remote_used = address_used(&remote);
+        // What the remote listed when the fetch connected stays readable.
+        if default_branch.is_none() && matches!(git_ref, GitRef::Branch(_)) {
+            default_branch = branch_found(remote.default_branch());
+        }
     }
 
     // The fetch itself says nothing of a ref the remote does not have.
@@ -3126,15 +3259,17 @@ fn fetch_from_own(
         ),
         // Named whole or by its first characters.
         GitRef::Commit(sha) => (repo.find_commit_by_prefix(sha), format!("commit {sha}")),
+        GitRef::DefaultBranch {} => return Err(CloneError::Git(NO_DEFAULT_BRANCH.to_string())),
     };
     let commit = found.map_err(|e| match e.code() {
         git2::ErrorCode::NotFound => CloneError::Git(format!("the repository has no {wanted}")),
         _ => CloneError::from(e),
     })?;
 
-    Ok(Reached {
+    Ok(Fetched {
         answer: commit.id(),
         remote_used,
+        default_branch,
     })
 }
 
@@ -4925,8 +5060,17 @@ mod credential_tests {
             let refreshed = engine
                 .fetch_and_checkout_in_volume(&b, &volume, pat(&secret))
                 .await
+                .map(|f| (f.answer, f.remote_used, f.default_branch))
                 .map_err(|e| e.to_string());
-            assert_eq!(refreshed, Ok(at(later.clone())), "{arm}: the refresh");
+            assert_eq!(
+                refreshed,
+                Ok((
+                    later.clone(),
+                    at(later.clone()).remote_used,
+                    Some("main".to_string())
+                )),
+                "{arm}: the refresh"
+            );
 
             let branch = engine
                 .check_out_work_branch_in_volume(
@@ -5004,8 +5148,17 @@ mod credential_tests {
             let refreshed = executor
                 .fetch_and_checkout(&b, &tree, pat(&secret))
                 .await
+                .map(|f| (f.answer, f.remote_used, f.default_branch))
                 .map_err(|e| e.to_string());
-            assert_eq!(refreshed, Ok(at(later)), "{arm}: the refresh");
+            assert_eq!(
+                refreshed,
+                Ok((
+                    later.clone(),
+                    at(later).remote_used,
+                    Some("main".to_string())
+                )),
+                "{arm}: the refresh"
+            );
 
             let commit = {
                 let repo = Repository::open(&tree).unwrap();

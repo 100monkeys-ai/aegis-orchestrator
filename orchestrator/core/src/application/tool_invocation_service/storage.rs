@@ -1537,11 +1537,8 @@ impl ToolInvocationService {
             }
             Err(e) => return Err(RepositoryActionError::Failed(e.to_string())),
         };
-        let git_ref = match &binding.git_ref {
-            crate::domain::git_repo::GitRef::Branch(name)
-            | crate::domain::git_repo::GitRef::Tag(name)
-            | crate::domain::git_repo::GitRef::Commit(name) => name.clone(),
-        };
+        // A run is given only a cloned repository, whose ref has a name.
+        let git_ref = binding.git_ref.name().unwrap_or_default().to_string();
         Ok(Ok(WorkflowRunRepository {
             run,
             person,

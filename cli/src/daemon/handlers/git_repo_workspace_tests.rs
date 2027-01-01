@@ -417,29 +417,44 @@ async fn each_route_finds_a_repository_only_in_the_workspace_the_request_names()
 }
 
 /// A repository is added to the workspace the request names, and to the
-/// person's own when it names none.
+/// person's own when it names none. Without a ref, or with `null` for it, it
+/// is on its own default branch.
 #[tokio::test]
 async fn a_repository_is_added_to_the_workspace_the_request_names() {
     let served = serve_repositories().await;
     let team = served.team.tenant_id.clone();
     let own = TenantId::for_consumer_user(MEMBER).unwrap();
     let mut failures = Vec::new();
-    for (named, expected) in [(Some(&team), &team), (None, &own)] {
+    for (named, expected, body) in [
+        (
+            Some(&team),
+            &team,
+            json!({
+                "repo_url": "https://git.example.invalid/o/r.git",
+                "label": "added",
+            }),
+        ),
+        (
+            None,
+            &own,
+            json!({
+                "repo_url": "https://git.example.invalid/o/r.git",
+                "label": "added",
+                "git_ref": null,
+            }),
+        ),
+    ] {
         let (status, answer) = served
-            .call(
-                "member",
-                named,
-                Method::POST,
-                "/v1/storage/git",
-                Some(json!({
-                    "repo_url": "https://git.example.invalid/o/r.git",
-                    "label": "added",
-                })),
-            )
+            .call("member", named, Method::POST, "/v1/storage/git", Some(body))
             .await;
         if status != 201 || answer["tenant_id"] != json!(expected) {
             failures.push(format!(
                 "naming {named:?}: expected 201 in {expected:?}, got {status} {answer}"
+            ));
+        }
+        if answer["git_ref"] != json!({ "DefaultBranch": {} }) {
+            failures.push(format!(
+                "naming {named:?}: expected the default branch, got {answer}"
             ));
         }
     }

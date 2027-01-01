@@ -156,6 +156,17 @@ async fn a_git_repository_binding_is_updated_within_its_tenant() {
     repo.save(&binding).await.expect("the tenant's own save");
     let row = kept(&db.pool, "git_repo_bindings", "label", binding.id.0).await;
     assert_eq!(row, ("tenant-owner".to_string(), "renamed".to_string()));
+
+    // A ref nobody named is read back as that, and then as the branch the
+    // first clone learned.
+    let read = repo.find_by_id(&binding.id).await.unwrap().unwrap();
+    assert_eq!(read.git_ref, GitRef::DefaultBranch {});
+    assert_eq!(read.remote_default_branch, None);
+    binding.keep_default_branch(Some("trunk".to_string()));
+    repo.save(&binding).await.unwrap();
+    let read = repo.find_by_id(&binding.id).await.unwrap().unwrap();
+    assert_eq!(read.git_ref, GitRef::Branch("trunk".to_string()));
+    assert_eq!(read.remote_default_branch.as_deref(), Some("trunk"));
     db.drop().await;
 }
 

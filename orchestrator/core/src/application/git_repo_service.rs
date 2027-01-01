@@ -51,9 +51,10 @@ use chrono::Utc;
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
     address_used, clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote,
-    server_of, strip_remote_user_info, CloneError, CommitsToPush, GitCloneExecutor, Reached,
-    ResolvedCredential, SparseCone, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN,
-    GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    server_of, strip_remote_user_info, CloneError, CommitsToPush, Fetched, GitCloneExecutor,
+    Reached, ResolvedCredential, SparseCone, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN,
+    DEFAULT_BRANCH_NOT_KNOWN, GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT,
+    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -964,11 +965,13 @@ impl GitRepoService {
         };
 
         match clone_result {
-            Ok(Reached {
+            Ok(Fetched {
                 answer: sha,
                 remote_used,
+                default_branch,
             }) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
+                binding.keep_default_branch(default_branch);
                 binding.complete_clone(sha.clone(), duration_ms, remote_used);
                 self.store_change(&binding).await?;
                 self.drain_and_publish(&mut binding);
@@ -1092,11 +1095,13 @@ impl GitRepoService {
             }
         };
         match fetched {
-            Ok(Reached {
+            Ok(Fetched {
                 answer: new_sha,
                 remote_used,
+                default_branch,
             }) => {
                 let duration_ms = started.elapsed().as_millis() as u64;
+                binding.keep_default_branch(default_branch);
                 binding.complete_refresh(old_sha, new_sha.clone(), duration_ms, remote_used);
                 self.store_change(binding).await?;
                 self.drain_and_publish(binding);
@@ -1229,7 +1234,8 @@ impl GitRepoService {
     /// The binding a run's entry naming a repository by its URL stands for,
     /// reached only through the GitHub binding the run named (Zaru ADR-0071
     /// D1 (d)): with none named, refused with the run sentence. The
-    /// person's own binding of that URL and ref when they have one made with
+    /// person's own binding of that URL and ref (without a ref, the one on
+    /// the repository's own default branch) when they have one made with
     /// that credential or with none; else one made from the named
     /// credential, labelled with the repository's name, its clone begun and
     /// added to `clones`. A binding whose clone fails is kept `Failed` with
@@ -1265,13 +1271,15 @@ impl GitRepoService {
         let credential = self
             .named_github_credential(tenant_id, owner, github)
             .await?;
-        let wanted_ref = GitRef::Branch(by_url.git_ref.clone());
+        let wanted_ref = by_url.git_ref.clone().map(GitRef::Branch);
         if let Some(binding) = self
             .list_bindings(tenant_id, owner)
             .await?
             .into_iter()
             .find(|b| {
-                b.git_ref == wanted_ref
+                wanted_ref
+                    .as_ref()
+                    .map_or_else(|| b.is_on_default_branch(), |wanted| b.git_ref == *wanted)
                     && b.shallow != by_url.full_history
                     && same_repository(b.repo_url.expose(), &by_url.url)
             })
@@ -1300,7 +1308,7 @@ impl GitRepoService {
         let mut cmd =
             CreateGitRepoCommand::new(tenant_id.clone(), owner, tier, by_url.url.clone(), label);
         cmd.credential_binding_id = Some(credential);
-        cmd.git_ref = wanted_ref;
+        cmd.git_ref = wanted_ref.unwrap_or_default();
         cmd.shallow = !by_url.full_history;
         let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
         clones.push((binding.id, self.clone_in_own_task(binding.id)?));
@@ -2933,10 +2941,11 @@ impl GitRepoService {
                 .branch
                 .clone()
                 .unwrap_or_else(|| default_work_branch(run));
-            let ref_name = match &binding.git_ref {
-                GitRef::Branch(name) | GitRef::Tag(name) | GitRef::Commit(name) => name,
-            };
-            if &branch == ref_name {
+            let ref_name = binding
+                .git_ref
+                .name()
+                .ok_or_else(|| GitRepoError::GitFailed(DEFAULT_BRANCH_NOT_KNOWN.to_string()))?;
+            if branch == ref_name {
                 return Err(RunRepositoryError::Refused(format!(
                     "a run works on its own branch, not on '{ref_name}'"
                 )));
@@ -3197,6 +3206,9 @@ pub fn landing_ref(git_ref: &GitRef) -> Result<&str, GitRepoError> {
         GitRef::Tag(name) | GitRef::Commit(name) => Err(GitRepoError::NotABranch {
             git_ref: name.clone(),
         }),
+        GitRef::DefaultBranch {} => Err(GitRepoError::GitFailed(
+            DEFAULT_BRANCH_NOT_KNOWN.to_string(),
+        )),
     }
 }
 
@@ -3598,17 +3610,12 @@ impl RunRepositories for GitRepoService {
                         remote_used,
                         prepared_at: Utc::now(),
                     });
-                    let git_ref = match &binding.git_ref {
-                        GitRef::Branch(name) | GitRef::Tag(name) | GitRef::Commit(name) => {
-                            name.clone()
-                        }
-                    };
                     prepared.push(RunRepository {
                         binding_id: binding.id,
                         branch: Some(branch),
                         author: author.clone(),
                         label: Some(binding.label.clone()),
-                        git_ref: Some(git_ref),
+                        git_ref: binding.git_ref.name().map(str::to_string),
                         started_from: Some(started_from),
                         tree_reset: entry.tree_reset,
                         purge: entry.purge.clone(),
@@ -3853,6 +3860,7 @@ fn work_branch_in_dir(
             "+refs/heads/*:refs/remotes/origin/*".to_string(),
             "+refs/tags/*:refs/tags/*".to_string(),
         ],
+        GitRef::DefaultBranch {} => return Err(failed(DEFAULT_BRANCH_NOT_KNOWN)),
     };
     if on_remote {
         refspecs.push(format!("+{branch_ref}:refs/remotes/origin/{branch}"));
@@ -3891,6 +3899,7 @@ fn work_branch_in_dir(
                 .find_reference(&format!("refs/tags/{name}"))
                 .and_then(|r| r.peel_to_commit()),
             GitRef::Commit(sha) => git2::Oid::from_str(sha).and_then(|oid| repo.find_commit(oid)),
+            GitRef::DefaultBranch {} => return Err(failed(DEFAULT_BRANCH_NOT_KNOWN)),
         }
         .map_err(git)?
     };

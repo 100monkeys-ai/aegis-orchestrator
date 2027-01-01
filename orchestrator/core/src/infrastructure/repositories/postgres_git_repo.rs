@@ -13,7 +13,7 @@
 //!                    label, status, status_error, clone_strategy,
 //!                    last_cloned_at, last_commit_sha, auto_refresh,
 //!                    webhook_secret_ciphertext, webhook_lookup_hash,
-//!                    created_at, updated_at)
+//!                    remote_default_branch, created_at, updated_at)
 //! ```
 //!
 //! Audit 002 §4.37.13 — `webhook_secret` (cleartext) was replaced with the
@@ -43,7 +43,8 @@ macro_rules! git_bindings {
             "SELECT id, tenant_id, credential_binding_id, repo_url, git_ref_type, git_ref_value, ",
             "sparse_paths, volume_id, label, status, status_error, clone_strategy, ",
             "last_cloned_at, last_commit_sha, auto_refresh, webhook_secret_ciphertext, ",
-            "webhook_lookup_hash, shallow, ssh_host_keys, note, created_at, updated_at ",
+            "webhook_lookup_hash, shallow, ssh_host_keys, note, remote_default_branch, ",
+            "created_at, updated_at ",
             "FROM git_repo_bindings ",
             $rest
         )
@@ -65,8 +66,11 @@ impl PostgresGitRepoBindingRepository {
 // Mapping helpers
 // ============================================================================
 
+/// A ref nobody named is a branch whose name is not known yet: an empty one,
+/// which no branch has.
 fn git_ref_to_db(git_ref: &GitRef) -> (&'static str, &str) {
     match git_ref {
+        GitRef::DefaultBranch {} => ("branch", ""),
         GitRef::Branch(name) => ("branch", name.as_str()),
         GitRef::Tag(name) => ("tag", name.as_str()),
         GitRef::Commit(sha) => ("commit", sha.as_str()),
@@ -75,6 +79,7 @@ fn git_ref_to_db(git_ref: &GitRef) -> (&'static str, &str) {
 
 fn db_to_git_ref(ref_type: &str, ref_value: &str) -> Result<GitRef, RepositoryError> {
     match ref_type {
+        "branch" if ref_value.is_empty() => Ok(GitRef::DefaultBranch {}),
         "branch" => Ok(GitRef::Branch(ref_value.to_string())),
         "tag" => Ok(GitRef::Tag(ref_value.to_string())),
         "commit" => Ok(GitRef::Commit(ref_value.to_string())),
@@ -208,6 +213,9 @@ pub(super) fn hydrate_binding(
     let note: Option<String> = row
         .try_get("note")
         .map_err(|e| RepositoryError::Serialization(format!("note: {e}")))?;
+    let remote_default_branch: Option<String> = row
+        .try_get("remote_default_branch")
+        .map_err(|e| RepositoryError::Serialization(format!("remote_default_branch: {e}")))?;
     let created_at: DateTime<Utc> = row
         .try_get("created_at")
         .map_err(|e| RepositoryError::Serialization(format!("created_at: {e}")))?;
@@ -232,6 +240,7 @@ pub(super) fn hydrate_binding(
         credential_binding_id: credential_binding_id.map(CredentialBindingId),
         repo_url: crate::domain::secrets::SensitiveUrl::new(repo_url),
         git_ref: db_to_git_ref(&git_ref_type, &git_ref_value)?,
+        remote_default_branch,
         sparse_paths,
         volume_id: VolumeId(volume_id),
         label,
@@ -285,9 +294,10 @@ impl PostgresGitRepoBindingRepository {
                 label, status, status_error, clone_strategy,
                 last_cloned_at, last_commit_sha, auto_refresh,
                 webhook_secret_ciphertext, webhook_lookup_hash,
-                created_at, updated_at, ssh_host_keys, shallow, note
+                created_at, updated_at, ssh_host_keys, shallow, note,
+                remote_default_branch
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
             ON CONFLICT (id) DO UPDATE SET
                 credential_binding_id      = EXCLUDED.credential_binding_id,
                 repo_url                   = EXCLUDED.repo_url,
@@ -308,6 +318,7 @@ impl PostgresGitRepoBindingRepository {
                 ssh_host_keys              = EXCLUDED.ssh_host_keys,
                 shallow                    = EXCLUDED.shallow,
                 note                       = EXCLUDED.note,
+                remote_default_branch      = EXCLUDED.remote_default_branch,
                 interruptions              = CASE
                     WHEN EXCLUDED.status IN ('Cloning', 'Refreshing')
                         THEN git_repo_bindings.interruptions
@@ -340,6 +351,7 @@ impl PostgresGitRepoBindingRepository {
         .bind(ssh_host_keys_json)
         .bind(binding.shallow)
         .bind(binding.note.as_deref())
+        .bind(binding.remote_default_branch.as_deref())
         .execute(conn)
         .await
         .map_err(|e| {

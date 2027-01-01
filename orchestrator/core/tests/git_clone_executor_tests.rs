@@ -787,6 +787,50 @@ async fn a_first_clone_stands_at_the_ref_its_binding_names() {
     }
 }
 
+/// ITEM-696: a binding made without a ref is cloned in process at the
+/// repository's own default branch, on that branch, and a refresh of it works
+/// before its name is stored too. A clone of a named branch learns the
+/// default one and stays where it was told.
+#[tokio::test]
+async fn a_clone_without_a_ref_stands_on_the_repositorys_own_default_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = build_bare_fixture(tmp.path());
+    let bare = git2::Repository::open(tmp.path().join("fixture.git")).unwrap();
+    let first = bare.refname_to_id("refs/heads/main").unwrap();
+    let trunk = commit_on(&bare, "refs/heads/team/trunk", first, "trunk.txt");
+    bare.set_head("refs/heads/team/trunk").unwrap();
+    let executor = test_executor();
+
+    let target = tmp.path().join("unnamed");
+    let binding = test_binding(&url);
+    let cloned = executor
+        .clone_libgit2(&binding, &target, None, true)
+        .await
+        .expect("the clone without a ref");
+    assert_eq!(cloned.answer, trunk.to_string());
+    assert_eq!(cloned.default_branch.as_deref(), Some("team/trunk"));
+    let repo = git2::Repository::open(&target).unwrap();
+    assert_eq!(
+        repo.head().unwrap().name().unwrap(),
+        "refs/heads/team/trunk"
+    );
+    let fetched = executor
+        .fetch_and_checkout(&binding, &target, None)
+        .await
+        .expect("the refresh without a ref");
+    assert_eq!(fetched.answer, trunk.to_string());
+    assert_eq!(fetched.default_branch.as_deref(), Some("team/trunk"));
+
+    let mut named = test_binding(&url);
+    named.git_ref = GitRef::Branch("main".to_string());
+    let cloned = executor
+        .clone_libgit2(&named, &tmp.path().join("named"), None, true)
+        .await
+        .expect("the clone of main");
+    assert_eq!(cloned.answer, first.to_string());
+    assert_eq!(cloned.default_branch.as_deref(), Some("team/trunk"));
+}
+
 /// ITEM-694: a ref the remote does not have fails the clone with a sentence
 /// that names it, and leaves the volume's folder empty.
 #[tokio::test]
