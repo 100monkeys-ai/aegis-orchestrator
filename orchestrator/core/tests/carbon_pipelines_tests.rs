@@ -112,6 +112,133 @@ fn the_formatter_writes_nothing() {
     assert!(format.contains("mount_path: /workspace, read_only: true"));
 }
 
+fn format_pipeline() -> Value {
+    serde_yaml::from_str(&read(".carbon/pipelines/format.yaml"))
+        .unwrap_or_else(|e| panic!(".carbon/pipelines/format.yaml is not YAML: {e}"))
+}
+
+/// A landing rule's gate names this pipeline. It runs when a lane changes a
+/// Rust file or the toolchain, and its pass holds while the trunk changes
+/// neither the lane's own files nor the toolchain.
+#[test]
+fn the_formatter_runs_on_a_lane_that_changes_what_it_reads() {
+    let format = format_pipeline();
+    let on = format["on"].as_mapping().expect("on is a mapping");
+    let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
+    events.sort();
+    assert_eq!(events, ["lane.updated", "manual"]);
+    let paths: Vec<&str> = format["on"]["lane.updated"]["paths"]
+        .as_sequence()
+        .expect("lane.updated names its paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(paths, ["**/*.rs", "rust-toolchain.toml"]);
+    let depends_on: Vec<&str> = format["depends_on"]
+        .as_sequence()
+        .expect("the file names what its pass depends on")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(depends_on, ["rust-toolchain.toml"]);
+    let group = format["concurrency"]["group"].as_str().expect("a group");
+    assert!(group.starts_with("aegis-orchestrator-format-"), "{group}");
+}
+
+#[test]
+fn the_orchestrators_parser_takes_the_formatters_manifest() {
+    let yaml = serde_yaml::to_string(&format_pipeline()["spec"]).unwrap();
+    WorkflowParser::parse_yaml(&yaml)
+        .unwrap_or_else(|e| panic!("the orchestrator's parser refuses format.yaml's spec: {e}"));
+}
+
+/// Runs the formatter's step as its container would, in folders of its own,
+/// over a tree whose two files are not formatted. `cargo` stands for cargo fmt.
+fn run_the_formatter(cargo: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in [
+        "bin",
+        "src",
+        "tmp",
+        "workspace/core",
+        "workspace/vendor/other",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for file in ["core/main.rs", "vendor/other/lib.rs"] {
+        std::fs::write(root.join("workspace").join(file), "fn main(){}\n").unwrap();
+    }
+    let program = root.join("bin/cargo");
+    std::fs::write(&program, format!("#!/bin/sh\nset -eu\n{cargo}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The step's folders become these, each named once before any is filled in.
+    let at = |folder: &str| root.join(folder).to_string_lossy().into_owned();
+    let script = script_of(&format_pipeline()["spec"]["spec"]["states"]["FORMAT"])
+        .replace("/workspace", "@WORKSPACE@")
+        .replace("/src", "@SRC@")
+        .replace("/tmp", "@TMP@")
+        .replace("@WORKSPACE@", &at("workspace"))
+        .replace("@SRC@", &at("src"))
+        .replace("@TMP@", &at("tmp"));
+    let path = std::env::var("PATH").unwrap_or_default();
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", format!("{}:{path}", at("bin")))
+        .output()
+        .expect("sh runs")
+}
+
+/// What the step prints is what `lanes.import_patch` takes: a tree's file is
+/// named `trees/<tree>/<path>`, and a line that begins with `#` is skipped.
+/// Another tree's files, under vendor/, are not this tree's to format.
+#[test]
+fn an_unformatted_file_fails_the_formatter_which_prints_the_patch() {
+    let out = run_the_formatter(
+        "for f in core/main.rs vendor/other/lib.rs; do\n\
+         echo 'fn main() {}' > \"$f\"\n\
+         echo \"$PWD/$f\"\n\
+         done",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let patch: Vec<&str> = stdout.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        patch,
+        [
+            "--- a/trees/repos/aegis-orchestrator/core/main.rs",
+            "+++ b/trees/repos/aegis-orchestrator/core/main.rs",
+            "@@ -1 +1 @@",
+            "-fn main(){}",
+            "+fn main() {}",
+        ],
+        "{stderr}"
+    );
+    assert!(stdout.contains("lanes.import_patch"), "{stdout}");
+}
+
+#[test]
+fn a_formatted_tree_passes_the_formatter() {
+    let out = run_the_formatter(":");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Every file is formatted.\n"
+    );
+}
+
+/// A file the formatter cannot read has not been formatted.
+#[test]
+fn a_formatter_that_fails_fails_the_step() {
+    let out = run_the_formatter("exit 1");
+    assert!(!out.status.success());
+}
+
 /// Under `set -e` a command in front of `&&` may fail without ending the
 /// script. A step whose copy of the tree failed on one file went on in a
 /// folder without its files, and failed later with a sentence about another

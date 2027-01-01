@@ -1,14 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 100monkeys.ai
 #
-# Prints what the formatter of the toolchain rust-toolchain.toml pins would
-# change in the whole tree, as a diff without context. It writes nothing: a
-# pipeline's run may not. The change is made on a lane from what it prints.
-# Started by hand, on the trunk.
+# Checks the whole tree with the formatter of the toolchain that
+# rust-toolchain.toml pins. It fails when a file is not formatted, and prints
+# the patch that formats it, as lanes.import_patch takes it. It writes nothing:
+# a pipeline's run may not.
+#
+# It runs when a lane changes one of the paths below. A row of the workspace's
+# .landing-rules page makes it a gate, so that a lane lands only formatted:
+#   glob repos/aegis-orchestrator/**/*.rs
+#   gate pipeline:repos/aegis-orchestrator/format
+#
+# Nothing here is special to formatting. For another check, copy the file,
+# change its name, paths and image, and write another command: a step that
+# ends with an exit code other than 0 keeps the gate shut.
 name: format
 
 on:
+  lane.updated:
+    paths: ['**/*.rs', rust-toolchain.toml]
   manual: {}
+
+# A pass holds until the trunk changes a file the lane changes too, this file
+# or the toolchain. Without this line every landing would ask for a new run.
+depends_on: [rust-toolchain.toml]
+
+# A new patch on a lane ends the run of the one before.
+concurrency:
+  group: 'aegis-orchestrator-format-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
 
 spec:
   apiVersion: 100monkeys.ai/v1
@@ -16,7 +36,7 @@ spec:
   metadata:
     name: aegis-orchestrator-format
     version: '1.0.0'
-    description: Prints what the formatter would change in the aegis-orchestrator tree.
+    description: Fails when a file of the aegis-orchestrator tree is not formatted, and prints the patch that formats it.
     labels:
       pipeline: format
   spec:
@@ -43,13 +63,22 @@ spec:
             cp -a /workspace/. /src/
             cd /src
             cargo fmt --all -- -l > /tmp/changed
+            : > /tmp/patch
             sort -u /tmp/changed | while read -r file; do
               path="${file#/src/}"
+              name="trees/repos/aegis-orchestrator/$path"
               case "$path" in
                 vendor/*) ;;
-                *) diff -U0 --label "$path" --label "$path" "/workspace/$path" "$file" || test $? -eq 1 ;;
+                *) diff -u --label "a/$name" --label "b/$name" "/workspace/$path" "$file" >> /tmp/patch || test $? -eq 1 ;;
               esac
             done
+            if [ ! -s /tmp/patch ]; then
+              echo "Every file is formatted."
+              exit 0
+            fi
+            cat /tmp/patch
+            echo "# Not formatted. Store the lines above on the lane with lanes.import_patch."
+            exit 1
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
         resources: { cpu: 1000, memory: 2Gi, timeout: 20m }
