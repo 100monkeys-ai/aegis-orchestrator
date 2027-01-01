@@ -184,6 +184,16 @@ const SECRET_FIELD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "the URL parser's error message, which does not repeat the URL",
     ),
     (
+        "CallerAnswer::CredentialMissing",
+        "0",
+        "the sentence a caller is told, which names the tool, never a credential (gateway.rs)",
+    ),
+    (
+        "CallerAnswer::CredentialKeyStale",
+        "0",
+        "the sentence a caller is told, which names the tool, never a credential (gateway.rs)",
+    ),
+    (
         "InvitationTokenDigest",
         "0",
         "the SHA-256 digest of an invitation token, which is what is stored; presented in the token's place it accepts nothing",

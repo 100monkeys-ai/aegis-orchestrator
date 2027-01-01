@@ -144,12 +144,16 @@ impl Fixture {
             volume_tenant.clone(),
             StorageClass::persistent(),
             VolumeBackend::HostPath {
-                path: format!("/aegis/volumes/tenant-owner/{}", uuid::Uuid::new_v4()).into(),
+                path: Default::default(),
             },
             1024,
             VolumeOwnership::persistent(OWNER),
         )
         .unwrap();
+        // Where the node makes the volume, and the only place a delete removes.
+        volume.backend = VolumeBackend::HostPath {
+            path: volume.node_files_root().into(),
+        };
         volume.status = status;
         self.volumes.save(&volume).await.unwrap();
         let binding = GitRepoBinding::new(

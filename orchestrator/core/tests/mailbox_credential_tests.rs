@@ -855,7 +855,7 @@ async fn a_token_refreshed_during_a_move_is_kept_where_the_binding_went() {
             row.secret_path = aegis_orchestrator_core::domain::secrets::SecretPath::for_tenant(
                 row.tenant_id.clone(),
                 "kv",
-                format!("users/elsewhere/credentials/{}", id.0),
+                format!("credentials/{}", id.0),
             );
             row.updated_at += chrono::Duration::seconds(1);
             br#"{"access_token":"ya29.second-access-token","token_type":"Bearer","expires_in":3599,"refresh_token":"1//second-refresh-token"}"#
@@ -868,7 +868,9 @@ async fn a_token_refreshed_during_a_move_is_kept_where_the_binding_went() {
     assert_eq!(token.expose(), "ya29.second-access-token");
 
     let row = h.repo.find_by_id(&id).await.unwrap().unwrap();
-    assert!(row.secret_path.path().starts_with("users/elsewhere/"));
+    let moved_to = TenantId::for_consumer_user("elsewhere").unwrap();
+    let folder = format!("users/{}/", moved_to.as_str());
+    assert!(row.secret_path.path().starts_with(&folder));
     let stored = h
         .secrets
         .read_secret(

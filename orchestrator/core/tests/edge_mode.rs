@@ -1566,6 +1566,7 @@ spec:
         use aegis_orchestrator_core::domain::carbon_pipelines::{
             CarbonPipelines, NOT_RUN_HERE_YET,
         };
+        use aegis_orchestrator_core::domain::execution::ExecutionError;
         use aegis_orchestrator_core::domain::node_config::CarbonPipelinesConfig;
         let nobodys = CarbonPipelinesConfig { tenants: vec![] };
         for on_at_all in [true, false] {
@@ -1591,7 +1592,8 @@ spec:
                 let events = events.await.unwrap();
                 let why = events.iter().map(|event| &event.payload["error"]);
                 let why: Vec<_> = why.collect();
-                assert_eq!(why, [NOT_RUN_HERE_YET]);
+                let refused = ExecutionError::Refused(NOT_RUN_HERE_YET.to_string());
+                assert_eq!(why, [refused.to_string().as_str()]);
             }
         }
     }

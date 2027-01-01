@@ -195,6 +195,14 @@ async fn deleting_a_public_host_grant_leaves_one_row() {
     };
     let workflow = uuid::Uuid::new_v4();
     sqlx::query(
+        "INSERT INTO workflows (id, tenant_id, name, version, yaml_source, domain_json, temporal_def_json) \
+         VALUES ($1, 'aegis-system', 'reaches-out', '1.0.0', 'x', '{}', '{}')",
+    )
+    .bind(workflow)
+    .execute(&db.pool)
+    .await
+    .expect("a workflow to grant it to");
+    sqlx::query(
         "INSERT INTO network_any_public_host_grants (context_name, workflow_id, granted_by) \
          VALUES ('zaru-pro', $1, 'u-granter')",
     )

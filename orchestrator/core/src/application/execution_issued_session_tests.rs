@@ -445,6 +445,10 @@ async fn the_gateways_session_names_the_volumes_the_run_holds() {
 #[tokio::test]
 async fn two_agents_under_two_contexts_hold_their_own_permissions() {
     let node = node().await;
+    // Both runs go on while they call: a session ends with its run.
+    node.runtime
+        .never_ends
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let permitted = make_agent("issued-permitted-agent", None, None);
     let refused = make_agent("issued-refused-agent", None, None);
     let (_, permitted_token, permitted_key) = node.start_under(&permitted, SCHEMA_CONTEXT).await;

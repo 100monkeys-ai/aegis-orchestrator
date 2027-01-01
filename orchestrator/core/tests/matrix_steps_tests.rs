@@ -255,7 +255,7 @@ fn a_matrix_that_cannot_be_run_as_written_is_refused() {
         ),
         ("{axes: {n: [\"{{input.x}}\"]}}", "holds {{ or }}"),
         ("{axes: {n: [1]}, max_parallel: 0}", "max_parallel"),
-        ("{axes: {n: [1]}, retries: 2}", "retries"),
+        ("{axes: {n: [1]}, retries: 2}", "a field it does not take"),
     ] {
         let refused = read(&step(matrix, "")).expect_err(matrix);
         assert!(refused.contains(why), "{matrix}: {refused}");

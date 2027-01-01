@@ -518,17 +518,21 @@ async fn fixture() -> Fixture {
 impl Fixture {
     /// A binding of `owner`'s in `tenant`, on a volume `owner` owns.
     async fn binding(&self, tenant: &TenantId, owner: &str, label: &str) -> GitRepoBinding {
-        let volume = Volume::new(
+        let mut volume = Volume::new(
             format!("git-{label}"),
             tenant.clone(),
             StorageClass::persistent(),
             VolumeBackend::HostPath {
-                path: PathBuf::from(format!("/nonexistent/{label}")),
+                path: PathBuf::new(),
             },
             64 * 1024 * 1024,
             VolumeOwnership::persistent(owner),
         )
         .unwrap();
+        // Where the node makes the volume, and the only place a delete removes.
+        volume.backend = VolumeBackend::HostPath {
+            path: volume.node_files_root().into(),
+        };
         self.volumes.save(&volume).await.unwrap();
         let binding = GitRepoBinding::new(
             tenant.clone(),
@@ -670,13 +674,14 @@ async fn aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs() {
         let fixture = fixture().await;
         let mine = TenantId::for_consumer_user(PERSON).unwrap();
         let mut binding = fixture.binding(&mine, PERSON, "app").await;
-        let directory = "/nonexistent/app";
+        let stored = fixture.volumes.find_by_id(binding.volume_id).await.unwrap();
+        let directory = stored.expect("the binding's volume").node_files_root();
         fixture
             .storage
             .directories
             .lock()
             .await
-            .insert(directory.to_string(), 0);
+            .insert(directory.clone(), 0);
         let status = || async {
             let volume = fixture.volumes.find_by_id(binding.volume_id).await.unwrap();
             volume.map(|v| v.status)
@@ -710,7 +715,7 @@ async fn aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs() {
             .directories
             .lock()
             .await
-            .contains_key(directory));
+            .contains_key(&directory));
 
         binding.complete_clone("0".repeat(40), 0, None);
         fixture.bindings.save(&binding).await.unwrap();
@@ -724,7 +729,7 @@ async fn aegis_volume_delete_answers_busy_while_a_clone_or_refresh_runs() {
             .directories
             .lock()
             .await
-            .contains_key(directory));
+            .contains_key(&directory));
     }
 }
 

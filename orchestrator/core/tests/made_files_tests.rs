@@ -22,6 +22,7 @@ use aegis_orchestrator_core::domain::execution::{
     Execution, ExecutionId, ExecutionInput, ProducedFile,
 };
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher, VolumeContextLookup};
+use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::repository::{ExecutionRepository, VolumeRepository};
 use aegis_orchestrator_core::domain::storage::{
     DirEntry, FileAttributes, FileHandle, OpenMode, StorageError, StorageProvider,
@@ -233,6 +234,13 @@ impl World {
         let theirs = VolumeOwnership::persistent(PERSON);
         world.own = world
             .volume("chat-attachments", StorageClass::persistent(), room, theirs)
+            .await;
+        // Another volume of theirs takes all their plan gives, or the one
+        // above would be fitted to what the plan leaves.
+        let plan = StorageTierLimits::default().limits[&ZaruTier::Free].total_storage_bytes;
+        let theirs = VolumeOwnership::persistent(PERSON);
+        world
+            .volume("documents", StorageClass::persistent(), plan, theirs)
             .await;
         world
     }

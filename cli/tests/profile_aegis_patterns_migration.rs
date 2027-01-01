@@ -97,6 +97,19 @@ impl TestDb {
         }
     }
 
+    /// 084 alone, once more. A migration after it need not run twice: the
+    /// migrator applies each one once.
+    async fn run_084_again(&self) {
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == VERSION)
+            .expect("084 is shipped");
+        sqlx::raw_sql(&migration.sql)
+            .execute(&self.pool)
+            .await
+            .unwrap_or_else(|e| panic!("migration {} again: {e}", migration.version));
+    }
+
     async fn remove(self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
@@ -429,9 +442,8 @@ async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
         "084 did not audit exactly its fills"
     );
 
-    // Idempotent, like every migration after 033: run again, it changes
-    // nothing and audits nothing more.
-    db.migrate_from_084().await;
+    // Run again, it changes nothing and audits nothing more.
+    db.run_084_again().await;
     assert_eq!(tools_of(pool, all).await, expected_all);
     assert_eq!(audit_rows(pool).await.len(), 3);
     db.remove().await;

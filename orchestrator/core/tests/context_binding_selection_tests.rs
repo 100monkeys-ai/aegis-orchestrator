@@ -19,8 +19,12 @@ use aegis_orchestrator_core::domain::credential::{
     CredentialScope, CredentialType, GrantTarget, OAuthPendingState, UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::execution::ContextChoice;
+use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
-use aegis_orchestrator_core::domain::team::{TeamId, TeamSlug};
+use aegis_orchestrator_core::domain::team::{
+    Membership, MembershipRepository, Team, TeamId, TeamRepository, TeamSlug,
+};
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
@@ -93,6 +97,69 @@ impl CredentialBindingRepository for Bindings {
     }
     async fn delete_expired_oauth_states(&self, _: DateTime<Utc>) -> anyhow::Result<u64> {
         Ok(0)
+    }
+}
+
+/// One active team, whose only member is its owner.
+struct OneTeam(Team);
+
+#[async_trait]
+impl TeamRepository for OneTeam {
+    async fn save(&self, _: &Team) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_id(&self, id: &TeamId) -> Result<Option<Team>, RepositoryError> {
+        Ok(Some(self.0.clone()).filter(|team| &team.id == id))
+    }
+    async fn find_by_slug(&self, slug: &TeamSlug) -> Result<Option<Team>, RepositoryError> {
+        Ok(Some(self.0.clone()).filter(|team| &team.slug == slug))
+    }
+    async fn find_by_owner(&self, _: &str) -> Result<Vec<Team>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_tenant_id(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Option<Team>, RepositoryError> {
+        Ok(Some(self.0.clone()).filter(|team| &team.tenant_id == tenant_id))
+    }
+    async fn delete(&self, _: &TeamId) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MembershipRepository for OneTeam {
+    async fn save(&self, _: &Membership) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+    async fn find_by_team(&self, _: &TeamId) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_by_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_active_for_user(&self, _: &str) -> Result<Vec<Membership>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn find_active_team_tenants_for_user(
+        &self,
+        _: &str,
+    ) -> Result<Vec<String>, RepositoryError> {
+        Ok(Vec::new())
+    }
+    async fn is_active_member(
+        &self,
+        user_id: &str,
+        team_id: &TeamId,
+    ) -> Result<bool, RepositoryError> {
+        Ok(&self.0.id == team_id && self.0.owner_user_id == user_id)
+    }
+    async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
+        Ok(1)
+    }
+    async fn revoke(&self, _: &TeamId, _: &str) -> Result<(), RepositoryError> {
+        Ok(())
     }
 }
 
@@ -261,11 +328,14 @@ async fn a_chosen_binding_that_is_not_alices_active_one_for_the_server_answers_n
 /// workspace's, and never the other's, chosen or not.
 #[tokio::test]
 async fn a_connection_is_used_only_in_the_workspace_it_was_added_in() {
-    let v = vault();
+    let mut v = vault();
     let own = tenant_of(ALICE);
-    let team = TeamSlug::new(TeamId::new())
-        .to_tenant_id()
-        .expect("a team's tenant");
+    let hers = Team::provision("Acme".to_string(), ALICE.to_string(), TenantTier::Pro)
+        .expect("a team of Alice's");
+    let team = hers.tenant_id.clone();
+    // Nobody but an active member of an active team uses a connection there.
+    let teams = Arc::new(OneTeam(hers));
+    v.service = v.service.with_team_members(teams.clone(), teams);
     let in_own = v.store(ALICE, &own, SERVER, "added-in-her-own").await;
     let in_team = v.store(ALICE, &team, SERVER, "added-in-the-team").await;
 

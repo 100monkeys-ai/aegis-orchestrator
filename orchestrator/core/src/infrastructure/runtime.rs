@@ -2069,8 +2069,7 @@ impl AgentRuntime for ContainerRuntime {
         // no agent network from an earlier one: change both together.
         let networks = self.agent_networks.get().ok_or_else(|| {
             RuntimeError::SpawnFailed(
-                "this node has no spec.network_layer, so it starts no agent (AEGIS ADR-169)"
-                    .to_string(),
+                "this node has no spec.network_layer, so it starts no agent".to_string(),
             )
         })?;
         let placement = networks

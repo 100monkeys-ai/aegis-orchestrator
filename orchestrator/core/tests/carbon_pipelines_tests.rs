@@ -49,9 +49,13 @@ const NOT_YET: &[(&str, &str, &str)] = &[
     ),
     ("security.yml", "codeql", CODEQL),
     ("crates-publish.yml", "verify", ON_A_TAG),
+    ("crates-publish.yml", "package-core", ON_A_TAG),
     ("crates-publish.yml", "publish-core", ON_A_TAG),
+    ("crates-publish.yml", "package-swarm", ON_A_TAG),
     ("crates-publish.yml", "publish-swarm", ON_A_TAG),
+    ("crates-publish.yml", "package-sdk", ON_A_TAG),
     ("crates-publish.yml", "publish-sdk", ON_A_TAG),
+    ("crates-publish.yml", "package-cli", ON_A_TAG),
     ("crates-publish.yml", "publish-cli", ON_A_TAG),
     ("crates-publish.yml", "publish-docs", ON_A_TAG),
     ("crates-publish.yml", "publish-summary", ON_A_TAG),
@@ -486,10 +490,21 @@ fn every_step_begins_by_saying_what_it_saw() {
 /// green where GitHub's is red (zaru ITEM-1939).
 #[test]
 fn test_runs_the_two_scripts_of_githubs_job() {
-    let script = script_of(&spec()["spec"]["states"]["TEST"]);
+    const SERVER: &str = "postgres://postgres@postgres:5432/postgres";
+    let spec = spec();
+    let test = &spec["spec"]["states"]["TEST"];
+    let script = script_of(test);
     let tests = script.find("scripts/ci/run-tests.sh || status=$?");
-    let held =
-        script.find("scripts/ci/held-connections.sh \"$AEGIS_TEST_POSTGRES_URL\" || status=$?");
+    // The variable the tests read the server from, by the name TEST gives it.
+    let (name, _) = test["env"]
+        .as_mapping()
+        .expect("TEST has an environment")
+        .iter()
+        .find(|(_, value)| value.as_str() == Some(SERVER))
+        .expect("TEST names the tests' PostgreSQL");
+    let name = name.as_str().expect("a variable's name");
+    let asks = format!("scripts/ci/held-connections.sh \"${name}\" || status=$?");
+    let held = script.find(&asks);
     assert!(tests.is_some() && tests < held, "{script}");
     assert!(script.trim_end().ends_with("exit \"$status\""), "{script}");
 }
@@ -670,7 +685,7 @@ fn every_state_that_compiles_can_build_the_vendored_openssl() {
             }
         }
     }
-    assert_eq!(compiling, ["CLIPPY", "DOC", "TEST"]);
+    assert_eq!(compiling, ["CLIPPY", "DOC", "TEST", "WRITE_BACK"]);
     assert!(
         missing.is_empty(),
         "states that compile OpenSSL without its build tools: {missing:?}"

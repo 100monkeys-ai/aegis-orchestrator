@@ -218,7 +218,8 @@ fn registering_unattended_for_a_warned_tool_needs_its_warning_acknowledged() {
     for words in [
         "deploy-web 1.2.0",
         "aegis.provider_state.apply",
-        "every run",
+        "lets runs of it call",
+        "In a team's it waits for an owner or an admin.",
         "including scheduled and CI-started runs",
         "It changes real infrastructure.",
     ] {

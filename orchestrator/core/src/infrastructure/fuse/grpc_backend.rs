@@ -57,8 +57,8 @@ impl GrpcFsalBackend {
     /// connection, so the orchestrator may start later than its caller.
     pub async fn connect(endpoint: &str) -> Result<Self, tonic::transport::Error> {
         let on_socket = endpoint.starts_with("unix:");
-        let endpoint = tonic::transport::Channel::from_shared(endpoint.to_string())
-            .expect("valid endpoint")
+        // `Channel::from_shared` reads a plain URI and takes no socket file.
+        let endpoint = tonic::transport::Endpoint::from_shared(endpoint.to_string())?
             .connect_timeout(Duration::from_secs(5))
             .http2_keep_alive_interval(Duration::from_secs(15))
             .keep_alive_timeout(Duration::from_secs(10))

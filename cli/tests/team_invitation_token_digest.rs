@@ -50,6 +50,9 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// The last migration before the invitation token was stored as a digest.
 const LAST_MIGRATION_WITH_THE_TOKEN_STORED: i64 = 32;
 
+/// The migration that made the stored tokens digests.
+const DIGEST_MIGRATION: i64 = 33;
+
 const INVITATION_KEY: &[u8] = b"test-invitation-key-not-a-secret";
 const OWNER: &str = "owner-sub";
 
@@ -436,20 +439,14 @@ async fn the_digest_migration_run_twice_changes_nothing() {
     migrate_fully(&db.pool).await;
     let after_first = all_stored_rows(&db.pool).await;
 
-    let later: Vec<&Migration> = MIGRATOR
+    let migration = MIGRATOR
         .iter()
-        .filter(|m| m.version > LAST_MIGRATION_WITH_THE_TOKEN_STORED)
-        .collect();
-    assert!(
-        !later.is_empty(),
-        "no migration after {LAST_MIGRATION_WITH_THE_TOKEN_STORED} converts the stored invitation tokens"
-    );
-    for migration in later {
-        sqlx::raw_sql(&migration.sql)
-            .execute(&db.pool)
-            .await
-            .unwrap_or_else(|e| panic!("migration {} run again failed: {e}", migration.version));
-    }
+        .find(|m| m.version == DIGEST_MIGRATION)
+        .expect("033 converts the stored invitation tokens");
+    sqlx::raw_sql(&migration.sql)
+        .execute(&db.pool)
+        .await
+        .unwrap_or_else(|e| panic!("migration {} run again failed: {e}", migration.version));
 
     assert_eq!(
         all_stored_rows(&db.pool).await,

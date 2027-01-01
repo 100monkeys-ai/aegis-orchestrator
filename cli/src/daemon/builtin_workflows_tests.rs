@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 use super::builtin_workflows::{register_until_taken, BuiltinWorkflows};
 
@@ -129,9 +129,10 @@ async fn a_worker_that_listens_late_ends_with_every_built_in() {
     let (node, node_url) = listener().await;
     let app = Router::new().route("/keys", get(|| async { "keys" }));
     tokio::spawn(async move { axum::serve(node, app).await });
-    let (free, worker_url) = listener().await;
-    let address = free.local_addr().unwrap();
-    drop(free);
+    // Bound and not listening: it refuses, and no other test gets the port.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let worker_url = format!("http://{}", socket.local_addr().unwrap());
     let workflows = Arc::new(BuiltinWorkflows::expecting(NAMES));
     let registering = tokio::spawn({
         let workflows = workflows.clone();
@@ -141,13 +142,17 @@ async fn a_worker_that_listens_late_ends_with_every_built_in() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(workflows.missing(), NAMES);
     let worker = Worker::new(format!("{node_url}/keys"));
-    worker.serve(TcpListener::bind(address).await.unwrap());
+    worker.serve(socket.listen(1024).unwrap());
 
     let settled = tokio::time::timeout(Duration::from_secs(20), registering)
         .await
         .expect("the late worker takes them")
         .unwrap();
-    assert_eq!(*worker.taken.lock().unwrap(), NAMES);
+    // It may begin to listen between two tries of one round, and then takes
+    // the second before the first.
+    let mut taken = worker.taken.lock().unwrap().clone();
+    taken.sort();
+    assert_eq!(taken, NAMES);
     assert!(workflows.missing().is_empty());
     assert!(settled >= 2, "the archive step ran {settled} time(s)");
 }

@@ -1548,7 +1548,11 @@ fn sync_step(
         Some(sparse) if !sparse.is_empty() => {
             let escaped: Vec<String> = sparse.iter().map(|p| shell_escape(p)).collect();
             let escaped = escaped.join(" ");
-            s.push_str(&format!("g sparse-checkout set --cone {escaped}\n"));
+            // The paths are folders, never patterns. Without `--skip-checks`
+            // git refuses one whose name holds `*`, `?`, `[` or `]`.
+            s.push_str(&format!(
+                "g sparse-checkout set --cone --skip-checks {escaped}\n"
+            ));
             escaped
         }
         _ => {

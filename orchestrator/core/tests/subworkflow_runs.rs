@@ -694,7 +694,7 @@ async fn a_child_of_no_workflow_id_is_refused_and_the_run_goes_on() {
         "mode": "blocking",
     });
     refusal(f.publish(f.root, 1, "SubworkflowTriggered", told).await);
-    let exited = json!({ "state_name": "START" });
+    let exited = json!({ "state_name": "START", "output": {} });
     assert_eq!(
         f.publish(f.root, 2, "WorkflowStateExited", exited).await,
         Ok(Applied::First)
@@ -960,7 +960,7 @@ async fn the_failure_of_a_child_nobody_waits_for_is_told_in_its_parents_events()
             assert!(matches!(parent, ExecutionStatus::Completed));
         } else {
             assert!(matches!(parent, ExecutionStatus::Running));
-            let exited = json!({ "state_name": "START" });
+            let exited = json!({ "state_name": "START", "output": {} });
             assert_eq!(
                 f.publish(f.root, 2, "WorkflowStateExited", exited).await,
                 Ok(Applied::First)
@@ -1157,7 +1157,7 @@ async fn a_child_over_the_limit_on_runs_is_refused_and_told_when_there_is_room()
     assert!(f.run(refused).await.is_none(), "nothing is recorded");
     assert_eq!(hour.counts(), (1, 1), "a refused child costs nothing");
 
-    let exited = json!({ "state_name": "START" });
+    let exited = json!({ "state_name": "START", "output": {} });
     assert_eq!(
         f.publish(f.root, 3, "WorkflowStateExited", exited).await,
         Ok(Applied::First)

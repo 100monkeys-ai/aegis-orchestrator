@@ -2522,6 +2522,8 @@ mod tests {
     pub(super) struct TestRuntime {
         pub(super) spawned: Mutex<Vec<WorkerRuntimeConfig>>,
         executed_inputs: Mutex<Vec<TaskInput>>,
+        /// Set: a run started from then on goes on and never ends.
+        pub(super) never_ends: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -2537,6 +2539,9 @@ mod tests {
             input: TaskInput,
         ) -> Result<TaskOutput, RuntimeError> {
             self.executed_inputs.lock().unwrap().push(input);
+            if self.never_ends.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             Ok(TaskOutput {
                 result: serde_json::Value::String("ok".to_string()),
                 logs: Vec::new(),
@@ -6707,7 +6712,9 @@ mod tests {
         use crate::application::dispatch_capability::as_judge;
         let tenant = CoreTenantId::from_string("u-abc123").unwrap();
         let parent_agent = make_agent("parent-worker", None, None);
-        let child_agent = make_agent("child-worker", None, None);
+        let mut child_agent = make_agent("child-worker", None, None);
+        // A start of its own runs an agent of its own tenant alone.
+        child_agent.tenant_id = tenant.clone();
         let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
         let agent_repo = Arc::new(InMemoryAgentRepository::new());
         for agent in [&parent_agent, &child_agent] {
@@ -7559,14 +7566,29 @@ mod tests {
     /// its first save.
     #[tokio::test]
     async fn a_start_that_fails_after_its_record_is_saved_ends_that_record() {
+        use crate::application::volume_manager::StandardVolumeService;
         let tenant = CoreTenantId::consumer();
         // A volume outside /workspace: the start fails after the first save.
         let mut broken = make_agent("broken-worker", None, Some("/data"));
         broken.manifest.spec.tools = vec!["fs.write".to_string(), "cmd.run".to_string()];
+        broken.manifest.spec.volumes[0].volume_type = "local_host".to_string();
         let parent_agent = make_agent("parent-worker", None, None);
         let parent_execution = make_parent_execution_with_tenant(parent_agent.id, "zaru-consumer");
-        let (service, execution_repo) =
+        let (mut service, execution_repo) =
             build_child_spawn_service(&tenant, &parent_agent, &broken, &parent_execution).await;
+        // The node makes the volume, so the start gets as far as its path.
+        let storage_root = tempfile::tempdir().unwrap();
+        let volumes = StandardVolumeService::new(
+            Arc::new(InMemoryVolumeRepository::new()),
+            Arc::new(LocalHostStorageProvider::new(storage_root.path()).unwrap()),
+            Arc::new(EventBus::with_default_capacity()),
+            "http://localhost:8888".to_string(),
+            "local_host",
+        );
+        service.volume_service = Arc::new(volumes.unwrap());
+        let mut config = crate::domain::node_config::NodeConfigManifest::default();
+        config.spec.storage = Some(Default::default());
+        service.config = Arc::new(config);
         let id = ExecutionId::new();
         let input = ExecutionInput {
             intent: Some("work".to_string()),
