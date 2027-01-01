@@ -15,12 +15,20 @@
 # On a machine that only joins as an edge host, install the program alone: no
 # Docker, no local stack.
 #   curl -fsSL https://get.100monkeys.ai | AEGIS_CLI_ONLY=1 bash
+#
+# AEGIS_VERSION names another released version. AEGIS_COMMIT names a published
+# build between two versions, by its commit (7 to 40 hex digits): the program
+# is then taken from the runtime image CI published for that commit. It goes
+# with AEGIS_CLI_ONLY=1.
+#   curl -fsSL https://get.100monkeys.ai | AEGIS_CLI_ONLY=1 AEGIS_COMMIT=<commit> bash
 
 set -euo pipefail
 
 PINNED_VERSION="1.2.0-beta"
+VERSION_GIVEN="${AEGIS_VERSION:-}"
 AEGIS_VERSION="${AEGIS_VERSION:-$PINNED_VERSION}"
 AEGIS_CLI_ONLY="${AEGIS_CLI_ONLY:-0}"
+AEGIS_COMMIT="${AEGIS_COMMIT:-}"
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -32,6 +40,31 @@ RESET='\033[0m'
 info()    { echo -e "${CYAN}${BOLD}[aegis]${RESET} $*"; }
 success() { echo -e "${GREEN}${BOLD}[aegis]${RESET} $*"; }
 die()     { echo -e "${RED}${BOLD}[aegis] ERROR:${RESET} $*" >&2; exit 1; }
+
+# ── A published build between two versions ────────────────────────────────────
+# CI publishes the runtime image of a commit it built as
+# ghcr.io/100monkeys-ai/aegis-runtime:sha-<the commit's first seven digits>
+# (.github/workflows/pipeline.yml). The program in it is the aegis of that
+# commit.
+REGISTRY_HOST="ghcr.io"
+RUNTIME_IMAGE="100monkeys-ai/aegis-runtime"
+
+# The image tag of a commit; anything that is not a commit is refused.
+commit_image_tag() {
+    local commit="$1"
+    [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]] \
+        || die "AEGIS_COMMIT must be a commit, as 7 to 40 lowercase hex digits; got '$commit'."
+    printf 'sha-%s\n' "${commit:0:7}"
+}
+
+COMMIT_BUILD_TAG=""
+if [[ -n "$AEGIS_COMMIT" ]]; then
+    [[ -z "$VERSION_GIVEN" ]] \
+        || die "AEGIS_COMMIT and AEGIS_VERSION were both given; give one of them."
+    [[ "$AEGIS_CLI_ONLY" == "1" ]] \
+        || die "AEGIS_COMMIT installs the aegis program alone; give AEGIS_CLI_ONLY=1 with it. The local stack's other images are published for a version, not for a commit."
+    COMMIT_BUILD_TAG="$(commit_image_tag "$AEGIS_COMMIT")"
+fi
 
 if [[ "$AEGIS_VERSION" == "latest" ]]; then
     # Resolve "latest" to the most recent GitHub release tag.
@@ -301,8 +334,20 @@ verify_release_asset() {
         || die "${archive##*/} does not match the release's published sha256; refusing to install."
 }
 
+# Puts an aegis executable in place as /usr/local/bin/aegis.
+install_aegis_binary() {
+    local bin_path="$1" install_dir install_path
+    install_dir="/usr/local/bin"
+    sudo install -d -m 0755 "$install_dir"
+    install_path="$install_dir/aegis"
+    sudo install -m 0755 "$bin_path" "$install_path"
+
+    success "Installed aegis to $install_path"
+    AEGIS_BIN_PATH="$install_path"
+}
+
 install_aegis_from_release() {
-    local arch asset url tmpdir extract_dir bin_path install_dir install_path
+    local arch asset url tmpdir extract_dir bin_path
     tmpdir="$(mktemp -d)"
     cleanup_tmpdir() {
         rm -rf "$tmpdir"
@@ -357,13 +402,68 @@ install_aegis_from_release() {
 
     [[ -n "$bin_path" ]] || die "Downloaded archive did not contain an executable aegis binary."
 
-    install_dir="/usr/local/bin"
-    sudo install -d -m 0755 "$install_dir"
-    install_path="$install_dir/aegis"
-    sudo install -m 0755 "$bin_path" "$install_path"
+    install_aegis_binary "$bin_path"
+}
 
-    success "Installed aegis to $install_path"
-    AEGIS_BIN_PATH="$install_path"
+# A blob of the registry, compared with the digest it was asked for by before
+# anything reads it; a missing tool or a mismatch refuses.
+verify_registry_blob() {
+    local blob="$1" digest="$2" actual
+    actual="$(sha256_of "$blob")" \
+        || die "Neither sha256sum nor shasum is available to check the download; refusing to install."
+    [[ "sha256:$actual" == "$digest" ]] \
+        || die "A layer of the build's image does not match its digest $digest; refusing to install."
+}
+
+# The aegis of a published build: /usr/local/bin/aegis-runtime of the runtime
+# image under the given tag, read from the registry with curl alone, so that no
+# container engine is needed. The image's layers are read from the last one
+# until one holds the program; each is compared with its digest first.
+install_aegis_from_commit_build() {
+    local tag="$1" image tmpdir token manifest digest member i
+    local token_pattern='^[A-Za-z0-9._~+/=-]+$'
+    local -a digests
+    image="${REGISTRY_HOST}/${RUNTIME_IMAGE}"
+
+    [[ "${PLATFORM}:$(normalize_arch)" == "linux:x86_64" ]] \
+        || die "A published build between two versions exists for linux/x86_64 only."
+
+    info "Reading the published build ${image}:${tag}..."
+    token="$(curl -fsSL "https://${REGISTRY_HOST}/token?service=${REGISTRY_HOST}&scope=repository:${RUNTIME_IMAGE}:pull" \
+        | sed -E 's/.*"token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')" || token=""
+    [[ "$token" =~ $token_pattern ]] \
+        || die "Could not get read access to ${image} from ${REGISTRY_HOST}."
+
+    manifest="$(curl -fsSL -H "Authorization: Bearer ${token}" \
+        -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+        "https://${REGISTRY_HOST}/v2/${RUNTIME_IMAGE}/manifests/${tag}")" \
+        || die "No build is published as ${image}:${tag}."
+
+    mapfile -t digests < <(printf '%s' "$manifest" \
+        | grep -Eo '"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' \
+        | grep -Eo 'sha256:[0-9a-f]{64}' || true)
+    [[ ${#digests[@]} -gt 0 ]] || die "The manifest of ${image}:${tag} names no layer."
+
+    tmpdir="$(mktemp -d)"
+    mkdir -p "$tmpdir/extract"
+    member=""
+    digest=""
+    for (( i = ${#digests[@]} - 1; i >= 0; i-- )); do
+        digest="${digests[$i]}"
+        curl -fsSL -H "Authorization: Bearer ${token}" -o "$tmpdir/layer" \
+            "https://${REGISTRY_HOST}/v2/${RUNTIME_IMAGE}/blobs/${digest}" \
+            || die "Could not download ${digest} of ${image}:${tag}."
+        verify_registry_blob "$tmpdir/layer" "$digest"
+        member="$(tar -tf "$tmpdir/layer" 2>/dev/null | grep -m1 -xE '(\./)?usr/local/bin/aegis-runtime' || true)"
+        [[ -z "$member" ]] || break
+    done
+    [[ -n "$member" ]] \
+        || die "${image}:${tag} holds no /usr/local/bin/aegis-runtime; refusing to install."
+
+    tar -xf "$tmpdir/layer" -C "$tmpdir/extract" "$member"
+    info "Installing the published build ${image}:${tag} (layer ${digest}), not a released version."
+    install_aegis_binary "$tmpdir/extract/$member"
+    rm -rf "$tmpdir"
 }
 
 # A shell runs the aegis it finds first. An older one before the one installed
@@ -379,11 +479,18 @@ say_which_aegis_runs() {
 }
 
 # ── Step 3: Install aegis release binary ──────────────────────────────────────
-install_aegis_from_release
+if [[ -n "$COMMIT_BUILD_TAG" ]]; then
+    install_aegis_from_commit_build "$COMMIT_BUILD_TAG"
+else
+    install_aegis_from_release
+fi
 say_which_aegis_runs
 
 if [[ "$AEGIS_CLI_ONLY" == "1" ]]; then
     success "The aegis program is installed. No local stack was started."
+    if [[ -n "$COMMIT_BUILD_TAG" ]]; then
+        info "It is the published build of commit $AEGIS_COMMIT, not release $PINNED_VERSION."
+    fi
     info "To add this machine as an edge host, run 'aegis edge enroll' and paste the token from Zaru."
     exit 0
 fi

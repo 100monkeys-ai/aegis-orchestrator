@@ -65,6 +65,6 @@ saying_script() {
 }
 
 @test "the installer says it once the program is installed" {
-    after="$(awk '$0 == "install_aegis_from_release" { on = 1; next } on' "$INSTALL_SH")"
-    [[ "$after" == "say_which_aegis_runs"* ]]
+    after="$(awk '$0 == "    install_aegis_from_release" { on = 1; next } on' "$INSTALL_SH")"
+    [[ "$after" == "fi"$'\n'"say_which_aegis_runs"* ]]
 }
