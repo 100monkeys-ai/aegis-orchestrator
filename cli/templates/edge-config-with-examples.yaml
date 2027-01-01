@@ -16,8 +16,6 @@ spec:
     role: edge
     controller:
       endpoint: "{{CONTROLLER_ENDPOINT}}"
-      tls:
-        enabled: true
     node_keypair_path: ~/.aegis/edge/node.key
     heartbeat_interval_secs: 30
     edge:

@@ -71,6 +71,8 @@ struct ConfigValidateOutput {
     valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    /// The keys of the file that this version reads nothing from.
+    unread_keys: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -213,17 +215,43 @@ async fn validate(config_path: Option<PathBuf>, output_format: OutputFormat) -> 
         .validate()
         .context("Configuration validation failed")?;
 
+    // The file that was loaded: none when the defaults were.
+    let file = config_path
+        .clone()
+        .or_else(NodeConfigManifest::discover_config);
+    let unread_keys = match file {
+        Some(file) => {
+            let yaml = std::fs::read_to_string(&file)
+                .with_context(|| format!("Failed to read {}", file.display()))?;
+            // The parser's error may quote a value of the file.
+            NodeConfigManifest::unread_keys(&yaml).map_err(|_| {
+                anyhow::anyhow!(
+                    "{} could not be looked through for keys that nothing reads",
+                    file.display()
+                )
+            })?
+        }
+        None => Vec::new(),
+    };
+
     if output_format.is_structured() {
         return render_serialized(
             output_format,
             &ConfigValidateOutput {
                 valid: true,
                 path: config_path.map(|path| path.display().to_string()),
+                unread_keys,
             },
         );
     }
 
     println!("{}", "✓ Configuration is valid".green());
+    for key in &unread_keys {
+        println!(
+            "{}",
+            format!("! {key} is not a setting of this version and changes nothing").yellow()
+        );
+    }
 
     Ok(())
 }
@@ -298,6 +326,25 @@ mod tests {
             manifest
                 .validate()
                 .unwrap_or_else(|e| panic!("{name}: the model configuration is refused: {e}"));
+        }
+    }
+
+    /// A generated template sets nothing that is read by nobody.
+    #[test]
+    fn the_generated_templates_hold_no_key_that_nothing_reads() {
+        for (name, yaml) in [
+            (
+                "config-minimal.yaml",
+                include_str!("../../templates/config-minimal.yaml"),
+            ),
+            (
+                "config-with-examples.yaml",
+                include_str!("../../templates/config-with-examples.yaml"),
+            ),
+        ] {
+            let unread = NodeConfigManifest::unread_keys(yaml)
+                .unwrap_or_else(|e| panic!("{name} reads: {e}"));
+            assert!(unread.is_empty(), "{name}: {unread:?}");
         }
     }
 

@@ -11,8 +11,6 @@ spec:
     role: edge
     controller:
       endpoint: "{{CONTROLLER_ENDPOINT}}"
-      tls:
-        enabled: true
     node_keypair_path: ~/.aegis/edge/node.key
     edge:
       tenant_id: null

@@ -278,7 +278,6 @@ spec:
 
     # TLS configuration
     tls:
-      enabled: true
       cert_path: "/etc/aegis/tls/node.crt"
       key_path: "/etc/aegis/tls/node.key"
       ca_path: "/etc/aegis/tls/ca.crt"
@@ -679,7 +678,6 @@ spec:
     jwks_cache_ttl_seconds: 300
     # Keycloak attribute mapper names for custom claims.
     claims:
-      zaru_tier: "zaru_tier"
       aegis_role: "aegis_role"
       tenant_id: "tenant_id"
     # Operator escalation over MCP (AEGIS ADR-129): an operator's stepped-up

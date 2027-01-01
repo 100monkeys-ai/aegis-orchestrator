@@ -920,6 +920,23 @@ mod default_context_tests {
         assert!(comment.contains("`cmd.run`"), "{comment}");
     }
 
+    /// The daemon warns at each start of a key that nothing reads, so the
+    /// configuration an edge is given holds none.
+    #[test]
+    fn an_enrolled_edges_configuration_holds_no_key_that_nothing_reads() {
+        use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
+
+        let dir = tempfile::tempdir().unwrap();
+        for minimal in [true, false] {
+            let path = dir.path().join(format!("minimal-{minimal}.yaml"));
+            super::write_config(&path, "controller.example:443", "node-1", minimal).unwrap();
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            let unread = NodeConfigManifest::unread_keys(&yaml)
+                .unwrap_or_else(|e| panic!("minimal {minimal}: {e}\n{yaml}"));
+            assert!(unread.is_empty(), "minimal {minimal}: {unread:?}");
+        }
+    }
+
     #[test]
     fn every_tier_has_a_context_that_allows_only_host_facts() {
         for (name, template) in [

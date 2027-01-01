@@ -37,6 +37,7 @@
 //! | [`validation`] | BC-2 Execution | `ValidationConfig`, gradient validation types (ADR-017) |
 //! | [`llm`] | Cross-cutting | `LLMProvider` trait, LLM request/response value objects |
 //! | [`node_config`] | Infrastructure config | `NodeConfigManifest` parsed from `aegis-config.yaml` |
+//! | [`unread_keys`] | Infrastructure config | The keys of a configuration file that nothing reads |
 //! | [`cluster`] | BC-7 Infrastructure & Hosting | `NodeCluster` aggregate, `NodePeer`, `NodeRouter` (ADR-059) |
 //! | [`canvas`] | BC-7 Storage Gateway | `CanvasSession` aggregate, `WorkspaceMode`, `CanvasTierLimits` (ADR-106) |
 //! | [`credential`] | BC-11 Secrets & Identity | `UserCredentialBinding` aggregate, `CredentialGrant`, `CredentialBindingRepository` (ADR-078) |
@@ -154,6 +155,7 @@ pub mod tenant_schema;
 pub mod text_pattern;
 pub mod tool_approval;
 pub mod tool_requirement;
+pub mod unread_keys;
 pub mod validation;
 pub mod vault_audit;
 pub mod vision;

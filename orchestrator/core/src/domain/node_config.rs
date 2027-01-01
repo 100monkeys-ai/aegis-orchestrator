@@ -3966,22 +3966,6 @@ where
     deserializer.deserialize_any(ByCommand)
 }
 
-/// The keys of `file`'s `spec.runtime` that `runtime`, read from it, does not
-/// hold: settings this version has none of, a removed one included.
-fn unread_runtime_settings(file: &serde_json::Value, runtime: &RuntimeConfig) -> Vec<String> {
-    let Ok(read) = serde_json::to_value(runtime) else {
-        return Vec::new();
-    };
-    file.pointer("/spec/runtime")
-        .and_then(serde_json::Value::as_object)
-        .into_iter()
-        .flatten()
-        // A null is a setting left at its default, which is not written back.
-        .filter(|(key, value)| !value.is_null() && read.get(key.as_str()).is_none())
-        .map(|(key, _)| key.clone())
-        .collect()
-}
-
 impl NodeConfigManifest {
     /// Load configuration from YAML file
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -4051,16 +4035,48 @@ impl NodeConfigManifest {
         Ok((config, closed))
     }
 
+    /// The path of each key of the configuration file `yaml` that this version
+    /// reads nothing from, a mistyped and a removed one alike. No value of the
+    /// file is in them; the error of a file that does not read may quote one.
+    pub fn unread_keys(yaml: &str) -> Result<Vec<String>, serde_yaml::Error> {
+        let look_through = |yaml: &str| {
+            let (keys, read) = crate::domain::unread_keys::unread_keys::<Self, _>(
+                serde_yaml::Deserializer::from_str(yaml),
+            );
+            read.map(|()| keys)
+        };
+        look_through(yaml).or_else(|_| {
+            // An edge runs on without the security contexts it cannot read,
+            // and is told of them apart.
+            let mut file: serde_yaml::Value = serde_yaml::from_str(yaml)?;
+            if let Some(spec) = file
+                .get_mut("spec")
+                .and_then(serde_yaml::Value::as_mapping_mut)
+            {
+                spec.remove("security_contexts");
+            }
+            look_through(&serde_yaml::to_string(&file)?)
+        })
+    }
+
     /// Warn of each setting of the file `content` that changes nothing.
     fn warn_of_settings_without_effect(&self, content: &str) {
         self.warn_of_limits_not_enforced();
-        // A file JSON cannot hold is only not looked through for them.
-        if let Ok(file) = serde_yaml::from_str(content) {
-            for key in unread_runtime_settings(&file, &self.spec.runtime) {
-                tracing::warn!(
-                    "spec.runtime.{key} is not a setting of this version and changes nothing; remove it. What agents and steps may reach is their manifests' `network`, through spec.network_layer"
-                );
-            }
+        let Ok(keys) = Self::unread_keys(content) else {
+            tracing::warn!(
+                "the configuration file could not be looked through for keys that nothing reads"
+            );
+            return;
+        };
+        for key in keys {
+            let instead = if key.starts_with("spec.runtime.") && key.ends_with("network_mode") {
+                ". What agents and steps may reach is their manifests' `network`, through spec.network_layer"
+            } else {
+                ""
+            };
+            tracing::warn!(
+                "{key} is not a setting of this version and changes nothing; correct or remove it{instead}"
+            );
         }
     }
 
@@ -6749,27 +6765,66 @@ goals:
         assert!(!err.to_string().contains("spec.seal"), "{err}");
     }
 
-    /// A `spec.runtime` key nothing reads is named at the node's start, so an
-    /// operator learns that it changes nothing.
+    /// The unread keys of a file whose `spec` is a node's identity and `spec`.
+    fn unread_keys_of(spec: &str) -> Vec<String> {
+        NodeConfigManifest::unread_keys(&format!(
+            "apiVersion: 100monkeys.ai/v1\nkind: NodeConfig\nmetadata:\n  name: n\nspec:\n  node:\n    id: n\n    type: edge\n{spec}"
+        ))
+        .unwrap_or_else(|e| panic!("{spec}: {e}"))
+    }
+
+    /// A key nothing reads is named, so an operator learns that it changes
+    /// nothing: in a block, in a list and directly under `spec`.
     #[test]
-    fn a_runtime_setting_nothing_reads_is_named() {
-        let unread = |runtime: serde_json::Value| {
-            let read: RuntimeConfig =
-                serde_json::from_value(runtime.clone()).expect("spec.runtime reads");
-            unread_runtime_settings(
-                &serde_json::json!({ "spec": { "runtime": runtime } }),
-                &read,
-            )
-        };
+    fn a_setting_nothing_reads_is_named_with_its_path() {
+        for (spec, named) in [
+            (
+                "  runtime: { docker_network_mode: aegis-network, nfs_port: 2049 }\n",
+                "spec.runtime.docker_network_mode",
+            ),
+            (
+                "  storage: { backend: local_host, fuse_daemon_address: a }\n",
+                "spec.storage.fuse_daemon_address",
+            ),
+            ("  sotrage: { backend: local_host }\n", "spec.sotrage"),
+            (
+                "  iam:\n    realms:\n      - { slug: s, issuer_url: i, jwks_uri: j, audience: a, kind: system, jwks_url: j }\n",
+                "spec.iam.realms[0].jwks_url",
+            ),
+        ] {
+            assert_eq!(unread_keys_of(spec), [named], "{spec}");
+        }
+    }
+
+    /// A known key is not named for its value: null, empty, its default, or
+    /// one of the forms an enum and a remote server are written in.
+    #[test]
+    fn no_setting_that_is_read_is_named() {
+        for spec in [
+            "  runtime: { nfs_port: 2050, nfs_server_host: 127.0.0.1, container_socket_path: null }\n",
+            "  registry_credentials: []\n  storage: null\n  oauth_providers: []\n",
+            "  network_layer: { subnet_pool: 172.30.0.0/16, attach: { container: { container: c } } }\n",
+            "  seal_gateway: { url: u, remote_servers: [github, { name: carbon-forge, grounding_tool: cortex.ground }] }\n",
+            "  platform: { ca_key: { source: transit }, first_certificates: { source: volumes, services: { temporal-worker: /a } } }\n",
+        ] {
+            assert_eq!(unread_keys_of(spec), Vec::<String>::new(), "{spec}");
+        }
+        let defaults = serde_yaml::to_string(&NodeConfigManifest::default()).unwrap();
         assert_eq!(
-            unread(serde_json::json!({
-                "nfs_port": 2050, "nfs_server_host": "127.0.0.1", "container_socket_path": null
-            })),
+            NodeConfigManifest::unread_keys(&defaults).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    /// An edge that runs on without a context it cannot read still has the
+    /// other keys of its file looked through.
+    #[test]
+    fn a_context_that_cannot_be_read_hides_no_unread_key() {
         assert_eq!(
-            unread(serde_json::json!({ "docker_network_mode": "aegis-network", "nfs_port": 2049 })),
-            vec!["docker_network_mode".to_string()]
+            unread_keys_of(
+                "  security_contexts:\n    - { name: a, denylist: [cmd.run] }\n  sotrage: {}\n"
+            ),
+            ["spec.sotrage"]
         );
     }
 

@@ -2000,6 +2000,31 @@ mod tests {
         assert!(doc["spec"]["runtime"]["container_network_mode"].is_null());
     }
 
+    /// `aegis init` writes no key that the runtime then warns of.
+    #[test]
+    fn the_rendered_configuration_holds_no_key_that_nothing_reads() {
+        use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
+
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let mut config = alias_test_config(true);
+        config.advanced.enable_otlp_logging = true;
+        config.advanced.enable_cluster = true;
+        for storage in [true, false] {
+            let components = SelectedComponents {
+                temporal: true,
+                storage,
+                seal_gateway: true,
+                ollama_llm: false,
+                observability: false,
+                llm: LlmChoice::OpenAI,
+            };
+            let rendered = wizard.render_aegis_config(&config, &components, "test-tag");
+            let unread = NodeConfigManifest::unread_keys(&rendered)
+                .unwrap_or_else(|e| panic!("{e}\n{rendered}"));
+            assert!(unread.is_empty(), "{unread:?}");
+        }
+    }
+
     /// The stack `aegis init` renders runs the platform listener (AEGIS
     /// ADR-171) with its CA key in the runtime's data volume, which the
     /// compose template mounts there and keeps across restarts.
