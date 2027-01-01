@@ -940,18 +940,45 @@ fn a_lock_of_a_bucket_that_is_not_there_yet() {
     assert!(!apply.wrote(), "wrote {:?}", apply.sent);
 }
 
+/// The bucket `copies`, what reading its lock answers, and a write that is
+/// taken.
+fn lock_answer(answer: Value) -> Value {
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets");
+    json!([
+        { "path": path, "answer": ok(json!({ "buckets": copies() })) },
+        { "path": format!("{path}/copies/lock"), "answer": answer },
+        { "method": "PUT", "path": format!("{path}/copies/lock"), "answer": ok(json!({})) },
+    ])
+}
+
+/// Cloudflare marks `rules` optional in what reading a lock answers: a result
+/// without it is a bucket that has no rule yet.
+#[test]
+fn a_bucket_whose_lock_names_no_rules_has_none() {
+    let rules = lock_answer(ok(json!({})));
+    let plan = run(&code_of(LOCK, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        ("changed", "would keep every object for 365 days"),
+        "{}",
+        plan.out
+    );
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(LOCK, false), rules);
+    assert_eq!(apply.status(), "changed", "{}", apply.out);
+    assert_eq!(
+        apply.bodies,
+        [json!({ "rules": [locks("keep-365-days", for_days(365))] })]
+    );
+}
+
 /// Lock rules that cannot be read are never taken for none, or a write would
 /// drop them; and a write that is refused is never answered as set.
 #[test]
 fn a_buckets_lock_that_cannot_be_read_or_written_fails() {
     let path = format!("/accounts/{ACCOUNT}/r2/buckets");
-    let read = |answer: Value| {
-        json!([
-            { "path": path, "answer": ok(json!({ "buckets": copies() })) },
-            { "path": format!("{path}/copies/lock"), "answer": answer },
-            { "method": "PUT", "path": format!("{path}/copies/lock"), "answer": ok(json!({})) },
-        ])
-    };
+    let read = lock_answer;
     for (check, rules) in [
         (true, json!([{ "path": path, "answer": refused() }])),
         (true, read(refused())),
@@ -963,8 +990,10 @@ fn a_buckets_lock_that_cannot_be_read_or_written_fails() {
         assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
     }
     for answer in [
-        ok(json!({})),
         ok(json!({ "rules": "none" })),
+        ok(json!({ "rules": null })),
+        ok(json!([])),
+        ok(json!("none")),
         ok(Value::Null),
     ] {
         let ran = run(&code_of(LOCK, false), read(answer));

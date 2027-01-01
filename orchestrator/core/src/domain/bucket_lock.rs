@@ -94,10 +94,13 @@ const CODE: &str = r#"  const ask = async (request) => {
   }
   const path = buckets + "/" + want.bucket + "/lock";
   const held = await ask({ method: "GET", path });
-  // An answer without a list is no empty list: the write below would drop the
+  // Cloudflare marks `rules` optional: a result without it has none. Any other
+  // answer without a list is no empty list: the write below would drop the
   // rules it did not see.
-  if (!held || held.success === false || !held.result || !Array.isArray(held.result.rules)) return failed("reading the lock of " + want.bucket, held);
-  const rules = held.result.rules;
+  const lock = held && held.success !== false ? held.result : null;
+  const known = lock && typeof lock === "object" && !Array.isArray(lock) && (lock.rules === undefined || Array.isArray(lock.rules));
+  if (!known) return failed("reading the lock of " + want.bucket, held);
+  const rules = lock.rules || [];
   const seconds = want.days * 86400;
   const keeps = (r) => {
     const c = r.condition || {};
