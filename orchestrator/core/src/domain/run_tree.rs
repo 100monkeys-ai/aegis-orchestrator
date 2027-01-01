@@ -242,10 +242,34 @@ pub struct RunTree {
     /// what Carbon Forge's attested gates compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition_hash: Option<String>,
+    /// What Carbon Forge recorded of the lane with the pipeline run it
+    /// dispatched; `None` for a run that is no pipeline's lane run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<RecordedLane>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blobs: Vec<TreeBlob>,
+}
+
+/// A lane as a pipeline's run was recorded on it (Carbon SCM ADR-0044 D1):
+/// the trunk revision it is read over, and its own mark. The run's tree is
+/// the lane over that revision, so a trunk that moves changes nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedLane {
+    /// `None`: the trunk held no such tree.
+    pub trunk_revision_id: Option<i64>,
+    pub lane_mark: LaneMark,
+}
+
+/// A lane's own state, whatever its trunk does (Carbon SCM R5.17): how many
+/// rows it holds, how many of them compose, and the last sequence one took.
+/// A dropped patch changes only how many compose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneMark {
+    pub rows: u64,
+    pub live: u64,
+    pub sequence: u64,
 }
 
 /// One file of a materialized tree, the blob it was verified against, and
@@ -333,6 +357,7 @@ pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
                 revision: tree.revision,
                 lane: tree.lane,
                 composition_hash: None,
+                recorded: None,
                 volume_id: None,
                 blobs: Vec::new(),
             })
@@ -392,6 +417,25 @@ pub fn lane_not_open(lane: &str, status: &str) -> String {
 pub fn lane_moved(lane: &str, before: &str, after: &str) -> String {
     format!(
         "the lane '{lane}' moved while the run's tree was read: its composition was {before} and is now {after}; nothing was started, start the run again"
+    )
+}
+
+/// The refusal of a pipeline's run whose lane changed after the run was
+/// recorded (Carbon SCM ADR-0044 D4): what the lane held, and what it holds.
+pub fn recorded_lane_changed(lane: &str, held: &LaneMark, holds: &LaneMark) -> String {
+    let change = if (held.rows, held.sequence) == (holds.rows, holds.sequence) {
+        format!(
+            "{} of its {} rows were live, and now {} are",
+            held.live, held.rows, holds.live
+        )
+    } else {
+        format!(
+            "it held {} rows up to sequence {}, and now holds {} up to {}",
+            held.rows, held.sequence, holds.rows, holds.sequence
+        )
+    };
+    format!(
+        "Lane {lane} changed after this run was recorded: {change}. Nothing was started; run the pipeline again for the lane as it is now."
     )
 }
 
@@ -1416,6 +1460,7 @@ spec:
                 revision,
                 lane: lane.map(str::to_string),
                 composition_hash: lane.map(|_| "c".repeat(64)),
+                recorded: None,
                 volume_id: Some(uuid::Uuid::nil().to_string()),
                 blobs: vec![TreeBlob {
                     path: "docker/Dockerfile".to_string(),
@@ -1519,6 +1564,7 @@ spec:
             lane: None,
             composition_hash: None,
             volume_id: Some("v".to_string()),
+            recorded: None,
             blobs: vec![TreeBlob {
                 path: "host-states/web-pod.yaml".to_string(),
                 sha256: sha256_hex(yaml),
@@ -1572,6 +1618,7 @@ spec:
             lane: None,
             composition_hash: None,
             volume_id: Some("v".to_string()),
+            recorded: None,
             blobs: vec![
                 blob("Makefile", b"all:\n"),
                 blob("scripts/a.sh", b"a\n"),

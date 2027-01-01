@@ -2569,17 +2569,246 @@ fn dispatched_lane_run() -> Value {
 /// The pipeline `ci` of `TREE_PATH` started by the workload with `input`,
 /// on `LANE`, the node's tree server being the deployment `forge` serves.
 async fn start_workload_run(forge: &TokenEndpoint, input: Value) -> Started {
+    start_workload_run_answering(forge, input, |_| {}).await
+}
+
+/// [`start_workload_run`], Carbon Forge's answers changed by `answers`.
+async fn start_workload_run_answering(
+    forge: &TokenEndpoint,
+    input: Value,
+    answers: impl FnOnce(&mut HashMap<String, Answer>),
+) -> Started {
     start_naming_as(
         pipeline_workflow("ci", &"c".repeat(64)),
         json!({ "workspace": WORKSPACE, "path": TREE_PATH, "lane": LANE }),
         input,
         README_BEFORE,
-        |_| {},
+        answers,
         Starter::Workload {
             origin: forge.origin(),
         },
     )
     .await
+}
+
+/// The mark of `LANE` as the run was recorded (Carbon SCM R5.17).
+fn recorded_mark() -> Value {
+    json!({ "rows": 3, "live": 2, "sequence": 3 })
+}
+
+/// [`dispatched_lane_run`] as Carbon Forge dispatches it since Carbon SCM
+/// ADR-0044: with the trunk revision and the lane's mark the run was
+/// recorded at.
+fn recorded_lane_run(trunk_revision: &Value) -> Value {
+    let mut input = dispatched_lane_run();
+    input["carbon_pipeline"]["trunk_revision_id"] = trunk_revision.clone();
+    input["carbon_pipeline"]["lane_mark"] = recorded_mark();
+    input
+}
+
+/// `LANE` as `lanes.get` answers it over a trunk that moved: composed as
+/// another hash and in conflict, its own mark `mark`.
+fn lane_over_a_moved_trunk(mark: Value) -> Value {
+    let mut lane = lane_open_at(LANE_COMPOSITION_MOVED);
+    lane["landable"] = json!(false);
+    lane["conflicts"] = json!([{ "entity_kind": "tree", "path": TREE_PATH, "reason": "no_match" }]);
+    lane["lane_mark"] = mark;
+    lane
+}
+
+/// The lane listed in two pages over `trunk_revision`, the second naming the
+/// mark `second`; over any other revision, the conflict the trunk now makes.
+fn two_pages_over(trunk_revision: Value, second: Value) -> Answer {
+    Answer::by(move |args| {
+        if args.get("trunk_revision_id") != Some(&trunk_revision) {
+            return Answer::Result(json!({
+                "path": TREE_PATH,
+                "lane": { "label": LANE },
+                "lane_mark": recorded_mark(),
+                "conflict": { "conflicts": [{ "reason": "no_match" }] }
+            }));
+        }
+        let mut page = materialized();
+        // A lane of more than this tree composes as its other parts do now.
+        page["composition_hash"] = json!(LANE_COMPOSITION_MOVED);
+        page["lane_mark"] = recorded_mark();
+        if args["offset"].as_u64().unwrap_or(0) == 0 {
+            page["next_offset"] = json!(1);
+        } else {
+            page["entries"][0]["path"] = json!("second.md");
+            page["lane_mark"] = second.clone();
+        }
+        Answer::Result(page)
+    })
+}
+
+/// The refusal of `started`, which reached neither Temporal nor the store.
+async fn refusal_before_any_step(started: &Started) -> String {
+    let Err(refusal) = &started.answer else {
+        panic!("the run started");
+    };
+    assert!(
+        started.temporal.is_empty(),
+        "a refused run reached Temporal"
+    );
+    assert!(
+        started
+            .executions
+            .find_active_for_tenant(&started.tenant)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused run was persisted"
+    );
+    format!("{refusal:#}")
+}
+
+/// Carbon SCM ADR-0044 D3, D4: every page of a recorded lane run is read
+/// over the trunk revision its dispatch names, so a trunk that moves, before
+/// the start or between two pages, refuses nothing, and the run holds the
+/// files it was recorded with. A tree the trunk did not hold is revision
+/// null, and is named so.
+#[tokio::test]
+async fn a_recorded_lane_run_starts_with_its_recorded_files_though_the_trunk_moved() {
+    for trunk_revision in [json!(REVISION), Value::Null] {
+        let forge = TokenEndpoint::answering(200, granted()).await;
+        let pages = two_pages_over(trunk_revision.clone(), recorded_mark());
+        let input = recorded_lane_run(&trunk_revision);
+        let started = start_workload_run_answering(&forge, input, |answers| {
+            answers.insert("trees.materialize".to_string(), pages);
+            answers.insert(
+                "lanes.get".to_string(),
+                Answer::Result(lane_over_a_moved_trunk(recorded_mark())),
+            );
+        })
+        .await;
+        if let Err(refusal) = &started.answer {
+            panic!("a moved trunk refused a recorded lane run: {refusal:#}");
+        }
+        let run = run_of(&started);
+        let reads: Vec<Value> = calls_of(&started.calls)
+            .into_iter()
+            .filter(|(tool, _)| tool == "trees.materialize")
+            .map(|(_, arguments)| arguments)
+            .collect();
+        assert_eq!(reads.len(), 2, "the tree was not read in its two pages");
+        for read in &reads {
+            assert_eq!(read["lane"].as_str(), Some(LANE));
+            assert_eq!(read.get("trunk_revision_id"), Some(&trunk_revision));
+        }
+        let persisted = started
+            .executions
+            .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+            .await
+            .unwrap()
+            .expect("the run was persisted");
+        let tree = &persisted.input["trees"][0];
+        assert_eq!(
+            tree["composition_hash"].as_str(),
+            Some(LANE_COMPOSITION),
+            "the record does not name the composition Carbon Forge dispatched"
+        );
+        assert_eq!(tree["recorded"]["lane_mark"], recorded_mark());
+        assert_eq!(tree["recorded"]["trunk_revision_id"], trunk_revision);
+        let paths: Vec<&str> = tree["blobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|blob| blob["path"].as_str())
+            .collect();
+        assert_eq!(paths, ["README.md", "second.md"]);
+    }
+}
+
+/// Carbon SCM ADR-0044 D4, reason 1: a lane whose mark is another refuses
+/// the run, whether the lane was read before the tree, with a page of it or
+/// after it, and the sentence says what the lane held and holds.
+#[tokio::test]
+async fn a_lane_that_changed_after_the_run_was_recorded_refuses_it() {
+    let changed = json!({ "rows": 5, "live": 4, "sequence": 4 });
+    let stands = || lane_over_a_moved_trunk(recorded_mark());
+    let moved = || lane_over_a_moved_trunk(changed.clone());
+    for (when, lanes, second) in [
+        ("before", vec![moved()], recorded_mark()),
+        ("between two pages", vec![stands()], changed.clone()),
+        ("after", vec![stands(), moved()], recorded_mark()),
+    ] {
+        let forge = TokenEndpoint::answering(200, granted()).await;
+        let input = recorded_lane_run(&json!(REVISION));
+        let started = start_workload_run_answering(&forge, input, |answers| {
+            let pages = two_pages_over(json!(REVISION), second);
+            answers.insert("trees.materialize".to_string(), pages);
+            answers.insert("lanes.get".to_string(), Answer::sequence(lanes));
+        })
+        .await;
+        let text = refusal_before_any_step(&started).await;
+        let sentence = format!("Lane {LANE} changed after this run was recorded: it held 3 rows up to sequence 3, and now holds 5 up to 4. Nothing was started; run the pipeline again for the lane as it is now.");
+        assert!(text.contains(&sentence), "{when}: {text}");
+    }
+}
+
+/// A patch dropped from the lane leaves its rows and its last sequence, and
+/// takes one of those that compose.
+#[tokio::test]
+async fn a_lane_that_dropped_a_patch_after_the_run_was_recorded_refuses_it() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let input = recorded_lane_run(&json!(REVISION));
+    let started = start_workload_run_answering(&forge, input, |answers| {
+        let dropped = json!({ "rows": 3, "live": 1, "sequence": 3 });
+        answers.insert(
+            "lanes.get".to_string(),
+            Answer::Result(lane_over_a_moved_trunk(dropped)),
+        );
+    })
+    .await;
+    let text = refusal_before_any_step(&started).await;
+    assert!(
+        text.contains("2 of its 3 rows were live, and now 1 are"),
+        "{text}"
+    );
+}
+
+/// Carbon SCM ADR-0044 D4, reason 2.
+#[tokio::test]
+async fn a_recorded_lane_run_is_refused_when_its_lane_closed_while_the_tree_was_read() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let input = recorded_lane_run(&json!(REVISION));
+    let started = start_workload_run_answering(&forge, input, |answers| {
+        let mut landed = lane_over_a_moved_trunk(recorded_mark());
+        landed["status"] = json!("landed");
+        answers.insert(
+            "trees.materialize".to_string(),
+            two_pages_over(json!(REVISION), recorded_mark()),
+        );
+        answers.insert(
+            "lanes.get".to_string(),
+            Answer::sequence([lane_over_a_moved_trunk(recorded_mark()), landed]),
+        );
+    })
+    .await;
+    let text = refusal_before_any_step(&started).await;
+    assert!(text.contains(LANE) && text.contains("landed"), "{text}");
+}
+
+/// Carbon SCM ADR-0044 D4, reason 3: Carbon Forge's own sentence.
+#[tokio::test]
+async fn a_recorded_lane_run_whose_trunk_revision_cannot_be_read_is_refused() {
+    const REFUSAL: &str = "Revision 4242 of the tree cannot be read.";
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let input = recorded_lane_run(&json!(REVISION));
+    let started = start_workload_run_answering(&forge, input, |answers| {
+        answers.insert(
+            "lanes.get".to_string(),
+            Answer::Result(lane_over_a_moved_trunk(recorded_mark())),
+        );
+        answers.insert(
+            "trees.materialize".to_string(),
+            Answer::RemoteError(REFUSAL.to_string()),
+        );
+    })
+    .await;
+    let text = refusal_before_any_step(&started).await;
+    assert!(text.contains(REFUSAL), "{text}");
 }
 
 /// ADR-147 Update `issuer-mint-2026-12-22`: a run a workload starts acts as

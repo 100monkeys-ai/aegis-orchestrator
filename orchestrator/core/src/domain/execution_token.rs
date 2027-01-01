@@ -18,8 +18,8 @@ use async_trait::async_trait;
 
 use crate::domain::execution::ExecutionContexts;
 use crate::domain::run_tree::{
-    RunTree, RunTreeError, ALERTS_NAME_A_LANE, CARBON_FORGE_ACTION_TOOLS, CARBON_FORGE_GROUND_TOOL,
-    CARBON_FORGE_MATERIALIZE_TOOLS, RUN_TREE_VOLUME, TREES_SHAPE,
+    LaneMark, RecordedLane, RunTree, RunTreeError, ALERTS_NAME_A_LANE, CARBON_FORGE_ACTION_TOOLS,
+    CARBON_FORGE_GROUND_TOOL, CARBON_FORGE_MATERIALIZE_TOOLS, RUN_TREE_VOLUME, TREES_SHAPE,
 };
 use crate::domain::secrets::SensitiveString;
 use crate::domain::tenant::TenantId;
@@ -130,7 +130,8 @@ pub fn issuer_grant_scope(
 
 /// The Carbon pipeline run a run a workload started was dispatched as, read
 /// from its input's `carbon_pipeline` (Carbon Forge ADR-0217 D2.5): Carbon
-/// Forge's run id, and the lane and composition it dispatched the run on.
+/// Forge's run id, the lane and composition it dispatched the run on, and
+/// what it recorded of that lane (Carbon SCM ADR-0044 D2).
 /// The run's grant names the run id, and Carbon Forge checks every other
 /// claim against its own record of that run (AEGIS ADR-147 Update
 /// `issuer-mint-2026-12-22`).
@@ -139,6 +140,28 @@ pub struct PipelineDispatch {
     pub run_id: String,
     pub lane: Option<String>,
     pub composition_hash: Option<String>,
+    pub recorded: Option<RecordedLane>,
+}
+
+/// What `pipeline` names of its run's lane as recorded: nothing when it
+/// names no `lane_mark`. A mark that does not read, or one naming no
+/// `trunk_revision_id`, is refused: the run would otherwise read its lane
+/// over another trunk than it was recorded with.
+fn recorded_lane(pipeline: &serde_json::Value) -> Result<Option<RecordedLane>, String> {
+    let Some(mark) = pipeline.get("lane_mark").filter(|mark| !mark.is_null()) else {
+        return Ok(None);
+    };
+    let lane_mark = serde_json::from_value::<LaneMark>(mark.clone()).ok();
+    let trunk_revision_id = pipeline
+        .get("trunk_revision_id")
+        .and_then(|revision| serde_json::from_value::<Option<i64>>(revision.clone()).ok());
+    match (trunk_revision_id, lane_mark) {
+        (Some(trunk_revision_id), Some(lane_mark)) => Ok(Some(RecordedLane {
+            trunk_revision_id,
+            lane_mark,
+        })),
+        _ => Err("Carbon Forge dispatched this run with a carbon_pipeline.lane_mark that does not read: it takes rows, live and sequence, beside a trunk_revision_id that is a revision or null.".to_string()),
+    }
 }
 
 impl PipelineDispatch {
@@ -158,12 +181,13 @@ impl PipelineDispatch {
             run_id,
             lane: text("lane"),
             composition_hash: text("composition_hash"),
+            recorded: pipeline.map(recorded_lane).transpose()?.flatten(),
         })
     }
 
     /// `tree` as its start pins it: on a lane, at the composition Carbon
-    /// Forge dispatched the run at, since no binding reads the lane before
-    /// the run's token exists. The granted token reads it again before the
+    /// Forge dispatched the run at and with what it recorded of the lane,
+    /// since no binding reads the lane before the run's token exists. The granted token reads it again before the
     /// tree (ADR-149 C2). A tree on a lane Carbon Forge did not dispatch the
     /// run on is refused with the sentence returned.
     pub fn pin(&self, tree: RunTree) -> Result<RunTree, String> {
@@ -182,6 +206,7 @@ impl PipelineDispatch {
         };
         Ok(RunTree {
             composition_hash: Some(composition_hash),
+            recorded: self.recorded,
             ..tree
         })
     }
@@ -545,6 +570,7 @@ mod tests {
             revision: None,
             lane: lane.map(str::to_string),
             composition_hash: None,
+            recorded: None,
             volume_id: None,
             blobs: Vec::new(),
         };
@@ -559,6 +585,53 @@ mod tests {
         assert_eq!(dispatch.pin(tree(None)).unwrap().composition_hash, None);
         let refused = PipelineDispatch::of_input(&json!({ "carbon_pipeline": {} })).unwrap_err();
         assert!(refused.contains("carbon_pipeline.run_id"), "{refused}");
+    }
+
+    /// Carbon SCM ADR-0044 D2: the trunk revision and the lane's mark the
+    /// dispatch names are the tree's. A mark without its revision, or one
+    /// that does not read, is refused rather than taken for none.
+    #[test]
+    fn a_dispatch_gives_its_tree_the_trunk_revision_and_the_mark_it_recorded() {
+        use crate::domain::run_tree::LaneMark;
+        let tree = || {
+            crate::domain::run_tree::parse_requested_trees(
+                &json!([{ "workspace": "w", "path": "repos/x", "lane": "feat/x" }]),
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let input = |more: serde_json::Value| {
+            let mut pipeline = json!({ "run_id": "r", "lane": "feat/x", "composition_hash": "c" });
+            for (key, value) in more.as_object().unwrap() {
+                pipeline[key] = value.clone();
+            }
+            json!({ "carbon_pipeline": pipeline })
+        };
+        let mark = json!({ "rows": 3, "live": 2, "sequence": 4 });
+        for (revision, held) in [(json!(7), Some(7)), (json!(null), None)] {
+            let dispatch = PipelineDispatch::of_input(&input(
+                json!({ "trunk_revision_id": revision, "lane_mark": mark }),
+            ))
+            .unwrap();
+            let recorded = dispatch.pin(tree()).unwrap().recorded.unwrap();
+            assert_eq!(recorded.trunk_revision_id, held);
+            let lane_mark = LaneMark {
+                rows: 3,
+                live: 2,
+                sequence: 4,
+            };
+            assert_eq!(recorded.lane_mark, lane_mark);
+        }
+        let none = PipelineDispatch::of_input(&input(json!({}))).unwrap();
+        assert_eq!(none.pin(tree()).unwrap().recorded, None);
+        for refused in [
+            json!({ "lane_mark": mark }),
+            json!({ "trunk_revision_id": 7, "lane_mark": { "rows": 3 } }),
+            json!({ "trunk_revision_id": "7", "lane_mark": mark }),
+        ] {
+            let refusal = PipelineDispatch::of_input(&input(refused.clone())).unwrap_err();
+            assert!(refusal.contains("lane_mark"), "{refused}: {refusal}");
+        }
     }
 
     /// The grant asks for the run's reach and what its start reads with the

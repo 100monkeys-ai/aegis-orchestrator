@@ -54,9 +54,10 @@ use crate::domain::execution_token::{
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
     blob_mismatch, checkout_blobs, file_mode_of, git_mode_of, lane_in_conflict, lane_moved,
-    lane_not_open, mode_diff, parse_run_trees, sha256_hex, unified_diff, CheckoutFile, FileChange,
-    RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob, ALERTS_NAME_A_LANE,
-    CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE, TREES_INPUT_KEY,
+    lane_not_open, mode_diff, parse_run_trees, recorded_lane_changed, sha256_hex, unified_diff,
+    CheckoutFile, FileChange, LaneMark, RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob,
+    ALERTS_NAME_A_LANE, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE,
+    TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -1118,6 +1119,15 @@ fn tree_call_failed(what: &str, e: &SealSessionError) -> RunTreeError {
     }
 }
 
+/// The lane's own mark in `tool`'s `answer` about the lane `lane`, or the
+/// sentence saying that it holds none.
+fn answered_mark(answer: &Value, tool: &str, lane: &str) -> Result<LaneMark, String> {
+    answer
+        .get("lane_mark")
+        .and_then(|mark| serde_json::from_value(mark.clone()).ok())
+        .ok_or_else(|| format!("{tool} on the lane '{lane}' answered no lane_mark that reads"))
+}
+
 /// Why a run's tree was not read, from the call that failed.
 fn refused_or_failed(e: SealSessionError) -> RunTreeError {
     tree_call_failed("materializing the run's tree", &e)
@@ -1536,6 +1546,11 @@ impl ToolInvocationService {
             (None, Some(revision)) => args["revision_id"] = json!(revision),
             (None, None) => {}
         }
+        // Carbon SCM ADR-0044 D3: a recorded lane is read over the trunk it
+        // was recorded with; null is a trunk that held no such tree.
+        if let Some(recorded) = &tree.recorded {
+            args["trunk_revision_id"] = json!(recorded.trunk_revision_id);
+        }
         if offset > 0 {
             args["offset"] = json!(offset);
         }
@@ -1551,6 +1566,19 @@ impl ToolInvocationService {
             )
             .await?;
         if let Some(lane) = &tree.lane {
+            // Carbon SCM ADR-0044 D4: a recorded lane is held to its own mark,
+            // and not to its composition, which also names the lane's other
+            // trees as they are now. Its mark is judged before a conflict: a
+            // patch that came since can make one.
+            if let (Some(recorded), None) = (&tree.recorded, &tree.volume_id) {
+                let holds = answered_mark(&page, "trees.materialize", lane)
+                    .map_err(SealSessionError::InternalError)?;
+                if holds != recorded.lane_mark {
+                    let sentence = recorded_lane_changed(lane, &recorded.lane_mark, &holds);
+                    return Err(SealSessionError::InvalidArguments(sentence.clone())
+                        .answered(CallerAnswer::RemoteToolError(sentence)));
+                }
+            }
             if let Some(conflict) = page.get("conflict").filter(|c| !c.is_null()) {
                 let sentence = lane_in_conflict(lane, conflict);
                 return Err(SealSessionError::InvalidArguments(sentence.clone())
@@ -1559,7 +1587,9 @@ impl ToolInvocationService {
             // AEGIS ADR-149 C2: while the start copies the tree, every page is
             // read at the pinned composition. Once the tree has its volume the
             // run's own writes move the lane, so no later read is held to it.
-            if let (Some(pinned), None) = (&tree.composition_hash, &tree.volume_id) {
+            if let (Some(pinned), None, None) =
+                (&tree.composition_hash, &tree.recorded, &tree.volume_id)
+            {
                 let read = page
                     .get("composition_hash")
                     .and_then(Value::as_str)
@@ -1799,35 +1829,29 @@ impl ToolInvocationService {
         Ok((copied, failures))
     }
 
-    /// The composition hash of the lane `lane` now, refused unless the lane is
-    /// open and free of conflict. Read carrying `carries`: the person's
-    /// binding (AEGIS ADR-149 C2), or the token Carbon Forge granted the
-    /// issuer for a workload's run (AEGIS ADR-147 Update
+    /// `lanes.get`'s answer about the lane `lane` now, or the fields of it in
+    /// `fields`, refused unless the lane is open. Read carrying `carries`:
+    /// the person's binding (AEGIS ADR-149 C2), or the token Carbon Forge
+    /// granted the issuer for a workload's run (AEGIS ADR-147 Update
     /// `issuer-mint-2026-12-22`). Each read is timed in the run's start span.
-    ///
-    /// `lanes.get` answers the lane's status, conflicts and composition
-    /// together. `lanes.export` answers the same hash and builds the lane's
-    /// whole diff for it, which on a large lane outlasts the gateway's limit
-    /// (zaru ITEM-2487).
-    async fn open_lane_composition(
+    #[allow(clippy::too_many_arguments)]
+    async fn open_lane(
         &self,
         run: uuid::Uuid,
         tenant_id: &TenantId,
         acting: &GatewayActing,
         workspace: &str,
         lane: &str,
+        fields: Option<&[&str]>,
         carries: CallCredential,
-    ) -> Result<String, RunTreeError> {
+    ) -> Result<Value, RunTreeError> {
+        let mut args = json!({ "workspace": workspace, "label": lane });
+        if let Some(fields) = fields {
+            args["fields"] = json!(fields);
+        }
         let started = std::time::Instant::now();
         let got = self
-            .carbon_forge_carrying(
-                run,
-                tenant_id,
-                acting,
-                "lanes.get",
-                json!({ "workspace": workspace, "label": lane }),
-                carries,
-            )
+            .carbon_forge_carrying(run, tenant_id, acting, "lanes.get", args, carries)
             .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracing::info!(
@@ -1844,6 +1868,63 @@ impl ToolInvocationService {
         if status != "open" {
             return Err(RunTreeError::Refused(lane_not_open(lane, status)));
         }
+        Ok(got)
+    }
+
+    /// Carbon SCM ADR-0044 D4: the lane `lane` is open and holds what
+    /// `recorded` says it held when its run was recorded, or the run is
+    /// refused. What the trunk did since refuses nothing, a conflict with it
+    /// included.
+    #[allow(clippy::too_many_arguments)]
+    async fn recorded_lane_stands(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        workspace: &str,
+        lane: &str,
+        recorded: &LaneMark,
+        carries: CallCredential,
+    ) -> Result<(), RunTreeError> {
+        let fields: &[&str] = &["status", "lane_mark"];
+        let got = self
+            .open_lane(
+                run,
+                tenant_id,
+                acting,
+                workspace,
+                lane,
+                Some(fields),
+                carries,
+            )
+            .await?;
+        let holds = answered_mark(&got, "lanes.get", lane).map_err(RunTreeError::Failed)?;
+        if &holds != recorded {
+            let changed = recorded_lane_changed(lane, recorded, &holds);
+            return Err(RunTreeError::Refused(changed));
+        }
+        Ok(())
+    }
+
+    /// The composition hash of the lane `lane` now, refused unless the lane is
+    /// open and free of conflict ([`Self::open_lane`]).
+    ///
+    /// `lanes.get` answers the lane's status, conflicts and composition
+    /// together. `lanes.export` answers the same hash and builds the lane's
+    /// whole diff for it, which on a large lane outlasts the gateway's limit
+    /// (zaru ITEM-2487).
+    async fn open_lane_composition(
+        &self,
+        run: uuid::Uuid,
+        tenant_id: &TenantId,
+        acting: &GatewayActing,
+        workspace: &str,
+        lane: &str,
+        carries: CallCredential,
+    ) -> Result<String, RunTreeError> {
+        let got = self
+            .open_lane(run, tenant_id, acting, workspace, lane, None, carries)
+            .await?;
         let Some(conflicts) = got.get("conflicts").and_then(Value::as_array) else {
             return Err(RunTreeError::Failed(format!(
                 "Carbon Forge's lanes.get of the lane '{lane}' answered no list of conflicts"
@@ -2100,8 +2181,20 @@ impl ToolInvocationService {
                 .try_collect()
                 .await?;
             // AEGIS ADR-149 C2: the lane read is still open at the
-            // composition pinned before the mint, or the start is refused.
-            if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
+            // composition pinned before the mint, or the start is refused. A
+            // recorded lane is held to its own mark.
+            if let (Some(lane), Some(recorded)) = (&tree.lane, &tree.recorded) {
+                self.recorded_lane_stands(
+                    run,
+                    tenant_id,
+                    acting,
+                    &tree.workspace,
+                    lane,
+                    &recorded.lane_mark,
+                    carries,
+                )
+                .await?;
+            } else if let (Some(lane), Some(before)) = (&tree.lane, &tree.composition_hash) {
                 let after = self
                     .open_lane_composition(run, tenant_id, acting, &tree.workspace, lane, carries)
                     .await?;
@@ -3698,8 +3791,10 @@ impl ToolInvocationService {
 
     /// A workload-started run's lane read again with the token granted to
     /// the issuer (AEGIS ADR-147 Update `issuer-mint-2026-12-22`): refused
-    /// unless it is open and composed as Carbon Forge dispatched the run,
-    /// the composition its start was pinned to (ADR-149 C2).
+    /// unless it is open and holds what it held when the run was recorded;
+    /// where the dispatch names no such mark, unless it is composed as Carbon
+    /// Forge dispatched the run, the composition its start was pinned to
+    /// (ADR-149 C2).
     async fn repin_lane(
         &self,
         run: uuid::Uuid,
@@ -3708,6 +3803,19 @@ impl ToolInvocationService {
         tree: &RunTree,
         lane: &str,
     ) -> Result<(), RunTreeError> {
+        if let Some(recorded) = &tree.recorded {
+            return self
+                .recorded_lane_stands(
+                    run,
+                    tenant_id,
+                    acting,
+                    &tree.workspace,
+                    lane,
+                    &recorded.lane_mark,
+                    CallCredential::ExecutionToken,
+                )
+                .await;
+        }
         let composition = self
             .open_lane_composition(
                 run,

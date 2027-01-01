@@ -3942,6 +3942,7 @@ mod host_action_tests {
             revision: Some(7),
             lane: None,
             composition_hash: None,
+            recorded: None,
             volume_id: Some("v".to_string()),
             blobs: Vec::new(),
         };
