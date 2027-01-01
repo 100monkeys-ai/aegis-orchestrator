@@ -54,9 +54,20 @@ fn printed(out: &Output) -> String {
     )
 }
 
+/// What an orchestrator needs beside `spec.storage`.
+const NEEDED: &str = "  platform:
+    ca_key: { source: file, path: /var/lib/aegis/platform-ca.key }
+    first_certificates: { source: volumes, services: {} }
+  database:
+    url: \"env:AEGIS_DATABASE_URL\"
+  network_layer:
+    subnet_pool: 172.30.0.0/16
+    attach: { sidecar: { run_root: /var/lib/aegis/nal } }
+";
+
 fn mistyped() -> String {
     format!(
-        "  storage:\n    backend: local_host\n    fuse_daemon_address: {VALUE}\n  databse:\n    url: {VALUE}\n"
+        "  storage:\n    backend: local_host\n    fuse_daemon_address: {VALUE}\n  databse:\n    url: {VALUE}\n{NEEDED}"
     )
 }
 
@@ -120,12 +131,13 @@ fn validate_names_each_key_that_nothing_reads_and_passes() {
 
 #[test]
 fn a_file_of_known_keys_has_none_named() {
-    let node = Node::new("100monkeys.ai/v1", KNOWN);
+    let known = format!("{KNOWN}{NEEDED}");
+    let node = Node::new("100monkeys.ai/v1", &known);
     let out = node.aegis(&["config", "validate", "--output", "json"], "error");
     let answer: serde_json::Value =
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}:\n{}", printed(&out)));
     assert_eq!(answer["unread_keys"], serde_json::json!([]), "{answer}");
 
-    let log = printed(&Node::new("none", KNOWN).aegis(&["--daemon"], "warn"));
+    let log = printed(&Node::new("none", &known).aegis(&["--daemon"], "warn"));
     assert!(!log.contains("changes nothing"), "{log}");
 }

@@ -13,9 +13,10 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use colored::Colorize;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
+use aegis_orchestrator_core::domain::node_config::{NodeConfigManifest, PlatformCaKeyConfig};
 
 use crate::output::{render_serialized, OutputFormat};
 
@@ -73,12 +74,17 @@ struct ConfigValidateOutput {
     path: Option<String>,
     /// The keys of the file that this version reads nothing from.
     unread_keys: Vec<String>,
+    /// The sections an orchestrator needs and the file lacks. It is valid
+    /// when `spec.network_layer` alone is missing: the orchestrator starts,
+    /// and refuses every agent.
+    missing_sections: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
 struct ConfigGenerateOutput {
     path: String,
     examples: bool,
+    needed_beside_the_file: Vec<String>,
 }
 
 async fn show(
@@ -234,26 +240,105 @@ async fn validate(config_path: Option<PathBuf>, output_format: OutputFormat) -> 
         None => Vec::new(),
     };
 
+    let sections = config.check_sections();
+
     if output_format.is_structured() {
-        return render_serialized(
+        let mut missing_sections = config.missing_at_start();
+        if config.lacks_network_layer() {
+            missing_sections.push("spec.network_layer");
+        }
+        render_serialized(
             output_format,
             &ConfigValidateOutput {
-                valid: true,
+                valid: sections.is_ok(),
                 path: config_path.map(|path| path.display().to_string()),
                 unread_keys,
+                missing_sections,
             },
-        );
+        )?;
+        return sections.context("Configuration validation failed");
     }
 
-    println!("{}", "✓ Configuration is valid".green());
+    if sections.is_ok() {
+        println!("{}", "✓ Configuration is valid".green());
+    }
+    // Of a refused file too: a mistyped section is a missing one.
     for key in &unread_keys {
         println!(
             "{}",
             format!("! {key} is not a setting of this version and changes nothing").yellow()
         );
     }
+    if sections.is_ok() && config.lacks_network_layer() {
+        println!(
+            "{}",
+            "! spec.network_layer is missing: the orchestrator starts, and refuses every agent and every container step"
+                .yellow()
+        );
+    }
 
-    Ok(())
+    sections.context("Configuration validation failed")
+}
+
+/// Every variable a text value of `value` names as `env:NAME`.
+fn named_variables(value: &serde_yaml::Value, names: &mut BTreeSet<String>) {
+    match value {
+        serde_yaml::Value::String(text) => {
+            names.extend(text.strip_prefix("env:").map(str::to_string));
+        }
+        serde_yaml::Value::Mapping(map) => map.values().for_each(|v| named_variables(v, names)),
+        serde_yaml::Value::Sequence(list) => list.iter().for_each(|v| named_variables(v, names)),
+        _ => {}
+    }
+}
+
+/// What an orchestrator needs for its start that stands outside its
+/// configuration file `yaml`, one line each.
+fn needed_beside_the_file(yaml: &str) -> Result<Vec<String>> {
+    let config = NodeConfigManifest::from_yaml_str(yaml)?;
+    let mut variables = BTreeSet::new();
+    named_variables(&serde_yaml::from_str(yaml)?, &mut variables);
+
+    let mut needed = Vec::new();
+    let database = config.spec.database.as_ref();
+    if let Some(name) = database.and_then(|db| db.url.expose().strip_prefix("env:")) {
+        variables.remove(name);
+        needed.push(format!(
+            "a PostgreSQL database that answers, its URL in the environment variable {name}"
+        ));
+    }
+    needed.push(
+        "the SEAL signing key, an RSA private key as PEM, in the environment variable AEGIS_SEAL_PRIVATE_KEY"
+            .to_string(),
+    );
+    needed.push(format!(
+        "the runtime registry, the file {} in the directory the daemon starts in, or where spec.runtime.runtime_registry_path says (`aegis init` writes one)",
+        config.spec.runtime.runtime_registry_path
+    ));
+    if let Some(platform) = &config.spec.platform {
+        if let PlatformCaKeyConfig::File { path } = &platform.ca_key {
+            if let Some(dir) = path.parent() {
+                needed.push(format!(
+                    "the directory {}, writable by the orchestrator, which makes its platform CA key there",
+                    dir.display()
+                ));
+            }
+        }
+        for (service, dir) in platform.first_certificates.volume_services()? {
+            needed.push(format!(
+                "the directory {}, writable by the orchestrator, which writes the certificate of {} there and does not make the directory",
+                dir.display(),
+                service.name()
+            ));
+        }
+    }
+    if !variables.is_empty() {
+        needed.push(format!(
+            "the other environment variables the file names: {}",
+            variables.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(needed)
 }
 
 async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFormat) -> Result<()> {
@@ -262,6 +347,8 @@ async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFor
     } else {
         include_str!("../../templates/config-minimal.yaml")
     };
+
+    let needed = needed_beside_the_file(sample).context("The template cannot be read")?;
 
     std::fs::write(&output, sample)
         .with_context(|| format!("Failed to write config to {output:?}"))?;
@@ -272,6 +359,7 @@ async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFor
             &ConfigGenerateOutput {
                 path: output.display().to_string(),
                 examples: with_examples,
+                needed_beside_the_file: needed,
             },
         );
     }
@@ -280,6 +368,14 @@ async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFor
         "{}",
         format!("✓ Configuration generated: {}", output.display()).green()
     );
+    println!();
+    if with_examples {
+        println!("Its addresses, names and certificate paths are examples: put in your own.");
+    }
+    println!("The orchestrator also needs, outside this file:");
+    for one in &needed {
+        println!("  - {one}");
+    }
 
     Ok(())
 }

@@ -1,7 +1,9 @@
 # AEGIS Agent Host - Minimal Configuration
 #
-# This is a minimal configuration to get started.
-# Refer to config-with-examples.yaml for full documentation.
+# Every section an orchestrator needs to start and to run agents. What it
+# needs outside this file is named by `aegis config generate`, which wrote it.
+# `aegis config generate --examples` writes config-with-examples.yaml, which
+# shows many more settings.
 
 # Kubernetes-style manifest format (required)
 apiVersion: 100monkeys.ai/v1
@@ -114,14 +116,29 @@ spec:
   # Default: disabled (omit or set to "false").
   # force_deploy_builtins: "false"
 
-  # storage:
-  #   backend: "local_host"  # Local filesystem (default) or "seaweedfs" for distributed storage
-  #   # For SeaweedFS configuration, see config-with-examples.yaml
+  # Where volumes are kept (required).
+  storage:
+    backend: "local_host"  # A directory of this machine, or "seaweedfs" for distributed storage
+    local_host:
+      mount_point: "/var/lib/aegis/local-host-volumes"
+    # For SeaweedFS configuration, see config-with-examples.yaml
 
-  # database:
-  #   url: "env:AEGIS_DATABASE_URL"       # PostgreSQL connection URL (supports env:VAR_NAME)
-  #   max_connections: 5                   # Connection pool size (default: 5)
-  #   connect_timeout_seconds: 5           # Connection timeout (default: 5)
+  # The network layer every agent and container step runs behind. Without it
+  # the orchestrator starts and refuses each of them. A run takes a /26 and a
+  # /28 of the pool; change the pool if it overlaps a network of yours. The run
+  # root holds each run's sockets: the orchestrator writes there, and the
+  # container engine finds it under the same path.
+  network_layer:
+    subnet_pool: "172.30.0.0/16"
+    attach:
+      sidecar:
+        run_root: "/var/lib/aegis/nal"
+
+  # PostgreSQL (required): the orchestrator does not start unless it answers.
+  database:
+    url: "env:AEGIS_DATABASE_URL"       # PostgreSQL connection URL (supports env:VAR_NAME)
+    max_connections: 5                   # Connection pool size (default: 5)
+    connect_timeout_seconds: 5           # Connection timeout (default: 5)
 
   # temporal:
   #   address: "temporal:7233"             # Temporal server address

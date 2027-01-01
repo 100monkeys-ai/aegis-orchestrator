@@ -343,7 +343,7 @@ spec:
       path: "/metrics"
 
   # --------------------------------------------------------------------------
-  # Storage (Optional)
+  # Storage (Required)
   # --------------------------------------------------------------------------
   # Distributed storage for agent file system volumes
   # See: ADR-032 Unified Storage via SeaweedFS
@@ -496,17 +496,32 @@ spec:
   #     password: "env:GHCR_PASSWORD"
 
   # --------------------------------------------------------------------------
-  # Database Configuration (Optional)
+  # Database Configuration (Required)
   # --------------------------------------------------------------------------
   # PostgreSQL database for persistent state (executions, patterns, workflows).
-  # If omitted, the daemon starts without database connectivity.
-  # database:
-  #   # Connection URL (supports "env:VAR_NAME" syntax)
-  #   url: "env:AEGIS_DATABASE_URL"
-  #   # Maximum connections in the pool (default: 5)
-  #   max_connections: 5
-  #   # Connection timeout in seconds (default: 5)
-  #   connect_timeout_seconds: 5
+  # The orchestrator does not start unless it answers.
+  database:
+    # Connection URL (supports "env:VAR_NAME" syntax)
+    url: "env:AEGIS_DATABASE_URL"
+    # Maximum connections in the pool (default: 5)
+    max_connections: 5
+    # Connection timeout in seconds (default: 5)
+    connect_timeout_seconds: 5
+
+  # --------------------------------------------------------------------------
+  # Network Layer (Required to run agents)
+  # --------------------------------------------------------------------------
+  # Every agent and container step runs behind it. Without it the orchestrator
+  # starts and refuses each of them.
+  network_layer:
+    # Each run takes a /26 and a /28 of it; change it if it overlaps a network
+    # of yours.
+    subnet_pool: "172.30.0.0/16"
+    attach:
+      sidecar:
+        # Holds each run's sockets: the orchestrator writes there, and the
+        # container engine finds it under the same path.
+        run_root: "/var/lib/aegis/nal"
 
   # --------------------------------------------------------------------------
   # Temporal Workflow Engine (Optional)

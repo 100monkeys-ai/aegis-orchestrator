@@ -137,7 +137,7 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observability: Option<ObservabilityConfig>,
 
-    /// Distributed storage configuration
+    /// Where volumes are kept. The daemon does not start without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageConfig>,
 
@@ -158,8 +158,8 @@ pub struct NodeConfigSpec {
     #[serde(default)]
     pub registry_credentials: Vec<RegistryCredentials>,
 
-    /// Database configuration (PostgreSQL)
-    /// If omitted, the orchestrator uses InMemory repositories (development mode).
+    /// Database configuration (PostgreSQL). The daemon does not start without
+    /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<DatabaseConfig>,
 
@@ -4481,6 +4481,60 @@ impl NodeConfigManifest {
                 }
             }
         }
+    }
+
+    /// Whether an orchestrator starts with this configuration. An edge daemon
+    /// and a relay coordinator start on paths of their own.
+    fn is_an_orchestrators(&self) -> bool {
+        !matches!(
+            self.spec.cluster.as_ref().map(|cluster| cluster.role),
+            Some(NodeRole::Edge | NodeRole::RelayCoordinator)
+        )
+    }
+
+    /// The sections this configuration lacks and the orchestrator ends its
+    /// start without. None for an edge daemon or a relay coordinator.
+    ///
+    /// Apart from [`Self::validate`], which every kind of node and each
+    /// stored layer is held to: a layer in the database may bring a section
+    /// that the file lacks.
+    pub fn missing_at_start(&self) -> Vec<&'static str> {
+        if !self.is_an_orchestrators() {
+            return Vec::new();
+        }
+        [
+            ("spec.platform", self.spec.platform.is_none()),
+            ("spec.storage", self.spec.storage.is_none()),
+            ("spec.database", self.spec.database.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(section, missing)| missing.then_some(section))
+        .collect()
+    }
+
+    /// Whether this is an orchestrator's configuration with no
+    /// `spec.network_layer`: it starts, and refuses every agent and every
+    /// container step.
+    pub fn lacks_network_layer(&self) -> bool {
+        self.is_an_orchestrators() && self.spec.network_layer.is_none()
+    }
+
+    /// Refuse a configuration the orchestrator ends its start without a
+    /// section of, naming every missing one.
+    pub fn check_sections(&self) -> anyhow::Result<()> {
+        let missing = self.missing_at_start();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let network_layer = if self.lacks_network_layer() {
+            ". spec.network_layer is missing too: without it every agent and every container step is refused"
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "the orchestrator does not start without these missing sections: {}{network_layer}",
+            missing.join(", ")
+        )
     }
 
     /// Validate configuration

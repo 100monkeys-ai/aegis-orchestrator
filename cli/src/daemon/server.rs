@@ -1483,6 +1483,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .await;
     }
 
+    // Every missing section at once, before any service is built. Only now: a
+    // layer stored in the database may have brought one.
+    config.check_sections()?;
+
     // ─── Cluster membership and duties (AEGIS ADR-152 D1, D2) ──────────────
     // A clustered controller, worker or hybrid with a database joins
     // cluster_nodes under a new incarnation and renews its lease from here
