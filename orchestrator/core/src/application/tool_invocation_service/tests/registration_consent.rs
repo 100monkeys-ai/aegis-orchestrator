@@ -358,8 +358,16 @@ fn the_warning_of_an_agents_rule_says_which_runs_ask() {
     assert!(!apply.contains("landed files"), "{apply}");
     let fleet = ruled("aegis.edge.fleet.invoke");
     assert!(fleet.contains("landed files"), "{fleet}");
-    let other = ruled("aegis.provider_state.apply");
-    assert!(other.contains("lets every run of it call"), "{other}");
+    let provider = ruled("aegis.provider_state.apply");
+    assert!(
+        provider.contains("in a run CI started asks no one in a person's own workspace"),
+        "{provider}"
+    );
+    assert!(
+        provider.contains("In a team's it waits for an owner or an admin"),
+        "{provider}"
+    );
+    assert!(!provider.contains("every run"), "{provider}");
 }
 
 /// An apply with an App's connection asks when its run fills in the state or

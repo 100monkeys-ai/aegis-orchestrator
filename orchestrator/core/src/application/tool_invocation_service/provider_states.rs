@@ -320,8 +320,8 @@ impl ToolInvocationService {
     /// call's session's; the state is the tenant's that `args` names, where
     /// they name one, as its apply is. `by_a_machine` when the call acts for
     /// a workload: it holds no role in a team, so what it changes there of
-    /// the team's host states or edge estate goes on only on a manager's yes,
-    /// and its call asks for one whatever started the run.
+    /// the team's provider states, host states or edge estate goes on only on
+    /// a manager's yes, and its call asks for one whatever started the run.
     pub(super) async fn approval_of_agent_call(
         &self,
         tenant: &TenantId,
@@ -342,7 +342,8 @@ impl ToolInvocationService {
         };
         if by_a_machine
             && state_tenant.is_team()
-            && (super::host_states::changes_host_states(tool)
+            && (changes_provider_states(tool)
+                || super::host_states::changes_host_states(tool)
                 || super::edge_spokes::changes_the_edge_estate(tool))
         {
             return Some(RunApproval {

@@ -650,7 +650,7 @@ impl Workflow {
         let version = self.metadata.version.clone().unwrap_or_default();
         let tools = self.unattended_warned_tools().into_iter().map(|tool| {
             let filled_in = self.unattended_root_steps_filled_in(tool);
-            let agents = agents_root_calls_wait(self, tool);
+            let agents = agents_calls_wait(self, tool);
             let asking = self.unattended_applies_that_ask(tool);
             let every_run = filled_in.is_empty() && agents.is_none() && asking.is_empty();
             let mut sentence = unattended_warning(name, &version, tool, every_run);
@@ -1806,10 +1806,13 @@ impl WorkflowExecution {
 const FILLED_IN_STEPS_WAIT: &str = "In a person's own workspace such a step asks no one. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, starts the run, or when CI starts it by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); any other run waits there for an owner or an admin. A run that an agent starts counts as the run the agent works in. Whoever holds the secret of a webhook that starts this workflow chooses what runs as root.";
 
 /// What the warning of `tool` adds when a rule lets agents call it unattended
-/// and it acts as root: which of those calls wait.
-fn agents_root_calls_wait(workflow: &Workflow, tool: &str) -> Option<&'static str> {
+/// and some of those calls wait all the same: which ones do.
+fn agents_calls_wait(workflow: &Workflow, tool: &str) -> Option<&'static str> {
     if workflow.approval_of_tool(tool) != StepApproval::Unattended {
         return None;
+    }
+    if ActionName::ProviderStateApply.gate_tool() == Some(tool) {
+        return Some("An agent's call of it in a run CI started asks no one in a person's own workspace. In a team's it waits for an owner or an admin.");
     }
     if is_an_agents_root_call(tool, false) {
         Some("An agent's call of it asks no one in a person's own workspace. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, started the run; in any other run, any run CI started included, it waits for an owner or an admin. The agent works from what the run is given, by whoever holds the secret of a webhook that starts it too.")

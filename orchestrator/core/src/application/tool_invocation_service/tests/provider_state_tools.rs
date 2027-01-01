@@ -1819,6 +1819,138 @@ async fn a_machines_apply_goes_on_once_a_manager_answered_its_card() {
     assert_eq!(result["version"], 1, "{result}");
 }
 
+/// The run `id` of `workflow` that `machine` started in `team`.
+async fn stored_machine_run(
+    workflow: &crate::domain::workflow::Workflow,
+    id: ExecutionId,
+    machine: &crate::domain::workload_identity_exchange::WorkloadInitiator,
+    team: &TenantId,
+) -> Arc<InMemoryWorkflowExecutionRepository> {
+    let runs = stored_run(workflow, id, &machine.subject(team), team).await;
+    let mut run = runs
+        .find_by_id_for_tenant(team, id)
+        .await
+        .unwrap()
+        .expect("the run is stored");
+    run.workload_initiator = Some(machine.clone());
+    runs.save_for_tenant(team, &run).await.unwrap();
+    runs
+}
+
+/// A machine holds no role in a team, so an agent of its run asks the team's
+/// managers also where the version lets agents apply unattended and a manager
+/// stored the state: a yes runs the apply, a no does not.
+#[tokio::test]
+async fn a_machines_unattended_provider_state_apply_in_a_team_waits_for_a_manager() {
+    use super::super::approval_gate_tests::{harness_workload, pending_id, USER};
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalStatus};
+    for decision in [ToolApprovalDecision::Once, ToolApprovalDecision::Deny] {
+        let runs_it = decision == ToolApprovalDecision::Once;
+        let (mut h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+        let team = h.tenant.clone();
+        h.team_managers.set(&team, USER);
+        states.register(&team, DNS, ALICE).await.unwrap();
+        let machine = harness_workload();
+        let (workflow, workflows) = stored_workflow(APPLY_BY_AGENT, &team).await;
+        let run = ExecutionId::new();
+        let runs = stored_machine_run(&workflow, run, &machine, &team).await;
+        let mut execution = Execution::new_with_id(
+            ExecutionId::new(),
+            h.agent_id,
+            ExecutionInput {
+                intent: None,
+                input: json!({}),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: Some(run.0),
+                attachments: Vec::new(),
+            },
+            5,
+            "gate-test-context".to_string(),
+        );
+        execution.tenant_id = team.clone();
+        execution.initiating_user_sub = Some(machine.subject(&team));
+        execution.workload_initiator = Some(machine);
+        let agents = execution.id;
+        h.service = h
+            .service
+            .with_workflow_repository(workflows)
+            .with_workflow_execution_repo(runs);
+        h.service.execution_service = Arc::new(LogsTestExecutionService { execution });
+
+        let card = pending_id(
+            h.call_as(agents, APPLY, json!({ "name": "zaru-dns" }))
+                .await,
+        );
+        let refused = h
+            .approvals
+            .decide(card, &team, CAROL, ToolApprovalDecision::Once, &h.service)
+            .await;
+        assert!(refused.is_err(), "a plain member answered: {refused:?}");
+        let answered = h.decide(card, decision).await.unwrap();
+        if runs_it {
+            let result = answered.result.unwrap_or_default();
+            assert_eq!(result["check"], false, "{result} {:?}", answered.error);
+            assert_eq!(result["version"], 1, "{result}");
+        } else {
+            assert_eq!(answered.status, ToolApprovalStatus::Denied);
+            assert_eq!(answered.result, None);
+        }
+    }
+}
+
+/// A step of a run a machine started has its version's consent: unattended, it
+/// goes on for a state a manager stored, and asks for anyone else's.
+#[tokio::test]
+async fn a_machines_unattended_apply_step_in_a_team_asks_unless_a_manager_stored_the_version() {
+    use super::super::approval_gate_tests::harness_workload;
+    use crate::application::tool_approval_service::ToolApprovalService;
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalRepository, ToolApprovalStatus};
+    use crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+
+    let (svc, team) = team_service();
+    let states = platform_states();
+    let cards = Arc::new(InMemoryToolApprovalRepository::new());
+    let approvals = Arc::new(ToolApprovalService::new(
+        cards.clone(),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+    ));
+    let (workflow, workflows) = stored_workflow(APPLY_STEP, &team).await;
+    let run = ExecutionId::new();
+    let runs = stored_machine_run(&workflow, run, &harness_workload(), &team).await;
+    let svc = svc
+        .with_provider_state_service(states.clone())
+        .with_tool_approvals(approvals)
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs);
+
+    for (author, expected) in [
+        (ALICE, ToolApprovalStatus::AutoAllowed),
+        (CAROL, ToolApprovalStatus::Pending),
+    ] {
+        let stored = states.register(&team, DNS, author).await.unwrap();
+        // A step that asks waits for its answer and does not end here.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.run_host_action(
+                &team,
+                run.0,
+                Some("APPLY"),
+                "provider_state_apply",
+                r#"{"name":"zaru-dns"}"#,
+            ),
+        )
+        .await;
+        let rows = cards.list_requests(None, RequestPage::ALL).await.unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.arguments["version"] == stored.version)
+            .unwrap_or_else(|| panic!("{author}: the gate saw no apply"));
+        assert_eq!(row.status, expected, "{author}");
+    }
+}
+
 /// Who stored a state is asked in the team the call names, where its apply
 /// acts, and not in the workspace its session is of.
 #[tokio::test]
@@ -1853,17 +1985,18 @@ async fn who_stored_a_state_is_asked_in_the_team_the_call_names() {
     }
 }
 
-/// A machine's unattended change of a host state or a daemon asks where it
-/// acts in a team, also from a session of another workspace, and goes on in a
-/// person's own. A person's release goes on by the same rule.
+/// A machine's unattended change of a provider state, a host state or a daemon
+/// asks where it acts in a team, also from a session of another workspace, and
+/// goes on in a person's own. A person's release goes on by the same rule.
 #[tokio::test]
-async fn a_machines_unattended_change_of_a_host_asks_in_a_team_only() {
+async fn a_machines_unattended_change_asks_in_a_team_only() {
     use super::super::approval_gate_tests::{STEP_RUN, USER};
     use crate::domain::workflow::StepApproval;
     const HOST_APPLY: &str = "aegis.host_state.apply";
     const RELEASE: &str = "aegis.edge.daemon.release";
-    let (mut h, _states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    let (mut h, states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
     let team = h.tenant.clone();
+    let stored = states.register(&team, DNS, ALICE).await.unwrap();
     let own = TenantId::for_consumer_user(USER).unwrap();
     let yaml = APPLY_BY_AGENT.replace("aegis.provider_state.apply", "aegis.*");
     let (workflow, workflows) = stored_workflow(&yaml, &own).await;
@@ -1873,13 +2006,15 @@ async fn a_machines_unattended_change_of_a_host_asks_in_a_team_only() {
         .with_workflow_repository(workflows)
         .with_workflow_execution_repo(runs);
     for (tool, in_the_team, by_a_machine, expected) in [
+        (APPLY, true, true, StepApproval::Ask),
+        (APPLY, false, true, StepApproval::Unattended),
         (HOST_APPLY, true, true, StepApproval::Ask),
         (RELEASE, true, true, StepApproval::Ask),
         (HOST_APPLY, false, true, StepApproval::Unattended),
         (RELEASE, false, true, StepApproval::Unattended),
         (RELEASE, true, false, StepApproval::Unattended),
     ] {
-        let mut args = json!({ "name": "motd" });
+        let mut args = json!({ "name": "zaru-dns", "version": stored.version });
         if in_the_team {
             args["tenant_id"] = json!(team.as_str());
         }
