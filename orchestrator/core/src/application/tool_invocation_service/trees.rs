@@ -100,6 +100,29 @@ const MATERIALIZE_PAGE: u64 = 1000;
 /// may take (AEGIS ADR-147 Update `issuer-mint-2026-12-22`).
 const ISSUER_GRANT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long after its first try a grant Carbon Forge limits is still sent
+/// again. With the last try's [`ISSUER_GRANT_TIMEOUT`] it stays within half
+/// the life of the assertion every try carries
+/// (`MINT_ATTESTATION_LIFETIME_SECONDS`).
+const ISSUER_GRANT_LIMITED_MAX: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Why one try at a workload-started run's grant gave no token.
+struct NotGranted {
+    why: RunTreeError,
+    /// How long Carbon Forge asked to wait before the same grant is sent
+    /// again, when it limited this one and named a time.
+    again_after: Option<std::time::Duration>,
+}
+
+impl From<RunTreeError> for NotGranted {
+    fn from(why: RunTreeError) -> Self {
+        Self {
+            why,
+            again_after: None,
+        }
+    }
+}
+
 /// The refusal of a workload-started run on a node holding no SEAL key to
 /// attest it with: its attestation is its grant's only credential.
 const NO_ISSUER_KEY: &str = "This node holds no SEAL key to attest a run a workload started, so Carbon Forge cannot grant the run its token.";
@@ -3559,17 +3582,51 @@ impl ToolInvocationService {
         })
     }
 
-    /// Ask Carbon Forge's token endpoint for a workload-started run's token
-    /// (Carbon Forge ADR-0222 Update `issuer-mint-2026-12-22`): RFC 7523's
-    /// JWT bearer grant, `assertion` its only credential, for `workspace`,
-    /// `scope` and a day. A refusal is Carbon Forge's own sentence; no
-    /// answer, a 5xx and a 429 can pass.
+    /// A workload-started run's token from Carbon Forge ([`Self::ask_grant`]).
+    /// A grant Carbon Forge limits, naming the seconds to wait, granted
+    /// nothing and did not use its assertion up: it waits that long and is
+    /// sent again as it was, for [`ISSUER_GRANT_LIMITED_MAX`] at most. The
+    /// run waits here because its start may have been answered already, and
+    /// then nobody starts it again. No other failure is tried again here.
     async fn issuer_grant(
         &self,
+        run: uuid::Uuid,
         workspace: &str,
         assertion: &str,
         scope: &[String],
     ) -> Result<Value, RunTreeError> {
+        let began = tokio::time::Instant::now();
+        loop {
+            let refused = match self.ask_grant(workspace, assertion, scope).await {
+                Ok(granted) => return Ok(granted),
+                Err(refused) => refused,
+            };
+            let Some(wait) = refused
+                .again_after
+                .filter(|wait| began.elapsed().saturating_add(*wait) <= ISSUER_GRANT_LIMITED_MAX)
+            else {
+                return Err(refused.why);
+            };
+            tracing::info!(
+                workflow_execution_id = %run,
+                wait_secs = wait.as_secs(),
+                "Carbon Forge is limiting the grant of the run's token; the run waits"
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Ask Carbon Forge's token endpoint once for a workload-started run's
+    /// token (Carbon Forge ADR-0222 Update `issuer-mint-2026-12-22`): RFC
+    /// 7523's JWT bearer grant, `assertion` its only credential, for
+    /// `workspace`, `scope` and a day. A refusal is Carbon Forge's own
+    /// sentence; no answer, a 5xx and a 429 can pass.
+    async fn ask_grant(
+        &self,
+        workspace: &str,
+        assertion: &str,
+        scope: &[String],
+    ) -> Result<Value, NotGranted> {
         let endpoint = format!("{}{ISSUER_GRANT_PATH}", self.tree_origin()?);
         let lifetime = EXECUTION_TOKEN_LIFETIME_SECONDS.to_string();
         let scope = scope.join(" ");
@@ -3603,6 +3660,13 @@ impl ToolInvocationService {
         let status = response.status();
         let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
         let passes = limited || status.is_server_error();
+        // Never sooner than a second, whatever it names.
+        let again_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .filter(|_| limited)
+            .and_then(|seconds| seconds.to_str().ok()?.trim().parse::<u64>().ok())
+            .map(|seconds| std::time::Duration::from_secs(seconds.max(1)));
         let answer: Value = response
             .json()
             .await
@@ -3615,14 +3679,20 @@ impl ToolInvocationService {
             .and_then(Value::as_str)
             .filter(|sentence| !sentence.is_empty());
         match sentence {
-            Some(sentence) if limited => Err(RunTreeError::Unavailable(sentence.to_string())),
+            Some(sentence) if limited => Err(NotGranted {
+                why: RunTreeError::Unavailable(sentence.to_string()),
+                again_after,
+            }),
             Some(sentence) if status.is_client_error() => {
-                Err(RunTreeError::Refused(sentence.to_string()))
+                Err(RunTreeError::Refused(sentence.to_string()).into())
             }
-            _ => Err(error(
-                passes,
-                format!("Carbon Forge answered the run's token grant with {status}"),
-            )),
+            _ => Err(NotGranted {
+                why: error(
+                    passes,
+                    format!("Carbon Forge answered the run's token grant with {status}"),
+                ),
+                again_after,
+            }),
         }
     }
 
@@ -3961,7 +4031,9 @@ impl ExecutionTokens for ToolInvocationService {
         let signed = self
             .issuer_assertion(tenant_id, run, workflow, dispatch, tree, candidate)
             .await?;
-        let granted = self.issuer_grant(&tree.workspace, &signed, &scope).await?;
+        let granted = self
+            .issuer_grant(run, &tree.workspace, &signed, &scope)
+            .await?;
         let (Some(token_id), Some(secret), Some(user_id)) = (
             granted.get("token_id").and_then(Value::as_str),
             granted.get("access_token").and_then(Value::as_str),

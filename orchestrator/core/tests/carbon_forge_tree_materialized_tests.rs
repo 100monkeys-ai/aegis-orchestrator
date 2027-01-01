@@ -2452,20 +2452,39 @@ const ISSUER_GRANTABLE: [&str; 8] = [
     "tokens.revoke_execution",
 ];
 
+/// Carbon Forge's sentence for a grant it limits.
+const LIMITED: &str = "Nothing was done; send the same call again.";
+
 /// Carbon Forge's token endpoint, `POST /api/oauth/token`, answering every
 /// grant with one status and body and recording each request's form.
 struct TokenEndpoint {
     server: mockito::ServerGuard,
-    _grant: mockito::Mock,
+    _grants: Vec<mockito::Mock>,
     forms: Arc<Mutex<Vec<HashMap<String, String>>>>,
 }
 
 impl TokenEndpoint {
     async fn answering(status: usize, body: Value) -> Self {
-        let mut server = mockito::Server::new_async().await;
-        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
-        let seen = forms.clone();
-        let grant = server
+        let mut endpoint = Self::silent().await;
+        endpoint.answer(status, body, None).await;
+        endpoint
+    }
+
+    async fn silent() -> Self {
+        Self {
+            server: mockito::Server::new_async().await,
+            _grants: Vec::new(),
+            forms: Arc::default(),
+        }
+    }
+
+    /// Answer grants with `status` and `body`: every one, or, with `limit`,
+    /// that many, each told to wait that many seconds. Answers are given in
+    /// the order they were added.
+    async fn answer(&mut self, status: usize, body: Value, limit: Option<(usize, u64)>) {
+        let seen = self.forms.clone();
+        let mut grant = self
+            .server
             .mock("POST", "/api/oauth/token")
             .with_status(status)
             .with_header("content-type", "application/json")
@@ -2474,14 +2493,25 @@ impl TokenEndpoint {
                 let form = url::form_urlencoded::parse(&bytes).into_owned().collect();
                 seen.lock().unwrap().push(form);
                 body.to_string().into_bytes()
-            })
-            .create_async()
-            .await;
-        Self {
-            server,
-            _grant: grant,
-            forms,
+            });
+        if let Some((times, seconds)) = limit {
+            grant = grant
+                .with_header("retry-after", &seconds.to_string())
+                .expect(times);
         }
+        self._grants.push(grant.create_async().await);
+    }
+
+    /// The endpoint asking `times` grants to wait `seconds` and be sent
+    /// again, and giving every later one the token.
+    async fn limiting(times: usize, seconds: u64) -> Self {
+        let mut endpoint = Self::silent().await;
+        let limited = json!({ "error": "rate_limited", "error_description": LIMITED });
+        endpoint
+            .answer(429, limited, Some((times, seconds)))
+            .await;
+        endpoint.answer(200, granted(), None).await;
+        endpoint
     }
 
     /// The deployment's origin, the attestation's audience.
@@ -2726,6 +2756,39 @@ async fn a_refused_grant_refuses_the_workload_started_run_with_carbon_forges_sen
         calls_of(&started.calls).is_empty(),
         "a run whose grant was refused reached Carbon Forge's tools"
     );
+}
+
+/// A grant Carbon Forge limits, naming the seconds to wait, is sent again
+/// with the same assertion, which a limited grant does not use up, and the
+/// run starts. A run whose start was answered before has no caller left to
+/// start it again.
+#[tokio::test]
+async fn a_limited_grant_is_asked_for_again_with_the_same_assertion_and_the_run_starts() {
+    let forge = TokenEndpoint::limiting(2, 1).await;
+    let began = std::time::Instant::now();
+    let started = start_workload_run(&forge, dispatched_lane_run()).await;
+    run_of(&started);
+    let forms = forge.forms();
+    assert_eq!(forms.len(), 3, "two limited grants and the one given");
+    assert!(
+        forms.iter().all(|form| form == &forms[0]),
+        "the grant was not sent again as it was"
+    );
+    assert!(
+        began.elapsed() >= std::time::Duration::from_secs(2),
+        "the grant did not wait as long as it was asked to"
+    );
+}
+
+/// A wait longer than a start may take is not waited for: the start fails
+/// at once as one that can succeed later, in Carbon Forge's sentence.
+#[tokio::test]
+async fn a_grant_limited_for_too_long_fails_the_start_as_one_that_can_pass() {
+    let forge = TokenEndpoint::limiting(1, 600).await;
+    let started = start_workload_run(&forge, dispatched_lane_run()).await;
+    assert!(host_did_not_answer(&started), "{:?}", started.answer);
+    assert!(format!("{:?}", started.answer).contains(LIMITED));
+    assert_eq!(forge.forms().len(), 1, "the grant was asked for again");
 }
 
 /// A workload starts a run that reaches its tree only as the Carbon
