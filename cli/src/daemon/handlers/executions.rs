@@ -1139,7 +1139,11 @@ async fn execution_file(
     };
     let file = opened.map_err(execution_file_error)?;
     let asked = asked_range(range, file.size_bytes);
-    Ok(execution_file_response(file_operations.clone(), file, asked))
+    Ok(execution_file_response(
+        file_operations.clone(),
+        file,
+        asked,
+    ))
 }
 
 /// The files route's answer: the part of `file` that was `asked` for, with
@@ -1248,7 +1252,10 @@ mod file_response_tests {
             asked_range(Some("bytes=300-"), 300),
             AskedRange::Unsatisfiable
         );
-        assert_eq!(asked_range(Some("bytes=-0"), 300), AskedRange::Unsatisfiable);
+        assert_eq!(
+            asked_range(Some("bytes=-0"), 300),
+            AskedRange::Unsatisfiable
+        );
         assert_eq!(asked_range(Some("bytes=0-"), 0), AskedRange::Unsatisfiable);
         assert_eq!(asked_range(Some("bytes=-5"), 0), AskedRange::Unsatisfiable);
 
@@ -1261,7 +1268,11 @@ mod file_response_tests {
             "bytes=5",
             "bytes=1-2-3",
         ] {
-            assert_eq!(asked_range(Some(unread), 300), AskedRange::Whole, "{unread}");
+            assert_eq!(
+                asked_range(Some(unread), 300),
+                AskedRange::Whole,
+                "{unread}"
+            );
         }
     }
 

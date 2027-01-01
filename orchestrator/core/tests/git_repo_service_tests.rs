@@ -3147,10 +3147,8 @@ async fn on_local_host_storage_a_repository_is_where_its_volumes_files_are_read(
         .expect("a binding");
     // The create path admits no local remote, so the stored binding is
     // pointed at it directly.
-    binding.repo_url = SensitiveUrl::new(format!(
-        "file://{}",
-        tmp.path().join("upstream").display()
-    ));
+    binding.repo_url =
+        SensitiveUrl::new(format!("file://{}", tmp.path().join("upstream").display()));
     bindings.save(&binding).await.unwrap();
     let volume_path = format!("/aegis/volumes/{}/{}", tenant, binding.volume_id);
     let folder = mount_point.join(volume_path.trim_start_matches('/'));

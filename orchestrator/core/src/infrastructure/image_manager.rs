@@ -75,7 +75,10 @@ where
 fn pull_failure(image: &str, cause: &str) -> RuntimeError {
     // The image's own name is no word of the engine's: "localhost" holds "host".
     let registry = image.split('/').next().unwrap_or_default();
-    let words = cause.replace(image, "").replace(registry, "").to_lowercase();
+    let words = cause
+        .replace(image, "")
+        .replace(registry, "")
+        .to_lowercase();
     let says = |any: &[&str]| any.iter().any(|word| words.contains(word));
     // A registry answers a private image it does not show with a refusal, so
     // the refusal is read first and names both. The engine's own socket
@@ -478,7 +481,8 @@ mod tests {
         fn space(&self) -> Option<crate::domain::disk_reserve::Space> {
             use std::sync::atomic::Ordering::SeqCst;
             let available = self.0.load(SeqCst);
-            self.0.store(available.saturating_sub(1_000_000_000), SeqCst);
+            self.0
+                .store(available.saturating_sub(1_000_000_000), SeqCst);
             Some(crate::domain::disk_reserve::Space {
                 total: 100_000_000_000,
                 available,

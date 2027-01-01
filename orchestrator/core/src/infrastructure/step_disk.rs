@@ -64,10 +64,8 @@ impl StepDisk for EngineStepDisk {
     async fn running(&self) -> Result<Vec<StepContainer>, String> {
         // `all` is not set, so only running containers are listed.
         let options = ListContainersOptionsBuilder::new().size(true).build();
-        let (listed, volumes) = tokio::join!(
-            self.docker.list_containers(Some(options)),
-            self.volumes()
-        );
+        let (listed, volumes) =
+            tokio::join!(self.docker.list_containers(Some(options)), self.volumes());
         Ok(listed
             .map_err(|e| e.to_string())?
             .iter()
@@ -103,10 +101,7 @@ fn step_container(
     };
     let service = named(SERVICE_CONTAINER_PREFIX);
     let (run, state) = if service {
-        (
-            "ai.100monkeys.aegis.execution",
-            "ai.100monkeys.aegis.state",
-        )
+        ("ai.100monkeys.aegis.execution", "ai.100monkeys.aegis.state")
     } else if named(STEP_CONTAINER_PREFIX) {
         (STEP_RUN_LABEL, STEP_STATE_LABEL)
     } else {

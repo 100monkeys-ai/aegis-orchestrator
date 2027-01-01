@@ -533,7 +533,8 @@ impl NodeImageEngine {
         let create = || create_contained(docker, None, body.clone(), endpoint);
         let created = match create().await {
             Err(NotCreated::Engine(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
+                status_code: 404,
+                ..
             })) => {
                 self.pull_holder().await?;
                 create().await
@@ -1935,7 +1936,11 @@ spec:
                 Arc::new(InMemoryWorkflowRepository::new()),
             );
             let tenant = TenantId::new("acme").unwrap();
-            assert!(!states.reads_layer_cache(&tenant, uuid::Uuid::new_v4()).await);
+            assert!(
+                !states
+                    .reads_layer_cache(&tenant, uuid::Uuid::new_v4())
+                    .await
+            );
         }
     }
 

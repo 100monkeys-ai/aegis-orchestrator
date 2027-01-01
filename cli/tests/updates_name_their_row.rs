@@ -112,9 +112,16 @@ async fn a_scope_change_of_a_row_that_is_gone_is_not_found() {
     let agent = agents
         .update_scope(AgentId::new(), AgentScope::Global, &TenantId::system())
         .await;
-    assert!(matches!(agent, Err(RepositoryError::NotFound(_))), "{agent:?}");
+    assert!(
+        matches!(agent, Err(RepositoryError::NotFound(_))),
+        "{agent:?}"
+    );
     let workflow = workflows
-        .update_scope(WorkflowId::new(), WorkflowScope::Global, &TenantId::system())
+        .update_scope(
+            WorkflowId::new(),
+            WorkflowScope::Global,
+            &TenantId::system(),
+        )
         .await;
     assert!(
         matches!(workflow, Err(RepositoryError::NotFound(_))),

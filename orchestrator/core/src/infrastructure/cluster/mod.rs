@@ -31,10 +31,10 @@ pub use event_relay::ClusterEventRelay;
 pub use grpc_client::NodeClusterClient;
 pub use grpc_server::NodeClusterServiceHandler;
 pub use membership_repo::{PgClusterDutyRepository, PgNodeLeaseRepository, PgPlacementRepository};
+pub use node_config_versions_repo::PgNodeConfigVersions;
 pub use node_envelope::{
     ClusterNodeKeys, EdgeDaemonKeys, EnvelopeError, NodeEnvelopeVerifier, NodeKeys,
 };
-pub use node_config_versions_repo::PgNodeConfigVersions;
 pub use node_registry_repo::PgNodeRegistryRepository;
 pub use peer_transport::{
     ClusterEdgeInvoker, GrpcCancelForwarder, GrpcExecutionForwarder, GrpcFleetCancelForwarder,

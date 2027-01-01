@@ -325,10 +325,7 @@ impl CortexGrpcClient {
 /// is dropped; an object whose keys no schema declares becomes `"<object>"`.
 /// On parse failure, drop the payload entirely with a fixed `"<unparseable>"`
 /// marker so we never accidentally exfiltrate a malformed-but-leaky string.
-fn redact_arguments_for_cortex(
-    schema: Option<&serde_json::Value>,
-    arguments_json: &str,
-) -> String {
+fn redact_arguments_for_cortex(schema: Option<&serde_json::Value>, arguments_json: &str) -> String {
     let value: serde_json::Value = match serde_json::from_str(arguments_json) {
         Ok(v) => v,
         Err(_) => return "\"<unparseable>\"".to_string(),

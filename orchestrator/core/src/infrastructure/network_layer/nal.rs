@@ -46,11 +46,7 @@ pub const PROXY_PORT: u16 = 3128;
 pub const DISPATCH_PORT: u16 = 3129;
 /// The orchestrator's routes an agent's container calls: the dispatch
 /// endpoint, and SEAL's attestation and invocation (ADR-088).
-const DISPATCH_ROUTES: [&str; 3] = [
-    "/v1/dispatch-gateway",
-    "/v1/seal/attest",
-    "/v1/seal/invoke",
-];
+const DISPATCH_ROUTES: [&str; 3] = ["/v1/dispatch-gateway", "/v1/seal/attest", "/v1/seal/invoke"];
 /// The headers the network layer keeps from the orchestrator: a connection
 /// carries one request, and no container says who it was forwarded for.
 const DISPATCH_DROPPED_HEADERS: [&str; 6] = [
@@ -663,13 +659,8 @@ impl RunNal {
         self.carry(stream, &binding, decision, origin).await;
     }
 
-    async fn handle_connect<S>(
-        &self,
-        mut stream: S,
-        binding: Arc<Bound>,
-        host: String,
-        port: u16,
-    ) where
+    async fn handle_connect<S>(&self, mut stream: S, binding: Arc<Bound>, host: String, port: u16)
+    where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         // A tcp, ssh or http rule for the host and port: the stream is
@@ -796,13 +787,8 @@ impl RunNal {
 
     /// Carry an admitted connection: resolve and pin its destination, dial
     /// it, replay what was read and splice; or record the denial.
-    async fn carry<S>(
-        &self,
-        stream: S,
-        binding: &Bound,
-        decision: Decision,
-        replay: Vec<u8>,
-    ) where
+    async fn carry<S>(&self, stream: S, binding: &Bound, decision: Decision, replay: Vec<u8>)
+    where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let (rule, host, port, protocol, tls, by_name) = match decision {

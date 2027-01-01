@@ -188,12 +188,7 @@ impl TokenExchangeService {
                 let Some(issuer) = trail.issuer.as_ref() else {
                     return Err(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
                 };
-                let row = audit_row(
-                    WorkloadAuditAction::TokenExchanged,
-                    issuer,
-                    trail,
-                    "issued",
-                );
+                let row = audit_row(WorkloadAuditAction::TokenExchanged, issuer, trail, "issued");
                 if let Err(e) = self.audit.append(&row).await {
                     tracing::warn!(error = %e, "the exchange's audit row could not be written; no token is answered");
                     return Err(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));

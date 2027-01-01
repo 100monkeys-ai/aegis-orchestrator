@@ -1835,7 +1835,11 @@ async fn a_step_of_a_run_that_named_no_tree_is_told_what_its_start_names() {
                 && sentence.contains(TREES_SHAPE),
             "{action}: {sentence}"
         );
-        assert_eq!(sentence.contains("alert"), of_alerts, "{action}: {sentence}");
+        assert_eq!(
+            sentence.contains("alert"),
+            of_alerts,
+            "{action}: {sentence}"
+        );
     }
     assert!(fx.calls().is_empty(), "{:?}", fx.calls());
 }

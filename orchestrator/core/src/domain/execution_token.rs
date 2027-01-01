@@ -729,8 +729,7 @@ spec:
         for named in ["LAST (alerts.heartbeat)", "`trees`", "lane"] {
             assert!(warned.contains(named), "{named}: {warned}");
         }
-        let resolve =
-            "action: alert_resolve\n      args: { source: checks, dedupe_key: sites }";
+        let resolve = "action: alert_resolve\n      args: { source: checks, dedupe_key: sites }";
         let warned = no_tree_warning(&ending_with(resolve, HEARTBEAT), Some("carbon-forge"))
             .expect("an alert action no tree gives a token is warned of");
         assert!(warned.contains("FIRST (alerts.resolve)"), "{warned}");

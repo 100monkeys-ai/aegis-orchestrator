@@ -1468,9 +1468,7 @@ async fn run(
             thread_id,
             to,
             bound,
-        } => {
-            return move_thread(connector, mailbox, thread_id, *to, bound.as_ref()).await
-        }
+        } => return move_thread(connector, mailbox, thread_id, *to, bound.as_ref()).await,
         Request::Attachment { .. } => {
             unreachable!("an attachment is saved by MailTools::invoke, with its file services")
         }

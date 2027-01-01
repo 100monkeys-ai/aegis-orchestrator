@@ -653,7 +653,10 @@ impl Requests {
             let unsigned = |e: &str| {
                 Refused(
                     StatusCode::BAD_GATEWAY,
-                    format!("the run's attestation for {} could not be made: {e}", self.host),
+                    format!(
+                        "the run's attestation for {} could not be made: {e}",
+                        self.host
+                    ),
                 )
             };
             let audience = format!("https://{}", self.authority);

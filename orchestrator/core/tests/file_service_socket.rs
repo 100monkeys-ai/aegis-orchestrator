@@ -68,17 +68,9 @@ async fn volume_of(execution: ExecutionId, root: &Path) -> (Arc<AegisFSAL>, Volu
         read: vec!["/**".to_string()],
         write: vec!["/**".to_string()],
     };
-    fsal.create_directory(
-        execution,
-        volume.id,
-        "/repo",
-        &everything,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    fsal.create_directory(execution, volume.id, "/repo", &everything, None, None, None)
+        .await
+        .unwrap();
     (fsal, volume.id)
 }
 

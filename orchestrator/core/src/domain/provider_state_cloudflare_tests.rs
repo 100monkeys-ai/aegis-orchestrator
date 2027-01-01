@@ -206,9 +206,17 @@ fn a_bad_spectrum_application_is_refused() {
         let p = parse(&SPECTRUM.replace(from, to)).unwrap_err();
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     };
-    refused("name: ssh.carbonforge.dev", "name: a.b.com", "not in the zone");
+    refused(
+        "name: ssh.carbonforge.dev",
+        "name: a.b.com",
+        "not in the zone",
+    );
     refused(", script: nuclear-notes-production", "", "needs script");
-    refused("account_id: 7f696bea9939feff1d6d2d902be9bc3c", "", "account_id");
+    refused(
+        "account_id: 7f696bea9939feff1d6d2d902be9bc3c",
+        "",
+        "account_id",
+    );
     for protocol in ["tcp/22-23", "tcp/0", "tcp/+22", "tcp/70000", "ssh"] {
         refused("tcp/22", protocol, "one TCP or UDP port");
     }
@@ -312,11 +320,23 @@ fn a_notification_policy_that_could_stay_silent_is_refused() {
         ("pools: [vm]", "pools: []", "needs filters.pools"),
         ("pools: [vm]", "pools: [nope]", "\"nope\""),
         ("pools: [vm]", "pool_id: [vm]", "pool_id"),
-        ("pools: [vm]", "pools: [{ name: a, id: b }]", "filters.pools"),
+        (
+            "pools: [vm]",
+            "pools: [{ name: a, id: b }]",
+            "filters.pools",
+        ),
         ("[Unhealthy, Healthy]", "[unhealthy]", "filters.new_health"),
         ("[pool, origin]", "[]", "filters.event_source"),
-        ("email: [ { id: ops@example.com } ]", "email: []", "mechanisms.email"),
-        ("{ id: ops@example.com }", "ops@example.com", "mechanisms.email"),
+        (
+            "email: [ { id: ops@example.com } ]",
+            "email: []",
+            "mechanisms.email",
+        ),
+        (
+            "{ id: ops@example.com }",
+            "ops@example.com",
+            "mechanisms.email",
+        ),
         ("email: [", "webhooks: [", "mechanisms.email"),
     ] {
         assert!(POLICY_STATE.contains(from), "{from}");

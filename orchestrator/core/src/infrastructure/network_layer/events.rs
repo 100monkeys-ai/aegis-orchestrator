@@ -164,6 +164,9 @@ mod tests {
     #[test]
     fn a_nul_is_replaced_wherever_a_text_holds_one() {
         let held = held_json(json!({ "host": "a\u{0}b", "list": ["\u{0}", 1], "at": null }));
-        assert_eq!(held, json!({ "host": "a\u{fffd}b", "list": ["\u{fffd}", 1], "at": null }));
+        assert_eq!(
+            held,
+            json!({ "host": "a\u{fffd}b", "list": ["\u{fffd}", 1], "at": null })
+        );
     }
 }

@@ -191,7 +191,10 @@ async fn a_decommissioned_node_gets_no_work_until_it_is_recommissioned_and_regis
     let act = |action: &str| ("op-ada".to_string(), action.to_string(), target.clone());
     assert_eq!(
         acts,
-        vec![act("cluster.node.decommission"), act("cluster.node.recommission")]
+        vec![
+            act("cluster.node.decommission"),
+            act("cluster.node.recommission")
+        ]
     );
     assert!(registry
         .set_decommissioned(&NodeId(Uuid::new_v4()), true, "op-ada")

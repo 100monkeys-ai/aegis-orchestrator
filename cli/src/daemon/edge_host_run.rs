@@ -99,7 +99,10 @@ impl Ran {
 /// went away, which stops a command. Refused, with nothing run, for any tool
 /// but a command and a checkout.
 pub async fn run(asked: &Value, gone: impl Future<Output = ()>) -> Result<Ran, String> {
-    let tool = asked.get("tool").and_then(Value::as_str).unwrap_or_default();
+    let tool = asked
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let none = json!({});
     let args = asked.get("args").unwrap_or(&none);
     if tool == HOST_CHECKOUT_TOOL {
@@ -169,7 +172,12 @@ impl Drop for Group {
 async fn command(args: &Value, limit: Option<u64>, gone: impl Future<Output = ()>) -> Ran {
     let command = match args.get("command").and_then(Value::as_str) {
         Some(command) if !command.is_empty() => command.to_string(),
-        _ => return Ran::failed("envelope_invalid", "cmd.run: missing required arg 'command'"),
+        _ => {
+            return Ran::failed(
+                "envelope_invalid",
+                "cmd.run: missing required arg 'command'",
+            )
+        }
     };
     let extra: Vec<String> = args
         .get("args")

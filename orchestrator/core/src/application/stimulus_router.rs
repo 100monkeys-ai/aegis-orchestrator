@@ -613,10 +613,7 @@ impl StartHold {
     /// the run if it had reached the engine and is there (V4). While the
     /// engine cannot say, the key stays held until its lease lapses and a
     /// later call asks again.
-    pub async fn fail(
-        &self,
-        workflows: Option<&dyn StartWorkflowExecutionUseCase>,
-    ) -> FailedStart {
+    pub async fn fail(&self, workflows: Option<&dyn StartWorkflowExecutionUseCase>) -> FailedStart {
         if let Some(workflow) = self.launched.get() {
             let execution = self.holder.execution_id;
             match has_started(workflows, &self.key.tenant_id, execution).await {

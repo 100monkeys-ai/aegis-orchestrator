@@ -2422,7 +2422,11 @@ mod tests {
                 json!({"path": format!("/workspace/{file}"), "content": content}),
             )
             .await;
-            assert_eq!(on_disk(file).expect("the new file"), content, "{file} was not written");
+            assert_eq!(
+                on_disk(file).expect("the new file"),
+                content,
+                "{file} was not written"
+            );
         }
         assert_eq!(on_disk("sub/kept.txt").expect("sub/kept.txt"), "kept\n");
     }

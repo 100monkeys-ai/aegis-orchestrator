@@ -49,8 +49,16 @@ fn host(
                     stderr: vec![],
                     structured_result: crate::application::edge::json_value_to_prost_struct(report)
                         .ok(),
-                    error_kind: if sick { "apply_failed".into() } else { String::new() },
-                    error_message: if sick { "not healthy".into() } else { String::new() },
+                    error_kind: if sick {
+                        "apply_failed".into()
+                    } else {
+                        String::new()
+                    },
+                    error_message: if sick {
+                        "not healthy".into()
+                    } else {
+                        String::new()
+                    },
                 },
             );
         }
@@ -75,7 +83,15 @@ fn pod_of(args: &Value) -> &str {
 }
 
 /// Two hosts, the platform's member off both, and what they are sent.
-async fn two(sick: bool) -> (World, TenantId, [NodeId; 2], Sent, Vec<crate::infrastructure::edge::EdgeConnectionGuard>) {
+async fn two(
+    sick: bool,
+) -> (
+    World,
+    TenantId,
+    [NodeId; 2],
+    Sent,
+    Vec<crate::infrastructure::edge::EdgeConnectionGuard>,
+) {
     let tenant = TenantId::new(TENANT).unwrap();
     let w = world();
     let sent = Sent::default();
@@ -113,7 +129,10 @@ async fn one_apply_gives_each_host_its_own_values_and_its_own_secret() {
 
     for service in both(&w) {
         sent.lock().clear();
-        let run = service.run(&tenant, "core", false, &principal()).await.unwrap();
+        let run = service
+            .run(&tenant, "core", false, &principal())
+            .await
+            .unwrap();
 
         assert_eq!((run.hosts.len(), run.failed_hosts), (2, 0), "{run:?}");
         let sent = sent.lock().clone();
@@ -126,8 +145,16 @@ async fn one_apply_gives_each_host_its_own_values_and_its_own_secret() {
     }
 
     sent.lock().clear();
-    let plan = w.service.run(&tenant, "core", true, &principal()).await.unwrap();
-    assert_eq!((plan.hosts.len(), plan.not_checked_hosts), (2, 2), "{plan:?}");
+    let plan = w
+        .service
+        .run(&tenant, "core", true, &principal())
+        .await
+        .unwrap();
+    assert_eq!(
+        (plan.hosts.len(), plan.not_checked_hosts),
+        (2, 2),
+        "{plan:?}"
+    );
     for (_, args) in sent.lock().iter() {
         let resources = args["state"]["resources"].as_array().unwrap();
         let waits = resources.iter().any(|r| r["kind"] == "command");
@@ -145,7 +172,8 @@ async fn a_comparison_gives_each_host_its_own_values_and_no_secret() {
     store_role(&w, &tenant, "two").await;
     let yaml = state(&[(a, "one"), (b, "two")]);
     w.service.register(&tenant, &yaml, "user-1").await.unwrap();
-    let motd = "    - { id: motd, kind: file, path: /etc/motd, content: \"((vars.member_name))\" }\n";
+    let motd =
+        "    - { id: motd, kind: file, path: /etc/motd, content: \"((vars.member_name))\" }\n";
     let changed = format!("{yaml}{motd}");
 
     let found = w
@@ -176,18 +204,31 @@ async fn a_plan_compares_each_host_with_what_it_was_given_last() {
     let yaml = state(&[(a, "one"), (b, "two")]);
     w.service.register(&tenant, &yaml, "user-1").await.unwrap();
     let service = &both(&w)[1];
-    service.run(&tenant, "core", false, &principal()).await.unwrap();
+    service
+        .run(&tenant, "core", false, &principal())
+        .await
+        .unwrap();
 
-    let same = service.run(&tenant, "core", true, &principal()).await.unwrap();
+    let same = service
+        .run(&tenant, "core", true, &principal())
+        .await
+        .unwrap();
     assert_eq!(same.compared.len(), 1, "{:?}", same.compared);
     assert_eq!(same.compared[0].version, Some(1));
     assert_eq!(same.compared[0].hosts.len(), 2);
     assert!(same.compared[0].resources.is_empty(), "{:?}", same.compared);
 
-    let motd = "    - { id: motd, kind: file, path: /etc/motd, content: \"((vars.member_name))\" }\n";
+    let motd =
+        "    - { id: motd, kind: file, path: /etc/motd, content: \"((vars.member_name))\" }\n";
     let changed = format!("{yaml}{motd}");
-    w.service.register(&tenant, &changed, "user-1").await.unwrap();
-    let plan = service.run(&tenant, "core", true, &principal()).await.unwrap();
+    w.service
+        .register(&tenant, &changed, "user-1")
+        .await
+        .unwrap();
+    let plan = service
+        .run(&tenant, "core", true, &principal())
+        .await
+        .unwrap();
     assert_eq!(plan.compared.len(), 2, "{:?}", plan.compared);
     for (host, member) in [(a, "one"), (b, "two")] {
         let told = plan.compared.iter().find(|c| c.hosts == [host.to_string()]);
@@ -219,7 +260,10 @@ async fn the_card_shows_each_host_with_its_values() {
     let long = "x".repeat(crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS);
     let long = spec(&state(&[(a, long.as_str()), (b, "two")]));
     let refused = w.service.apply_card(&tenant, &long).await.unwrap_err();
-    assert!(refused.to_string().contains("nobody was asked"), "{refused}");
+    assert!(
+        refused.to_string().contains("nobody was asked"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -232,7 +276,10 @@ async fn a_host_that_does_not_become_healthy_ends_the_apply_and_the_next_is_name
 
     for service in both(&w) {
         sent.lock().clear();
-        let run = service.run(&tenant, "core", false, &principal()).await.unwrap();
+        let run = service
+            .run(&tenant, "core", false, &principal())
+            .await
+            .unwrap();
 
         assert_eq!(run.failed_hosts, 1, "{run:?}");
         let sent = sent.lock().clone();
@@ -262,7 +309,13 @@ async fn a_host_with_no_entry_or_a_secret_that_cannot_be_read_sends_nothing_to_a
 }
 
 /// Two servers with values of their own, the second away.
-async fn one_away() -> (World, TenantId, [NodeId; 2], Sent, Vec<crate::infrastructure::edge::EdgeConnectionGuard>) {
+async fn one_away() -> (
+    World,
+    TenantId,
+    [NodeId; 2],
+    Sent,
+    Vec<crate::infrastructure::edge::EdgeConnectionGuard>,
+) {
     let (w, tenant, [a, b], sent, mut guards) = two(false).await;
     store_role(&w, &tenant, "one").await;
     store_role(&w, &tenant, "two").await;

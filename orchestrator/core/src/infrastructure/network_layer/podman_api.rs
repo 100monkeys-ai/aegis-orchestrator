@@ -255,7 +255,10 @@ mod tests {
             ((200, r#"{"Version":"27.5.1"}"#), "Docker 27.5.1"),
             ((200, r#"{"Version":"dev"}"#), "\"dev\""),
             ((200, "{}"), "names none"),
-            ((500, r#"{"message":"no version today"}"#), "no version today"),
+            (
+                (500, r#"{"message":"no version today"}"#),
+                "no version today",
+            ),
         ] {
             for kind in [RunNetworkKind::Steps, RunNetworkKind::Services] {
                 let mut docker = engine_saying(NOT_PODMAN, version);

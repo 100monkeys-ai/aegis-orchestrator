@@ -111,8 +111,7 @@ pub struct EphemeralCliEngine {
 
 /// What the daemon logs at start when no network is configured for git
 /// steps: they then have none, and reach no git host.
-pub const GIT_STEPS_WITHOUT_NETWORK: &str =
-    "git steps have no network and cannot reach a git host";
+pub const GIT_STEPS_WITHOUT_NETWORK: &str = "git steps have no network and cannot reach a git host";
 
 /// The refusal of a push from a volume to a remote other than `origin`
 /// (AEGIS ADR-136 G11a).
@@ -874,8 +873,7 @@ impl EphemeralCliEngine {
             held.release().await;
         }
         let mut result = result?;
-        let address = take_remote_line(&mut result.stderr)
-            .map(|remote| address_for_log(&remote));
+        let address = take_remote_line(&mut result.stderr).map(|remote| address_for_log(&remote));
         if let Some(address) = &address {
             info!(
                 step = %kind,
@@ -1566,10 +1564,9 @@ fn sync_step(
     ));
     // The branch and its upstream, as words of the script.
     let stand_on = match git_ref {
-        GitRef::Branch(name) if on_branch => Some((
-            shell_escape(name),
-            shell_escape(&format!("origin/{name}")),
-        )),
+        GitRef::Branch(name) if on_branch => {
+            Some((shell_escape(name), shell_escape(&format!("origin/{name}"))))
+        }
         GitRef::DefaultBranch {} if on_branch => Some((
             "\"$default\"".to_string(),
             "\"origin/$default\"".to_string(),
@@ -2965,13 +2962,7 @@ fn blocking_clone(
         std::fs::create_dir_all(parent)?;
     }
     let (made, cloned) = make_tree(
-        repo_url,
-        target_dir,
-        git_ref,
-        sparse,
-        credential,
-        host_keys,
-        shallow,
+        repo_url, target_dir, git_ref, sparse, credential, host_keys, shallow,
     )?;
     let on_branch = match git_ref {
         GitRef::Branch(name) => Some(name.as_str()),
@@ -3069,23 +3060,11 @@ fn blocking_fetch_and_checkout(
 ) -> Result<Fetched<String>, CloneError> {
     if !is_not_made_yet(target_dir)? {
         return fetch_into_tree(
-            repo_url,
-            target_dir,
-            git_ref,
-            sparse,
-            credential,
-            host_keys,
-            false,
+            repo_url, target_dir, git_ref, sparse, credential, host_keys, false,
         );
     }
     let (made, fetched) = make_tree(
-        repo_url,
-        target_dir,
-        git_ref,
-        sparse,
-        credential,
-        host_keys,
-        false,
+        repo_url, target_dir, git_ref, sparse, credential, host_keys, false,
     )?;
     made.become_tree(target_dir)?;
     Ok(fetched)
@@ -3107,12 +3086,7 @@ fn fetch_into_tree(
         remote_used,
         default_branch,
     } = fetch_from_own(
-        repo_url,
-        target_dir,
-        git_ref,
-        credential,
-        host_keys,
-        shallow,
+        repo_url, target_dir, git_ref, credential, host_keys, shallow,
     )?;
 
     // The credential is gone: the tree and its settings from here on.

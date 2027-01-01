@@ -164,7 +164,8 @@ fn a_path_that_leaves_its_folder_gets_no_token() {
             matches!(made, Err(StorageError::InvalidPath(_))),
             "{path:?}"
         );
-        let moved = keys().authorization(&Method::POST, "/t-a/vol/x", Some(path), SystemTime::now());
+        let moved =
+            keys().authorization(&Method::POST, "/t-a/vol/x", Some(path), SystemTime::now());
         assert!(
             matches!(moved, Err(StorageError::InvalidPath(_))),
             "moved from {path:?}"

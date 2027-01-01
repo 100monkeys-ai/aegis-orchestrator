@@ -420,11 +420,15 @@ impl ToolInvocationService {
                 .map_err(|p| format!("the host state is not valid: {}", p.join("; ")))
         };
         let (manifest, from) = if let Some(path) = args.get("path").and_then(Value::as_str) {
-            let given = self.host_state_of_tree(tenant, run, name, path, args).await?;
+            let given = self
+                .host_state_of_tree(tenant, run, name, path, args)
+                .await?;
             (valid(&given.yaml)?, None)
         } else {
             let vars = match arg_json(args, "vars") {
-                Some(vars) => string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?,
+                Some(vars) => {
+                    string_vars(&vars).ok_or("`vars` must be a JSON object of strings")?
+                }
                 None => Default::default(),
             };
             let active = service.get(tenant, name).await.map_err(|e| e.to_string())?;
@@ -1737,8 +1741,8 @@ impl ToolInvocationService {
         tenant: &crate::domain::shared_kernel::TenantId,
         args: &serde_json::Map<String, Value>,
     ) -> crate::application::host_state_service::FleetPlacement {
-        let target = arg_json(args, "target")
-            .map(serde_json::from_value::<crate::domain::edge::EdgeTarget>);
+        let target =
+            arg_json(args, "target").map(serde_json::from_value::<crate::domain::edge::EdgeTarget>);
         match (self.host_state_service.as_ref(), target) {
             (Some(service), Some(Ok(target))) => service.fleet_placement(tenant, &target).await,
             _ => crate::application::host_state_service::FleetPlacement::Here,

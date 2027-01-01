@@ -411,12 +411,7 @@ fn world_splitting(
         ),
     );
     let states = Arc::new(States::default());
-    let host_states = HostStateService::new(
-        states.clone(),
-        resolver,
-        dispatcher,
-        Some(secrets),
-    );
+    let host_states = HostStateService::new(states.clone(), resolver, dispatcher, Some(secrets));
     let host_states = match applies {
         Some(applies) => host_states.with_handoff(applies, NodeId::new()),
         None => host_states,

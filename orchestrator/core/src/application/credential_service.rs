@@ -7399,10 +7399,7 @@ mod tier_limit_tests {
             let id = bind(&service, &named(PLATFORM), SERVER)
                 .await
                 .expect("the platform's own people bind it");
-            assert_eq!(
-                reads(&service, &named(PLATFORM), id).await,
-                (1, [true; 3])
-            );
+            assert_eq!(reads(&service, &named(PLATFORM), id).await, (1, [true; 3]));
         }
 
         #[tokio::test]

@@ -4748,7 +4748,9 @@ mod tests {
         );
         assert_eq!(with("command").check_version_arguments(), Ok(()));
         assert_eq!(
-            with("command").approval_contract("cmd.run").version_argument,
+            with("command")
+                .approval_contract("cmd.run")
+                .version_argument,
             Some("command".to_string())
         );
 

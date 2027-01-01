@@ -148,7 +148,11 @@ pub(super) async fn pod_in(dir: &Path, r: &Value, check: bool, restart: bool) ->
         None | Some(Value::Null) => None,
         Some(given) => match given.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
             Some(ip) if network.is_some() => Some(ip),
-            _ => return failed(format!("pod ip {given} is not one IPv4 address on a network")),
+            _ => {
+                return failed(format!(
+                    "pod ip {given} is not one IPv4 address on a network"
+                ))
+            }
         },
     };
     let seconds = |v: Option<&Value>, default: u64, most: u64| match v {
@@ -421,8 +425,7 @@ impl Host {
             .into_iter()
             .map(|c| (c.what.to_string(), c.name))
             .collect();
-        let keep =
-            |file: String, text: &str| write_private(&self.dir.join(file), text, None, None);
+        let keep = |file: String, text: &str| write_private(&self.dir.join(file), text, None, None);
         let settled = serde_json::to_string(&settled).unwrap_or_else(|_| "[]".into());
         keep(format!("{}.settled.json", want.name), &settled)
             .and_then(|_| keep(format!("{}.sha256", want.name), fingerprint))
@@ -504,10 +507,7 @@ impl Host {
             match self.not_ready(want.name, &pod).await {
                 None => good += 1,
                 Some(why) if tokio::time::Instant::now() >= deadline => {
-                    return Err(format!(
-                        "{why} within {} s",
-                        want.healthy_within.as_secs()
-                    ))
+                    return Err(format!("{why} within {} s", want.healthy_within.as_secs()))
                 }
                 Some(_) => good = 0,
             }
@@ -553,7 +553,9 @@ impl Host {
                 }
             };
             if !answered {
-                return Some(format!("container {short} did not answer its readiness probe"));
+                return Some(format!(
+                    "container {short} did not answer its readiness probe"
+                ));
             }
         }
         None
@@ -952,7 +954,12 @@ fn compare_pod(pod: &Value, want: &Wanted<'_>, running: &Running, out: &mut Comp
         .filter_map(|e| e.split_once(':'))
         .flat_map(|(names, ip)| entry(names, ip))
         .collect();
-    compare_sets("host alias", &wanted_hosts, &running_hosts, &mut out.changes);
+    compare_sets(
+        "host alias",
+        &wanted_hosts,
+        &running_hosts,
+        &mut out.changes,
+    );
 
     let any = |ip: Option<&str>| match ip {
         None | Some("") => "0.0.0.0".to_string(),
@@ -1087,7 +1094,8 @@ fn compare_container(
     for e in list(&c["env"]) {
         let Some(name) = s(e, "name") else { continue };
         if e.get("valueFrom").is_some() {
-            out.not_compared.push(format!("environment {name} of {short}"));
+            out.not_compared
+                .push(format!("environment {name} of {short}"));
         }
         let value = match e.get("value") {
             None | Some(Value::Null) => String::new(),
@@ -1207,11 +1215,10 @@ fn compare_settings(c: &Value, short: &str, seen: &Value, spec: &Value, out: &mu
         (true, false) => {
             beyond.insert("privileged");
         }
-        (false, true) => out.changes.push(change(
-            "setting",
-            format!("{short}: privileged"),
-            "added",
-        )),
+        (false, true) => {
+            out.changes
+                .push(change("setting", format!("{short}: privileged"), "added"))
+        }
         _ => {}
     }
     if own.is_null() {
@@ -1306,8 +1313,7 @@ fn compare_mounts(c: &Value, short: &str, seen: &Value, volumes: &Value, out: &m
         let volume = s(m, "Type") == Some("volume");
         let name = s(m, "Name").unwrap_or("");
         // The image's own volumes: Podman makes one with a random name.
-        let anonymous =
-            volume && name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit());
+        let anonymous = volume && name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit());
         if anonymous && !wanted.contains_key(&at) {
             continue;
         }

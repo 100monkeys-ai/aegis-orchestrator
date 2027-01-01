@@ -2507,9 +2507,7 @@ impl TokenEndpoint {
     async fn limiting(times: usize, seconds: u64) -> Self {
         let mut endpoint = Self::silent().await;
         let limited = json!({ "error": "rate_limited", "error_description": LIMITED });
-        endpoint
-            .answer(429, limited, Some((times, seconds)))
-            .await;
+        endpoint.answer(429, limited, Some((times, seconds))).await;
         endpoint.answer(200, granted(), None).await;
         endpoint
     }

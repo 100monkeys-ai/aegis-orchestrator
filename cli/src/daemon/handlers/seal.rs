@@ -1082,24 +1082,24 @@ async fn attest_session(
     // JWTs (Zaru consumer flow) and `aegis_*` API keys (SDK flow). The
     // global middleware only knows JWTs, so we authenticate in-handler
     // and derive a `UserIdentity` from whichever credential was supplied.
-    let (caller, credential, client, key_scopes) = match authenticate_attest_request(
-        &state, &headers,
-    )
-    .await
-    {
-        Ok((caller, credential, client, key_scopes)) => {
-            (Some(caller), credential, client, key_scopes)
-        }
-        // Zaru ADR-0088, Update of 2026-12-22: a connection with no
-        // workspace chosen attests nothing, anywhere.
-        Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
-            return workspace_not_chosen_response(&sentence)
-        }
-        Err(AttestAuthRefusal::Unconfirmed) => return connection_unconfirmed_response(),
-        Err(AttestAuthRefusal::Unauthenticated) => {
-            (None, AttestingCredential::ApiKey { profile: None }, None, None)
-        }
-    };
+    let (caller, credential, client, key_scopes) =
+        match authenticate_attest_request(&state, &headers).await {
+            Ok((caller, credential, client, key_scopes)) => {
+                (Some(caller), credential, client, key_scopes)
+            }
+            // Zaru ADR-0088, Update of 2026-12-22: a connection with no
+            // workspace chosen attests nothing, anywhere.
+            Err(AttestAuthRefusal::WorkspaceNotChosen(sentence)) => {
+                return workspace_not_chosen_response(&sentence)
+            }
+            Err(AttestAuthRefusal::Unconfirmed) => return connection_unconfirmed_response(),
+            Err(AttestAuthRefusal::Unauthenticated) => (
+                None,
+                AttestingCredential::ApiKey { profile: None },
+                None,
+                None,
+            ),
+        };
 
     let acting = match attest_team_tenant(
         &state.tenant_middleware_state(),
@@ -2861,7 +2861,10 @@ mod seal_jwks_tests {
 
         let answer = seal_jwks_answer(&issuer, now).await;
         assert_eq!(answer.status(), StatusCode::OK);
-        assert_eq!(answer.headers()[header::CACHE_CONTROL], "public, max-age=300");
+        assert_eq!(
+            answer.headers()[header::CACHE_CONTROL],
+            "public, max-age=300"
+        );
         let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
             .await
             .unwrap();

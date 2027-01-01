@@ -84,11 +84,7 @@ impl Deploy {
     }
 
     async fn active(&self) -> crate::domain::host_state::HostState {
-        self.w
-            .host_states
-            .get(&tenant(ALICE), "web")
-            .await
-            .unwrap()
+        self.w.host_states.get(&tenant(ALICE), "web").await.unwrap()
     }
 
     /// Write `text` as the file `path` under the volume root `root`.
@@ -214,7 +210,9 @@ async fn a_deploy_that_changes_nothing_asks_nobody_and_applies_nothing() {
     let file = d.state("hi");
     d.register(&file).await;
 
-    let answer = d.apply(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let answer = d
+        .apply(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
 
     drop(guard);
     assert!(answer.ok, "{answer:?}");
@@ -236,7 +234,9 @@ async fn a_deploy_that_changes_something_shows_the_plan_and_a_yes_applies_that_t
     d.register(&d.state("hi")).await;
     let file = d.state("NEW");
 
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
     let shown = &card.arguments;
     assert_eq!(shown["manifest_yaml"], file, "the card shows the full text");
     assert_eq!(shown["manifest_sha256"], sha256_hex(file.as_bytes()));
@@ -273,9 +273,13 @@ async fn a_deploys_answer_leaves_out_the_detail_nobody_asked_for() {
     let (guard, _sent) = hub(&d.w, d.host, in_detail);
     let same = d.state("hi");
     d.register(&same).await;
-    let unchanged = d.apply(d.run(On::Trunk, &[(STATE_FILE, same.as_str())]).await).await;
+    let unchanged = d
+        .apply(d.run(On::Trunk, &[(STATE_FILE, same.as_str())]).await)
+        .await;
     let file = d.state("NEW");
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
     let done = d.yes(&card).await;
     drop(guard);
     for told in [&unchanged.result["compared"], &done["result"]] {
@@ -293,8 +297,13 @@ async fn a_server_that_drifted_is_asked_about() {
     let (guard, _sent) = hub(&d.w, d.host, answers);
     let file = d.state("NEW");
     d.register(&file).await;
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
-    assert_eq!(card.arguments["plan"]["hosts"][0]["differs"][0]["id"], "motd");
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
+    assert_eq!(
+        card.arguments["plan"]["hosts"][0]["differs"][0]["id"],
+        "motd"
+    );
     drop(guard);
 }
 
@@ -308,7 +317,9 @@ async fn a_host_that_is_away_is_asked_about_by_name() {
     let (guard, _sent) = hub(&d.w, d.host, answers);
     let file = state_for("All", &motd("hi"));
     d.register(&file).await;
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
     assert_eq!(
         card.arguments["plan"]["away"],
         json!([away.node_id.to_string()]),
@@ -324,10 +335,15 @@ async fn a_comparison_that_cannot_be_made_is_asked_about_with_the_reason() {
     let d = deploy().await;
     let file = d.state("hi");
     d.register(&file).await;
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
     let plan = &card.arguments["plan"];
     assert_eq!(plan["compared"], false, "{plan}");
-    assert!(plan["why"].as_str().is_some_and(|w| !w.is_empty()), "{plan}");
+    assert!(
+        plan["why"].as_str().is_some_and(|w| !w.is_empty()),
+        "{plan}"
+    );
 }
 
 /// A text nobody approved is compared without its secrets and its commands:
@@ -352,16 +368,27 @@ async fn comparing_a_text_nobody_approved_sends_no_secret_and_no_command() {
          secrets: {{ db: \"web/db#password\" }}\n",
         d.state("hi")
     );
-    let card = d.card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await).await;
+    let card = d
+        .card(d.run(On::Trunk, &[(STATE_FILE, file.as_str())]).await)
+        .await;
     let differs = card.arguments["plan"]["hosts"][0]["differs"].to_string();
-    assert!(differs.contains("env") && differs.contains("look"), "{differs}");
+    assert!(
+        differs.contains("env") && differs.contains("look"),
+        "{differs}"
+    );
     assert!(differs.contains("not checked"), "{differs}");
     drop(guard);
     let sent = sent.await.unwrap();
     assert_eq!(sent.len(), 1);
     let text = sent[0].2.to_string();
-    assert!(!text.contains(SECRET_MARKER), "a secret left before the yes");
-    assert!(!text.contains("guard-a") && !text.contains("web.env"), "{text}");
+    assert!(
+        !text.contains(SECRET_MARKER),
+        "a secret left before the yes"
+    );
+    assert!(
+        !text.contains("guard-a") && !text.contains("web.env"),
+        "{text}"
+    );
 }
 
 /// A run on a lane applies no file of its tree: it is refused before a host is
@@ -394,13 +421,12 @@ async fn a_yes_never_applies_another_text() {
     let card = d.card(run).await;
 
     let other = d.input(On::Trunk, &[(STATE_FILE, another.as_str())]).await;
-    let mut record = d
-        .w
-        .runs
-        .find_by_id_for_tenant(&tenant(ALICE), ExecutionId(run))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut record =
+        d.w.runs
+            .find_by_id_for_tenant(&tenant(ALICE), ExecutionId(run))
+            .await
+            .unwrap()
+            .unwrap();
     record.input = other;
     d.w.runs
         .save_for_tenant(&tenant(ALICE), &record)
@@ -410,7 +436,10 @@ async fn a_yes_never_applies_another_text() {
     let done = d.yes(&card).await;
     assert_eq!(done["ok"], false, "{done}");
     let sentence = done["sentence"].as_str().unwrap_or_default();
-    assert!(sentence.contains("not the text that was approved"), "{done}");
+    assert!(
+        sentence.contains("not the text that was approved"),
+        "{done}"
+    );
     assert_eq!(d.active().await.version, 1);
     drop(guard);
     assert!(applies(&sent.await.unwrap()).is_empty());
@@ -427,18 +456,20 @@ async fn a_step_cannot_write_its_own_plan() {
         "name": "web", "path": STATE_FILE, "manifest_yaml": "x", "manifest_sha256": "x",
         "files": "x", "plan": "nothing differs",
     });
-    let answer = d
-        .w
-        .service
-        .run_host_action(
-            &tenant(ALICE),
-            run,
-            Some("APPLY"),
-            "host_state_apply",
-            &args.to_string(),
-        )
-        .await;
-    assert!(answer.result.get("approval_pending").is_some(), "{answer:?}");
+    let answer =
+        d.w.service
+            .run_host_action(
+                &tenant(ALICE),
+                run,
+                Some("APPLY"),
+                "host_state_apply",
+                &args.to_string(),
+            )
+            .await;
+    assert!(
+        answer.result.get("approval_pending").is_some(),
+        "{answer:?}"
+    );
     let card = &d.cards().await[0];
     assert_eq!(card.arguments["manifest_yaml"], file);
     assert_eq!(card.arguments["plan"]["compared"], false);
@@ -487,9 +518,11 @@ async fn a_named_file_is_filled_in_and_the_yes_covers_its_full_text() {
     assert_eq!(applies(&sent)[0]["state"]["resources"][0]["content"], conf);
 
     // The same release again: the filled-in text is the active version's.
-    let (guard, _sent) = hub(&d.w, d.host, |_, args| {
-        json!({ "check": args["check"], "changed": 0, "failed": 0, "resources": [] })
-    });
+    let (guard, _sent) = hub(
+        &d.w,
+        d.host,
+        |_, args| json!({ "check": args["check"], "changed": 0, "failed": 0, "resources": [] }),
+    );
     let again = d
         .run(On::Trunk, &[(STATE_FILE, file.as_str()), (CONF_FILE, conf)])
         .await;

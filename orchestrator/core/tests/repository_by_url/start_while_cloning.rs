@@ -359,7 +359,10 @@ async fn a_second_start_on_an_address_that_is_being_cloned_is_refused_and_clones
     assert_eq!(server.charges.now(), ONE_RUN, "the second start is charged");
 
     server.let_it_clone();
-    until!("the first run starts", !server.engine_was_given().is_empty());
+    until!(
+        "the first run starts",
+        !server.engine_was_given().is_empty()
+    );
     assert_eq!(server.status(first).await, ExecutionStatus::Running);
 }
 

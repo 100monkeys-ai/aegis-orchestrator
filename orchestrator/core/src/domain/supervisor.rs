@@ -3079,8 +3079,7 @@ spec:
 
         let reason = final_error(runtime, create_test_config(), 1, Some(pipeline)).await;
 
-        let before =
-            "Max retries exceeded after 1 attempt; the last attempt failed validation: ";
+        let before = "Max retries exceeded after 1 attempt; the last attempt failed validation: ";
         assert!(
             matches!(&reason, Ok(said) if told_as_a_platform_fault(said, before)),
             "{reason:?}"

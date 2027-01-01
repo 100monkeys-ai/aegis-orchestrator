@@ -137,7 +137,11 @@ fn the_level_is_the_files_unless_a_flag_or_a_variable_says_another() {
     let quiet = Node::new("{ logging: { level: error } }");
     for (args, variables, logged) in cases {
         let log = quiet.log(args, variables);
-        assert_eq!(log.contains(FIRST), logged, "{args:?} {variables:?}:\n{log}");
+        assert_eq!(
+            log.contains(FIRST),
+            logged,
+            "{args:?} {variables:?}:\n{log}"
+        );
     }
 }
 
@@ -160,17 +164,19 @@ fn a_log_file_is_written_beside_stdout_and_added_to() {
 
         let file = read(&node.path("daemon.log"));
         assert_eq!(file.matches(FIRST).count(), 2, "{file}");
-        assert!(!file.contains('\u{1b}'), "colours are for a terminal: {file}");
+        assert!(
+            !file.contains('\u{1b}'),
+            "colours are for a terminal: {file}"
+        );
         assert_eq!(is_json(first_line(&file)), format == "json", "{file}");
     }
 }
 
 #[test]
 fn a_value_that_cannot_be_applied_is_named_and_the_next_one_stands() {
-    let log = Node::new(
-        "{ logging: { level: loud, format: xml, file: no-such-directory/daemon.log } }",
-    )
-    .log(&[], &[("AEGIS_LOG_FORMAT", "yaml")]);
+    let log =
+        Node::new("{ logging: { level: loud, format: xml, file: no-such-directory/daemon.log } }")
+            .log(&[], &[("AEGIS_LOG_FORMAT", "yaml")]);
     for named in [
         "loud",
         "xml",

@@ -594,7 +594,12 @@ fn a_notification_policy_is_in_place_in_any_order() {
         &code_of(POLICY, false),
         json!(policy_rules(held(json!(["Healthy", "Unhealthy"])))),
     );
-    assert_eq!((ran.status(), ran.diff()), ("ok", "in place"), "{}", ran.out);
+    assert_eq!(
+        (ran.status(), ran.diff()),
+        ("ok", "in place"),
+        "{}",
+        ran.out
+    );
     assert!(!ran.wrote(), "wrote {:?}", ran.sent);
 
     let ran = run(
@@ -631,7 +636,11 @@ fn a_refused_notification_policy_names_the_right_the_token_needs() {
     let mut write_refused = policy_rules(json!([]));
     write_refused.push(json!({ "method": "POST", "path": path, "answer": refused() }));
     for (case, check, rules) in [
-        ("read answered", true, json!([{ "path": path, "answer": refused() }])),
+        (
+            "read answered",
+            true,
+            json!([{ "path": path, "answer": refused() }]),
+        ),
         ("read thrown", true, json!([])),
         ("write answered", false, json!(write_refused)),
         ("write thrown", false, json!(policy_rules(json!([])))),
@@ -700,7 +709,10 @@ fn copies() -> Value {
 /// whatever name the rule goes and whatever stands beside it.
 #[test]
 fn a_buckets_declared_deletion_is_in_place() {
-    let held = json!([deletes("made by hand", "gone/", 2_592_000), unfinished_uploads()]);
+    let held = json!([
+        deletes("made by hand", "gone/", 2_592_000),
+        unfinished_uploads()
+    ]);
     for check in [true, false] {
         let ran = run(
             &code_of(LIFECYCLE, check),
@@ -770,11 +782,7 @@ fn a_bucket_that_is_to_delete_nothing_loses_its_deletions() {
             "{ id: keep, kind: r2_bucket_lifecycle, bucket: copies, delete_after_days: {} }",
             false,
         ),
-        lifecycle_rules(
-            copies(),
-            json!([deletes("old", "", 86_400)]),
-            ok(json!({})),
-        ),
+        lifecycle_rules(copies(), json!([deletes("old", "", 86_400)]), ok(json!({}))),
     );
     assert_eq!(ran.diff(), "drop the rule old", "{}", ran.out);
     assert_eq!(ran.bodies, [json!({ "rules": [] })]);
@@ -1007,7 +1015,10 @@ fn a_buckets_lock_that_cannot_be_read_or_written_fails() {
 fn a_refused_load_balancing_write_fails_with_cloudflares_errors() {
     let path = format!("/accounts/{ACCOUNT}/load_balancers/monitors");
     let ran = run(
-        &code_of("{ id: m, kind: lb_monitor, description: edge readiness, type: https }", false),
+        &code_of(
+            "{ id: m, kind: lb_monitor, description: edge readiness, type: https }",
+            false,
+        ),
         json!([
             { "path": path, "answer": { "success": true, "result": [] } },
             { "method": "POST", "path": path, "answer": refused() },

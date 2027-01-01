@@ -680,7 +680,9 @@ fn judges_shortfall(
 /// The wait between two reads of a judge's execution; zero is refused.
 fn judge_poll_interval(poll_interval_ms: u64) -> Result<Duration> {
     if poll_interval_ms == 0 {
-        return Err(ValidationStopped("poll_interval_ms must be greater than 0".to_string()).into());
+        return Err(
+            ValidationStopped("poll_interval_ms must be greater than 0".to_string()).into(),
+        );
     }
     Ok(Duration::from_millis(poll_interval_ms))
 }
@@ -3074,8 +3076,7 @@ mod judge_input_contract_tests {
         let refused = crate::domain::execution::ExecutionError::InvalidExecutionInput(
             "Input validation failed: value is not of type \"object\"".to_string(),
         );
-        let error =
-            judge_could_not_start("code-quality-judge", ExecutionId::new(), refused.into());
+        let error = judge_could_not_start("code-quality-judge", ExecutionId::new(), refused.into());
         assert_eq!(
             format!("{error:#}"),
             "judge code-quality-judge could not start: Input validation failed: value is not of \

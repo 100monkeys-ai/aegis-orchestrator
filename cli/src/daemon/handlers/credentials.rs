@@ -6494,10 +6494,7 @@ mod own_mcp_route_tests {
         let rows = vault.audit.rows().await;
         let state = &rows.last().expect("an audit row").after_state;
         assert_eq!(state["tenant_id"], own.as_str());
-        assert_eq!(
-            state["moved_from_tenant_id"],
-            vault.team.tenant_id.as_str()
-        );
+        assert_eq!(state["moved_from_tenant_id"], vault.team.tenant_id.as_str());
     }
 
     /// The answer says where the server is, so that a client need not infer

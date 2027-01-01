@@ -519,9 +519,7 @@ async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
         let case = format!("{input} {src}");
         let mut agent = agent_of(input, src).await;
         let own = agent.run.id.0;
-        let from = |run: uuid::Uuid| {
-            json!({ STARTED_FROM_INPUT_KEY: { "as": "proposed", "run": run.to_string() } })
-        };
+        let from = |run: uuid::Uuid| json!({ STARTED_FROM_INPUT_KEY: { "as": "proposed", "run": run.to_string() } });
         let beside = agent.beside(Some(own), json!({}));
         let started = agent.beside(None, from(own));
         let earlier = agent.beside(Some(uuid::Uuid::new_v4()), json!({}));

@@ -90,9 +90,7 @@ impl SealTransit for StandIn {
                 Ok(transit_signature(version, data, Algorithm::RS256))
             }
             Vault::SignsWithPss => Ok(transit_signature(version, data, Algorithm::PS256)),
-            Vault::AnswersAsVersion(other) => {
-                Ok(transit_signature(other, data, Algorithm::RS256))
-            }
+            Vault::AnswersAsVersion(other) => Ok(transit_signature(other, data, Algorithm::RS256)),
             Vault::Refuses => Err("permission denied".to_string()),
             Vault::NeverAnswers => std::future::pending().await,
         }
@@ -206,12 +204,7 @@ async fn each_step_signs_and_publishes_as_it_says() {
     assert_ne!(old, new);
     for (step, signs, publishes, states) in [
         (None, &old, vec![&old], &old),
-        (
-            Some(SealVaultKey::Announced),
-            &old,
-            vec![&old, &new],
-            &old,
-        ),
+        (Some(SealVaultKey::Announced), &old, vec![&old, &new], &old),
         (Some(SealVaultKey::Signing), &new, vec![&old, &new], &old),
         (Some(SealVaultKey::Only), &new, vec![&new], &new),
     ] {

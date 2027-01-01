@@ -2118,7 +2118,9 @@ mod tests {
         let (_, port) = bind.rsplit_once(':').expect("an address and a port");
         assert_eq!(
             setting("aegis-runtime", "AEGIS_SEAL_GATEWAY_URL"),
-            Some(format!("${{AEGIS_SEAL_GATEWAY_URL:-http://{gateway}:{port}}}")),
+            Some(format!(
+                "${{AEGIS_SEAL_GATEWAY_URL:-http://{gateway}:{port}}}"
+            )),
             "the gateway's own port, at its service's name, unless .env says otherwise"
         );
         assert_eq!(
@@ -2420,7 +2422,11 @@ mod tests {
     #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).expect("read metadata").permissions().mode() & 0o777
+        fs::metadata(path)
+            .expect("read metadata")
+            .permissions()
+            .mode()
+            & 0o777
     }
 
     #[cfg(unix)]

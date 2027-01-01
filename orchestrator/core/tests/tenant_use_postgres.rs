@@ -267,7 +267,12 @@ async fn a_page_of_use_is_what_the_quota_checks_count() {
     agent(pool, &acme, "paused", "paused").await;
     agent(pool, &acme, "gone", "archived").await;
     let others = agent(pool, &other, "worker", "active").await;
-    for (status, age) in [("running", 1), ("pending", 2), ("completed", 3), ("failed", 4)] {
+    for (status, age) in [
+        ("running", 1),
+        ("pending", 2),
+        ("completed", 3),
+        ("failed", 4),
+    ] {
         run(pool, &acme, worker, status, age).await;
     }
     run(pool, &other, others, "running", 1).await;
@@ -275,10 +280,42 @@ async fn a_page_of_use_is_what_the_quota_checks_count() {
     let of = |owner: &str| VolumeOwnership::Persistent {
         owner: owner.to_string(),
     };
-    let kept = volume(pool, &acme, StorageClass::persistent(), of("u1"), 1_000, false).await;
-    volume(pool, &acme, StorageClass::persistent(), of("u2"), 200, false).await;
-    volume(pool, &acme, StorageClass::persistent(), of("u1"), 40_000, true).await;
-    volume(pool, &acme, StorageClass::ephemeral_hours(1), of("u1"), 50_000, false).await;
+    let kept = volume(
+        pool,
+        &acme,
+        StorageClass::persistent(),
+        of("u1"),
+        1_000,
+        false,
+    )
+    .await;
+    volume(
+        pool,
+        &acme,
+        StorageClass::persistent(),
+        of("u2"),
+        200,
+        false,
+    )
+    .await;
+    volume(
+        pool,
+        &acme,
+        StorageClass::persistent(),
+        of("u1"),
+        40_000,
+        true,
+    )
+    .await;
+    volume(
+        pool,
+        &acme,
+        StorageClass::ephemeral_hours(1),
+        of("u1"),
+        50_000,
+        false,
+    )
+    .await;
     let runs = VolumeOwnership::WorkflowExecution {
         workflow_execution_id: Uuid::new_v4(),
     };
@@ -287,7 +324,10 @@ async fn a_page_of_use_is_what_the_quota_checks_count() {
     let uses = PostgresTenantUse::new(pool.clone());
     let asked = [acme.clone(), other.clone(), idle.clone()];
     let executions = PostgresExecutionRepository::new(pool.clone());
-    let counted = uses.counted(TenantUsePart::Executions, &asked).await.unwrap();
+    let counted = uses
+        .counted(TenantUsePart::Executions, &asked)
+        .await
+        .unwrap();
     for (slug, expected) in [(&acme, 2), (&other, 1), (&idle, 0)] {
         assert_eq!(counted[slug], expected, "{slug}");
         assert_eq!(executions.count_running(slug).await.unwrap(), expected);

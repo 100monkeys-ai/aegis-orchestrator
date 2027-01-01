@@ -85,9 +85,8 @@ impl RunAgentNetworks {
 
     /// The execution `id` and its parents, itself first and its root last.
     async fn lineage(&self, id: ExecutionId) -> Result<Vec<Execution>, String> {
-        let unreadable = |e: RepositoryError| {
-            format!("the agent's execution record could not be read: {e}")
-        };
+        let unreadable =
+            |e: RepositoryError| format!("the agent's execution record could not be read: {e}");
         let mut at = self
             .executions
             .find_by_id_unscoped(id)
@@ -126,10 +125,8 @@ impl RunAgentNetworks {
             .iter()
             .find_map(|execution| execution.input.workflow_execution_id);
         if let Some(run) = workflow_run {
-            let (workflow_id, context) = self
-                .contexts
-                .context_of(&lineage[0].tenant_id, run)
-                .await?;
+            let (workflow_id, context) =
+                self.contexts.context_of(&lineage[0].tenant_id, run).await?;
             return Ok(AgentRun {
                 id: run,
                 context,

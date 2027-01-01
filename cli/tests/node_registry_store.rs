@@ -272,7 +272,10 @@ async fn an_attested_node_registers_and_registering_again_keeps_its_runtime_regi
         .expect("the node is recorded");
     let hardware = recorded.hardware.expect("the hardware it advertised");
     assert_eq!((hardware.cpu_cores, hardware.memory_gb), (4, 16));
-    assert_eq!(recorded.region, None, "a node that names no region has none");
+    assert_eq!(
+        recorded.region, None,
+        "a node that names no region has none"
+    );
     assert_eq!(runtime_registries(&db.pool, &node_id).await, ["default"]);
 
     registry

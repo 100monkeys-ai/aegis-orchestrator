@@ -1475,7 +1475,10 @@ mod registered_delivery_tests {
             let bytes = axum::body::to_bytes(answer.into_body(), 65_536)
                 .await
                 .unwrap();
-            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
         }
 
         fn started(&self) -> Vec<(TenantId, String)> {
@@ -1556,7 +1559,10 @@ mod registered_delivery_tests {
         let (status, answer) = node.deliver("another-secret", BODY, Some("d-1")).await;
         assert_eq!(status, 401, "{answer}");
         assert_eq!(answer["error"], "invalid_signature");
-        assert!(node.started().is_empty(), "a refused delivery started a run");
+        assert!(
+            node.started().is_empty(),
+            "a refused delivery started a run"
+        );
 
         let (status, answer) = node.deliver(&node.secret, BODY, Some("d-1")).await;
         assert_eq!(status, 202, "{answer}");

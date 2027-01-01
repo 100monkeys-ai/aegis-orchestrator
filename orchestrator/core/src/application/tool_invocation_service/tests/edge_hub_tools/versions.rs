@@ -118,7 +118,9 @@ async fn get_reads_an_older_version_of_a_host_state_and_what_changed_since() {
     )
     .await;
     assert!(
-        unreadable["error"].as_str().is_some_and(|e| e.contains("`version`")),
+        unreadable["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("`version`")),
         "{unreadable}"
     );
 

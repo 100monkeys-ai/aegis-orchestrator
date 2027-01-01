@@ -39,9 +39,7 @@ impl BucketLock {
         let known = ["id", "kind", "state", "bucket", "keep_days"];
         let mut fields = r.as_object().into_iter().flat_map(|o| o.keys());
         if let Some(other) = fields.find(|f| !known.contains(&f.as_str())) {
-            return Err(format!(
-                "does not take {other}: only bucket and keep_days"
-            ));
+            return Err(format!("does not take {other}: only bucket and keep_days"));
         }
         let days = r
             .get("keep_days")

@@ -968,7 +968,12 @@ async fn a_url_naming_no_ref_is_cloned_at_the_repositorys_own_default_branch() {
     let fx = fixture().await;
     git(&fx.bare, &["branch", "-m", "main", "team/trunk"]);
     let github = fx.credential("github", CredentialStatus::Active).await;
-    let named = || fx.resolve(json!([{ "url": URL }]), ServerChoice::Bindings(vec![github]));
+    let named = || {
+        fx.resolve(
+            json!([{ "url": URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+    };
 
     let entries = named()
         .await
@@ -1049,9 +1054,8 @@ async fn a_url_naming_no_ref_of_a_repository_without_a_default_branch_is_refused
     );
 
     assert!(
-        sentence.contains(
-            "the repository names no default branch; name a branch, a tag or a commit"
-        ),
+        sentence
+            .contains("the repository names no default branch; name a branch, a tag or a commit"),
         "{sentence}"
     );
 }

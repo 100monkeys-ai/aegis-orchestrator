@@ -2671,7 +2671,8 @@ fn a_judge_is_told_why_its_command_was_stopped() {
         stdin: None,
     };
     let (_, pending) = fit_command_to_try(asked, None, 0, chrono::Utc::now(), true).unwrap();
-    let stderr = "[AEGIS] Command timed out after 300s and was ended; its output until then is above.";
+    let stderr =
+        "[AEGIS] Command timed out after 300s and was ended; its output until then is above.";
     let stopped = command_result_as_produced(-1, "", stderr, false, Some(&pending));
     assert_eq!(
         stopped["timeout_notice"],

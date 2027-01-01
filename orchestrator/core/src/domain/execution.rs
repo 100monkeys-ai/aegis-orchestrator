@@ -1955,7 +1955,10 @@ mod tests {
             "slack": KEPT,
         })));
         let kept = chosen.held_to(&held);
-        assert_eq!(kept.server("github"), ServerChoice::Bindings(vec![id(KEPT)]));
+        assert_eq!(
+            kept.server("github"),
+            ServerChoice::Bindings(vec![id(KEPT)])
+        );
         assert_eq!(kept.server("imap"), ServerChoice::None);
         assert_eq!(kept.server("caldav"), ServerChoice::None);
         assert_eq!(kept.server("notion"), ServerChoice::None);

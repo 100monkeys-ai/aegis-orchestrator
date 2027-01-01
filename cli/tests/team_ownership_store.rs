@@ -451,12 +451,11 @@ async fn a_new_offer_takes_the_place_of_the_one_that_waits() {
         .offer(&world.team.id, OWNER, ADMIN)
         .await
         .expect("another offer");
-    let waiting: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM team_ownership_offers WHERE status = 'pending'",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap();
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM team_ownership_offers WHERE status = 'pending'")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
     assert_eq!(waiting, 1);
     assert!(matches!(world.accept().await, Err(OwnershipError::NoOffer)));
     world.assert_as_it_was("a replaced offer").await;
@@ -774,13 +773,7 @@ async fn the_receiver_is_told_what_they_take_on() {
     heir_has(&world, "business", "active").await;
     let other = new_team(&world.pool, HEIR).await;
     let paying = new_team(&world.pool, HEIR).await;
-    subscription(
-        &world.pool,
-        paying.tenant_id.as_str(),
-        "business",
-        "active",
-    )
-    .await;
+    subscription(&world.pool, paying.tenant_id.as_str(), "business", "active").await;
     // 3 and 4 more make seven; 1 and 7 more make eight.
     for (id, more) in [(team.0, 4), (other.id.0, 7), (paying.id.0, 20)] {
         world

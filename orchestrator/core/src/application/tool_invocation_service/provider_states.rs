@@ -656,8 +656,14 @@ mod tests {
         for (given, says) in [
             (registration.clone(), "kinds, entry 1: "),
             (json!(registration.to_string()), "kinds, entry 1: "),
-            (json!({ "name": ["cornerstone"] }), "`registration` cannot be taken"),
-            (json!("{\"name\": cornerstone"), "is not JSON, at line 1, column "),
+            (
+                json!({ "name": ["cornerstone"] }),
+                "`registration` cannot be taken",
+            ),
+            (
+                json!("{\"name\": cornerstone"),
+                "is not JSON, at line 1, column ",
+            ),
         ] {
             let why = registration_arg(&json!({ "registration": given })).unwrap_err();
             assert!(why.contains(says), "{why}");

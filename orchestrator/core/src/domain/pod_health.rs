@@ -106,9 +106,8 @@ pub fn problems(resources: &[Value]) -> Vec<String> {
                 "{at} (pod): healthy_within_seconds must be a whole number from {LEAST_SECONDS} to {MOST_SECONDS}"
             )),
         }
-        let own = |u: &str| {
-            u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:")
-        };
+        let own =
+            |u: &str| u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:");
         if url.is_some_and(|u| !u.as_str().is_some_and(own)) {
             p.push(format!(
                 "{at} (pod): health_url must be on the host itself, http://127.0.0.1:PORT/PATH"
@@ -144,8 +143,14 @@ pub fn with_waits(mut state: Value) -> Value {
             let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let look = |seconds: u64| {
                 json!([
-                    "bash", "-c", LOOK, "pod-health",
-                    text("name"), text("user"), text("health_url"), seconds.to_string(),
+                    "bash",
+                    "-c",
+                    LOOK,
+                    "pod-health",
+                    text("name"),
+                    text("user"),
+                    text("health_url"),
+                    seconds.to_string(),
                 ])
             };
             json!({
@@ -167,7 +172,8 @@ mod tests {
     use super::*;
 
     fn pod(id: &str, more: Value) -> Value {
-        let mut r = json!({ "id": id, "kind": "pod", "name": id, "user": "aegis", "spec": "kind: Pod" });
+        let mut r =
+            json!({ "id": id, "kind": "pod", "name": id, "user": "aegis", "spec": "kind: Pod" });
         r.as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
@@ -184,7 +190,10 @@ mod tests {
     fn a_wait_follows_each_pod_and_nothing_else() {
         let motd = json!({ "id": "motd", "kind": "file", "path": "/etc/motd", "content": "hi" });
         let url = "http://127.0.0.1:8080/health";
-        let core = pod("core", json!({ "health_url": url, "healthy_within_seconds": 200 }));
+        let core = pod(
+            "core",
+            json!({ "health_url": url, "healthy_within_seconds": 200 }),
+        );
 
         let resources = sent(vec![motd.clone(), core.clone(), motd.clone()]);
 
@@ -197,8 +206,15 @@ mod tests {
         assert_eq!(wait["id"], "core:healthy");
         assert_eq!(wait["kind"], "command");
         let args = |k: &str| wait[k].as_array().unwrap()[4..].to_vec();
-        assert_eq!(args("run"), [json!("core"), json!("aegis"), json!(url), json!("200")]);
-        assert_eq!(args("unless")[3], "0", "the guard looks once and never waits");
+        assert_eq!(
+            args("run"),
+            [json!("core"), json!("aegis"), json!(url), json!("200")]
+        );
+        assert_eq!(
+            args("unless")[3],
+            "0",
+            "the guard looks once and never waits"
+        );
         assert_eq!(resources[3], motd);
     }
 
@@ -207,10 +223,16 @@ mod tests {
         let limit = |r: &Value| r["run"].as_array().unwrap()[7].clone();
         assert_eq!(limit(&sent(vec![pod("a", json!({}))])[1]), "300");
         let two = sent(vec![pod("a", json!({})), pod("b", json!({}))]);
-        assert_eq!((limit(&two[1]), limit(&two[3])), (json!("240"), json!("240")));
+        assert_eq!(
+            (limit(&two[1]), limit(&two[3])),
+            (json!("240"), json!("240"))
+        );
         let named = pod("a", json!({ "healthy_within_seconds": 400 }));
         let two = sent(vec![named, pod("b", json!({}))]);
-        assert_eq!((limit(&two[1]), limit(&two[3])), (json!("400"), json!("80")));
+        assert_eq!(
+            (limit(&two[1]), limit(&two[3])),
+            (json!("400"), json!("80"))
+        );
         let within = |r: &Value| r["healthy_within"].clone();
         assert_eq!((within(&two[0]), within(&two[2])), (json!(300), json!(80)));
         let other_name = sent(vec![pod("a", json!({ "healthy_within": 60 }))]);
@@ -223,8 +245,14 @@ mod tests {
         for (more, needle) in [
             (json!({ "healthy_within_seconds": 481 }), "from 10 to 480"),
             (json!({ "healthy_within_seconds": "60" }), "from 10 to 480"),
-            (json!({ "health_url": "http://10.0.0.1:8080/" }), "on the host itself"),
-            (json!({ "healthy_within_seconds": 60, "healthy_within": 60 }), "not both"),
+            (
+                json!({ "health_url": "http://10.0.0.1:8080/" }),
+                "on the host itself",
+            ),
+            (
+                json!({ "healthy_within_seconds": 60, "healthy_within": 60 }),
+                "not both",
+            ),
         ] {
             let all = problems(&[pod("a", more)]).join("\n");
             assert!(all.contains(needle), "{all}");

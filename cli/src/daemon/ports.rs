@@ -170,9 +170,9 @@ impl EngineRuns for TemporalRuns {
             {
                 return Ok(EngineRun::Unknown);
             }
-            Err(status) => anyhow::bail!(
-                "Failed to read how the workflow's Temporal run closed: {status}"
-            ),
+            Err(status) => {
+                anyhow::bail!("Failed to read how the workflow's Temporal run closed: {status}")
+            }
         };
         let events = history.map(|history| history.events).unwrap_or_default();
         Ok(EngineRun::Ended(engine_end_from_close(events.last())?))

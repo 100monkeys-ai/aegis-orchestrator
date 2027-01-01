@@ -1953,9 +1953,16 @@ mod tests {
             // By the very key the other tree saved.
             let second = pools.run_of(pools_of());
             let (restored, held, saved) = run_step(&files, &t, second, "npm-a", "ours").await;
-            assert_ne!(held.as_deref(), Some("theirs"), "{said} restored {restored:?}");
+            assert_ne!(
+                held.as_deref(),
+                Some("theirs"),
+                "{said} restored {restored:?}"
+            );
             assert_ne!(restored.as_deref(), Some("npm-a"), "{said}");
-            assert!(saved, "another tree's entry does not stand for the key: {said}");
+            assert!(
+                saved,
+                "another tree's entry does not stand for the key: {said}"
+            );
         }
 
         // A lane's run restores what its own tree's trunk run saved, and the
@@ -2137,7 +2144,12 @@ mod tests {
             .await
             .unwrap();
         let left = leave(&plan, 0, "kept");
-        assert!(files.keep(&step(tenant, run), plan, &left).await.cache_saved);
+        assert!(
+            files
+                .keep(&step(tenant, run), plan, &left)
+                .await
+                .cache_saved
+        );
     }
 
     /// AEGIS ADR-050 E7 item 3: of an entry's paths, those the restoring step
@@ -2290,7 +2302,8 @@ mod tests {
             assert_eq!(plan.restored_key, None, "{key}");
             assert_eq!(plan.notes.len(), 1, "{key}: {:?}", plan.notes);
             assert!(
-                plan.notes[0].contains("an archive for '/root/.npm' that is not of that path alone"),
+                plan.notes[0]
+                    .contains("an archive for '/root/.npm' that is not of that path alone"),
                 "{key}: {}",
                 plan.notes[0]
             );

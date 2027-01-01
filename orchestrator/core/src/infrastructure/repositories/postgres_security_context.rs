@@ -44,8 +44,7 @@ use crate::domain::shared_kernel::TenantId;
 /// C2 "Names", Q1).
 pub const RESERVED_GLOBAL_PREFIXES: [&str; 3] = ["zaru-", "aegis-system-", "aegis-tenant-"];
 
-const COLUMNS: &str =
-    "name, description, capabilities, deny_list, created_at, updated_at, version";
+const COLUMNS: &str = "name, description, capabilities, deny_list, created_at, updated_at, version";
 
 /// Where a context row came from (DEC-168 C2 "Sources").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -442,9 +442,7 @@ impl ProviderRegistrationSpec {
         p.extend(self.rights_problems());
         p.extend(self.repository_problems());
         if !server_ok(&self.server) && (self.uses_server() || !self.server.is_empty()) {
-            p.push(
-                "server must name an MCP server: lowercase letters, digits, '-' or '_'".into(),
-            );
+            p.push("server must name an MCP server: lowercase letters, digits, '-' or '_'".into());
         }
         if self.kinds.is_empty() {
             p.push("kinds must map at least one kind".into());
@@ -614,7 +612,9 @@ impl ProviderRegistrationSpec {
             .flat_map(|(i, reads)| reads.into_iter().map(move |read| (i, read)))
             .filter(|(_, read)| writes.contains(read))
             .map(|(i, _)| {
-                format!("kinds[{i}]: the read tool also creates, updates or deletes, so it is no read")
+                format!(
+                    "kinds[{i}]: the read tool also creates, updates or deletes, so it is no read"
+                )
             })
             .collect()
     }
@@ -956,7 +956,13 @@ impl Found {
         if let Some(change @ ("added" | "removed")) = answer.get("object").and_then(Value::as_str) {
             return Self::whole(change);
         }
-        let list = |key: &str| answer.get(key).and_then(Value::as_array).into_iter().flatten();
+        let list = |key: &str| {
+            answer
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        };
         let mut found = Self::default();
         for field in list("differs") {
             let Some(name) = field.get("name").and_then(Value::as_str) else {

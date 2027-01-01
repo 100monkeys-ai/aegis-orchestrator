@@ -209,7 +209,10 @@ pub fn asked_by(state: &WorkflowState) -> Option<Room> {
                 .iter()
                 .map(|step| Room::of(step.resources.as_ref()))
                 .collect();
-            at_once(&rooms, max_parallel.map_or(rooms.len(), |most| most as usize))
+            at_once(
+                &rooms,
+                max_parallel.map_or(rooms.len(), |most| most as usize),
+            )
         }
         _ => return None,
     };

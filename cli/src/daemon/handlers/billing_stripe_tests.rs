@@ -843,10 +843,7 @@ async fn an_upgrade_withdraws_what_would_end_the_plan() {
 #[tokio::test]
 async fn a_preview_withdraws_the_day_a_plan_was_to_end() {
     let day = "subscription_details[cancel_at]";
-    for (ending, withdrawn) in [
-        (json!({"cancel_at": OWN_DAY}), Some("")),
-        (json!({}), None),
-    ] {
+    for (ending, withdrawn) in [(json!({"cancel_at": OWN_DAY}), Some("")), (json!({}), None)] {
         let stripe = StripeStandIn::start().await;
         let preview = "POST /v1/invoices/create_preview";
         stripe

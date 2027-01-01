@@ -35,8 +35,7 @@ use aegis_orchestrator_core::domain::workload_identity_exchange::{
 };
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::infrastructure::repositories::{
-    InMemoryExecutionEventReceipts, InMemoryWorkflowExecutionRepository,
-    InMemoryWorkflowRepository,
+    InMemoryExecutionEventReceipts, InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
 };
 use aegis_orchestrator_core::infrastructure::{TemporalEventListener, TemporalEventPayload};
 use async_trait::async_trait;
@@ -848,11 +847,7 @@ async fn a_child_of_a_run_with_a_lanes_code_says_where_it_was_started_from() {
     for (input, workload, lane) in [
         (json!({ "trees": [tree] }), None, json!("feat/x")),
         (json!({ "aegis_started_from": mark }), None, json!("feat/x")),
-        (
-            json!({}),
-            Some(signed("lane.updated", "lane")),
-            json!(null),
-        ),
+        (json!({}), Some(signed("lane.updated", "lane")), json!(null)),
     ] {
         let f = Fixture::started(input.clone(), workload).await;
         let mut parent = f.root;
@@ -1099,16 +1094,10 @@ async fn a_child_that_has_ended_still_counts() {
         f.starts(f.root, sequence, child, &f.child).await.unwrap();
         let mut run = f.run(child).await.unwrap();
         run.status = ExecutionStatus::Completed;
-        f.runs
-            .save_for_tenant(&tenant(TENANT), &run)
-            .await
-            .unwrap();
+        f.runs.save_for_tenant(&tenant(TENANT), &run).await.unwrap();
     }
     let next = i64::from(MAX_CHILD_RUNS) + 1;
-    let sentence = refusal(
-        f.starts(f.root, next, ExecutionId::new(), &f.child)
-            .await,
-    );
+    let sentence = refusal(f.starts(f.root, next, ExecutionId::new(), &f.child).await);
     assert!(sentence.contains("at most 100"), "{sentence}");
 }
 
@@ -1185,8 +1174,13 @@ async fn a_child_refused_for_another_reason_costs_nothing() {
     let hour = Hour::of(most + 10);
     let f = Fixture::charged_to(&hour).await;
     refusal(
-        f.starts(f.root, 1, ExecutionId::new(), &workflow(TENANT, "never stored"))
-            .await,
+        f.starts(
+            f.root,
+            1,
+            ExecutionId::new(),
+            &workflow(TENANT, "never stored"),
+        )
+        .await,
     );
     assert_eq!(hour.counts(), (0, 0));
     for sequence in 2..=i64::from(MAX_CHILD_RUNS) + 1 {

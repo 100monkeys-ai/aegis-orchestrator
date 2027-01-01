@@ -224,9 +224,8 @@ fn only_a_key_the_edge_holds_can_state_its_keys() {
     let pinned = enrolled_at(before());
     let good = claims(&announcing(), NOW);
     let take = |statement: &str| take_key_statement(&pinned, statement, NOW);
-    let signed = |claims: &KeyStatementClaims| {
-        take(&signed_by(&before(), KEY_STATEMENT_TYP, claims))
-    };
+    let signed =
+        |claims: &KeyStatementClaims| take(&signed_by(&before(), KEY_STATEMENT_TYP, claims));
     assert!(signed(&good).is_ok());
 
     let stranger = issuer(&pems().stranger);

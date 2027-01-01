@@ -2057,13 +2057,17 @@ mod tests {
         let (status, v) = read("/v1/host-states/motd/versions/first", "u-a").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["message"].as_str().is_some_and(|m| m.contains("`version`")),
+            v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`version`")),
             "{v}"
         );
         let (status, v) = read("/v1/host-states/motd/versions/2/changes-from/0", "u-a").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["message"].as_str().is_some_and(|m| m.contains("`against`")),
+            v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`against`")),
             "{v}"
         );
 
@@ -2090,8 +2094,11 @@ mod tests {
         assert_eq!(listed[0]["status"], "active", "{v}");
         assert_eq!(listed[1]["status"], "archived", "{v}");
         assert!(listed[1].get("manifest_yaml").is_none(), "{v}");
-        let (status, v) =
-            read("/v1/provider-states/zaru-dns/versions/2/changes-from/1", "u-a").await;
+        let (status, v) = read(
+            "/v1/provider-states/zaru-dns/versions/2/changes-from/1",
+            "u-a",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["compared"]["changed"], true, "{v}");
         let diff = v["compared"]["diff"].as_str().unwrap_or_default();

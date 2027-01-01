@@ -208,7 +208,11 @@ async fn an_equal_pod_that_does_not_answer_is_left_and_said() {
     f.write("deaf", "");
     let report = f.settle(SPEC, false).await;
     assert_eq!(report.outcome, Outcome::Failed);
-    assert!(report.diff.contains("nothing was changed"), "{}", report.diff);
+    assert!(
+        report.diff.contains("nothing was changed"),
+        "{}",
+        report.diff
+    );
     assert_eq!((f.mark(), f.acts()), (None, Vec::new()));
 }
 
@@ -582,7 +586,10 @@ async fn a_list_podman_does_not_give_is_said() {
         ..wanted(SPEC)
     };
     for (call, says) in [
-        ("ps --format", "podman did not say what still runs beside it"),
+        (
+            "ps --format",
+            "podman did not say what still runs beside it",
+        ),
         ("ps --filter", "after a stop that was not seen to end"),
     ] {
         let f = fake(Some(running_pod()), old.clone());
@@ -650,7 +657,10 @@ async fn a_replaced_pod_is_stopped_first_and_waited_for() {
     assert_eq!(f.acts(), ["stop -t", "pod stop", "kube play"]);
     let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
     assert!(calls.contains("stop -t 40 web-app\n"), "{calls}");
-    assert!(calls.contains("kube play --replace --network apps "), "{calls}");
+    assert!(
+        calls.contains("kube play --replace --network apps "),
+        "{calls}"
+    );
     assert!(calls.contains("exec web-app check it\n"), "{calls}");
     assert_eq!(f.settle(SPEC, false).await.diff, "pod unchanged");
 }
@@ -683,7 +693,11 @@ async fn an_image_that_cannot_be_pulled_stops_nothing() {
     f.write("no-image", "");
     let report = f.settle(SPEC, false).await;
     assert_eq!(report.outcome, Outcome::Failed);
-    assert!(report.diff.contains("nothing was stopped"), "{}", report.diff);
+    assert!(
+        report.diff.contains("nothing was stopped"),
+        "{}",
+        report.diff
+    );
     assert!(report.diff.contains("manifest unknown"), "{}", report.diff);
     assert_eq!(f.acts(), ["pull -q"]);
 }
@@ -778,7 +792,10 @@ fn a_probe_is_asked_inside_the_pods_network() {
         panic!("an http probe");
     };
     let line = argv.join(" ");
-    assert!(line.starts_with("timeout 5 nsenter -t 42 -n curl "), "{line}");
+    assert!(
+        line.starts_with("timeout 5 nsenter -t 42 -n curl "),
+        "{line}"
+    );
     assert!(line.ends_with(" http://127.0.0.1:8088/health"), "{line}");
     let c = json!({ "readinessProbe": { "tcpSocket": { "port": 5433 } } });
     let Some(Probe::Tcp(argv)) = probe_of(&c, 42, "db") else {

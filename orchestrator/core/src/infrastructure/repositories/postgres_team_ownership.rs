@@ -125,7 +125,10 @@ impl OwnershipOfferRepository for PgOwnershipOfferRepository {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        let replaced = replaced.iter().map(row_to_offer).collect::<Result<_, _>>()?;
+        let replaced = replaced
+            .iter()
+            .map(row_to_offer)
+            .collect::<Result<_, _>>()?;
         tx.commit().await.map_err(db)?;
         Ok(Some(replaced))
     }

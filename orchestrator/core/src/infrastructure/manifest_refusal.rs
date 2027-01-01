@@ -285,11 +285,7 @@ impl<'a> At<'a> {
         }
     }
 
-    fn map(
-        self,
-        entries: Vec<(&'a Value, &'a Value)>,
-        fields: &'static [&'static str],
-    ) -> Map<'a> {
+    fn map(self, entries: Vec<(&'a Value, &'a Value)>, fields: &'static [&'static str]) -> Map<'a> {
         Map {
             left: entries.into_iter(),
             number: 0,

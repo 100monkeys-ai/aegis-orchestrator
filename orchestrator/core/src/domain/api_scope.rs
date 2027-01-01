@@ -805,8 +805,16 @@ mod tests {
             ("workload_identity:write", false, false),
             ("connection:write", false, false),
         ] {
-            assert_eq!(execution.iter().any(|s| s == scope), e, "execution: {scope}");
-            assert_eq!(developer.iter().any(|s| s == scope), d, "developer: {scope}");
+            assert_eq!(
+                execution.iter().any(|s| s == scope),
+                e,
+                "execution: {scope}"
+            );
+            assert_eq!(
+                developer.iter().any(|s| s == scope),
+                d,
+                "developer: {scope}"
+            );
         }
     }
 
@@ -821,7 +829,11 @@ mod tests {
                 continue;
             }
             seen += 1;
-            assert!(ApiScope::key_may_call(&[], &tool.name).is_ok(), "{}", tool.name);
+            assert!(
+                ApiScope::key_may_call(&[], &tool.name).is_ok(),
+                "{}",
+                tool.name
+            );
         }
         assert!(seen > 0);
     }
@@ -876,7 +888,10 @@ mod tests {
                 "aegis.schedule.run_now",
                 &["schedule:write", "agent:execute", "workflow:run"],
             ),
-            ("aegis.goal.cancel", &["execution:cancel", "workflow:cancel"]),
+            (
+                "aegis.goal.cancel",
+                &["execution:cancel", "workflow:cancel"],
+            ),
             ("aegis.goal.create", &["agent:execute"]),
             ("aegis.goal.evaluate", &["agent:execute"]),
             ("aegis.document.render", &["agent:execute"]),

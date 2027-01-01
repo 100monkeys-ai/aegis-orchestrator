@@ -346,7 +346,11 @@ async fn get_reads_an_older_version_and_what_changed_since() {
         "zaru-dns is archived; its versions 2, 1 are kept: name one as `version` to read it",
         "{gone}"
     );
-    let kept = get(ALICE, json!({ "name": "zaru-dns", "version": 2, "against": 1 })).await;
+    let kept = get(
+        ALICE,
+        json!({ "name": "zaru-dns", "version": 2, "against": 1 }),
+    )
+    .await;
     assert_eq!(kept["provider_state"]["version"], 2, "{kept}");
     assert_eq!(kept["provider_state"]["status"], "archived", "{kept}");
     assert_eq!(kept["compared"]["changed"], true, "{kept}");

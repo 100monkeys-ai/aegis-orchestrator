@@ -88,7 +88,9 @@ async fn write_initial_files(
     workflow_execution_id: uuid::Uuid,
     files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<(), Status> {
-    use crate::domain::fsal::{AegisFileHandle, CreateFsalFileRequest, FsalAccessPolicy, FsalError};
+    use crate::domain::fsal::{
+        AegisFileHandle, CreateFsalFileRequest, FsalAccessPolicy, FsalError,
+    };
 
     let policy = FsalAccessPolicy::for_step_volume(false);
     let failed = |e: FsalError| match e {
@@ -1486,9 +1488,9 @@ impl AegisRuntime for AegisRuntimeService {
                 cache_restored_key: output.files.restored_key.unwrap_or_default(),
                 cache_saved: output.files.cache_saved,
                 artifacts_kept: output.files.artifacts_kept,
-                network: Some(
-                    crate::infrastructure::network_layer::wire::summary_to_wire(output.network),
-                ),
+                network: Some(crate::infrastructure::network_layer::wire::summary_to_wire(
+                    output.network,
+                )),
             })),
             Err(error) => Err(container_step_status(error)),
         }
@@ -5507,7 +5509,9 @@ mod tests {
         /// The tenant that goes on to Cortex.
         #[tokio::test]
         async fn a_pattern_goes_to_the_tenant_named_or_the_callers_own() {
-            let own = TenantId::for_consumer_user("user-a-sub").unwrap().to_string();
+            let own = TenantId::for_consumer_user("user-a-sub")
+                .unwrap()
+                .to_string();
             for (identity, body, header, tenant) in [
                 (worker_identity(), "acme", "", "acme"),
                 (worker_identity(), "", "acme", "acme"),
@@ -5957,7 +5961,15 @@ mod tests {
 
         #[tokio::test]
         async fn a_path_that_leaves_the_workspace_is_refused_before_a_volume_is_made() {
-            for path in ["../params.json", "a/../../b", "%2e%2e/b", "..\\b", "", "/", "."] {
+            for path in [
+                "../params.json",
+                "a/../../b",
+                "%2e%2e/b",
+                "..\\b",
+                "",
+                "/",
+                ".",
+            ] {
                 let node = Node::new();
 
                 let refused = node.create(&[(path, b"{}")]).await.unwrap_err();
@@ -6302,7 +6314,11 @@ mod tests {
             let run = uuid::Uuid::new_v4().to_string();
             for readable in ["", run.as_str()] {
                 let answer = service.execute_container_run(step(readable)).await;
-                assert_eq!(code(&answer), Some(tonic::Code::Unavailable), "{readable:?}");
+                assert_eq!(
+                    code(&answer),
+                    Some(tonic::Code::Unavailable),
+                    "{readable:?}"
+                );
             }
         }
 

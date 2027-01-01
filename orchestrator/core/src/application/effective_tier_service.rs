@@ -621,7 +621,12 @@ pub(crate) mod tests {
     }
 
     impl FakeBillingRepo {
-        pub(crate) fn set(&self, tenant_id: &TenantId, tier: TenantTier, status: SubscriptionStatus) {
+        pub(crate) fn set(
+            &self,
+            tenant_id: &TenantId,
+            tier: TenantTier,
+            status: SubscriptionStatus,
+        ) {
             let sub = TenantSubscription {
                 tenant_id: tenant_id.clone(),
                 stripe_customer_id: "cus_test".into(),
@@ -1245,7 +1250,10 @@ pub(crate) mod tests {
         let sessions = |url| ZaruSessions::new(Some(url), Some("internal-secret".to_string()));
 
         let (url, asked) = invalidation_counter_refusing(2);
-        sessions(url).end(USER_ID).await.expect("the third is taken");
+        sessions(url)
+            .end(USER_ID)
+            .await
+            .expect("the third is taken");
         assert_eq!(asked.load(Ordering::SeqCst), 3);
 
         let (url, asked) = invalidation_counter_refusing(usize::MAX);

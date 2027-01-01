@@ -35,13 +35,21 @@ fn every_ability_names_each_place_or_says_why_it_is_not_there() {
     let mut seen = BTreeSet::new();
     for a in &all {
         let (family, ability) = (a.family.as_str(), a.ability.as_str());
-        assert!(FAMILIES.contains(&family), "{family} is no family of states");
+        assert!(
+            FAMILIES.contains(&family),
+            "{family} is no family of states"
+        );
         assert!(
             seen.insert((family, ability)),
             "{family} {ability} is listed twice"
         );
-        for (place, at) in [("tool", &a.tool), ("command", &a.command), ("zaru", &a.zaru)] {
-            let said = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        for (place, at) in [
+            ("tool", &a.tool),
+            ("command", &a.command),
+            ("zaru", &a.zaru),
+        ] {
+            let said =
+                |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
             assert!(
                 said(&at.at) != said(&at.why_not),
                 "{family} {ability}: `{place}` names where it is with `at`, or says `why_not`, and not both"

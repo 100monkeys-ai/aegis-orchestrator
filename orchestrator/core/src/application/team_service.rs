@@ -605,14 +605,9 @@ impl TeamService for StandardTeamService {
         // its owner's. This is the authoritative gate; the UI
         // hides ineligible options but the server is the source of truth.
         if let Some(svc) = &self.effective_tier_service {
-            let personal = svc
-                .own_tier(&cmd.owner_user_id)
-                .await
-                .map_err(|e| {
-                    TeamServiceError::Repository(RepositoryError::Unknown(format!(
-                        "own_tier: {e}"
-                    )))
-                })?;
+            let personal = svc.own_tier(&cmd.owner_user_id).await.map_err(|e| {
+                TeamServiceError::Repository(RepositoryError::Unknown(format!("own_tier: {e}")))
+            })?;
             if !personal.allows_colony() || cmd.tier > personal {
                 return Err(TeamServiceError::PersonalTierTooLow {
                     personal,
@@ -1983,8 +1978,8 @@ mod tests {
             )),
         );
         let bus = Arc::new(EventBus::with_default_capacity());
-        let mut team = Team::provision("Team".into(), "user-1".into(), TenantTier::Business)
-            .expect("a team");
+        let mut team =
+            Team::provision("Team".into(), "user-1".into(), TenantTier::Business).expect("a team");
         team.take_events();
         team_repo.save(&team).await.unwrap();
         for (user, role) in [
@@ -2485,9 +2480,13 @@ mod tests {
             "the inviter's answer holds the token: {answer}"
         );
 
-        svc.accept_invitation(accept_as(mail.token.clone(), "newbie@example.com", "user-2"))
-            .await
-            .expect("the mailed token accepts the invitation");
+        svc.accept_invitation(accept_as(
+            mail.token.clone(),
+            "newbie@example.com",
+            "user-2",
+        ))
+        .await
+        .expect("the mailed token accepts the invitation");
     }
 
     /// A node that knows nobody to mail through invites nobody: the invitation
@@ -2538,9 +2537,13 @@ mod tests {
         assert_eq!(resent.invitation_id, pending[0].id);
         let mails = mailer.mails.lock().unwrap().clone();
         assert_eq!(mails.len(), 1);
-        svc.accept_invitation(accept_as(mails[0].token.clone(), "newbie@example.com", "user-2"))
-            .await
-            .expect("the token sent again accepts the invitation");
+        svc.accept_invitation(accept_as(
+            mails[0].token.clone(),
+            "newbie@example.com",
+            "user-2",
+        ))
+        .await
+        .expect("the token sent again accepts the invitation");
     }
 
     /// DEC-111 clause 7, owner actions: an Owner or Admin sends a pending
@@ -2557,9 +2560,13 @@ mod tests {
             .invite_member(invite(&team, "member@example.com", "user-1"))
             .await
             .expect("invite must succeed");
-        svc.accept_invitation(accept_as(token_of(&svc, &other), "member@example.com", "user-2"))
-            .await
-            .expect("accept must succeed");
+        svc.accept_invitation(accept_as(
+            token_of(&svc, &other),
+            "member@example.com",
+            "user-2",
+        ))
+        .await
+        .expect("accept must succeed");
         mailer.mails.lock().unwrap().clear();
 
         let by_a_member = svc
@@ -2727,9 +2734,13 @@ mod tests {
             .invite_member(invite(&team, "member@example.com", "user-1"))
             .await
             .expect("invite must succeed");
-        svc.accept_invitation(accept_as(token_of(&svc, &issued), "member@example.com", "user-2"))
-            .await
-            .expect("accept must succeed");
+        svc.accept_invitation(accept_as(
+            token_of(&svc, &issued),
+            "member@example.com",
+            "user-2",
+        ))
+        .await
+        .expect("accept must succeed");
         let members = &invitations.members;
 
         svc.revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
@@ -2759,9 +2770,13 @@ mod tests {
             .invite_member(invite(&team, "member@example.com", "user-1"))
             .await
             .expect("invite must succeed");
-        svc.accept_invitation(accept_as(token_of(&svc, &issued), "member@example.com", "user-2"))
-            .await
-            .expect("accept must succeed");
+        svc.accept_invitation(accept_as(
+            token_of(&svc, &issued),
+            "member@example.com",
+            "user-2",
+        ))
+        .await
+        .expect("accept must succeed");
         let role_of = |user: &str| {
             let members = invitations.members.items.lock().unwrap();
             let member = members.iter().find(|m| m.user_id == user);

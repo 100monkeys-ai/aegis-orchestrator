@@ -53,13 +53,11 @@ impl SubjectJtiStore for PostgresSubjectJtiStore {
     }
 
     async fn release(&self, issuer_id: Uuid, jti: &str) -> Result<(), RepositoryError> {
-        sqlx::query(
-            "DELETE FROM workload_identity_subject_jtis WHERE issuer_id = $1 AND jti = $2",
-        )
-        .bind(issuer_id)
-        .bind(jti)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("DELETE FROM workload_identity_subject_jtis WHERE issuer_id = $1 AND jti = $2")
+            .bind(issuer_id)
+            .bind(jti)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

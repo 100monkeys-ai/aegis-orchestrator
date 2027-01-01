@@ -412,7 +412,8 @@ pub(crate) fn create_router(
                     aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository::new(
                         Arc::new(pool),
                     ),
-                ) as Arc<dyn crate::daemon::handlers::config_layers::ConfigLayerStore>
+                )
+                    as Arc<dyn crate::daemon::handlers::config_layers::ConfigLayerStore>
             }),
         },
     ));
@@ -1282,7 +1283,10 @@ mod tests {
             .rfind("no_inner_words")
             .expect("create_router mounts no layer that answers a 500");
         let auth = body.rfind("apply_request_auth_layers(").unwrap();
-        assert!(layer > auth, "the layer sits inside the authentication stack");
+        assert!(
+            layer > auth,
+            "the layer sits inside the authentication stack"
+        );
         for added in [".route(", ".merge(", ".nest(", ".fallback"] {
             assert!(
                 !body[layer..].contains(added),

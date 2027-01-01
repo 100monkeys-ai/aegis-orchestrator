@@ -350,7 +350,9 @@ impl Template<'_> {
     /// How many blocks are open after it when `open` were before.
     fn blocks_after(&self, open: usize) -> usize {
         let inside = self.inside.trim_matches('~').trim();
-        let inverted = inside.strip_prefix('^').is_some_and(|name| !name.is_empty());
+        let inverted = inside
+            .strip_prefix('^')
+            .is_some_and(|name| !name.is_empty());
         if inside.starts_with('/') {
             open.saturating_sub(1)
         } else if inside.starts_with('#') || inverted || self.braces == 4 {

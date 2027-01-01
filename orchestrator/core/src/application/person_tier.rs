@@ -221,10 +221,12 @@ pub(crate) async fn own_tier(
 ) -> Result<TenantTier, PersonTierError> {
     let personal_tenant = TenantId::for_consumer_user(user_id)
         .map_err(|e| PersonTierError::NotAPerson(format!("{user_id}: {e}")))?;
-    Ok(match billing_repo.get_subscription(&personal_tenant).await? {
-        Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
-        _ => TenantTier::Free,
-    })
+    Ok(
+        match billing_repo.get_subscription(&personal_tenant).await? {
+            Some(sub) if sub.status.is_active_or_trialing() => sub.tier,
+            _ => TenantTier::Free,
+        },
+    )
 }
 
 /// The tier that is paid for `team` now (ADR-111; aegis-architecture Q-3):

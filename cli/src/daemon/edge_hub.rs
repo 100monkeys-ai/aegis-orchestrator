@@ -588,7 +588,9 @@ async fn session_on_spoke(
         handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
     )
     .await;
-    let record = session.record(result.as_ref().err().map(String::as_str)).await;
+    let record = session
+        .record(result.as_ref().err().map(String::as_str))
+        .await;
     (result, record)
 }
 
@@ -1201,8 +1203,14 @@ mod tests {
             "args": { "command": "make", "secrets": { "a/b#c": "canary-363" } },
         });
 
-        let (answer, session) =
-            run_on_spoke("hub-1", spoke, &payload, asked.clone(), Duration::from_secs(60)).await;
+        let (answer, session) = run_on_spoke(
+            "hub-1",
+            spoke,
+            &payload,
+            asked.clone(),
+            Duration::from_secs(60),
+        )
+        .await;
 
         let answer = answer.unwrap();
         assert_eq!(answer["asked"]["tool"], "cmd.run");

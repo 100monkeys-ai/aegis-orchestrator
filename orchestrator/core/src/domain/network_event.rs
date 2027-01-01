@@ -288,7 +288,10 @@ mod tests {
         summary.deny(Some("example.org"), Some(443));
         let shown = summary.shown(&secrets);
         assert_eq!(shown.allowed, 1);
-        assert_eq!(shown.denied, ["(a name that holds a secret)", "example.org:443"]);
+        assert_eq!(
+            shown.denied,
+            ["(a name that holds a secret)", "example.org:443"]
+        );
         assert_eq!(shown.denied_further, 0);
         assert_eq!(summary.shown(&HashMap::new()), summary);
     }

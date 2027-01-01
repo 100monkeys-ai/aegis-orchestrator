@@ -102,7 +102,10 @@ fn the_cells_are_the_product_without_the_excluded_and_with_the_included() {
 
 #[test]
 fn the_axes_keep_the_order_they_are_written_in() {
-    let state = sent(&registered(&step("{axes: {z: [b, a], a: [true, 1.5]}}", "")));
+    let state = sent(&registered(&step(
+        "{axes: {z: [b, a], a: [true, 1.5]}}",
+        "",
+    )));
     assert_eq!(
         step_names(&state),
         ["test-b-true", "test-b-1_5", "test-a-true", "test-a-1_5"]
@@ -238,8 +241,14 @@ fn a_matrix_that_cannot_be_run_as_written_is_refused() {
         ("{axes: {n: [\"1.2\", \"1_2\"]}}", "'test-1_2'"),
         ("{axes: {n: [1]}, exclude: [{os: a}]}", "exclude names 'os'"),
         ("{axes: {n: [1]}, include: [{os: a}]}", "include names 'os'"),
-        ("{axes: {n: [1]}, exclude: [{}]}", "entry of exclude is empty"),
-        ("{axes: {n: [1]}, include: [{}]}", "entry of include is empty"),
+        (
+            "{axes: {n: [1]}, exclude: [{}]}",
+            "entry of exclude is empty",
+        ),
+        (
+            "{axes: {n: [1]}, include: [{}]}",
+            "entry of include is empty",
+        ),
         (
             "{axes: {n: [1], os: [a]}, include: [{os: a}]}",
             "would add nothing",
@@ -272,10 +281,7 @@ fn a_step_that_a_matrix_cannot_fill_in_is_refused() {
         ("env: {V: \"{{lookup matrix 'node'}}\"}", ONLY),
         ("env: {V: \"{{@root.matrix.node}}\"}", ONLY),
         ("env: {V: \"{{#if matrix.node}}a{{/if}}\"}", ONLY),
-        (
-            "env: {V: \"{{#if input.a}}{{matrix.node}}{{/if}}\"}",
-            ONLY,
-        ),
+        ("env: {V: \"{{#if input.a}}{{matrix.node}}{{/if}}\"}", ONLY),
         ("env: {V: \"{{matrix.node\"}", ONLY),
         ("name: test-{{matrix.node}}", "name"),
         (

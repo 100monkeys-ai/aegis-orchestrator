@@ -486,9 +486,8 @@ fn attesting_run() -> (Run, Arc<SecurityTokenIssuer>) {
         InternalHosts::default(),
         events.clone(),
     );
-    let issuer = Arc::new(
-        SecurityTokenIssuer::new(SEAL_PEM, SEAL_ISSUER, &SealConfig::default()).unwrap(),
-    );
+    let issuer =
+        Arc::new(SecurityTokenIssuer::new(SEAL_PEM, SEAL_ISSUER, &SealConfig::default()).unwrap());
     let node = NodeTermination::new(Some(ca.pem.as_bytes()), Some(vault.clone()))
         .unwrap()
         .with_seal_audiences([FORGE], issuer.clone());

@@ -866,9 +866,11 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         &self,
         suffix: &str,
     ) -> anyhow::Result<Vec<UserCredentialBinding>> {
-        let mut conn = self.pool.acquire().await.map_err(|e| {
-            anyhow::anyhow!("Failed to list bindings by provider suffix: {e}")
-        })?;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list bindings by provider suffix: {e}"))?;
         with_provider_suffix(&mut conn, suffix).await
     }
 

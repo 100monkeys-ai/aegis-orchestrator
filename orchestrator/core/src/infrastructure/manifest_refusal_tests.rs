@@ -99,7 +99,10 @@ fn refused(value: serde_json::Value) -> String {
 fn a_refusal_names_the_place_and_what_belongs_there() {
     for (value, says) in [
         (json!({}), "`name` is missing"),
-        (json!([HELD]), "a map of its fields belongs here, not a list"),
+        (
+            json!([HELD]),
+            "a map of its fields belongs here, not a list",
+        ),
         (
             json!({ "name": [HELD] }),
             "name: a string belongs here, not a list",
@@ -169,7 +172,10 @@ fn a_types_own_sentence_shows_no_text_it_wrote_in_small_letters() {
         refused(json!({ "name": "n", "host": "Corner.Example" })),
         "host: … is no TEXT of a host"
     );
-    assert_eq!(refused(json!({ "name": "n", "host": "text" })), "host: … is no TEXT of a host");
+    assert_eq!(
+        refused(json!({ "name": "n", "host": "text" })),
+        "host: … is no TEXT of a host"
+    );
 }
 
 #[test]
@@ -180,8 +186,7 @@ fn text_that_is_not_yaml_is_refused_with_its_line() {
         "{refusal}"
     );
     assert!(!refusal.contains("corner"), "{refusal}");
-    let refusal =
-        yaml_value::<Value>("cornerstone: 1\ncornerstone: 2\n").expect_err("a key twice");
+    let refusal = yaml_value::<Value>("cornerstone: 1\ncornerstone: 2\n").expect_err("a key twice");
     assert!(
         refusal.starts_with("a map names one key twice"),
         "{refusal}"

@@ -696,7 +696,9 @@ mod tests {
             let first = !self.0.asked.lock().contains(&asked);
             self.0.asked.lock().push(asked);
             if path == FOR_A_MOMENT && first {
-                return Err(Status::unavailable("the volume's lease could not be confirmed"));
+                return Err(Status::unavailable(
+                    "the volume's lease could not be confirmed",
+                ));
             }
             if path == REFUSED {
                 return Err(Status::internal("the filer did not answer"));

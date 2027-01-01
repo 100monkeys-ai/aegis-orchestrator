@@ -219,7 +219,11 @@ async fn served_over(
             ("operator", operator(AegisRole::Operator), ""),
             ("readonly", operator(AegisRole::Readonly), ""),
             ("consumer", consumer("u-1"), "tenant:read tenant:list"),
-            ("tenant", tenant_user("u-2", "acme"), "tenant:read tenant:list"),
+            (
+                "tenant",
+                tenant_user("u-2", "acme"),
+                "tenant:read tenant:list",
+            ),
             ("service", service_account(), "tenant:read tenant:list"),
         ])),
         None,
@@ -322,7 +326,10 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     let path = format!("{TENANTS}?limit=1&offset=2");
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body, json!([listed("t-0123", "A team", "suspended", "team")]));
+    assert_eq!(
+        body,
+        json!([listed("t-0123", "A team", "suspended", "team")])
+    );
     let path = format!("{TENANTS}?limit=1000&offset=3");
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 200, "{body}");
@@ -345,7 +352,11 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     let path = format!("{TENANTS}/Acme");
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(*registry.reads.lock(), 2, "a refused request read the tenants");
+    assert_eq!(
+        *registry.reads.lock(),
+        2,
+        "a refused request read the tenants"
+    );
 
     let path = format!("{TENANTS}/u-nobody");
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;

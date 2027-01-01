@@ -972,8 +972,7 @@ pub(crate) mod tests {
         assert_eq!(stands.current_state, StateName::new("START").unwrap());
         assert_eq!(published, 0, "the late end is not published");
         assert_eq!(
-            told.status,
-            "cancelled",
+            told.status, "cancelled",
             "the caller is told the end that stands"
         );
     }
@@ -994,8 +993,7 @@ pub(crate) mod tests {
         assert_eq!(stands.blackboard.get("late"), None);
         assert_eq!(published, 0, "the late end is not published");
         assert_eq!(
-            told.status,
-            "completed",
+            told.status, "completed",
             "the caller is told the end that stands"
         );
     }

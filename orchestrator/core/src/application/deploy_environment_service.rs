@@ -290,14 +290,9 @@ impl EnvironmentGate {
             .map_err(|e| unread("the run's entry to its environment", e))?
             .is_some();
         if !arrived {
-            if let Some(refusal) = outlasting_wait(
-                &execution,
-                &workflow,
-                &environment,
-                state,
-                run_ends_at,
-                now,
-            ) {
+            if let Some(refusal) =
+                outlasting_wait(&execution, &workflow, &environment, state, run_ends_at, now)
+            {
                 return Err(refusal);
             }
         }

@@ -1099,7 +1099,11 @@ impl HostStateService {
     ) -> Result<Vec<ComparedVersion>, HostStateError> {
         /// A version, what it gave some hosts or why that is not known, and
         /// those hosts.
-        type Given = (Option<i32>, Result<Option<HostStateSpec>, String>, Vec<String>);
+        type Given = (
+            Option<i32>,
+            Result<Option<HostStateSpec>, String>,
+            Vec<String>,
+        );
         let Some(h) = &self.handoff else {
             return Ok(Vec::new());
         };
@@ -2329,7 +2333,15 @@ impl HostStateService {
                 continue;
             }
             let ran = self
-                .run_through_hub(tenant, spoke, tool, &args, context, APPLY_DEADLINE, principal)
+                .run_through_hub(
+                    tenant,
+                    spoke,
+                    tool,
+                    &args,
+                    context,
+                    APPLY_DEADLINE,
+                    principal,
+                )
                 .await;
             let mut host = ran.run;
             if tool == "cmd.run" {
@@ -2339,7 +2351,8 @@ impl HostStateService {
             run.hosts.push(host);
         }
         let left_out = reach.left_out.into_iter();
-        run.skipped.extend(left_out.map(|(id, why)| (id.to_string(), why)));
+        run.skipped
+            .extend(left_out.map(|(id, why)| (id.to_string(), why)));
         Ok(run)
     }
 
@@ -4538,7 +4551,10 @@ spec:
             resources.iter().map(|r| r["on_server"].clone()).collect()
         };
 
-        w.service.register(&tenant, &yaml(""), "user-1").await.unwrap();
+        w.service
+            .register(&tenant, &yaml(""), "user-1")
+            .await
+            .unwrap();
         let first = me.run(&tenant, "motd", true, &principal()).await.unwrap();
         assert_eq!(first.compared.len(), 1);
         assert_eq!(first.compared[0].version, None);
@@ -4546,7 +4562,10 @@ spec:
         assert_eq!(words(&first), ["there_already", "there_already"]);
 
         me.run(&tenant, "motd", false, &principal()).await.unwrap();
-        w.service.register(&tenant, &yaml("b"), "user-1").await.unwrap();
+        w.service
+            .register(&tenant, &yaml("b"), "user-1")
+            .await
+            .unwrap();
         let run = me.run(&tenant, "motd", true, &principal()).await.unwrap();
         drop(guard);
         let compared = &run.compared[0];
@@ -4605,7 +4624,10 @@ spec:
         assert_eq!(words(&applied), [Value::Null, Value::Null, Value::Null]);
 
         let second = yaml(&["kept", "edited", "old", "taken", "moved", "new", "gone"]);
-        w.service.register(&tenant, &second, "user-1").await.unwrap();
+        w.service
+            .register(&tenant, &second, "user-1")
+            .await
+            .unwrap();
         let run = me.run(&tenant, "motd", true, &principal()).await.unwrap();
         assert_eq!(
             words(&run),
@@ -4621,7 +4643,11 @@ spec:
         );
 
         // A node that keeps no applies compares nothing and claims nothing.
-        let run = w.service.run(&tenant, "motd", true, &principal()).await.unwrap();
+        let run = w
+            .service
+            .run(&tenant, "motd", true, &principal())
+            .await
+            .unwrap();
         drop(guard);
         assert!(run.compared.is_empty());
         let mut unknown = ["not_known"; 7];
@@ -4670,7 +4696,10 @@ spec:
         assert_eq!(told(&run)["diff"], "content differs; mode 644 -> 600");
         me.run(&tenant, "motd", false, &principal()).await.unwrap();
         let approved = me.run(&tenant, "motd", true, &principal()).await.unwrap();
-        assert_eq!(told(&approved)["diff"], "content 3 -> 4 bytes; mode 644 -> 600");
+        assert_eq!(
+            told(&approved)["diff"],
+            "content 3 -> 4 bytes; mode 644 -> 600"
+        );
         let normal = told(&run.without_detail());
         assert!(normal.get("equal").is_none(), "{normal}");
         assert!(normal.get("took_ms").is_none(), "{normal}");

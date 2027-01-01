@@ -877,7 +877,10 @@ mod tests {
                 // The call reaches the signer, where it ends here: the test
                 // store's signature is not in the form the issuer reads.
                 assert_eq!(answer.code(), tonic::Code::Internal, "{tenant}: {answer}");
-                assert!(answer.message().contains("request id"), "{tenant}: {answer}");
+                assert!(
+                    answer.message().contains("request id"),
+                    "{tenant}: {answer}"
+                );
             } else {
                 assert_eq!(
                     answer.code(),

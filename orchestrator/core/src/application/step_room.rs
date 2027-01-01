@@ -462,8 +462,8 @@ impl StepRooms {
             Err(sentence) => return RoomAnswer::Refused(sentence),
         };
         let waits = matches!(found.choice, Choice::Full { .. }) && found.waited < WAITS_AT_MOST;
-        let for_disk = matches!(found.choice, Choice::Full { .. })
-            && self.waits_for_disk(&room, only).await;
+        let for_disk =
+            matches!(found.choice, Choice::Full { .. }) && self.waits_for_disk(&room, only).await;
         let sentence = match found.choice {
             Choice::On(_) if self.alone => return RoomAnswer::Here,
             Choice::On(node) => return RoomAnswer::On(node),

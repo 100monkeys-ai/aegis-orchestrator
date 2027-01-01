@@ -309,7 +309,10 @@ async fn runs_below_a_started_run_are_counted_one_at_a_time() {
         answers.push(answer.await.unwrap());
     }
     let of = |what: ChildSaved| answers.iter().filter(|a| **a == what).count();
-    assert_eq!((of(ChildSaved::Saved), of(ChildSaved::LimitReached)), (3, 5));
+    assert_eq!(
+        (of(ChildSaved::Saved), of(ChildSaved::LimitReached)),
+        (3, 5)
+    );
     let recorded = || async {
         let row = sqlx::query(
             "SELECT (SELECT COUNT(*) FROM workflow_executions WHERE parent_execution_id = $1) AS runs, \

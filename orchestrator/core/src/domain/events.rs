@@ -883,7 +883,11 @@ pub fn container_step_used_line(
         (None, _) => "its memory was not read".to_string(),
         (Some(held), None) => format!("held up to {} of memory", mib(held)),
         (Some(held), Some(asked)) => {
-            format!("held up to {} of the {} it asked for", mib(held), mib(asked))
+            format!(
+                "held up to {} of the {} it asked for",
+                mib(held),
+                mib(asked)
+            )
         }
     };
     let killed = if used.memory_killed == Some(true) {

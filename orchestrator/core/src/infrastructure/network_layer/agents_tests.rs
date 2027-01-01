@@ -228,9 +228,7 @@ impl Node {
         if !hosts.is_empty() {
             yaml.push_str("  security:\n    network:\n      egress:\n");
             for host in hosts {
-                yaml.push_str(&format!(
-                    "        - host: {host}\n          ports: [443]\n"
-                ));
+                yaml.push_str(&format!("        - host: {host}\n          ports: [443]\n"));
                 // Any host takes ports and nothing else.
                 if *host != "\"*\"" {
                     yaml.push_str("          protocol: tls\n");

@@ -1125,7 +1125,10 @@ fn the_cluster_overview_statements_and_migration_065_pass_pg_strict() {
 fn the_node_detail_migration_passes_pg_strict() {
     let migration = MIGRATOR
         .iter()
-        .find(|m| m.sql.contains("ALTER TABLE registered_nodes ADD COLUMN IF NOT EXISTS hardware"))
+        .find(|m| {
+            m.sql
+                .contains("ALTER TABLE registered_nodes ADD COLUMN IF NOT EXISTS hardware")
+        })
         .expect("the migration ships");
     let sql = migration.sql.as_ref();
     assert!(unbounded_writes(sql).is_empty(), "{sql}");

@@ -1149,7 +1149,10 @@ mod tests {
         let new = bytes::Bytes::from_static(b"new");
         std::fs::write(scratch.path().join("root/aegis/volumes/t/v/own"), b"own").unwrap();
         for (what, answer) in [
-            ("stat", provider.stat(&at("folder/kept.txt")).await.map(drop)),
+            (
+                "stat",
+                provider.stat(&at("folder/kept.txt")).await.map(drop),
+            ),
             ("readdir", provider.readdir(&at("folder")).await.map(drop)),
             (
                 "create_directory",
@@ -1234,7 +1237,11 @@ mod tests {
             .rename("/aegis/volumes/t/v/folder", "/aegis/volumes/t/v/moved")
             .await
             .expect("move a link");
-        assert!(volume.join("moved").symlink_metadata().unwrap().is_symlink());
+        assert!(volume
+            .join("moved")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink());
 
         provider
             .delete_directory("/aegis/volumes/t/v")

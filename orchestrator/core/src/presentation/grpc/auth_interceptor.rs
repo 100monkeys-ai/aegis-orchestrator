@@ -212,7 +212,9 @@ pub async fn validate_grpc_request<T>(
                 ))
             }
             Some(TenantRefusal::Unread) => {
-                return Err(Status::internal("The workspace could not be read. Try again."))
+                return Err(Status::internal(
+                    "The workspace could not be read. Try again.",
+                ))
             }
         }
     }

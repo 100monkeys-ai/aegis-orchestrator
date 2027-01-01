@@ -1917,8 +1917,7 @@ mod tests {
         // The root goes away, and the node starts again.
         let (root, away) = (tempdir.path().join("aegis"), tempdir.path().join("away"));
         std::fs::rename(&root, &away).unwrap();
-        let service =
-            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let service = started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
         let refused = make_persistent_volume(&service, "beside")
             .await
             .expect_err("a volume was made without the root");
@@ -1963,8 +1962,7 @@ mod tests {
         let mark = other.join(".aegis-root-id");
         std::fs::write(&mark, uuid::Uuid::new_v4().to_string()).unwrap();
 
-        let service =
-            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let service = started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
         assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
         assert_eq!(status().await, VolumeStatus::Deleting);
         make_persistent_volume(&service, "beside")
@@ -2005,9 +2003,8 @@ mod tests {
         ));
         assert!(directory.is_dir(), "the volume's directory was not made");
 
-        let on_the_root =
-            std::fs::read_to_string(mount_point.join("aegis/volumes/.aegis-root-id"))
-                .expect("the root holds its id");
+        let on_the_root = std::fs::read_to_string(mount_point.join("aegis/volumes/.aegis-root-id"))
+            .expect("the root holds its id");
         let on_record = marks
             .recorded("node-1", mount_point.to_str().unwrap())
             .await
@@ -2039,8 +2036,7 @@ mod tests {
         let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
         let repository = Arc::new(TestVolumeRepository::new());
 
-        let service =
-            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let service = started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
         make_persistent_volume(&service, "first")
             .await
             .expect("a volume on the first start");
@@ -2067,8 +2063,7 @@ mod tests {
 
         // The root is replaced by nothing at all.
         std::fs::rename(tempdir.path().join("aegis"), tempdir.path().join("away")).unwrap();
-        let service =
-            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let service = started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
         make_persistent_volume(&service, "beside")
             .await
             .expect_err("a volume was made without the root");
@@ -2079,8 +2074,7 @@ mod tests {
         marks.record("node-1", mount_point, taken).await.unwrap();
         assert_eq!(take_root(tempdir.path()).unwrap(), taken);
 
-        let service =
-            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let service = started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
         make_persistent_volume(&service, "on the new root")
             .await
             .expect("a volume after the root was taken");

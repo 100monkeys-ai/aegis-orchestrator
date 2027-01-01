@@ -251,7 +251,11 @@ async fn team(db: &TestDb, svc: &StandardTeamService, stripe_id: Option<&str>) -
     )
     .bind(team.tenant_id.as_str())
     .bind(stripe_id)
-    .bind(if stripe_id.is_some() { "active" } else { "none" })
+    .bind(if stripe_id.is_some() {
+        "active"
+    } else {
+        "none"
+    })
     .execute(&db.pool)
     .await
     .expect("insert the team's subscription");
@@ -419,7 +423,10 @@ async fn a_deleted_team_is_cancelled_at_stripe_until_stripe_answers() {
     let due = start + chrono::Duration::from_std(FIRST_BACKOFF).unwrap();
     assert_eq!(drain.drain_once(due).await.unwrap().completed, 1);
     assert_eq!(*stripe.cancelled.lock().unwrap(), [team.tenant_id.as_str()]);
-    assert!(stripe.told.lock().unwrap().is_empty(), "no seats are billed");
+    assert!(
+        stripe.told.lock().unwrap().is_empty(),
+        "no seats are billed"
+    );
     assert_eq!(db.owed().await, 0);
     db.remove().await;
 }

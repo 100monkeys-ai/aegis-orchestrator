@@ -195,12 +195,11 @@ async fn an_unattended_apply_step_in_a_team_asks_unless_a_manager_stored_the_ver
         ("workflow_run:7", true),
         (ALICE, false),
     ] {
-        let stored = t
-            .w
-            .host_states
-            .register(&t.team, &motd(t.node), author)
-            .await
-            .unwrap();
+        let stored =
+            t.w.host_states
+                .register(&t.team, &motd(t.node), author)
+                .await
+                .unwrap();
         let answer = step(&t, "APPLY", json!({ "name": "motd" })).await;
         let rows = cards(&t).await;
         let row = rows
@@ -357,28 +356,26 @@ async fn a_machines_change_no_card_was_answered_for_is_refused() {
     let id = machine.identity(&machine.subject(&t.team), &t.team);
     let scope =
         TenantScope::new(t.team.clone(), id.identity_kind.clone()).with_workload(Some(machine));
-    let host = t
-        .w
-        .service
-        .invoke_aegis_host_state_tool(
-            APPLY,
-            &mut json!({ "name": "motd" }),
-            ExecutionId::new(),
-            Some(&id),
-            &scope,
-        )
-        .await;
-    let edge = t
-        .w
-        .service
-        .invoke_aegis_edge_spoke_tool(
-            "aegis.edge.daemon.release",
-            &mut json!({ "target": { "Node": t.node.to_string() }, "release": release() }),
-            ExecutionId::new(),
-            Some(&id),
-            &scope,
-        )
-        .await;
+    let host =
+        t.w.service
+            .invoke_aegis_host_state_tool(
+                APPLY,
+                &mut json!({ "name": "motd" }),
+                ExecutionId::new(),
+                Some(&id),
+                &scope,
+            )
+            .await;
+    let edge =
+        t.w.service
+            .invoke_aegis_edge_spoke_tool(
+                "aegis.edge.daemon.release",
+                &mut json!({ "target": { "Node": t.node.to_string() }, "release": release() }),
+                ExecutionId::new(),
+                Some(&id),
+                &scope,
+            )
+            .await;
     for (tool, answer) in [(APPLY, host), ("aegis.edge.daemon.release", edge)] {
         let refused = match answer {
             Ok(ToolInvocationResult::Direct(v)) => v,

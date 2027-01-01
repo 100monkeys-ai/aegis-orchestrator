@@ -141,10 +141,9 @@ fn registration_call(family: Family, command: ProviderCommand) -> Result<(&'stat
     }
     Ok(match command {
         ProviderCommand::List => ("aegis.provider_state.provider.list", json!({})),
-        ProviderCommand::Get { name } => (
-            "aegis.provider_state.provider.get",
-            json!({ "name": name }),
-        ),
+        ProviderCommand::Get { name } => {
+            ("aegis.provider_state.provider.get", json!({ "name": name }))
+        }
         ProviderCommand::Put { file } => {
             let shown = file.display();
             let text = std::fs::read_to_string(&file).map_err(|e| {
@@ -1172,10 +1171,7 @@ mod tests {
 
     #[tokio::test]
     async fn state_provider_registrations_are_listed_shown_put_and_deleted_over_seal() {
-        let file = RegistrationFile::holding(
-            "put",
-            "name: gh-labels\nserver: github\nkinds: []\n",
-        );
+        let file = RegistrationFile::holding("put", "name: gh-labels\nserver: github\nkinds: []\n");
         let (fake, session) = serve(Gate::Open).await;
         let run = |command| act(&session, Family::Provider, registration(command), EVERY);
         let listed = run(ProviderCommand::List).await.unwrap();
@@ -1443,11 +1439,14 @@ mod tests {
             parsed.command,
             StateCommand::Get { ref name, version: None, against: None } if name == "web"
         ));
-        let parsed =
-            Cli::try_parse_from(["host-state", "get", "web", "--against", "1"]).unwrap();
+        let parsed = Cli::try_parse_from(["host-state", "get", "web", "--against", "1"]).unwrap();
         assert!(matches!(
             parsed.command,
-            StateCommand::Get { version: None, against: Some(1), .. }
+            StateCommand::Get {
+                version: None,
+                against: Some(1),
+                ..
+            }
         ));
         assert!(Cli::try_parse_from(["host-state", "get", "web", "--version", "first"]).is_err());
         assert!(Cli::try_parse_from(["host-state", "get", "web", "--version", "0"]).is_err());

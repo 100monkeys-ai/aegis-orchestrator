@@ -19,7 +19,9 @@ const PAIRS_MAX: usize = 4_000_000;
 /// Each resource in which `now` differs from `earlier`, in the state's order,
 /// then those `now` no longer has. Without `earlier` every resource is new.
 pub fn compared(earlier: Option<&HostStateSpec>, now: &HostStateSpec) -> Vec<Value> {
-    let earlier = earlier.map(HostStateSpec::told_resources).unwrap_or_default();
+    let earlier = earlier
+        .map(HostStateSpec::told_resources)
+        .unwrap_or_default();
     let now = now.told_resources();
     let with_id = |all: &[Map<String, Value>], id: Option<&Value>| {
         all.iter().find(|r| r.get("id") == id).cloned()

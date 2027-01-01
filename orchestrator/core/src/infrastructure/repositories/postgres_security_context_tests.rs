@@ -93,7 +93,10 @@ async fn a_config_context_survives_a_restart() {
         ["zaru-free", "zaru-pro"]
     );
     assert_eq!(
-        restarted.source_of(None, "zaru-free").await.expect("a read"),
+        restarted
+            .source_of(None, "zaru-free")
+            .await
+            .expect("a read"),
         Some(ContextSource::Config)
     );
     db.drop().await;
@@ -126,7 +129,11 @@ async fn a_context_removed_from_config_is_removed_at_the_next_start() {
             removed: vec!["zaru-pro".to_string()],
         }
     );
-    assert!(repo.find_by_name("zaru-pro").await.expect("a read").is_none());
+    assert!(repo
+        .find_by_name("zaru-pro")
+        .await
+        .expect("a read")
+        .is_none());
     let kept = repo
         .find_by_name("zaru-free")
         .await
@@ -157,14 +164,17 @@ async fn a_context_closed_here_keeps_its_row_and_is_refused_here() {
     let other_node = PostgresSecurityContextRepository::new(db.pool.clone());
     other_node
         .sync_config(
-            &[context("npm-only", "cmd.run"), context("zaru-free", "web.*")],
+            &[
+                context("npm-only", "cmd.run"),
+                context("zaru-free", "web.*"),
+            ],
             SharedContexts::Whole,
         )
         .await
         .expect("the other node's start");
 
-    let this_node = PostgresSecurityContextRepository::new(db.pool.clone())
-        .closing(vec![closed("npm-only")]);
+    let this_node =
+        PostgresSecurityContextRepository::new(db.pool.clone()).closing(vec![closed("npm-only")]);
     let report = this_node
         .sync_config(&[context("zaru-free", "web.*")], SharedContexts::Whole)
         .await
@@ -312,8 +322,8 @@ async fn a_tenant_context_never_takes_a_global_name_or_prefix() {
     let Some(db) = TestDb::migrated().await else {
         return;
     };
-    let repo = PostgresSecurityContextRepository::new(db.pool.clone())
-        .closing(vec![closed("npm-only")]);
+    let repo =
+        PostgresSecurityContextRepository::new(db.pool.clone()).closing(vec![closed("npm-only")]);
     repo.sync_config(&[context("ops-shared", "web.*")], SharedContexts::Whole)
         .await
         .expect("the start's sync");

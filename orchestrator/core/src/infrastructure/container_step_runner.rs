@@ -24,11 +24,11 @@ use crate::application::volume_manager::VolumeService;
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, ExecutionEvent};
 use crate::domain::execution::ExecutionId;
 use crate::domain::fsal::FsalAccessPolicy;
+use crate::domain::runtime::{limit_from_now, LeftStep, StepCall};
 use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     ContainerVolumeMount, InstanceId,
 };
-use crate::domain::runtime::{limit_from_now, LeftStep, StepCall};
 use crate::domain::secrets::AccessContext;
 use crate::domain::step_log::{LogStream, StepPhase};
 use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
@@ -2387,8 +2387,8 @@ fn check_shared_registry_path(
         _ => path,
     };
     let folder = inner.split('/').next().unwrap_or_default();
-    let of_others = folder == "users"
-        || (tenant.is_consumer() && (folder == "teams" || folder == "clients"));
+    let of_others =
+        folder == "users" || (tenant.is_consumer() && (folder == "teams" || folder == "clients"));
     if of_others {
         return Err(format!(
             "registry_credentials must name a secret of the workspace itself, and what is under {folder}/ is not"
@@ -3230,7 +3230,11 @@ mod tests {
                     (StatusCode::NO_CONTENT, "application/json", Vec::new())
                 } else if path.ends_with("/containers/json") {
                     let listed = json!([{ "Id": "c1", "State": "exited", "Labels": labels }]);
-                    (StatusCode::OK, "application/json", listed.to_string().into())
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        listed.to_string().into(),
+                    )
                 } else if path.ends_with("/containers/c1/json") {
                     match held {
                         Some(held) => {
@@ -3296,7 +3300,10 @@ mod tests {
                 .unwrap();
         }
         let env = HashMap::from([
-            ("API_KEY".to_string(), "((secret.api/key#value))".to_string()),
+            (
+                "API_KEY".to_string(),
+                "((secret.api/key#value))".to_string(),
+            ),
             (
                 "DATABASE_URL".to_string(),
                 "postgres://((secret.db/zaru#user)):((secret.db/zaru#password))@db/zaru"
@@ -3361,7 +3368,10 @@ mod tests {
             shown.contains("url postgres://[secret db/zaru#user]:"),
             "{shown}"
         );
-        assert!(shown.contains("now [secret api/key#value], mode fast\n"), "{shown}");
+        assert!(
+            shown.contains("now [secret api/key#value], mode fast\n"),
+            "{shown}"
+        );
     }
 
     /// Where the engine does not say what the container was started with, its
@@ -5038,7 +5048,11 @@ mod tests {
         for (tenant, path, at) in [
             (&team, "cicd/ghcr", "teams/t-acme/cicd/ghcr"),
             (&team, "teams/t-acme/cicd/ghcr", "teams/t-acme/cicd/ghcr"),
-            (&team, "secrets/ci/registry", "teams/t-acme/secrets/ci/registry"),
+            (
+                &team,
+                "secrets/ci/registry",
+                "teams/t-acme/secrets/ci/registry",
+            ),
             (&team, "cicd/users/bot", "teams/t-acme/cicd/users/bot"),
             (&organisation, "cicd/ghcr", "cicd/ghcr"),
         ] {
@@ -6488,7 +6502,9 @@ mod tests {
 
         let docker = engine_of_ended_containers().await;
         let runner = container_runner(docker, std::sync::Arc::new(EventBus::new(16)));
-        runner.stopped_steps().say("stopped", "it was stopped".to_string());
+        runner
+            .stopped_steps()
+            .say("stopped", "it was stopped".to_string());
         let step = shell_step("true", None, std::time::Duration::from_secs(60));
         let ended = |container: &str, exit_code: i32| {
             let captured = super::CapturedOutput {
@@ -6512,7 +6528,10 @@ mod tests {
             .settle(&step, "stopped", Err(lost), Vec::new(), 1)
             .expect_err("the engine failed")
             .to_string();
-        assert!(error.contains("connection reset. it was stopped"), "{error}");
+        assert!(
+            error.contains("connection reset. it was stopped"),
+            "{error}"
+        );
 
         let none = crate::domain::workspace_secrets::SecretValues::new();
         assert_eq!(

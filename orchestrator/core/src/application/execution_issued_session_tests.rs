@@ -274,11 +274,7 @@ impl Node {
 
     /// Starts a run of `agent` under `context` and answers everything its
     /// container was issued.
-    async fn launch(
-        &self,
-        agent: &Agent,
-        context: &str,
-    ) -> (ExecutionId, HashMap<String, String>) {
+    async fn launch(&self, agent: &Agent, context: &str) -> (ExecutionId, HashMap<String, String>) {
         self.agents
             .save_for_tenant(&self.tenant, agent)
             .await
@@ -314,7 +310,12 @@ impl Node {
 /// An envelope calling `tool`, signed with `key` (base64 Ed25519 seed, as
 /// issued) and carrying `token`.
 fn envelope(token: &str, key_b64: &str, tool: &str) -> SealEnvelope {
-    envelope_with(token, key_b64, tool, serde_json::json!({ "command": "true" }))
+    envelope_with(
+        token,
+        key_b64,
+        tool,
+        serde_json::json!({ "command": "true" }),
+    )
 }
 
 /// [`envelope`] calling `tool` with `arguments`.
@@ -672,7 +673,11 @@ impl SealSessionRepository for NotedSessions {
 async fn start_noting(
     gateway_refuses: bool,
     core_fails: bool,
-) -> (anyhow::Result<ExecutionId>, Vec<&'static str>, Arc<TestRuntime>) {
+) -> (
+    anyhow::Result<ExecutionId>,
+    Vec<&'static str>,
+    Arc<TestRuntime>,
+) {
     let tenant = CoreTenantId::consumer();
     let agent = make_agent("session-order-agent", None, None);
     let agents = Arc::new(InMemoryAgentRepository::new());

@@ -511,7 +511,10 @@ async fn a_suspended_teams_due_times_are_skipped_and_never_counted_as_refusals()
         Some(TEAM_SUSPENDED.to_string()),
     );
     assert_eq!(fires(&f, &schedule).await, vec![skipped; 4]);
-    assert!(started(&f).is_empty(), "a suspended team's schedule started");
+    assert!(
+        started(&f).is_empty(),
+        "a suspended team's schedule started"
+    );
     let kept = f.store.get(schedule.id).await.unwrap().unwrap();
     assert_eq!(
         (kept.state, kept.paused_reason),
@@ -533,8 +536,7 @@ async fn a_one_time_schedule_of_a_suspended_team_stays_listed_as_skipped() {
         "at": at.to_rfc3339(),
     }))
     .unwrap();
-    let schedule =
-        Schedule::create(draft, &owner(), f.team.tenant_id.clone(), Utc::now()).unwrap();
+    let schedule = Schedule::create(draft, &owner(), f.team.tenant_id.clone(), Utc::now()).unwrap();
     f.store.insert(&schedule).await.unwrap();
     f.teams.suspend();
     f.service
@@ -584,10 +586,7 @@ async fn a_resumed_teams_schedules_run_at_their_next_time() {
             .unwrap();
         outcomes.push(fire.outcome);
     }
-    assert_eq!(
-        outcomes,
-        [FireOutcome::Started, FireOutcome::SkippedPaused]
-    );
+    assert_eq!(outcomes, [FireOutcome::Started, FireOutcome::SkippedPaused]);
     assert_eq!(started(&f).len(), 1);
     let kept = f.store.get(paused.id).await.unwrap().unwrap();
     assert_eq!(kept.state, ScheduleState::Paused);
@@ -646,11 +645,7 @@ async fn a_workspace_an_operator_suspended_skips_its_due_times_too() {
     ] {
         let schedule = stored(&f, &tenant, ScheduleState::Active).await;
         f.registry.suspend(&tenant);
-        let fire = f
-            .service
-            .fire(&tenant, schedule.id, due(14))
-            .await
-            .unwrap();
+        let fire = f.service.fire(&tenant, schedule.id, due(14)).await.unwrap();
         assert_eq!(
             (fire.outcome, fire.detail.as_deref()),
             (FireOutcome::SkippedSuspended, Some(sentence))
@@ -670,7 +665,10 @@ async fn a_due_time_is_not_decided_while_the_suspension_cannot_be_read() {
         .service
         .fire(&f.team.tenant_id, schedule.id, due(14))
         .await;
-    assert!(matches!(fire, Err(ScheduleError::Repository(_))), "{fire:?}");
+    assert!(
+        matches!(fire, Err(ScheduleError::Repository(_))),
+        "{fire:?}"
+    );
     assert!(fires(&f, &schedule).await.is_empty());
     f.teams.1.store(false, Ordering::SeqCst);
     let fire = f

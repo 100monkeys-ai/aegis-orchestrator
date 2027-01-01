@@ -164,8 +164,8 @@ struct Daemon {
 }
 
 async fn daemon(pool: &PgPool) -> Daemon {
-    let team = Team::provision("Platform".into(), OWNER.into(), TenantTier::Business)
-        .expect("a team");
+    let team =
+        Team::provision("Platform".into(), OWNER.into(), TenantTier::Business).expect("a team");
     sqlx::query(
         "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
          VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
@@ -338,11 +338,9 @@ async fn one_stored_one_refused(
     other: impl std::future::Future<Output = Result<UserCredentialBinding, OwnMcpRefusal>>,
 ) -> (UserCredentialBinding, OwnMcpRefusal) {
     *daemon.listing.together.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
-    let answers = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(one, other)
-    })
-    .await
-    .expect("both requests are answered");
+    let answers = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(one, other) })
+        .await
+        .expect("both requests are answered");
     match answers {
         (Ok(stored), Err(refused)) | (Err(refused), Ok(stored)) => (stored, refused),
         (Ok(_), Ok(_)) => panic!("two servers of one name were stored in one scope"),
@@ -387,7 +385,11 @@ async fn of_two_servers_added_together_under_one_name_one_is_stored_with_its_sec
             .fetch_all(&db.pool)
             .await
             .expect("read the deletes that are owed");
-    assert_eq!(owed.len(), 1, "the refused server's secret is owed a delete");
+    assert_eq!(
+        owed.len(),
+        1,
+        "the refused server's secret is owed a delete"
+    );
     let (mount, path) = &owed[0];
     assert_ne!(path, stored.secret_path.path());
     assert!(daemon.vault.read(mount, path).await.is_ok());

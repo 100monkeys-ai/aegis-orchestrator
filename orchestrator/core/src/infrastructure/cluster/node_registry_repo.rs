@@ -170,7 +170,11 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             "#,
         )
         .bind(node_id.0)
-        .bind(if decommissioned { "decommissioned" } else { "pending" })
+        .bind(if decommissioned {
+            "decommissioned"
+        } else {
+            "pending"
+        })
         .bind(after.decommissioned_at)
         .execute(&mut *tx)
         .await?;

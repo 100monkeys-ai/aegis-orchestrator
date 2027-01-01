@@ -19,8 +19,7 @@ use serde_json::json;
 
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::application::webhook_source_service::{
-    OldSecrets, RotatedSecret, WebhookSourceError, WebhookSourceService,
-    MAX_OLD_SECRET_GRACE_HOURS,
+    OldSecrets, RotatedSecret, WebhookSourceError, WebhookSourceService, MAX_OLD_SECRET_GRACE_HOURS,
 };
 use aegis_orchestrator_core::application::workspace_suspension::Suspension;
 use aegis_orchestrator_core::domain::iam::UserIdentity;
@@ -326,7 +325,10 @@ mod tests {
         assert_eq!(kept["old_secret_works_until"], until.to_rfc3339());
         let note = kept["secret_note"].as_str().unwrap();
         assert!(note.contains(&until.to_rfc3339()), "{note}");
-        assert!(note.contains("/v1/webhook-sources/ci/old-secrets"), "{note}");
+        assert!(
+            note.contains("/v1/webhook-sources/ci/old-secrets"),
+            "{note}"
+        );
 
         let ended = answer(None);
         assert!(ended["old_secret_works_until"].is_null());

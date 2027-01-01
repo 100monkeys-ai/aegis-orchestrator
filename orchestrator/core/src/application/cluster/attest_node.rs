@@ -690,9 +690,7 @@ mod tests {
     // redeems no enrolment token. A different key or a different role is a
     // new admission and still needs an unredeemed token.
 
-    use crate::domain::cluster::{
-        NodeClusterRepository, NodePeer, NodePeerStatus, RegistryStatus,
-    };
+    use crate::domain::cluster::{NodeClusterRepository, NodePeer, NodePeerStatus, RegistryStatus};
 
     /// The peers `ChallengeNode` admitted; `AttestNode` reads `find_peer`.
     #[derive(Default)]

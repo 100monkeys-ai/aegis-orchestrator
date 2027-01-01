@@ -3035,10 +3035,8 @@ mod tests {
 
         let mut validation_event = false;
         while let Ok(event) = receiver.try_recv() {
-            validation_event |= matches!(
-                event,
-                DomainEvent::Execution(ExecutionEvent::Validation(_))
-            );
+            validation_event |=
+                matches!(event, DomainEvent::Execution(ExecutionEvent::Validation(_)));
         }
         let stored = repo
             .find_by_id_for_tenant(&tenant_id, exec.id)
@@ -7679,7 +7677,10 @@ mod tests {
         );
         assert_eq!(sentence(&anyhow!("pool-7f timed out")), None);
         let database = crate::application::tenant_quota::QuotaError::Repository("pool-7f".into());
-        assert_eq!(sentence(&anyhow::Error::new(database).context("quota")), None);
+        assert_eq!(
+            sentence(&anyhow::Error::new(database).context("quota")),
+            None
+        );
     }
 
     /// A start refused before it saved anything leaves an existing record of
@@ -12285,23 +12286,22 @@ mod tests {
     async fn a_draining_node_does_not_refuse_a_judge_as_new_work() {
         let service = drain_service(Arc::new(InMemoryExecutionRepository::new()));
         service.drain(std::time::Duration::ZERO).await;
-        let refused =
-            crate::application::dispatch_capability::as_judge(service.start_execution(
-                AgentId::new(),
-                ExecutionInput {
-                    intent: Some("judge".to_string()),
-                    input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
-                    workspace_volume_id: None,
-                    workspace_volume_mount_path: None,
-                    workspace_remote_path: None,
-                    workflow_execution_id: None,
-                    attachments: Vec::new(),
-                },
-                "aegis-system-operator".to_string(),
-                None,
-            ))
-            .await
-            .expect_err("no such agent");
+        let refused = crate::application::dispatch_capability::as_judge(service.start_execution(
+            AgentId::new(),
+            ExecutionInput {
+                intent: Some("judge".to_string()),
+                input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            },
+            "aegis-system-operator".to_string(),
+            None,
+        ))
+        .await
+        .expect_err("no such agent");
         assert!(
             refused.downcast_ref::<NodeDraining>().is_none(),
             "{refused}"
@@ -15214,9 +15214,9 @@ impl StandardExecutionService {
         env.insert("AEGIS_EXECUTION_ID".to_string(), execution_id.0.to_string());
         // The container's capability on the dispatch gateway, revoked when
         // the supervising task below ends (dispatch_capability).
-        let dispatch_grant =
-            crate::application::dispatch_capability::DispatchCapabilities::global()
-                .mint_for(execution_id, tenant_id.clone(), judge);
+        let dispatch_grant = crate::application::dispatch_capability::DispatchCapabilities::global(
+        )
+        .mint_for(execution_id, tenant_id.clone(), judge);
         env.insert(
             crate::application::dispatch_capability::DISPATCH_TOKEN_ENV.to_string(),
             dispatch_grant.token().to_string(),

@@ -254,7 +254,9 @@ impl DiskReserveWatch {
             .max_by_key(|container| container.holds)
             .cloned();
         let Some(largest) = largest else {
-            tracing::error!("the disk is filling, and no workflow step holds much of it; no step was stopped");
+            tracing::error!(
+                "the disk is filling, and no workflow step holds much of it; no step was stopped"
+            );
             return;
         };
         // A step cannot go on without its service. It ends first, so that it

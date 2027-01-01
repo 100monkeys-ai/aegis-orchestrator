@@ -345,7 +345,10 @@ async fn an_end_that_was_written_and_not_told_is_told_in_the_next_pass() {
     ended.sweep().await;
     let record = records.inner.find_by_id_for_tenant(&tenant, run).await;
     assert_eq!(record.unwrap().unwrap().status, ExecutionStatus::Failed);
-    assert!(events.try_recv().is_err(), "its writer was told of an error");
+    assert!(
+        events.try_recv().is_err(),
+        "its writer was told of an error"
+    );
 
     ended.sweep().await;
     match events.try_recv() {

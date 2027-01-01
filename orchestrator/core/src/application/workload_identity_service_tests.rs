@@ -341,10 +341,7 @@ async fn an_image_another_tree_may_push_is_refused() {
             .await
             .unwrap_err();
         assert!(refused.contains("\"one\""), "{refused}");
-        assert!(service
-            .apply(put, &f.tenant, PERSON, &taken)
-            .await
-            .is_err());
+        assert!(service.apply(put, &f.tenant, PERSON, &taken).await.is_err());
     }
     let mut disabled = named("one", one, &["aegis-runtime"]);
     disabled["status"] = json!("disabled");

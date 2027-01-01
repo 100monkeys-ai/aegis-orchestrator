@@ -2233,10 +2233,7 @@ mod key_statement_in_answers {
             Ok(self.0.pinned_keys_document())
         }
         async fn statement(&self) -> anyhow::Result<Option<String>> {
-            self.0
-                .key_statement(Utc::now().timestamp())
-                .await
-                .map(Some)
+            self.0.key_statement(Utc::now().timestamp()).await.map(Some)
         }
     }
 
@@ -2843,7 +2840,10 @@ mod worker_token_refresh {
         refresh(&mut worker).await;
         assert!(!is_given_work(&controller, node_id).await, "attested again");
         register(&mut worker).await;
-        assert!(is_given_work(&controller, node_id).await, "registered again");
+        assert!(
+            is_given_work(&controller, node_id).await,
+            "registered again"
+        );
     }
 
     /// ITEM-76: a worker with no peer row has no pinned key, so its refresh,
@@ -3184,11 +3184,7 @@ mod push_config_caller_role {
             let refused = push_config(&cluster.url, *worker, worker_key, "worker", target)
                 .await
                 .expect_err("a worker's PushConfig is refused");
-            assert_eq!(
-                refused.code(),
-                tonic::Code::Unauthenticated,
-                "{refused:?}"
-            );
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
         }
         assert!(cluster.layers.0.lock().is_empty());
     }

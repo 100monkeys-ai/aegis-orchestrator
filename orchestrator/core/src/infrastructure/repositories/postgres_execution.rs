@@ -471,7 +471,10 @@ impl PostgresExecutionRepository {
                     "Failed to deserialize a step of execution {execution_id}: {e}"
                 ))
             })?;
-            steps.entry((execution_id, iteration)).or_default().push(step);
+            steps
+                .entry((execution_id, iteration))
+                .or_default()
+                .push(step);
         }
         for execution in executions.iter_mut() {
             let id = execution.id.0;

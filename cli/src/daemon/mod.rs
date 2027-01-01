@@ -55,11 +55,11 @@ pub mod edge_hub;
 pub mod edge_lifecycle;
 pub(crate) mod edge_pod;
 pub(crate) mod edge_run_streams;
-pub(crate) mod fault_answer;
 #[cfg(test)]
 mod edge_run_streams_tests;
 pub mod edge_runner;
 pub mod edge_step_env;
+pub(crate) mod fault_answer;
 pub mod handlers;
 #[cfg(unix)]
 pub mod install;

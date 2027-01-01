@@ -23,7 +23,11 @@ fn canceled() -> Value {
 
 /// A Business plan, five seats included, with a line for `extra` more.
 fn business(extra: Option<u64>) -> Value {
-    let mut lines = vec![line("si_base", price("base", "business", "month", 9_900), 1)];
+    let mut lines = vec![line(
+        "si_base",
+        price("base", "business", "month", 9_900),
+        1,
+    )];
     if let Some(quantity) = extra {
         let seat = price("seat", "business", "month", 1_500);
         lines.push(line("si_seat", seat, quantity));
@@ -45,7 +49,10 @@ fn line_added(owed: Uuid, members: u32, quantity: &str) -> Call {
 #[tokio::test]
 async fn the_members_beyond_the_plan_are_billed_on_the_seat_line_alone() {
     let set = |quantity| {
-        let sent = [("items[0][id]", "si_seat"), ("items[0][quantity]", quantity)];
+        let sent = [
+            ("items[0][id]", "si_seat"),
+            ("items[0][quantity]", quantity),
+        ];
         Some(Call::of(CHANGE, &sent))
     };
     let removed = [("items[0][deleted]", "true"), ("items[0][id]", "si_seat")];

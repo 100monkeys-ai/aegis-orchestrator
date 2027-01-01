@@ -187,8 +187,7 @@ where
             Ok(answer) => return Ok(answer),
             Err(e) => e,
         };
-        if matches!(e, StorageError::InvalidPath(_))
-            || tokio::time::Instant::now() + pause >= until
+        if matches!(e, StorageError::InvalidPath(_)) || tokio::time::Instant::now() + pause >= until
         {
             return Err(e.to_string());
         }

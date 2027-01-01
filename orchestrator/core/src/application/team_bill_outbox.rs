@@ -135,7 +135,9 @@ impl TeamBillDrain {
                     let next = now
                         + chrono::Duration::from_std(backoff(owed.attempts))
                             .unwrap_or_else(|_| chrono::Duration::hours(6));
-                    self.queue.retry_later(owed.id, &e.to_string(), next).await?;
+                    self.queue
+                        .retry_later(owed.id, &e.to_string(), next)
+                        .await?;
                     report.retried += 1;
                 }
             }

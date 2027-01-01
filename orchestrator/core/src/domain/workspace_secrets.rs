@@ -561,7 +561,11 @@ mod tests {
     fn the_values_a_container_holds_are_told_from_the_text_around_them() {
         for (written, held, values) in [
             ("((secret.a#k))", "canary-1", vec!["canary-1"]),
-            ("Bearer ((secret.a#k))!", "Bearer canary-1!", vec!["canary-1"]),
+            (
+                "Bearer ((secret.a#k))!",
+                "Bearer canary-1!",
+                vec!["canary-1"],
+            ),
             (
                 "x://((secret.a#k)):((secret.b#k))@h",
                 "x://canary-1:canary-2@h",

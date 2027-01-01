@@ -63,7 +63,10 @@ fn what_a_clone_learns_names_only_a_ref_nobody_named() {
 
     let mut named = make_binding();
     named.git_ref = GitRef::Branch("main".to_string());
-    assert!(named.is_on_default_branch(), "taken for it until it is known");
+    assert!(
+        named.is_on_default_branch(),
+        "taken for it until it is known"
+    );
     named.keep_default_branch(Some("trunk".to_string()));
     assert_eq!(named.git_ref, GitRef::Branch("main".to_string()));
     assert!(!named.is_on_default_branch());

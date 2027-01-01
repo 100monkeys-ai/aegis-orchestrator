@@ -664,10 +664,7 @@ struct StoredLayers {
 /// are refused and every other runs (zaru ITEM-2125). The contexts are one
 /// set for all nodes, so a layer for this node that sets its own closes them
 /// here (DEC-168 C2).
-fn apply_stored_layers(
-    config: &mut NodeConfigManifest,
-    layers: &[ConfigSnapshot],
-) -> StoredLayers {
+fn apply_stored_layers(config: &mut NodeConfigManifest, layers: &[ConfigSnapshot]) -> StoredLayers {
     let mut closed = Vec::new();
     let mut shared = SharedContexts::Whole;
     let mut left_out = false;
@@ -5130,11 +5127,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     }
     // What starts by itself in a workspace, its schedules and its webhook
     // sources, starts nothing while the workspace is suspended (ADR-111).
-    let suspensions =
-        aegis_orchestrator_core::application::workspace_suspension::Suspensions::new(
-            colony_tenant_repo.clone(),
-            team_repo_opt.clone(),
-        );
+    let suspensions = aegis_orchestrator_core::application::workspace_suspension::Suspensions::new(
+        colony_tenant_repo.clone(),
+        team_repo_opt.clone(),
+    );
     schedule_service.set_suspensions(suspensions.clone());
 
     // Effective tier service (ADR-111 Phase 3). Constructed BEFORE TeamService
@@ -5519,7 +5515,12 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     run_host.clone().spawn();
     // ADR-152 D9.2: each member runs its own secret store, and compares it
     // with its peers'.
-    let own_secret_store = match config.spec.secrets.as_ref().and_then(|s| s.backend.as_ref()) {
+    let own_secret_store = match config
+        .spec
+        .secrets
+        .as_ref()
+        .and_then(|s| s.backend.as_ref())
+    {
         Some(backend) if joined_cluster.is_some() => Some(
             aegis_orchestrator_core::infrastructure::secret_store_watch::SecretStoreWatch::new(
                 backend,
@@ -7054,11 +7055,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }
         }
 
-        let summary = builtin_deploy_summary(
-            registered,
-            failed,
-            builtins::BUILTIN_AGENTS.len(),
-        );
+        let summary = builtin_deploy_summary(registered, failed, builtins::BUILTIN_AGENTS.len());
         if failed == 0 {
             info!("{summary}");
         } else {
@@ -8178,7 +8175,8 @@ models:
             "the daemon does not build its credential service with daemon_credential_service once"
         );
         assert_eq!(
-            body.matches("StandardCredentialManagementService::new(").count(),
+            body.matches("StandardCredentialManagementService::new(")
+                .count(),
             0,
             "the daemon builds a credential service of its own, past daemon_credential_service"
         );
@@ -8293,7 +8291,10 @@ models:
     #[test]
     fn the_daemon_gives_the_listener_the_workflows() {
         let source = include_str!("server.rs");
-        let wiring = concat!("temporal_event_listener", ".set_workflows(workflow_repo.clone());");
+        let wiring = concat!(
+            "temporal_event_listener",
+            ".set_workflows(workflow_repo.clone());"
+        );
         assert_eq!(source.matches(wiring).count(), 1);
     }
 

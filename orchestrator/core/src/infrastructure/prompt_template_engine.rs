@@ -394,7 +394,11 @@ mod tests {
             ("{{previous_error}}", "the error"),
             ("{{context}}", "the context"),
         ] {
-            assert_eq!(engine.render(template, &context).unwrap(), text, "{template}");
+            assert_eq!(
+                engine.render(template, &context).unwrap(),
+                text,
+                "{template}"
+            );
         }
         for template in [
             "{{workflow.task}}",

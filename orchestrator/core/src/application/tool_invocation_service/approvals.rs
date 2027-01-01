@@ -101,9 +101,9 @@ impl ApprovedCallRunner for ToolInvocationService {
                     .get("_own_mcp_binding")
                     .and_then(Value::as_str);
                 let held = match call_contexts.as_ref().map(|held| held.server(family)) {
-                    Some(crate::domain::execution::ServerChoice::Bindings(ids)) => {
-                        ids.iter().any(|id| stored == Some(id.0.to_string().as_str()))
-                    }
+                    Some(crate::domain::execution::ServerChoice::Bindings(ids)) => ids
+                        .iter()
+                        .any(|id| stored == Some(id.0.to_string().as_str())),
                     _ => false,
                 };
                 if !held {

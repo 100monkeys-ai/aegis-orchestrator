@@ -812,8 +812,9 @@ impl TemporalEventListener {
     /// is left as it is; [`SubworkflowRefused`] when the run may not start it,
     /// or the event does not say which one it is.
     pub async fn record_subworkflow(&self, payload: &TemporalEventPayload) -> Result<()> {
-        let event = TemporalEventMapper::to_domain_event(payload)
-            .map_err(|e| SubworkflowRefused(format!("This sub-workflow cannot be started: {e}.")))?;
+        let event = TemporalEventMapper::to_domain_event(payload).map_err(|e| {
+            SubworkflowRefused(format!("This sub-workflow cannot be started: {e}."))
+        })?;
         let WorkflowEvent::SubworkflowTriggered {
             parent_execution_id,
             child_execution_id,
@@ -1160,8 +1161,12 @@ impl TemporalEventListener {
         end: &WorkflowEvent,
     ) -> Result<Option<WorkflowEvent>> {
         const MODE: &str = "fire_and_forget";
-        let (Some(parent), WorkflowEvent::WorkflowExecutionFailed { reason, failed_at, .. }) =
-            (child.parent_execution_id, end)
+        let (
+            Some(parent),
+            WorkflowEvent::WorkflowExecutionFailed {
+                reason, failed_at, ..
+            },
+        ) = (child.parent_execution_id, end)
         else {
             return Ok(None);
         };

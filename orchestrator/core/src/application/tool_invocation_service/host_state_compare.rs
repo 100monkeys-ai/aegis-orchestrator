@@ -214,7 +214,10 @@ impl ToolInvocationService {
             Err(sentence) => return refused(sentence),
         };
         args.insert("manifest_yaml".into(), json!(state.yaml));
-        args.insert("manifest_sha256".into(), json!(manifest_sha256(&state.yaml)));
+        args.insert(
+            "manifest_sha256".into(),
+            json!(manifest_sha256(&state.yaml)),
+        );
         if !state.files.is_empty() {
             args.insert("files".into(), json!(state.files));
         }

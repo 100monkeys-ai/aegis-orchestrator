@@ -748,7 +748,10 @@ mod tests {
         set_profile_in(
             &mut stored,
             None,
-            Some(chosen("5b0c1d2e-3f40-4152-8364-758697a8b9ca", "Fundraising")),
+            Some(chosen(
+                "5b0c1d2e-3f40-4152-8364-758697a8b9ca",
+                "Fundraising",
+            )),
         );
         let store = profile::AuthStore {
             active_profile: stored.name.clone(),
@@ -836,8 +839,7 @@ mod tests {
             "with AEGIS_KEY the stored session's profile is not named"
         );
         assert_eq!(
-            signed_in_origin,
-            None,
+            signed_in_origin, None,
             "with AEGIS_KEY the stored session's web origin is not used"
         );
         assert_eq!(

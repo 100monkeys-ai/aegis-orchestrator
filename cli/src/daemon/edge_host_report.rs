@@ -486,7 +486,9 @@ async fn user(r: &Value, look: &mut Look) {
 /// none of them when one it watches changed.
 fn guard(r: &Value, again: bool) -> Option<Value> {
     if again {
-        return Some(json!({ "what": "guard", "name": "watch", "change": "changed", "to": "a watched resource changed" }));
+        return Some(
+            json!({ "what": "guard", "name": "watch", "change": "changed", "to": "a watched resource changed" }),
+        );
     }
     let (name, to) = [
         ("creates", "does not exist"),

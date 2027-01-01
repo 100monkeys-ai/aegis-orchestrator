@@ -259,10 +259,7 @@ mod decommission_tests {
 
     #[async_trait::async_trait]
     impl NodeRegistryRepository for OneNode {
-        async fn find_registered_node(
-            &self,
-            _: &NodeId,
-        ) -> anyhow::Result<Option<RegisteredNode>> {
+        async fn find_registered_node(&self, _: &NodeId) -> anyhow::Result<Option<RegisteredNode>> {
             unreachable!("not read by these routes")
         }
         async fn list_registered_nodes(&self) -> anyhow::Result<Vec<RegisteredNode>> {

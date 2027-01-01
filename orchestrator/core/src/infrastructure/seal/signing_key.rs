@@ -199,9 +199,8 @@ fn jwk_of(pem: &str) -> Result<Jwk> {
         bail!("it is not an RSA key");
     };
     // DER writes a leading zero byte where the first bit is set; a JWK none.
-    let unsigned = |number: &[u8]| -> Vec<u8> {
-        number.iter().copied().skip_while(|b| *b == 0).collect()
-    };
+    let unsigned =
+        |number: &[u8]| -> Vec<u8> { number.iter().copied().skip_while(|b| *b == 0).collect() };
     let modulus = unsigned(key.modulus);
     if modulus.len() * 8 < SMALLEST_MODULUS_BITS {
         bail!("it is shorter than {SMALLEST_MODULUS_BITS} bits");

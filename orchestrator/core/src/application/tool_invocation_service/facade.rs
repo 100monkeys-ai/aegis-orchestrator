@@ -6099,9 +6099,11 @@ impl ToolInvocationService {
             }
             hosts.push(host);
         }
-        skipped.extend(reach.left_out.iter().map(
-            |(node, why)| serde_json::json!({ "node_id": node.to_string(), "reason": why }),
-        ));
+        skipped.extend(
+            reach.left_out.iter().map(
+                |(node, why)| serde_json::json!({ "node_id": node.to_string(), "reason": why }),
+            ),
+        );
         let failed = hosts.iter().filter(|h| h["ok"] != true).count();
         let mut answer = serde_json::json!({
             "fleet_command_id": fleet_id,
@@ -6220,8 +6222,9 @@ fn unreached_refusal(e: crate::application::edge::fleet::resolver::Unreached) ->
     };
     let error = e.error;
     let answer = format!("Your edge did not answer: {error}; {why}.");
-    SealSessionError::InternalError(format!("resolve: {error}; {why}"))
-        .answered(crate::domain::seal_session::CallerAnswer::EdgeUnavailable(answer))
+    SealSessionError::InternalError(format!("resolve: {error}; {why}")).answered(
+        crate::domain::seal_session::CallerAnswer::EdgeUnavailable(answer),
+    )
 }
 
 /// An image generation call's request, its refusals answered.

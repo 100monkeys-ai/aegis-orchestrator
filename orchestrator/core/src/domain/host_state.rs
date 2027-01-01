@@ -843,7 +843,9 @@ impl HostStateSpec {
             }
             for (name, value) in own {
                 if !ident_ok(name) {
-                    p.push(format!("{at}: {name:?} must be letters, digits and '_', not starting with a digit"));
+                    p.push(format!(
+                        "{at}: {name:?} must be letters, digits and '_', not starting with a digit"
+                    ));
                 }
                 if self.vars.contains_key(name) {
                     p.push(format!("{at}: {name} is also in spec.vars"));
@@ -1284,9 +1286,21 @@ spec:
     fn values_per_host_that_differ_in_name_repeat_a_shared_one_or_break_a_path_are_refused() {
         for (from, to, needle) in [
             (", builds: \"all\"", "", "the same names"),
-            ("port: \"8080\"", "port: \"8080\", builds: x", "also in spec.vars"),
-            ("member_name: two", "member_name: ../two", "must be path#field"),
-            ("member_name: two", "member_name: \"((secret.role))\"", "a plain value"),
+            (
+                "port: \"8080\"",
+                "port: \"8080\", builds: x",
+                "also in spec.vars",
+            ),
+            (
+                "member_name: two",
+                "member_name: ../two",
+                "must be path#field",
+            ),
+            (
+                "member_name: two",
+                "member_name: \"((secret.role))\"",
+                "a plain value",
+            ),
             ("-000000000002\"", "-2\"", "an edge's node id"),
             ("((vars.port))", "((vars.nope))", "does not declare nope"),
         ] {
@@ -1456,20 +1470,44 @@ spec:
         ]);
         let failure = "failed; its words are not shown, because it holds a secret";
         for (id, status, sent, kept) in [
-            ("env", "changed", "content 9 -> 12 bytes; mode 644 -> 600", "content differs, holds a secret; mode 644 -> 600"),
-            ("env", "changed", "created (12 bytes)", "created, holds a secret"),
+            (
+                "env",
+                "changed",
+                "content 9 -> 12 bytes; mode 644 -> 600",
+                "content differs, holds a secret; mode 644 -> 600",
+            ),
+            (
+                "env",
+                "changed",
+                "created (12 bytes)",
+                "created, holds a secret",
+            ),
             ("env", "failed", "no user app", "no user app"),
-            ("run", "changed", "would run x 'old value'", "would run a command that holds a secret"),
+            (
+                "run",
+                "changed",
+                "would run x 'old value'",
+                "would run a command that holds a secret",
+            ),
             ("run", "changed", "ran", "ran"),
             ("run", "failed", "bad old value", failure),
             ("plain", "failed", "no x", "no x"),
-            ("key", "changed", "a.b old -> new", "differs, holds a secret"),
+            (
+                "key",
+                "changed",
+                "a.b old -> new",
+                "differs, holds a secret",
+            ),
             ("key", "failed", "cannot set old", failure),
             ("key", "ok", "in place", "in place"),
         ] {
-            let mut report = serde_json::json!({ "resources": [{ "id": id, "status": status, "diff": sent }] });
+            let mut report =
+                serde_json::json!({ "resources": [{ "id": id, "status": status, "diff": sent }] });
             m.spec.keep_back(&mut report);
-            assert_eq!(report["resources"][0]["diff"], kept, "{id} {status}: {sent}");
+            assert_eq!(
+                report["resources"][0]["diff"], kept,
+                "{id} {status}: {sent}"
+            );
         }
         // An updated edge answers `failed_at` once it took the words out.
         let told = "failed at its command, exit code 1; its words are not shown, because it holds a secret";
@@ -1487,7 +1525,10 @@ spec:
         for name in ["secret.db", "vars.port", "facts.host"] {
             let bad = WITH_SECRETS.replace("- id: env", &format!("- id: \"env-(({name}))\""));
             let problems = HostStateManifest::parse(&bad).unwrap_err();
-            assert!(problems.iter().any(|p| p.contains("placeholder")), "{problems:?}");
+            assert!(
+                problems.iter().any(|p| p.contains("placeholder")),
+                "{problems:?}"
+            );
         }
         let mut m = HostStateManifest::parse(WITH_SECRETS).expect("valid");
         m.spec.resources[0]["id"] = serde_json::json!("env-((secret.db))");
@@ -1793,8 +1834,14 @@ spec:
             with(good).expect(good);
         }
         for (bad, says) in [
-            ("healthy_within: 301", "healthy_within must be 1 to 300 seconds"),
-            ("healthy_within: \"60\"", "healthy_within must be 1 to 300 seconds"),
+            (
+                "healthy_within: 301",
+                "healthy_within must be 1 to 300 seconds",
+            ),
+            (
+                "healthy_within: \"60\"",
+                "healthy_within must be 1 to 300 seconds",
+            ),
             (
                 "wait_for: { seconds: 5 }",
                 "wait_for must be a map with containers",

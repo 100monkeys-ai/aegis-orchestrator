@@ -414,7 +414,10 @@ async fn the_hosts_an_approved_apply_began_with_are_approved_as_of_its_first_row
     let approved = store.approvals(&tenant, "motd", 3).await.unwrap();
     let hosts: Vec<&str> = approved.iter().map(|(host, _)| host.as_str()).collect();
     assert_eq!(hosts, ["host-a", "host-b", "host-c"]);
-    assert!(approved.iter().all(|(_, at)| *at < hour_ago), "{approved:?}");
+    assert!(
+        approved.iter().all(|(_, at)| *at < hour_ago),
+        "{approved:?}"
+    );
 
     // Taken up now, it opens host-b.
     store.open_once(&began_with("host-b")).await.unwrap();
@@ -424,6 +427,10 @@ async fn the_hosts_an_approved_apply_began_with_are_approved_as_of_its_first_row
         let own_row_now = host == "host-b";
         assert_eq!(*at > hour_ago, own_row_now, "{approved:?}");
     }
-    assert!(store.approvals(&tenant, "motd", 4).await.unwrap().is_empty());
+    assert!(store
+        .approvals(&tenant, "motd", 4)
+        .await
+        .unwrap()
+        .is_empty());
     db.remove().await;
 }

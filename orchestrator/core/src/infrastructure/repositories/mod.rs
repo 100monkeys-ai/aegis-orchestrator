@@ -73,8 +73,8 @@ pub mod postgres_host_state;
 pub mod postgres_left_behind_repository;
 pub mod postgres_operator_escalation;
 pub mod postgres_profile;
-pub mod postgres_provider_read_confirmation;
 pub mod postgres_provider_apply_holds;
+pub mod postgres_provider_read_confirmation;
 pub mod postgres_provider_registration;
 pub mod postgres_provider_state;
 pub mod postgres_publish_binding;
@@ -957,25 +957,24 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
         filter: StatusFilter,
         name: Option<&str>,
     ) -> Result<Vec<Workflow>, RepositoryError> {
-        let mut rows: Vec<(TenantId, Workflow)> = self
-            .ephemeral
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|((tenant, held, _), version)| {
-                let listed = match listing {
-                    WorkflowListing::All => true,
-                    WorkflowListing::Global => false,
-                    WorkflowListing::Visible(tenant_id) | WorkflowListing::Tenant(tenant_id) => {
-                        tenant == tenant_id
-                    }
-                };
-                listed
-                    && name.is_none_or(|name| held == name)
-                    && filter.admits_workflow(version.workflow.status)
-            })
-            .map(|((tenant, _, _), version)| (tenant.clone(), version.workflow.clone()))
-            .collect();
+        let mut rows: Vec<(TenantId, Workflow)> =
+            self.ephemeral
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|((tenant, held, _), version)| {
+                    let listed = match listing {
+                        WorkflowListing::All => true,
+                        WorkflowListing::Global => false,
+                        WorkflowListing::Visible(tenant_id)
+                        | WorkflowListing::Tenant(tenant_id) => tenant == tenant_id,
+                    };
+                    listed
+                        && name.is_none_or(|name| held == name)
+                        && filter.admits_workflow(version.workflow.status)
+                })
+                .map(|((tenant, _, _), version)| (tenant.clone(), version.workflow.clone()))
+                .collect();
         rows.sort_by(|(tenant_a, a), (tenant_b, b)| {
             tenant_a
                 .as_str()

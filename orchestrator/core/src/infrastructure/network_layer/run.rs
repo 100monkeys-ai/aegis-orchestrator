@@ -872,10 +872,7 @@ impl RunNetworkLayer {
         execution_id: uuid::Uuid,
         kind: RunNetworkKind,
     ) -> Result<RunNetwork, RunNetworkError> {
-        let subnet = self
-            .pool
-            .allocate(kind)
-            .ok_or(RunNetworkError::PoolSpent)?;
+        let subnet = self.pool.allocate(kind).ok_or(RunNetworkError::PoolSpent)?;
         match self.provider.create(execution_id, kind, Some(subnet)).await {
             Ok(network) => Ok(network),
             Err(e) => {

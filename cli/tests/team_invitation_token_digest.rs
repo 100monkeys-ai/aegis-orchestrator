@@ -329,8 +329,7 @@ async fn the_stored_invitation_is_a_digest_of_the_token() {
 
     let stored = stored_value(&db.pool, "invitee@example.com").await;
     assert_ne!(
-        stored,
-        token,
+        stored, token,
         "team_invitations.token_hash holds the invitation token itself"
     );
     assert_eq!(stored, digest_of(&token));

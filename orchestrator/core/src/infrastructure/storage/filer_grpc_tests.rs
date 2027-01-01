@@ -132,9 +132,8 @@ async fn the_servers_name_is_the_configured_one() {
     let address = server(&own, "filer.storage").await;
     let files = Files::new();
     files.write(&own, &own);
-    let named = |name| {
-        FilerChannel::new(FilerGrpc::at(address.as_str()).with_tls(files.config(name)))
-    };
+    let named =
+        |name| FilerChannel::new(FilerGrpc::at(address.as_str()).with_tls(files.config(name)));
     let now = Instant::now();
     call(&named(Some("filer.storage")), now).await.unwrap();
     assert!(call(&named(None), now).await.is_err());

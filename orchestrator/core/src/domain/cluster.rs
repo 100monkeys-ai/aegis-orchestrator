@@ -682,7 +682,10 @@ pub enum ClusterEnrolmentTokenError {
     NodeIdMismatch { bound: NodeId, presented: NodeId },
     /// Token was issued for another role than the caller claimed.
     #[error("enrolment token role mismatch: issued for {bound:?}, presented for {presented:?}")]
-    RoleMismatch { bound: NodeRole, presented: NodeRole },
+    RoleMismatch {
+        bound: NodeRole,
+        presented: NodeRole,
+    },
     /// Token names no role: it was issued before tokens named one.
     #[error("enrolment token names no role")]
     NoRole,

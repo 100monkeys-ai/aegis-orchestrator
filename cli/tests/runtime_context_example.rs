@@ -39,7 +39,10 @@ fn admits(pattern: &str, tool: &str) -> bool {
 #[test]
 fn the_example_runtime_context_admits_every_tool_of_the_builtins_bound_to_it() {
     let patterns = example_patterns();
-    assert!(!patterns.is_empty(), "the template has no {CONTEXT} example");
+    assert!(
+        !patterns.is_empty(),
+        "the template has no {CONTEXT} example"
+    );
     let mut bound = 0;
     let mut refused = Vec::new();
     for (name, yaml) in BUILTIN_AGENTS {
@@ -75,7 +78,9 @@ fn the_example_runtime_context_admits_no_operator_only_tool() {
         "aegis.system.config",
     ] {
         assert!(
-            !example_patterns().iter().any(|pattern| admits(pattern, tool)),
+            !example_patterns()
+                .iter()
+                .any(|pattern| admits(pattern, tool)),
             "the example {CONTEXT} admits `{tool}`"
         );
     }

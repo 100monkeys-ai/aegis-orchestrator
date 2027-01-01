@@ -527,7 +527,10 @@ async fn a_delivery_runs_only_as_the_owner_its_secret_was_made_for() {
     let delivery = DeliverySources::new(&w.service);
     let read = current(&delivery, &w.team).await;
     assert_eq!(read, Some(first.into_bytes()));
-    let runs = delivery.verified(&w.team, "ci", 1).await.expect("unchanged");
+    let runs = delivery
+        .verified(&w.team, "ci", 1)
+        .await
+        .expect("unchanged");
     assert_eq!(runs.owner.sub, DAVE);
 
     w.service
@@ -542,7 +545,10 @@ async fn a_delivery_runs_only_as_the_owner_its_secret_was_made_for() {
 
     // The next delivery reads the new secret, and runs as the new owner.
     let next = DeliverySources::new(&w.service);
-    assert!(next.verified(&w.team, "ci", 1).await.is_err(), "not verified");
+    assert!(
+        next.verified(&w.team, "ci", 1).await.is_err(),
+        "not verified"
+    );
     assert!(current(&next, &w.team).await.is_some());
     let runs = next.verified(&w.team, "ci", 1).await.expect("unchanged");
     assert_eq!(runs.owner.sub, ALICE);

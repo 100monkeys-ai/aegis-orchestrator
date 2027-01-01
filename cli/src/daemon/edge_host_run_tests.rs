@@ -38,7 +38,8 @@ async fn a_command_answers_its_exit_and_its_output_without_its_secrets() {
 /// It ends at the time its hub gives it, and when its hub goes away.
 #[tokio::test]
 async fn a_command_ends_at_its_deadline_and_with_its_hub() {
-    let asked = |secs: u64| json!({ "tool": "cmd.run", "args": shell("sleep 60"), "deadline_secs": secs });
+    let asked =
+        |secs: u64| json!({ "tool": "cmd.run", "args": shell("sleep 60"), "deadline_secs": secs });
     let began = std::time::Instant::now();
     let late = run(&asked(1), pending()).await.unwrap();
     let gone = tokio::time::sleep(Duration::from_millis(200));

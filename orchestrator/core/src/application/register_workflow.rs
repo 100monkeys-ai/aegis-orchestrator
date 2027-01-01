@@ -1460,14 +1460,10 @@ spec:
         let repo = Arc::new(InMemoryWorkflowRepository::new());
         let tenant = TenantId::from_string("tenant-a").unwrap();
         let global_id = stored_child(&repo, &TenantId::system()).await;
-        let given = child_given_to_the_worker(
-            repo.clone(),
-            &tenant,
-            WorkflowScope::Tenant,
-            CHILD_NAME,
-        )
-        .await
-        .expect("a global child registers");
+        let given =
+            child_given_to_the_worker(repo.clone(), &tenant, WorkflowScope::Tenant, CHILD_NAME)
+                .await
+                .expect("a global child registers");
         assert_eq!(given, Some(global_id));
 
         let repo = Arc::new(InMemoryWorkflowRepository::new());
@@ -1486,14 +1482,10 @@ spec:
         let repo = Arc::new(InMemoryWorkflowRepository::new());
         let tenant = TenantId::from_string("tenant-a").unwrap();
         stored_child(&repo, &tenant).await;
-        let refused = child_given_to_the_worker(
-            repo.clone(),
-            &tenant,
-            WorkflowScope::Global,
-            CHILD_NAME,
-        )
-        .await
-        .expect_err("a tenant's workflow is no global parent's child");
+        let refused =
+            child_given_to_the_worker(repo.clone(), &tenant, WorkflowScope::Global, CHILD_NAME)
+                .await
+                .expect_err("a tenant's workflow is no global parent's child");
         assert!(format!("{refused:#}").contains("not found"), "{refused:#}");
 
         let global_id = stored_child(&repo, &TenantId::system()).await;
@@ -3398,7 +3390,7 @@ spec:
         let service = StandardRegisterWorkflowUseCase::new(
             repo.clone(),
             Arc::new(tokio::sync::RwLock::new(Some(
-                worker as Arc<dyn WorkflowEnginePort>
+                worker as Arc<dyn WorkflowEnginePort>,
             ))),
             Arc::new(EventBus::new(8)),
             test_agent_service(),

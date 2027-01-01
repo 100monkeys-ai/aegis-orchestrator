@@ -217,7 +217,10 @@ async fn a_token_admits_the_role_it_was_issued_for_and_no_other() {
         for presented in cluster_roles.into_iter().filter(|r| *r != issued_for) {
             let refused = repo.redeem(&issued.token, &node, presented).await;
             assert!(
-                matches!(refused, Err(ClusterEnrolmentTokenError::RoleMismatch { .. })),
+                matches!(
+                    refused,
+                    Err(ClusterEnrolmentTokenError::RoleMismatch { .. })
+                ),
                 "a token for {issued_for:?} presented for {presented:?}: {refused:?}"
             );
         }
@@ -293,6 +296,9 @@ async fn a_token_is_issued_for_a_cluster_role_only() {
     .bind(vec![0u8; 32])
     .execute(&db.pool)
     .await;
-    assert!(stored.is_err(), "the table took a role that is no cluster role");
+    assert!(
+        stored.is_err(),
+        "the table took a role that is no cluster role"
+    );
     db.remove().await;
 }

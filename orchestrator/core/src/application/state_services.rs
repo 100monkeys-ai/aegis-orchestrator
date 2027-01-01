@@ -375,7 +375,9 @@ impl StateServicesUseCase {
                     warn!(error = %e, "which runs have ended could not be read; their services are kept");
                     Vec::new()
                 });
-                runs.into_iter().filter(|run| !ended.contains(run)).collect()
+                runs.into_iter()
+                    .filter(|run| !ended.contains(run))
+                    .collect()
             }
             _ => HashSet::new(),
         };
@@ -1996,8 +1998,7 @@ mod tests {
             .await;
         assert_eq!((settled.taken_up, settled.removed), (0, 1));
 
-        let unplaced =
-            StateServicesUseCase::new(containers.clone(), Arc::new(StatePeers::new()));
+        let unplaced = StateServicesUseCase::new(containers.clone(), Arc::new(StatePeers::new()));
         let settled = unplaced.take_up_left(Some(&Ended(vec![]))).await;
         assert_eq!((settled.taken_up, settled.removed), (0, 1));
         assert_eq!(containers.removed.lock().len(), 2);

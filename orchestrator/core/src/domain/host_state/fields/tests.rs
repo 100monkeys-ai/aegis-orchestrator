@@ -145,7 +145,14 @@ fn a_field_that_holds_something_else_is_refused_by_both() {
 /// `state: absent` on a user created the user.
 #[test]
 fn a_kind_that_cannot_be_absent_does_not_take_a_state() {
-    for kind in ["directory", "service", "user", "group", "pod", "certificate"] {
+    for kind in [
+        "directory",
+        "service",
+        "user",
+        "group",
+        "pod",
+        "certificate",
+    ] {
         let mut r = full(kind);
         r["state"] = json!("absent");
         let said = check(&r).join("\n");
@@ -206,11 +213,7 @@ fn a_wait_an_address_and_a_uid_outside_their_limits_are_refused_by_both() {
             "wait_for",
             json!({ "containers": "a", "seconds": 241 }),
         ),
-        (
-            "pod",
-            "wait_for",
-            json!({ "containers": "a", "second": 5 }),
-        ),
+        ("pod", "wait_for", json!({ "containers": "a", "second": 5 })),
         ("pod", "ip", json!("10.89.0")),
         ("pod", "ip", json!("10.89.0.256")),
         ("pod", "ip", json!("10.89.0.05")),

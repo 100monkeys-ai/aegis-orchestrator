@@ -179,12 +179,11 @@ async fn an_override_whose_row_cannot_be_written_is_not_set() {
     )
     .await;
     assert_eq!(status, 500);
-    let held: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rate_limit_overrides WHERE user_id = 'u-limited'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM rate_limit_overrides WHERE user_id = 'u-limited'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(held, 0);
     db.remove().await;
 }

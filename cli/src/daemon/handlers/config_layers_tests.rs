@@ -188,7 +188,11 @@ async fn every_operator_role_reads_a_layer_and_no_one_else_does() {
     }
     let (status, _) = send(&base, &Method::GET, &path, &None, None).await;
     assert_eq!(status, 401);
-    assert_eq!(layers.read.lock().len(), 3, "a refused caller reads nothing");
+    assert_eq!(
+        layers.read.lock().len(),
+        3,
+        "a refused caller reads nothing"
+    );
 
     // A layer that is not held is an empty list, and the layer is named by
     // its scope, its key and its type, each as the store keeps it.
@@ -263,7 +267,11 @@ async fn a_readonly_operator_is_shown_no_secret() {
         let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
         assert_eq!(status, 400, "{query}: {body}");
     }
-    assert_eq!(layers.merged.lock().len(), 3, "a refused request merges nothing");
+    assert_eq!(
+        layers.merged.lock().len(),
+        3,
+        "a refused request merges nothing"
+    );
 }
 
 /// AEGIS ADR-073 §3e and §5b: `aegis:admin` alone writes the global layer,
@@ -332,10 +340,22 @@ async fn only_an_admin_writes_the_global_layer_and_no_readonly_operator_writes_a
     assert_eq!(
         *layers.written.lock(),
         [
-            written("tenant", "acme", "aegis-config", &payload, by(AegisRole::Operator)),
+            written(
+                "tenant",
+                "acme",
+                "aegis-config",
+                &payload,
+                by(AegisRole::Operator)
+            ),
             // The global layer has one key, the empty one.
             written("global", "", "aegis-config", &payload, by(AegisRole::Admin)),
-            written("node", NODE, "runtime-registry", &json!({}), by(AegisRole::Admin)),
+            written(
+                "node",
+                NODE,
+                "runtime-registry",
+                &json!({}),
+                by(AegisRole::Admin)
+            ),
         ]
     );
 }
@@ -365,8 +385,14 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         }),
         json!({ "scope": "tenant", "scope_key": "acme", "payload": payload, "force": true }),
     ] {
-        let (status, answer) =
-            send(&base, &Method::PUT, LAYERS, &Some(body.clone()), Some("admin")).await;
+        let (status, answer) = send(
+            &base,
+            &Method::PUT,
+            LAYERS,
+            &Some(body.clone()),
+            Some("admin"),
+        )
+        .await;
         assert_eq!(status, 400, "{body}: {answer}");
     }
     // A layer whose security contexts no node could read (zaru ITEM-2125).
@@ -393,7 +419,10 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         answer["message"].as_str().unwrap().contains("global layer"),
         "{answer}"
     );
-    assert!(layers.written.lock().is_empty(), "a refused layer was stored");
+    assert!(
+        layers.written.lock().is_empty(),
+        "a refused layer was stored"
+    );
 
     for query in [
         "",
@@ -408,7 +437,10 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         let (status, answer) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
         assert_eq!(status, 400, "{query}: {answer}");
     }
-    assert!(layers.read.lock().is_empty(), "a refused request read a layer");
+    assert!(
+        layers.read.lock().is_empty(),
+        "a refused request read a layer"
+    );
 }
 
 #[tokio::test]

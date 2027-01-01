@@ -1116,14 +1116,9 @@ pub(crate) async fn upload_file(
                 while !parts.next_part(&mut arriving).await?.1 {}
                 continue;
             }
-            let last = store_until_the_last(
-                &mut upload,
-                &mut parts,
-                &mut arriving,
-                &mut stored,
-                &vol_id,
-            )
-            .await?;
+            let last =
+                store_until_the_last(&mut upload, &mut parts, &mut arriving, &mut stored, &vol_id)
+                    .await?;
             if stored.size > 0 {
                 found = Some((last, file_name));
             }
@@ -1136,14 +1131,9 @@ pub(crate) async fn upload_file(
         })?
     } else {
         let mut parts = UploadParts::of(request.into_body().into_data_stream());
-        let last = store_until_the_last(
-            &mut upload,
-            &mut parts,
-            &mut arriving,
-            &mut stored,
-            &vol_id,
-        )
-        .await?;
+        let last =
+            store_until_the_last(&mut upload, &mut parts, &mut arriving, &mut stored, &vol_id)
+                .await?;
         // Honor the X-Filename header on the raw-body branch (ADR-113).
         // Validation rejects path separators, `..`, control chars, NUL,
         // empty, or overlong values; an invalid header falls through to the

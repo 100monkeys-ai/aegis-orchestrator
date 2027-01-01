@@ -138,10 +138,8 @@ mod tests {
     async fn while_every_listener_serves_the_daemon_goes_on() {
         let listeners = Listeners::new();
         listeners.spawn("one", pending());
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(3600),
-            listeners.stop_signal(pending()),
-        );
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(3600), listeners.stop_signal(pending()));
         assert!(stopped.await.is_err());
     }
 }

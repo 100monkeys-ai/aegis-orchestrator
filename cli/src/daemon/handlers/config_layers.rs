@@ -417,7 +417,9 @@ pub(crate) async fn write_layer_handler(
         );
     }
     if !write.payload.is_object() {
-        return bad_request("payload must be a JSON object: the fields this layer sets".to_string());
+        return bad_request(
+            "payload must be a JSON object: the fields this layer sets".to_string(),
+        );
     }
     // A node would refuse every call under a security context it cannot read.
     let contexts = match (&place.config_type, &place.scope) {

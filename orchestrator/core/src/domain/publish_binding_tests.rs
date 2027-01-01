@@ -87,7 +87,11 @@ fn a_registry_with_a_scheme_credentials_a_path_tail_or_capitals_is_refused() {
             "{registry:?}: {refused:?}"
         );
     }
-    for registry in ["registry.example", "ghcr.io/100monkeys-ai", "localhost:5000/ci"] {
+    for registry in [
+        "registry.example",
+        "ghcr.io/100monkeys-ai",
+        "localhost:5000/ci",
+    ] {
         let mut s = spec();
         s.registry = registry.to_string();
         validate_publish_binding(&s).unwrap_or_else(|e| panic!("{registry}: {e}"));

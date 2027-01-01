@@ -200,10 +200,7 @@ impl ScheduleService {
     }
 
     /// The suspension of the schedule's workspace now.
-    async fn suspension(
-        &self,
-        schedule: &Schedule,
-    ) -> Result<Option<Suspension>, RepositoryError> {
+    async fn suspension(&self, schedule: &Schedule) -> Result<Option<Suspension>, RepositoryError> {
         match self.suspensions.get() {
             Some(suspensions) => suspensions.of(&schedule.tenant_id).await,
             None => Ok(None),

@@ -46,6 +46,7 @@ use aegis_orchestrator_core::domain::step_log::{LiveOutput, LogStream, StepPhase
 use aegis_orchestrator_core::domain::step_output::{KeptOutput, StreamCapture};
 
 use crate::commands::edge::{grpc, pinned_keys};
+use aegis_orchestrator_core::domain::edge_spoke::SSH_HOST_RUN;
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     edge_command::Command as InCmd, edge_event::Event as OutEv,
     node_cluster_service_client::NodeClusterServiceClient, CancelCommand, CommandProgressEvent,
@@ -55,7 +56,6 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
 use aegis_orchestrator_core::infrastructure::edge::command_seal::{
     ReplayGuard, USED_COMMANDS_FILE,
 };
-use aegis_orchestrator_core::domain::edge_spoke::SSH_HOST_RUN;
 use aegis_orchestrator_core::infrastructure::edge::runs_orders::EDGE_RUN_TOOL;
 
 /// Tool-name prefixes that are routed to a local builtin on the edge daemon
@@ -1140,7 +1140,10 @@ async fn ssh_host_run(
             "ssh.host.run: this edge's configuration does not declare the ssh-hub capability",
         );
     }
-    let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or_default();
+    let tool = args
+        .get("tool")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     if !runs(tool) {
         return error_result(
             "tool_not_found",
@@ -2792,12 +2795,13 @@ mod tests {
         ] {
             let mut inv = probe_command("36300000-0000-0000-0000-000000000001", None);
             inv.tool_name = tool.into();
-            inv.args =
-                aegis_orchestrator_core::application::edge::json_value_to_prost_struct(match runs {
+            inv.args = aegis_orchestrator_core::application::edge::json_value_to_prost_struct(
+                match runs {
                     Some(runs) => serde_json::json!({ "tool": runs }),
                     None => serde_json::json!({}),
-                })
-                .ok();
+                },
+            )
+            .ok();
             assert_eq!(stops_midway(&inv), stops, "{tool} {runs:?}");
         }
     }
@@ -3473,9 +3477,7 @@ mod tests {
     fn a_stream_that_soon_ends_does_not_start_the_delays_afresh() {
         let mut delays = default_delays();
         let short = STEADY_STREAM - Duration::from_secs(1);
-        let waited: Vec<u64> = (0..5)
-            .map(|_| delays.after(short, 0.0).as_secs())
-            .collect();
+        let waited: Vec<u64> = (0..5).map(|_| delays.after(short, 0.0).as_secs()).collect();
         assert_eq!(waited, [1, 2, 5, 15, 60]);
     }
 

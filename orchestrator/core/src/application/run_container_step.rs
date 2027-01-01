@@ -988,7 +988,10 @@ impl crate::domain::cache_pool::CachePools for RecordedCachePools {
             let own = CachePool::named(UNRECORDED_WORKLOAD_POOL);
             return Ok(RunPools::new(own, None));
         }
-        Ok(RunPools::of_run(&execution.input, execution.workload_initiator.as_ref()))
+        Ok(RunPools::of_run(
+            &execution.input,
+            execution.workload_initiator.as_ref(),
+        ))
     }
 }
 
@@ -6238,7 +6241,12 @@ spec:
         let respelled = format!("secret:kv/users/{PERSON}//secrets/cloudflare/zaru");
         // The tenant, what it names, the environment entered, the refusal.
         for (tenant, login, entered, refusal) in [
-            (TEAM, "secret:kv/secrets/cloudflare/zaru", None, Some(SCOPED)),
+            (
+                TEAM,
+                "secret:kv/secrets/cloudflare/zaru",
+                None,
+                Some(SCOPED),
+            ),
             (TEAM, in_full.as_str(), None, Some(SCOPED)),
             (PERSON, persons.as_str(), None, Some(SCOPED)),
             (PERSON, respelled.as_str(), None, Some("none empty")),
@@ -6309,9 +6317,7 @@ spec:
             let what = format!("{tenant}, proposed {proposed}");
             if !proposed {
                 let state = StateName::new("BUILD").unwrap();
-                let of_a_service = uc
-                    .may_use(&tenant, uuid::Uuid::nil(), &state, LOGIN)
-                    .await;
+                let of_a_service = uc.may_use(&tenant, uuid::Uuid::nil(), &state, LOGIN).await;
                 match (refusal, of_a_service) {
                     (Some(refusal), Err(said)) => assert!(said.contains(refusal), "{said}"),
                     (None, Ok(())) => {}
@@ -7843,8 +7849,14 @@ spec:
             matches!(&step, Err(RunContainerStepError::Refused(why)) if why == RUN_HAS_ENDED),
             "{step:?}"
         );
-        assert!(!runner.runs(ExecutionId(ended)), "its container is still there");
-        assert!(runner.runs(ExecutionId(other)), "another run's step was ended");
+        assert!(
+            !runner.runs(ExecutionId(ended)),
+            "its container is still there"
+        );
+        assert!(
+            runner.runs(ExecutionId(other)),
+            "another run's step was ended"
+        );
         assert_eq!(runner.starts(), 2, "the step was tried again");
         others.abort();
     }
@@ -7860,7 +7872,10 @@ spec:
             run: uuid::Uuid,
             volume: VolumeId,
         ) -> anyhow::Result<Option<String>> {
-            let owned = self.0.iter().any(|(of, held)| *of == run && *held == volume);
+            let owned = self
+                .0
+                .iter()
+                .any(|(of, held)| *of == run && *held == volume);
             Ok(owned.then(|| format!("/aegis/volumes/{run}")))
         }
     }
@@ -7881,7 +7896,10 @@ spec:
         let ended_volume = VolumeId(uuid::Uuid::new_v4());
         let other_volume = VolumeId(uuid::Uuid::new_v4());
         use_case.set_run_volumes(
-            Arc::new(VolumeOfEachRun(vec![(ended, ended_volume), (other, other_volume)])),
+            Arc::new(VolumeOfEachRun(vec![
+                (ended, ended_volume),
+                (other, other_volume),
+            ])),
             registry.clone(),
         );
         let step_of = |run: uuid::Uuid, volume: VolumeId| {
@@ -7910,8 +7928,14 @@ spec:
         tokio::time::timeout(limit, both_run)
             .await
             .expect("both steps start");
-        assert!(registry.lookup(ended_volume).is_some(), "held while it runs");
-        assert!(registry.lookup(other_volume).is_some(), "held while it runs");
+        assert!(
+            registry.lookup(ended_volume).is_some(),
+            "held while it runs"
+        );
+        assert!(
+            registry.lookup(other_volume).is_some(),
+            "held while it runs"
+        );
 
         assert_eq!(use_case.end_run(ended).await, 1, "its step in progress");
         let step = tokio::time::timeout(limit, step).await;
@@ -7930,12 +7954,19 @@ spec:
             "another run's registration went with the ended run's"
         );
         assert_eq!(registry.count(), 1, "only the running step holds one");
-        assert!(runner.runs(ExecutionId(other)), "another run's step was ended");
+        assert!(
+            runner.runs(ExecutionId(other)),
+            "another run's step was ended"
+        );
 
         // The second step's caller goes away.
         others.abort();
         let _ = others.await;
-        assert_eq!(registry.count(), 0, "a caller that went away left its registration");
+        assert_eq!(
+            registry.count(),
+            0,
+            "a caller that went away left its registration"
+        );
     }
 
     /// A step the worker still asks for after its run has ended starts no

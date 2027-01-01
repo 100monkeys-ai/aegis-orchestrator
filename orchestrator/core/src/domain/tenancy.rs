@@ -447,12 +447,14 @@ mod plan_quota_tests {
     #[test]
     fn the_next_plan_is_read_from_the_quotas_themselves() {
         let runs = |tier| u64::from(TenantQuotas::for_tier(&tier).max_concurrent_executions);
-        let next = |limit, team| {
-            reached(TenantQuotaKind::ConcurrentExecutions, limit, team).next_plan()
-        };
+        let next =
+            |limit, team| reached(TenantQuotaKind::ConcurrentExecutions, limit, team).next_plan();
         let free = runs(TenantTier::Free);
         assert_eq!(next(free, false), Some(("Pro", runs(TenantTier::Pro))));
-        assert_eq!(next(free, true), Some(("Business", runs(TenantTier::Business))));
+        assert_eq!(
+            next(free, true),
+            Some(("Business", runs(TenantTier::Business)))
+        );
         assert_eq!(next(runs(TenantTier::Enterprise), false), None);
     }
 

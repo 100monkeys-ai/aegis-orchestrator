@@ -388,7 +388,11 @@ mod tests {
         );
         for resources in [
             policy("notification_policy", whole, whole),
-            policy("notification_policy", "down", "x((platform.alert_receiver))"),
+            policy(
+                "notification_policy",
+                "down",
+                "x((platform.alert_receiver))",
+            ),
             policy("label", "down", whole),
             vec![json!({ "id": "f", "kind": "file", "path": "/a", "content": whole })],
         ] {

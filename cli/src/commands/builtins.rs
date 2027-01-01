@@ -3821,7 +3821,10 @@ mod tests {
             "",
         ] {
             let (code, npm) = run_pages_deploy_script(version);
-            assert_eq!(npm, None, "npm was started for the wrangler version {version:?}");
+            assert_eq!(
+                npm, None,
+                "npm was started for the wrangler version {version:?}"
+            );
             assert_eq!(
                 code,
                 Some(2),

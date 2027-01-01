@@ -115,11 +115,7 @@ pub(super) fn failed(diff: impl Into<String>) -> Report {
         changes: Vec::new(),
     }
 }
-pub(super) fn failed_at(
-    step: &'static str,
-    code: Option<i32>,
-    diff: impl Into<String>,
-) -> Report {
+pub(super) fn failed_at(step: &'static str, code: Option<i32>, diff: impl Into<String>) -> Report {
     Report {
         at: Some(FailedAt { step, code }),
         ..failed(diff)

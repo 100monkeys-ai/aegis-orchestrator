@@ -1093,9 +1093,8 @@ mod tests {
                 .map(|w| w.limit)
                 .unwrap()
         };
-        let next = |tenant: &str, limit| {
-            refused(tenant, Some(RateLimitBucket::Hourly), limit).next_plan()
-        };
+        let next =
+            |tenant: &str, limit| refused(tenant, Some(RateLimitBucket::Hourly), limit).next_plan();
         let (free, pro) = (hourly(&ZaruTier::Free), hourly(&ZaruTier::Pro));
         let (business, enterprise) = (hourly(&ZaruTier::Business), hourly(&ZaruTier::Enterprise));
         assert_eq!(next(own, free), Some(("Pro", pro)));

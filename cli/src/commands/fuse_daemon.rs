@@ -1190,7 +1190,10 @@ mod tests {
         let ending = service.clone();
         let unmount =
             runtime.spawn(async move { ending.unmount(unmount_request(ONE_STEP, VOLUME)).await });
-        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        assert!(
+            kernel.holds_a_call(REACHES_THE_KERNEL),
+            "the unmount never reached the kernel"
+        );
         let answered = a_read_is_answered(&runtime);
         kernel.release();
         let unmounted = runtime
@@ -1202,7 +1205,10 @@ mod tests {
 
         assert!(answered, "a read on the other mount waited for the unmount");
         assert!(unmounted);
-        assert_eq!(mounted_keys(&runtime, &service), vec![mount_key(OTHER_STEP, VOLUME)]);
+        assert_eq!(
+            mounted_keys(&runtime, &service),
+            vec![mount_key(OTHER_STEP, VOLUME)]
+        );
     }
 
     /// The same for the call that takes down every mount of a volume, which
@@ -1227,7 +1233,10 @@ mod tests {
         let ending = service.clone();
         let unmount =
             runtime.spawn(async move { ending.unmount(unmount_request("", VOLUME)).await });
-        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        assert!(
+            kernel.holds_a_call(REACHES_THE_KERNEL),
+            "the unmount never reached the kernel"
+        );
         let answered = a_read_is_answered(&runtime);
         kernel.release();
         let unmounted = runtime
@@ -1239,7 +1248,10 @@ mod tests {
 
         assert!(answered, "a read on the other mount waited for the unmount");
         assert!(unmounted);
-        assert_eq!(mounted_keys(&runtime, &service), vec![mount_key(OTHER_STEP, OTHER_VOLUME)]);
+        assert_eq!(
+            mounted_keys(&runtime, &service),
+            vec![mount_key(OTHER_STEP, OTHER_VOLUME)]
+        );
     }
 
     /// The same for the making of a mount: the kernel mount was made on a
@@ -1258,7 +1270,10 @@ mod tests {
         let starting = service.clone();
         let mount =
             runtime.spawn(async move { starting.mount(mount_request(ONE_STEP, VOLUME)).await });
-        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the mount never reached the kernel");
+        assert!(
+            kernel.holds_a_call(REACHES_THE_KERNEL),
+            "the mount never reached the kernel"
+        );
         let answered = a_read_is_answered(&runtime);
         kernel.release();
         let mountpoint = runtime
@@ -1300,7 +1315,10 @@ mod tests {
         let ending = service.clone();
         let unmount =
             runtime.spawn(async move { ending.unmount(unmount_request(ONE_STEP, VOLUME)).await });
-        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        assert!(
+            kernel.holds_a_call(REACHES_THE_KERNEL),
+            "the unmount never reached the kernel"
+        );
         let reaped =
             reap_orphaned_mount_dirs(prefix.path(), &HashSet::new(), &service.mounts_in_progress);
         kernel.release();
@@ -1309,7 +1327,10 @@ mod tests {
             .expect("the unmount's task")
             .expect("the unmount");
 
-        assert!(reaped.is_empty(), "reaped a mount being taken down: {reaped:?}");
+        assert!(
+            reaped.is_empty(),
+            "reaped a mount being taken down: {reaped:?}"
+        );
         assert!(!mountpoint.exists(), "the unmount removes the directory");
     }
 }

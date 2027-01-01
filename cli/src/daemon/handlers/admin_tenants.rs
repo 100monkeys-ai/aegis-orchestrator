@@ -146,7 +146,8 @@ pub(crate) fn routes(state: &AppState) -> Router {
             tenants: PostgresTenantRepository::new(pool.clone()),
             billing: billing.clone(),
             person_tiers: person_tiers.clone(),
-        }) as Arc<dyn TenantRegistry>),
+        })
+            as Arc<dyn TenantRegistry>),
         _ => None,
     };
     let uses = state.db_pool.as_ref().map(|pool| {

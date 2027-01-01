@@ -103,7 +103,13 @@ fn a_bad_registration_is_refused_with_every_problem() {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
     // Each names the place, and none what stands there.
-    for held in ["Bad Name", "route53", "waf_rule", "github.create", "Bad-Kind"] {
+    for held in [
+        "Bad Name",
+        "route53",
+        "waf_rule",
+        "github.create",
+        "Bad-Kind",
+    ] {
         assert!(!p.iter().any(|x| x.contains(held)), "{held}: {p:?}");
     }
     let empty: ProviderRegistrationSpec =
@@ -291,11 +297,21 @@ fn what_differs_in_an_object_is_named_and_no_value_told() {
         "header": { "Host": ["old-host"] },
     });
     let found = converge.found(Some(&have));
-    let mut names: Vec<&str> = found.changes.iter().filter_map(|c| c["name"].as_str()).collect();
+    let mut names: Vec<&str> = found
+        .changes
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
     names.sort_unstable();
     assert_eq!(
         names,
-        ["color", "data.ca", "data.db_password", "data.port", "header.Host"]
+        [
+            "color",
+            "data.ca",
+            "data.db_password",
+            "data.port",
+            "header.Host"
+        ]
     );
     assert_eq!(
         found.changes[0],
@@ -303,11 +319,22 @@ fn what_differs_in_an_object_is_named_and_no_value_told() {
     );
     assert_eq!(found.equal, ["same"]);
     let told = json!(found.changes).to_string();
-    for kept in ["kept back", "old-", "new-one", "PRIVATE", "blue", "red", "80"] {
+    for kept in [
+        "kept back",
+        "old-",
+        "new-one",
+        "PRIVATE",
+        "blue",
+        "red",
+        "80",
+    ] {
         assert!(!told.contains(kept), "{told}");
     }
     let added = converge.found(None);
-    assert_eq!(added.changes, [json!({ "what": "object", "change": "added" })]);
+    assert_eq!(
+        added.changes,
+        [json!({ "what": "object", "change": "added" })]
+    );
 }
 
 /// The provider's generated code answers the fields that differ; what is told

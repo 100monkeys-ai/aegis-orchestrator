@@ -23,8 +23,7 @@ fn mail() -> InvitationMail {
 }
 
 fn mailer_to(web: &mockito::Server) -> Arc<dyn InvitationMailer> {
-    mailer(Some(web.url()), Some("example".to_string()))
-        .expect("a node that knows its web client")
+    mailer(Some(web.url()), Some("example".to_string())).expect("a node that knows its web client")
 }
 
 #[tokio::test]

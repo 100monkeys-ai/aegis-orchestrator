@@ -357,7 +357,13 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     assert_eq!(body, json!([]));
     assert_eq!(*registry.reads.lock(), 2);
 
-    for query in ["limit=0", "limit=1001", "limit=-1", "offset=-1", "role=edge"] {
+    for query in [
+        "limit=0",
+        "limit=1001",
+        "limit=-1",
+        "offset=-1",
+        "role=edge",
+    ] {
         let path = format!("{NODES}?{query}");
         let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
         assert_eq!(status, 400, "{query}: {body}");
@@ -365,7 +371,11 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     let path = format!("{NODES}/worker-7");
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(*registry.reads.lock(), 2, "a refused request read the registry");
+    assert_eq!(
+        *registry.reads.lock(),
+        2,
+        "a refused request read the registry"
+    );
 
     let path = format!("{NODES}/{}", uuid::Uuid::new_v4());
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
@@ -423,7 +433,11 @@ async fn every_operator_role_reads_the_runs_on_a_node_and_no_one_else_does() {
         let (status, body) = send(&base, &Method::GET, &bad, &None, Some("admin")).await;
         assert_eq!(status, 400, "{bad}: {body}");
     }
-    assert_eq!(runs.asked.lock().len(), 4, "a refused request read the runs");
+    assert_eq!(
+        runs.asked.lock().len(),
+        4,
+        "a refused request read the runs"
+    );
 
     let base = served(None).await;
     let (status, _) = send(&base, &Method::GET, &path, &None, Some("admin")).await;

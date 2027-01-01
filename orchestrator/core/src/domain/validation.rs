@@ -324,7 +324,11 @@ pub struct ValidationResults {
     /// one is the validator that rejected the output, when one did. An
     /// iteration stored before every result was kept holds only the last, under
     /// `gradient`, and is read with that one.
-    #[serde(default, alias = "gradient", deserialize_with = "one_or_every_gradient")]
+    #[serde(
+        default,
+        alias = "gradient",
+        deserialize_with = "one_or_every_gradient"
+    )]
     pub gradients: Vec<GradientResult>,
     pub consensus: Option<MultiJudgeConsensus>,
     /// Whether a validator stopped the validation with an error, or the
@@ -1368,7 +1372,10 @@ mod tests {
             "Output does not conform to declared schema: at /size: value is not of type \"integer\""
         );
         assert_eq!(result.signals.len(), 1);
-        assert_eq!(result.signals[0].message, "at /size: value is not of type \"integer\"");
+        assert_eq!(
+            result.signals[0].message,
+            "at /size: value is not of type \"integer\""
+        );
     }
 
     #[test]

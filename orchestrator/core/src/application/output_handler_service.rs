@@ -391,7 +391,9 @@ fn header_secret_references(
     let mut from = 0;
     while let Some(open) = text[from..].find(OPEN).map(|i| i + from) {
         let Some(close) = text[open..].find('}').map(|i| i + open) else {
-            return Err(refused!("a webhook header's secret reference is not closed"));
+            return Err(refused!(
+                "a webhook header's secret reference is not closed"
+            ));
         };
         let inner = text[open + OPEN.len()..close].trim();
         let r = crate::domain::workspace_secrets::SecretRef::parse(inner).ok_or_else(|| {

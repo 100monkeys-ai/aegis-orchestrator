@@ -89,9 +89,7 @@ impl ScriptRepository for Scripts {
         name: &str,
     ) -> Result<Option<Script>, RepositoryError> {
         Ok(self
-            .active(|s| {
-                &s.tenant_id == tenant_id && s.created_by == created_by && s.name == name
-            })
+            .active(|s| &s.tenant_id == tenant_id && s.created_by == created_by && s.name == name)
             .pop())
     }
 

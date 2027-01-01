@@ -302,8 +302,15 @@ fn generate(
         }
         (
             "cloudflare",
-            "worker_route" | "worker_domain" | "worker_settings" | "pages_project" | "pages_domain"
-            | "zone_setting" | "d1_database" | "r2_bucket" | "spectrum_application",
+            "worker_route"
+            | "worker_domain"
+            | "worker_settings"
+            | "pages_project"
+            | "pages_domain"
+            | "zone_setting"
+            | "d1_database"
+            | "r2_bucket"
+            | "spectrum_application",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         ("cloudflare", "r2_bucket_lifecycle") => {
             Ok(BucketLifecycle::from_resource(r, spec)?.code(check))
@@ -419,7 +426,10 @@ fn policy_body(r: &Value, mut body: Value, spec: &ProviderStateSpec) -> Result<V
             } }))
         })
         .collect::<Result<Vec<Value>, String>>()?;
-    for (field, words) in [("new_health", POLICY_HEALTH), ("event_source", POLICY_SOURCES)] {
+    for (field, words) in [
+        ("new_health", POLICY_HEALTH),
+        ("event_source", POLICY_SOURCES),
+    ] {
         let known = |l: &Vec<Value>| {
             l.iter()
                 .all(|w| w.as_str().is_some_and(|w| words.contains(&w)))

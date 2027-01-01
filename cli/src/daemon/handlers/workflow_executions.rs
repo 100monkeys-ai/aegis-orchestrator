@@ -468,16 +468,15 @@ pub(crate) fn workflow_log_event_from_payload(
         _ => event_type.clone(),
     };
     // An end at this place was not reported by the run (zaru ITEM-2062).
-    let message = if payload.ends_run()
-        && payload.temporal_sequence_number == ENDED_BY_ENGINE_SEQUENCE
-    {
-        format!(
-            "{}. Recorded after the workflow engine was asked: the run did not report its end",
-            message.trim_end_matches('.')
-        )
-    } else {
-        message
-    };
+    let message =
+        if payload.ends_run() && payload.temporal_sequence_number == ENDED_BY_ENGINE_SEQUENCE {
+            format!(
+                "{}. Recorded after the workflow engine was asked: the run did not report its end",
+                message.trim_end_matches('.')
+            )
+        } else {
+            message
+        };
     let message = if payload.missing_events.is_empty() {
         message
     } else {

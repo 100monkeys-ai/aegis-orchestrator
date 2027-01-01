@@ -4335,11 +4335,7 @@ mod workflow_run_tests {
         assert_eq!(answer["retry_after_seconds"], 1_058_489, "{answer}");
         assert_eq!(answer["resource_type"], "workflow_execution", "{answer}");
         assert_eq!(answer["bucket"], "monthly", "{answer}");
-        assert_eq!(
-            answer["error"],
-            limit.to_string(),
-            "{answer}"
-        );
+        assert_eq!(answer["error"], limit.to_string(), "{answer}");
         assert_eq!(answer["limit"], 100, "{answer}");
         assert!(answer["resets_at"].is_string(), "{answer}");
         assert!(!answer.to_string().contains("u-"), "{answer}");

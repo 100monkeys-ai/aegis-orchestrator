@@ -15,9 +15,7 @@ use aegis_orchestrator_core::domain::git_repo::{
     CloneStrategy, GitRef, GitRepoBinding, GitRepoBindingRepository,
 };
 use aegis_orchestrator_core::domain::repository::VolumeRepository;
-use aegis_orchestrator_core::domain::run_hold::{
-    GitStepLocks, RefreshClaim, RunHoldStore, Taken,
-};
+use aegis_orchestrator_core::domain::run_hold::{GitStepLocks, RefreshClaim, RunHoldStore, Taken};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{
     StorageClass, Volume, VolumeBackend, VolumeOwnership,
@@ -170,7 +168,9 @@ async fn a_second_run_is_refused_on_another_node_and_told_which_run_holds_it() {
         Taken::ByAnother(hold) => {
             assert_eq!(hold.run, first);
             assert_eq!(hold.name.as_deref(), Some(name.as_str()));
-            assert!(hold.named().starts_with(&format!("{name}, run {first}, begun ")));
+            assert!(hold
+                .named()
+                .starts_with(&format!("{name}, run {first}, begun ")));
         }
         taken => panic!("the second run was answered {taken:?}"),
     }

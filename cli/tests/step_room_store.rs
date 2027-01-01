@@ -691,7 +691,10 @@ async fn a_running_run_that_holds_no_room_is_named_once_it_stands_still() {
     let named = PgUnfinishedRuns::new(db.pool.clone());
     let (still, starting) = (db.run().await, db.run().await);
     db.run().await;
-    assert!(named.unfinished().await.unwrap().is_empty(), "all just moved");
+    assert!(
+        named.unfinished().await.unwrap().is_empty(),
+        "all just moved"
+    );
     for (run, status) in [(still, "running"), (starting, "pending")] {
         sqlx::query(
             "UPDATE workflow_executions SET status = $2, \

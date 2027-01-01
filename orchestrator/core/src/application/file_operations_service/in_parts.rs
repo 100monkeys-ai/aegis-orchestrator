@@ -47,7 +47,10 @@ enum Place {
     /// Where the run left it, read as the run.
     Run(RunFile),
     /// The copy kept in its starter's own files, read as that person.
-    Kept { file: Box<OpenedFile>, owner: String },
+    Kept {
+        file: Box<OpenedFile>,
+        owner: String,
+    },
     /// A volume the caller named.
     Volume(InVolume),
 }
@@ -67,8 +70,7 @@ impl InVolume {
     fn no_file(&self) -> FileOperationsError {
         FileOperationsError::NotFound(format!(
             "no file {} in volume {}",
-            self.path,
-            self.volume_id.0
+            self.path, self.volume_id.0
         ))
     }
 }

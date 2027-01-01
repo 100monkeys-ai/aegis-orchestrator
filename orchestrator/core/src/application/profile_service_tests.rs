@@ -994,7 +994,12 @@ async fn a_profile_naming_a_deleted_connection_governs_every_family_of_connectio
     {
         let mut held = h.held.0.lock().unwrap();
         held.retain(|b| b.id != h.b.github.id);
-        let mut added = binding(OWNER, "GitHub, added later", CredentialType::OAuth2, "github");
+        let mut added = binding(
+            OWNER,
+            "GitHub, added later",
+            CredentialType::OAuth2,
+            "github",
+        );
         added.tenant_id = a_team();
         held.push(added);
     }

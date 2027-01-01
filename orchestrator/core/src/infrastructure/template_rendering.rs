@@ -104,7 +104,13 @@ pub fn render_whole<T: Serialize>(
     missing: MissingKey,
     whole: Whole<'_>,
 ) -> Result<String, NotRendered> {
-    render_all(template, data, missing, Some(whole), Instant::now() + MAX_TIME)
+    render_all(
+        template,
+        data,
+        missing,
+        Some(whole),
+        Instant::now() + MAX_TIME,
+    )
 }
 
 #[cfg(test)]

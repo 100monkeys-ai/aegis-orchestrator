@@ -1026,10 +1026,7 @@ impl InnerLoopService {
                     .agent_is_labelled_judge(&tenant_id, parsed_agent_id)
                     .await
                     .map_err(|e| {
-                        anyhow::anyhow!(
-                            "loading agent {} for its role: {e}",
-                            parsed_agent_id.0
-                        )
+                        anyhow::anyhow!("loading agent {} for its role: {e}", parsed_agent_id.0)
                     })?;
                 let answer_schema = self
                     .tool_invocation_service

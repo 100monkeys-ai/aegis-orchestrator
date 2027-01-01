@@ -75,7 +75,11 @@ impl ExecutionAdoptionRepository for PgExecutionAdoptionRepository {
         for (id, cancel_requested) in rows {
             // The record alone: the adoption writes the run's iterations as
             // it read them, and the steps kept in rows stay in their rows.
-            if let Some(execution) = self.executions.find_record_unscoped(ExecutionId(id)).await? {
+            if let Some(execution) = self
+                .executions
+                .find_record_unscoped(ExecutionId(id))
+                .await?
+            {
                 unfinished.push((execution, cancel_requested));
             }
         }

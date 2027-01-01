@@ -2609,7 +2609,9 @@ mod tests {
         assert!(!said.contains("/aegis/volumes"), "{said}");
         assert_eq!(told(FileOperationsError::Unauthorized), said);
         assert_eq!(
-            file_refusal(missing(), &volume, "/notes.md").refusal().http_status,
+            file_refusal(missing(), &volume, "/notes.md")
+                .refusal()
+                .http_status,
             404
         );
     }

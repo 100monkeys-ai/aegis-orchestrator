@@ -95,15 +95,15 @@ pub mod iam;
 pub mod image_build;
 pub mod left_behind_repository;
 pub mod llm;
+pub mod local_config;
+#[cfg(test)]
+mod local_config_tests;
 pub mod machine_read;
 pub mod matrix;
 pub mod mcp;
 pub mod model_api;
 pub mod network_decision;
 pub mod network_event;
-pub mod local_config;
-#[cfg(test)]
-mod local_config_tests;
 pub mod network_layer;
 pub mod network_policy;
 pub mod node_config;

@@ -613,7 +613,8 @@ mod policy_tests {
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(run_bootstrap(plan, &policy, OutputFormat::Text, token)).map(|_| ())
+        rt.block_on(run_bootstrap(plan, &policy, OutputFormat::Text, token))
+            .map(|_| ())
     }
 
     #[test]

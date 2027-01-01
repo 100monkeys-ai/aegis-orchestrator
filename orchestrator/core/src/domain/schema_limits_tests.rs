@@ -94,7 +94,10 @@ fn a_tree_is_checked_to_its_last_level() {
     };
     // The place and what belongs there, not what stands there.
     assert!(why.starts_with("at /folders/0/folders/0/"), "{why}");
-    assert!(why.ends_with("/name: value is not of type \"string\""), "{why}");
+    assert!(
+        why.ends_with("/name: value is not of type \"string\""),
+        "{why}"
+    );
 }
 
 /// Several branches name the whole, and a value goes down only one of them.
@@ -313,7 +316,10 @@ fn many_mismatches_are_told_in_a_bounded_text() {
         panic!("text is not a number");
     };
     assert_eq!(why.matches("is not of type").count(), 20, "{why}");
-    assert!(why.starts_with("at /0: value is not of type \"integer\"; at /1: "), "{why}");
+    assert!(
+        why.starts_with("at /0: value is not of type \"integer\"; at /1: "),
+        "{why}"
+    );
     assert!(why.ends_with("; and more"), "{why}");
 
     let long = json!("é".repeat(1024 * 1024));

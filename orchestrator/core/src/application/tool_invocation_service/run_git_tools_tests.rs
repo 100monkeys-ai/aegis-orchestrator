@@ -530,11 +530,7 @@ async fn an_execution_below_the_runs_agent_works_on_the_runs_repository() {
     let third = below(&second);
     let calling = [("a child", second.id), ("a child's child", third.id)];
     harness.service.execution_service = Arc::new(Executions {
-        given: HashMap::from([
-            (first.id, first),
-            (second.id, second),
-            (third.id, third),
-        ]),
+        given: HashMap::from([(first.id, first), (second.id, second), (third.id, third)]),
         started: std::sync::OnceLock::new(),
     });
     for (who, id) in calling {
@@ -1284,8 +1280,8 @@ async fn recording_engine(socket: &Path) -> Asked {
     use axum::http::{Method, StatusCode, Uri};
     let asked: Asked = Arc::default();
     let kept = asked.clone();
-    let app = axum::Router::new().fallback(
-        move |method: Method, uri: Uri, body: axum::body::Bytes| {
+    let app =
+        axum::Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
             let kept = kept.clone();
             async move {
                 let path = uri.path().to_string();
@@ -1314,8 +1310,7 @@ async fn recording_engine(socket: &Path) -> Asked {
                     )
                 }
             }
-        },
-    );
+        });
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
     asked

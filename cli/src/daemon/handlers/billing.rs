@@ -2343,7 +2343,10 @@ async fn charged_for_the_change(
     if newest.is_none() || newest == newest_before {
         return Ok(Charged::default());
     }
-    let Some(invoice) = changed.latest_invoice.and_then(|invoice| invoice.into_object()) else {
+    let Some(invoice) = changed
+        .latest_invoice
+        .and_then(|invoice| invoice.into_object())
+    else {
         warn!("Stripe named the invoice of a change and did not send it");
         return Ok(Charged {
             invoice: newest,

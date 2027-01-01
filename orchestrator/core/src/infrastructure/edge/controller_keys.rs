@@ -182,7 +182,10 @@ mod tests {
         let mut published = issuer.published_jwks(1_800_000_000).await.unwrap();
         let (keys, source) = relay(Some(serde_json::to_vec(&published).unwrap()));
         let statement = published["aegis_key_statement"].take();
-        assert_eq!(keys.statement().await.unwrap().as_deref(), statement.as_str());
+        assert_eq!(
+            keys.statement().await.unwrap().as_deref(),
+            statement.as_str()
+        );
         let document: serde_json::Value =
             serde_json::from_str(&keys.document().await.unwrap()).unwrap();
         assert_eq!(

@@ -58,8 +58,9 @@ pub fn named_text(named: &str, bytes: Vec<u8>) -> Result<String, String> {
             bytes.len()
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| format!("'{named}' of the run's tree is not UTF-8 text, as content_from needs"))
+    String::from_utf8(bytes).map_err(|_| {
+        format!("'{named}' of the run's tree is not UTF-8 text, as content_from needs")
+    })
 }
 
 /// `written` with each `content_from` replaced by `content`, the text

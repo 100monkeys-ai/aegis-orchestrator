@@ -1718,7 +1718,10 @@ async fn enroll_replaces_tenant_id_on_reenroll_idempotently() {
     let node_id_2 = read_persisted_node_id(tmp.path());
     assert_ne!(node_id_2, node_id_1, "another tenant, another node id");
     let wire = stub.snapshot();
-    assert_eq!(wire.last_attest_node_id.as_deref(), Some(node_id_2.as_str()));
+    assert_eq!(
+        wire.last_attest_node_id.as_deref(),
+        Some(node_id_2.as_str())
+    );
     assert_eq!(
         wire.last_challenge_node_id.as_deref(),
         Some(node_id_2.as_str())
