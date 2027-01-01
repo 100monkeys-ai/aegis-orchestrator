@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::application::edge::fleet::answered_output::AnsweredOutput;
 use crate::application::edge::fleet::dispatcher::FleetInvocation;
 use crate::application::edge::fleet::resolver::ResolvedHost;
 use crate::application::edge::fleet::{EdgeFleetResolver, FleetDispatcher, FleetEvent};
@@ -155,6 +156,13 @@ pub struct HostRun {
     /// hub, over SSH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// What a command wrote to stdout, where it wrote something. Another tool
+    /// tells its result in `report`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// What a command wrote to stderr, where it wrote something.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 /// The outcome of a hub operation over spokes: each host's result, in the
@@ -2265,7 +2273,10 @@ impl HostStateService {
 
     /// Run `tool` with `args` on the edges `target` names, under `context`,
     /// one at a time (stopping at the first failure) or in parallel, for
-    /// `principal`. Each edge's structured result comes back as its report.
+    /// `principal`. Each edge's structured result comes back as its report,
+    /// and what a command printed as its stdout and stderr: bounded, and
+    /// without the secrets of the call. A command whose secrets no host would
+    /// be sent is refused before any host is asked.
     /// A command or a checkout on a host whose own edge is away goes through
     /// the host's live hub, after the others and one host at a time, and its
     /// record names the hub (ADR-157 clause 29).
@@ -2289,6 +2300,9 @@ impl HostStateService {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
         let secrets = errors_told::step_secrets(&args);
+        let hosts = reach.own.len() + reach.through.len();
+        let answered = AnsweredOutput::new(tool, &args, hosts)
+            .map_err(|e| HostStateError::Unavailable(e.to_string()))?;
         let mut run = if reach.own.is_empty() {
             FleetRun {
                 fleet_command_id: FleetCommandId::new(),
@@ -2303,6 +2317,9 @@ impl HostStateService {
         for host in &mut run.hosts {
             let error = host.error.take();
             host.error = error.map(|e| errors_told::without_step_secrets(&e, &secrets));
+            for stream in [&mut host.stdout, &mut host.stderr] {
+                *stream = stream.take().map(|text| answered.stream(&text));
+            }
         }
         for spoke in &reach.through {
             if run.hosts.iter().any(|host| !host.ok) {
@@ -2314,7 +2331,12 @@ impl HostStateService {
             let ran = self
                 .run_through_hub(tenant, spoke, tool, &args, context, APPLY_DEADLINE, principal)
                 .await;
-            run.hosts.push(ran.run);
+            let mut host = ran.run;
+            if tool == "cmd.run" {
+                host.stdout = printed(ran.stdout).map(|text| answered.stream(&text));
+                host.stderr = printed(ran.stderr).map(|text| answered.stream(&text));
+            }
+            run.hosts.push(host);
         }
         let left_out = reach.left_out.into_iter();
         run.skipped.extend(left_out.map(|(id, why)| (id.to_string(), why)));
@@ -2378,8 +2400,9 @@ impl HostStateService {
     /// Run `tool` with `args` on the `resolved` edges of `tenant` under
     /// `failure`, each edge within `deadline`. A daemon's refusal of an
     /// attested call is reported as [`OLD_DAEMON`]. What a host says of its
-    /// failure comes back as it was sent: the caller, who knows the call's
-    /// values, takes them out and cuts it ([`errors_told`]).
+    /// failure, and what a command printed, come back as they were sent: the
+    /// caller, who knows the call's values, takes them out and cuts both
+    /// ([`errors_told`], [`AnsweredOutput`]).
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_fleet_within(
         &self,
@@ -2430,6 +2453,8 @@ impl HostStateService {
                     error_kind,
                     error_message,
                     result,
+                    stdout,
+                    stderr,
                     ..
                 } => {
                     hosts.push(HostRun {
@@ -2437,6 +2462,8 @@ impl HostStateService {
                         ok,
                         // A command has none, whatever its host sends.
                         report: result.filter(|_| tool != "cmd.run"),
+                        stdout: printed(stdout).filter(|_| tool == "cmd.run"),
+                        stderr: printed(stderr).filter(|_| tool == "cmd.run"),
                         error: if ok {
                             None
                         } else {
@@ -2466,6 +2493,11 @@ impl HostStateService {
             skipped,
         })
     }
+}
+
+/// A stream of a command, or none where it wrote nothing to it.
+fn printed(stream: String) -> Option<String> {
+    (!stream.is_empty()).then_some(stream)
 }
 
 /// A host's answer to a facts read: an answer with no groups, or a refusal of
@@ -2583,7 +2615,7 @@ fn host_run_of(row: &HostApply) -> HostRun {
         error: row.error.clone(),
         executor: Some(row.executor.to_string()),
         applied_version: applied.then_some(row.version),
-        route: None,
+        ..HostRun::default()
     }
 }
 
@@ -2952,6 +2984,7 @@ mod tests {
 
     mod error_tests;
     mod hub_tests;
+    mod step_output_tests;
 
     struct World {
         service: HostStateService,
