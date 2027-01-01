@@ -939,14 +939,25 @@ fn left_out(fields: &[&str]) -> serde_json::Value {
     serde_json::json!({ "fields": fields, "needs": OUTPUT_SCOPE })
 }
 
-/// `answer`, a [`run_answer`], as a caller with `scopes` reads it: without
-/// [`OUTPUT_SCOPE`] the output is left out, and `left_out` says so.
-fn run_for(scopes: &ScopeGuard, mut answer: serde_json::Value) -> serde_json::Value {
+/// `answer`, of a run, as a caller with `scopes` reads it: without
+/// [`OUTPUT_SCOPE`] its `fields`, which hold what the run's steps put out, are
+/// left out, and `left_out` says so.
+pub(crate) fn output_for(
+    scopes: &ScopeGuard,
+    mut answer: serde_json::Value,
+    fields: &[&str],
+) -> serde_json::Value {
     if scopes.require(OUTPUT_SCOPE).is_err() {
-        take_out(&mut answer, &RUN_OUTPUT);
-        answer["left_out"] = left_out(&RUN_OUTPUT);
+        take_out(&mut answer, fields);
+        answer["left_out"] = left_out(fields);
     }
     answer
+}
+
+/// `answer`, a [`run_answer`], as a caller with `scopes` reads it
+/// ([`output_for`]).
+fn run_for(scopes: &ScopeGuard, answer: serde_json::Value) -> serde_json::Value {
+    output_for(scopes, answer, &RUN_OUTPUT)
 }
 
 /// The members of the list `of` holds as `field`.

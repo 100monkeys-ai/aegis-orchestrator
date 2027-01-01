@@ -36,6 +36,7 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::volume::{VolumeId, VolumeOwnership};
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
+use crate::daemon::handlers::workflow_executions::output_for;
 use crate::daemon::handlers::{
     is_operator, next_offset_header, tenant_id_from_identity, tenant_id_from_request,
     TENANT_DELEGATION_HEADER,
@@ -327,6 +328,7 @@ pub(crate) async fn get_execution_handler(
         state.execution_repo.as_ref(),
         state.workflow_execution_repo.as_ref(),
         state.workflow_repo.as_ref(),
+        &scope_guard,
         identity,
         delegation,
         workspace,
@@ -433,12 +435,16 @@ pub(crate) async fn execution_status(
 /// `workflow_id`, `workflow_name`, `status` (lower case, as that route
 /// gives it), `current_state`, `started_at`, `last_transition_at` and
 /// `tenant_id`; once the run has ended (completed, failed or cancelled) it
-/// also carries `final_output`, `null` when the run produced none. Neither
-/// found answers 404 "Execution not found".
+/// also carries `final_output`, `null` when the run produced none. That is
+/// what the run's steps put out, so a caller whose `scopes` lack
+/// `workflow:logs` is answered without it, and `left_out` says so
+/// ([`output_for`]). Neither found answers 404 "Execution not found".
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execution_or_workflow_status(
     execution_repo: &dyn ExecutionRepository,
     workflow_execution_repo: &dyn WorkflowExecutionRepository,
     workflow_repo: &dyn WorkflowRepository,
+    scopes: &ScopeGuard,
     identity: Option<&UserIdentity>,
     delegation: Option<&str>,
     workspace: Option<&TenantId>,
@@ -497,6 +503,7 @@ pub(crate) async fn execution_or_workflow_status(
         ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
     ) {
         body["final_output"] = run.final_output.unwrap_or(serde_json::Value::Null);
+        body = output_for(scopes, body, &["final_output"]);
     }
     (StatusCode::OK, axum::Json(body))
 }
@@ -1196,6 +1203,10 @@ mod workspace_tests;
 #[cfg(test)]
 #[path = "executions_list_status_tests.rs"]
 mod list_status_tests;
+
+#[cfg(test)]
+#[path = "executions_output_scope_tests.rs"]
+mod output_scope_tests;
 
 #[cfg(test)]
 mod file_response_tests {
@@ -1911,7 +1922,7 @@ mod tests {
     // fields the workflow route gives; an agent execution answers
     // `"kind": "agent"`; another tenant's workflow run stays 404.
 
-    use super::execution_or_workflow_status;
+    use super::{execution_or_workflow_status, ScopeGuard};
     use aegis_orchestrator_core::domain::execution::ExecutionStatus;
     use aegis_orchestrator_core::domain::repository::{
         WorkflowExecutionRepository, WorkflowRepository,
@@ -1944,6 +1955,7 @@ mod tests {
 
     async fn both_kinds_route(
         State(repos): State<BothKinds>,
+        scope_guard: ScopeGuard,
         identity: Option<Extension<UserIdentity>>,
         headers: HeaderMap,
         Path(execution_id): Path<Uuid>,
@@ -1955,6 +1967,7 @@ mod tests {
             repos.executions.as_ref(),
             repos.workflow_executions.as_ref(),
             repos.workflows.as_ref(),
+            &scope_guard,
             identity.as_ref().map(|identity| &identity.0),
             delegation,
             None,
@@ -1972,9 +1985,10 @@ mod tests {
         let router = Router::new()
             .route("/v1/executions/{execution_id}", get(both_kinds_route))
             .with_state(repos);
+        let scopes = "execution:read workflow:logs";
         let base = serve(
             router,
-            Some(identity_provider(&[("caller", caller, SCOPES)])),
+            Some(identity_provider(&[("caller", caller, scopes)])),
             None,
         )
         .await;
