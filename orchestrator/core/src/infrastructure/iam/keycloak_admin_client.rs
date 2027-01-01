@@ -940,8 +940,21 @@ impl KeycloakAdminClient {
         &self,
         realm: &str,
     ) -> Result<Vec<KeycloakUser>, KeycloakAdminError> {
+        self.realm_users_page(realm, 0, 1000).await
+    }
+
+    /// `max` of a realm's users from `first` on, in Keycloak's order.
+    pub async fn realm_users_page(
+        &self,
+        realm: &str,
+        first: i64,
+        max: i64,
+    ) -> Result<Vec<KeycloakUser>, KeycloakAdminError> {
         let token = self.get_admin_token().await?;
-        let url = format!("{}/admin/realms/{}/users?max=1000", self.config.host, realm);
+        let url = format!(
+            "{}/admin/realms/{}/users?first={first}&max={max}",
+            self.config.host, realm
+        );
 
         let resp = self.http.get(&url).bearer_auth(&token).send().await?;
 

@@ -71,7 +71,7 @@ fn tier_to_str(tier: &TenantTier) -> &'static str {
     }
 }
 
-fn parse_tier(s: &str) -> Result<TenantTier, RepositoryError> {
+pub(super) fn parse_tier(s: &str) -> Result<TenantTier, RepositoryError> {
     match s {
         "free" => Ok(TenantTier::Free),
         "pro" => Ok(TenantTier::Pro),

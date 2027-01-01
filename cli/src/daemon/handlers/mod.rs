@@ -15,6 +15,9 @@ mod admin_nodes_tests;
 pub(crate) mod admin_security_contexts;
 #[cfg(test)]
 mod admin_security_contexts_tests;
+pub(crate) mod admin_tenant_use;
+#[cfg(test)]
+mod admin_tenant_use_tests;
 pub(crate) mod admin_tenant_work;
 pub(crate) mod admin_tenants;
 #[cfg(test)]

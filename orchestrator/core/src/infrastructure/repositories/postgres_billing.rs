@@ -132,7 +132,7 @@ impl PostgresBillingRepository {
     }
 }
 
-fn parse_tier(s: &str) -> TenantTier {
+pub(super) fn parse_tier(s: &str) -> TenantTier {
     match s {
         "free" => TenantTier::Free,
         "pro" => TenantTier::Pro,

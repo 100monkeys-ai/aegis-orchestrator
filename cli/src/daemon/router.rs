@@ -1095,7 +1095,14 @@ mod tests {
             "the tenants are not routed"
         );
         let routes = include_str!("handlers/admin_tenants.rs");
-        for route in ["suspend", "resume"] {
+        for route in [
+            "suspend",
+            "resume",
+            "storage",
+            "users",
+            "agents",
+            "executions",
+        ] {
             let path = format!("\"/v1/admin/tenants/{{slug}}/{route}\"");
             assert!(routes.contains(&path), "{path} is not routed");
         }

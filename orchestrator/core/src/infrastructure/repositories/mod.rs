@@ -94,6 +94,7 @@ pub mod postgres_team_ownership;
 pub mod postgres_team_plan_end;
 pub mod postgres_team_plan_grant;
 pub mod postgres_tenant;
+pub mod postgres_tenant_use;
 pub mod postgres_tool_approval;
 pub mod postgres_vault_audit;
 pub mod postgres_vault_delete_queue;

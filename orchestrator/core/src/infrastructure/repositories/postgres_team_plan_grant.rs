@@ -82,6 +82,24 @@ pub(super) async fn plan_held(
     .transpose()
 }
 
+/// [`plan_held`] for each of `tenants` that holds one, in one read.
+pub(super) async fn plans_held(
+    pool: &PgPool,
+    tenants: &[String],
+) -> Result<Vec<GivenPlan>, RepositoryError> {
+    sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM team_plan_grants \
+         WHERE tenant_id = ANY($1) AND ended_at IS NULL AND until_date >= $2"
+    ))
+    .bind(tenants)
+    .bind(Utc::now().date_naive())
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(from_row)
+    .collect()
+}
+
 /// The plan of `tenant` that is not closed, whether or not its day has
 /// passed. One act on a team's plans at a time: the next one waits here.
 async fn open_plan(

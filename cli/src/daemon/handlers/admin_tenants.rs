@@ -5,17 +5,20 @@
 //!
 //! - `GET /v1/admin/tenants?limit=&offset=` answers a JSON array of the
 //!   tenants that are not deleted, in the order of their slugs: `slug`,
-//!   `display_name`, `status`, `kind`, `created_at`, `updated_at`. `limit` is
+//!   `display_name`, `status`, `kind`, `created_at`, `updated_at`, and the
+//!   `tier` and the use [`super::admin_tenant_use`] reads. `limit` is
 //!   [`DEFAULT_LIMIT`] unless given and at most [`MAX_LIMIT`]; `offset` is at
 //!   most [`MAX_OFFSET`].
-//! - `GET /v1/admin/tenants/{slug}` answers one tenant so, with the `tier` it
-//!   is held to now and that tier's limits: `max_concurrent_executions`,
+//! - `GET /v1/admin/tenants/{slug}` answers one tenant so, with its
+//!   `model_use` and the limits of its tier: `max_concurrent_executions`,
 //!   `max_agents`, `max_storage_gb`, each `null` for the platform's own
 //!   tenants, which have none. 404 for a tenant that is unknown or deleted.
+//! - `GET /v1/admin/tenants/{slug}/storage`, `/users`, `/agents` and
+//!   `/executions` are [`super::admin_tenant_use`]'s.
 //! - A tier is read, never stored here: it comes from what is paid and what
 //!   an operator gave (`/v1/admin/tenants/{slug}/plan`, `handlers::team_plans`),
-//!   and the limits follow from the tier. A tier that cannot be read answers
-//!   500 and no guess.
+//!   and the limits follow from the tier. One tenant whose tier cannot be
+//!   read answers 500 and no guess; the list then answers each `tier` `null`.
 //! - `POST /v1/admin/tenants/{slug}/suspend` `{reason}` closes the tenant:
 //!   nothing acts in it over REST, gRPC or SEAL, nothing starts in it, and
 //!   every unfinished run of it is ended ([`super::admin_tenant_work`]).
@@ -51,8 +54,13 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::{
     PostgresTenantRepository, SuspensionChange,
 };
+use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant_use::PostgresTenantUse;
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 
+use super::admin_tenant_use::{
+    model_use_of, tenant_agents_handler, tenant_executions_handler, tenant_storage_handler,
+    tenant_users_handler, tiers_of, CountedUse, DaemonTenantUse, TenantUse,
+};
 use super::admin_tenant_work::{end_all, DaemonTenantWork, TenantWork};
 use crate::daemon::fault_answer::for_people;
 use crate::daemon::state::AppState;
@@ -125,6 +133,8 @@ pub(crate) struct AdminTenantsState {
     /// `None` when the node has no Postgres pool; every route then answers
     /// 503 to an authorised caller.
     pub(crate) tenants: Option<Arc<dyn TenantRegistry>>,
+    /// What the tenants use; `None` as `tenants` is.
+    pub(crate) uses: Option<Arc<dyn TenantUse>>,
     /// What a suspension ends.
     pub(crate) work: Arc<dyn TenantWork>,
 }
@@ -139,16 +149,40 @@ pub(crate) fn routes(state: &AppState) -> Router {
         }) as Arc<dyn TenantRegistry>),
         _ => None,
     };
+    let uses = state.db_pool.as_ref().map(|pool| {
+        Arc::new(DaemonTenantUse {
+            stored: PostgresTenantUse::new(pool.clone()),
+            volumes: state.user_volume_service.volume_service.clone(),
+            keycloak: state.keycloak_admin.clone(),
+        }) as Arc<dyn TenantUse>
+    });
     let work = Arc::new(DaemonTenantWork {
         state: state.clone(),
     });
-    admin_tenants_router(AdminTenantsState { tenants, work })
+    admin_tenants_router(AdminTenantsState {
+        tenants,
+        uses,
+        work,
+    })
 }
 
 pub(crate) fn admin_tenants_router(state: AdminTenantsState) -> Router {
     Router::new()
         .route("/v1/admin/tenants", get(list_tenants_handler))
         .route("/v1/admin/tenants/{slug}", get(read_tenant_handler))
+        .route(
+            "/v1/admin/tenants/{slug}/storage",
+            get(tenant_storage_handler),
+        )
+        .route("/v1/admin/tenants/{slug}/users", get(tenant_users_handler))
+        .route(
+            "/v1/admin/tenants/{slug}/agents",
+            get(tenant_agents_handler),
+        )
+        .route(
+            "/v1/admin/tenants/{slug}/executions",
+            get(tenant_executions_handler),
+        )
         .route(
             "/v1/admin/tenants/{slug}/suspend",
             post(suspend_tenant_handler),
@@ -183,7 +217,7 @@ fn no_database() -> Response {
         .into_response()
 }
 
-fn store_failed(what: &str, error: anyhow::Error) -> Response {
+pub(super) fn store_failed(what: &str, error: anyhow::Error) -> Response {
     tracing::error!(error = %error, what, "Reading the tenants failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -192,8 +226,51 @@ fn store_failed(what: &str, error: anyhow::Error) -> Response {
         .into_response()
 }
 
-fn no_store(body: Value) -> Response {
+pub(super) fn no_store(body: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+/// The limit and the offset a list is asked for, or the refusal.
+#[allow(clippy::result_large_err)]
+pub(super) fn page_of(
+    params: Result<Query<ListParams>, QueryRejection>,
+    default_limit: usize,
+    max_limit: usize,
+) -> Result<(usize, usize), Response> {
+    let params = match params {
+        Ok(Query(params)) => params,
+        Err(rejection) => return Err(bad_request(rejection.body_text())),
+    };
+    let limit = params.limit.unwrap_or(default_limit);
+    if !(1..=max_limit).contains(&limit) {
+        return Err(bad_request(format!("limit must be from 1 to {max_limit}")));
+    }
+    let offset = params.offset.unwrap_or(0);
+    if offset > MAX_OFFSET {
+        return Err(bad_request(format!("offset must be at most {MAX_OFFSET}")));
+    }
+    Ok((limit, offset))
+}
+
+/// The tenant an operator's read names and the stores to read it from, or
+/// the refusal.
+pub(super) async fn tenant_named(
+    state: &AdminTenantsState,
+    identity: Option<&Extension<UserIdentity>>,
+    slug: String,
+) -> Result<(Tenant, Arc<dyn TenantRegistry>, Arc<dyn TenantUse>), Response> {
+    operator_only(identity.map(|Extension(id)| id))?;
+    let Ok(slug) = TenantId::new(slug) else {
+        return Err(bad_request("slug must be a tenant's id".to_string()));
+    };
+    let (Some(tenants), Some(uses)) = (state.tenants.clone(), state.uses.clone()) else {
+        return Err(no_database());
+    };
+    match tenants.one(&slug).await {
+        Ok(Some(tenant)) => Ok((tenant, tenants, uses)),
+        Ok(None) => Err(no_such_tenant()),
+        Err(e) => Err(store_failed("The tenant could not be read.", e)),
+    }
 }
 
 /// Whether the request comes from an operator, or its refusal.
@@ -316,25 +393,30 @@ pub(crate) async fn list_tenants_handler(
     if let Err(refusal) = operator_only(identity.as_ref().map(|Extension(id)| id)) {
         return refusal;
     }
-    let params = match params {
-        Ok(Query(params)) => params,
-        Err(rejection) => return bad_request(rejection.body_text()),
+    let (limit, offset) = match page_of(params, DEFAULT_LIMIT, MAX_LIMIT) {
+        Ok(page) => page,
+        Err(refusal) => return refusal,
     };
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return bad_request(format!("limit must be from 1 to {MAX_LIMIT}"));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset > MAX_OFFSET {
-        return bad_request(format!("offset must be at most {MAX_OFFSET}"));
-    }
-    let Some(tenants) = &state.tenants else {
+    let (Some(tenants), Some(uses)) = (&state.tenants, &state.uses) else {
         return no_database();
     };
-    match tenants.page(limit, offset).await {
-        Ok(page) => no_store(Value::Array(page.iter().map(shown).collect())),
-        Err(e) => store_failed("The tenants could not be read.", e),
-    }
+    let page = match tenants.page(limit, offset).await {
+        Ok(page) => page,
+        Err(e) => return store_failed("The tenants could not be read.", e),
+    };
+    let slugs: Vec<TenantId> = page.iter().map(|tenant| tenant.slug.clone()).collect();
+    let (tiers, used) = tokio::join!(
+        tiers_of(uses.as_ref(), &slugs),
+        CountedUse::read(uses.as_ref(), &slugs)
+    );
+    let rows = page.iter().map(|tenant| {
+        let mut row = shown(tenant);
+        let tier = tiers.as_ref().and_then(|tiers| tiers.get(&tenant.slug));
+        row["tier"] = json!(tier.map(TenantTier::as_keycloak_str));
+        used.show(&tenant.slug, &mut row);
+        row
+    });
+    no_store(Value::Array(rows.collect()))
 }
 
 pub(crate) async fn read_tenant_handler(
@@ -342,26 +424,23 @@ pub(crate) async fn read_tenant_handler(
     identity: Option<Extension<UserIdentity>>,
     Path(slug): Path<String>,
 ) -> Response {
-    if let Err(refusal) = operator_only(identity.as_ref().map(|Extension(id)| id)) {
-        return refusal;
-    }
-    let Ok(slug) = TenantId::new(slug) else {
-        return bad_request("slug must be a tenant's id".to_string());
+    let (tenant, tenants, uses) = match tenant_named(&state, identity.as_ref(), slug).await {
+        Ok(named) => named,
+        Err(refusal) => return refusal,
     };
-    let Some(tenants) = &state.tenants else {
-        return no_database();
-    };
-    let tenant = match tenants.one(&slug).await {
-        Ok(Some(tenant)) => tenant,
-        Ok(None) => return no_such_tenant(),
-        Err(e) => return store_failed("The tenant could not be read.", e),
-    };
-    let tier = match tenants.tier(&slug).await {
+    let tier = match tenants.tier(&tenant.slug).await {
         Ok(tier) => tier,
         Err(e) => return store_failed("The tenant's plan could not be read.", e),
     };
+    let only = [tenant.slug.clone()];
+    let (used, model_use) = tokio::join!(
+        CountedUse::read(uses.as_ref(), &only),
+        model_use_of(uses.as_ref(), &tenant.slug)
+    );
     let mut body = shown(&tenant);
     body["tier"] = json!(tier.as_keycloak_str());
+    used.show(&tenant.slug, &mut body);
+    body["model_use"] = model_use;
     for (name, limit) in limits_of(&tier) {
         body[name] = limit;
     }

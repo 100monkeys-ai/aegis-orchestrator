@@ -10,6 +10,8 @@ use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{json, Value};
 
+use super::admin_tenant_use::TenantUse;
+use super::admin_tenant_use_tests::{model_use, Uses, ACME_AGENTS, ACME_RESERVED, ACME_RUNS};
 use super::admin_tenant_work::{TenantWork, UnfinishedRun};
 use super::admin_tenants::{admin_tenants_router, AdminTenantsState, TenantRegistry};
 use super::test_support::{
@@ -24,7 +26,7 @@ use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::Susp
 
 const TENANTS: &str = "/v1/admin/tenants";
 
-fn tenant(slug: &str, display_name: &str, status: TenantStatus) -> Tenant {
+pub(super) fn tenant(slug: &str, display_name: &str, status: TenantStatus) -> Tenant {
     Tenant {
         slug: TenantId::new(slug).unwrap(),
         display_name: display_name.to_string(),
@@ -39,7 +41,16 @@ fn tenant(slug: &str, display_name: &str, status: TenantStatus) -> Tenant {
 
 /// A tenant as the list answers it.
 fn listed(slug: &str, display_name: &str, status: &str, kind: &str) -> Value {
+    let (tier, runs, agents, reserved) = match slug {
+        "acme" => ("pro", ACME_RUNS, ACME_AGENTS, ACME_RESERVED),
+        "aegis-system" => ("system", 0, 0, 0),
+        _ => ("business", 0, 0, 0),
+    };
     json!({
+        "tier": tier,
+        "current_executions": runs,
+        "current_agents": agents,
+        "storage_reserved_bytes": reserved,
         "slug": slug,
         "display_name": display_name,
         "status": status,
@@ -50,7 +61,7 @@ fn listed(slug: &str, display_name: &str, status: &str, kind: &str) -> Value {
 }
 
 /// Three tenants, in the order of their slugs, and a count of the reads.
-struct Registry {
+pub(super) struct Registry {
     tenants: Vec<Tenant>,
     reads: Mutex<usize>,
     /// Whether a tier cannot be read.
@@ -61,17 +72,30 @@ struct Registry {
 }
 
 impl Registry {
-    fn of_three(tiers_fail: bool) -> Arc<Self> {
-        Arc::new(Self {
-            tenants: vec![
-                tenant("acme", "Acme", TenantStatus::Active),
-                tenant("aegis-system", "AEGIS", TenantStatus::Active),
-                tenant("t-0123", "A team", TenantStatus::Suspended),
-            ],
+    pub(super) fn of_three(tiers_fail: bool) -> Arc<Self> {
+        let tenants = vec![
+            tenant("acme", "Acme", TenantStatus::Active),
+            tenant("aegis-system", "AEGIS", TenantStatus::Active),
+            tenant("t-0123", "A team", TenantStatus::Suspended),
+        ];
+        Arc::new(Self::holding(tenants, tiers_fail))
+    }
+
+    pub(super) fn of(tenants: Vec<Tenant>) -> Arc<Self> {
+        Arc::new(Self::holding(tenants, false))
+    }
+
+    fn holding(tenants: Vec<Tenant>, tiers_fail: bool) -> Self {
+        Self {
+            tenants,
             reads: Mutex::new(0),
             tiers_fail,
             changes: Mutex::new(Vec::new()),
-        })
+        }
+    }
+
+    pub(super) fn reads(&self) -> usize {
+        *self.reads.lock()
     }
 }
 
@@ -171,9 +195,23 @@ async fn served(registry: Option<Arc<Registry>>) -> String {
 }
 
 async fn served_with(registry: Option<Arc<Registry>>, work: Arc<Work>) -> String {
+    let uses = registry.is_some().then(|| Arc::new(Uses::default()));
+    served_over(registry, uses, work).await
+}
+
+pub(super) async fn served_using(registry: Arc<Registry>, uses: Arc<Uses>) -> String {
+    served_over(Some(registry), Some(uses), Arc::new(Work::default())).await
+}
+
+async fn served_over(
+    registry: Option<Arc<Registry>>,
+    uses: Option<Arc<Uses>>,
+    work: Arc<Work>,
+) -> String {
     serve(
         admin_tenants_router(AdminTenantsState {
             tenants: registry.map(|registry| registry as Arc<dyn TenantRegistry>),
+            uses: uses.map(|uses| uses as Arc<dyn TenantUse>),
             work,
         }),
         Some(identity_provider(&[
@@ -214,7 +252,7 @@ async fn every_operator_role_reads_the_tenants_and_no_one_else_does() {
         let (status, body) = send(&base, &Method::GET, &one, &None, Some(role)).await;
         assert_eq!(status, 200, "{role}: {body}");
         let mut acme = listed("acme", "Acme", "active", "enterprise");
-        acme["tier"] = json!("pro");
+        acme["model_use"] = model_use();
         acme["max_concurrent_executions"] = json!(10);
         acme["max_agents"] = json!(50);
         acme["max_storage_gb"] = json!(25.0);
@@ -243,7 +281,7 @@ async fn one_tenant_is_answered_with_its_tier_and_that_tiers_limits() {
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("readonly")).await;
     assert_eq!(status, 200, "{body}");
     let mut team = listed("t-0123", "A team", "suspended", "team");
-    team["tier"] = json!("business");
+    team["model_use"] = model_use();
     team["max_concurrent_executions"] = json!(25);
     team["max_agents"] = json!(200);
     team["max_storage_gb"] = json!(50.0);
@@ -253,7 +291,7 @@ async fn one_tenant_is_answered_with_its_tier_and_that_tiers_limits() {
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 200, "{body}");
     let mut system = listed("aegis-system", "AEGIS", "active", "system");
-    system["tier"] = json!("system");
+    system["model_use"] = model_use();
     system["max_concurrent_executions"] = Value::Null;
     system["max_agents"] = Value::Null;
     system["max_storage_gb"] = Value::Null;
@@ -271,7 +309,7 @@ async fn a_tenant_whose_tier_cannot_be_read_is_not_answered_with_a_guess() {
     assert!(body.get("tier").is_none(), "{body}");
     assert!(body.get("max_agents").is_none(), "{body}");
 
-    // The list holds no tier, so it is still answered.
+    // The list reads its tiers by itself, so it is still answered.
     let (status, body) = send(&base, &Method::GET, TENANTS, &None, Some("admin")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body.as_array().map(Vec::len), Some(3), "{body}");
