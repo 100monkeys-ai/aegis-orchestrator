@@ -348,6 +348,16 @@ fn the_warning_of_an_agents_rule_says_which_runs_ask() {
         );
         assert!(!sentence.contains("every run"), "{sentence}");
     }
+    // A machine has no role in a team, so its apply asks there in any CI run;
+    // a fleet call goes on in one that started by itself.
+    let apply = ruled("aegis.host_state.apply");
+    assert!(
+        apply.contains("any run CI started included, it waits for an owner or an admin"),
+        "{apply}"
+    );
+    assert!(!apply.contains("landed files"), "{apply}");
+    let fleet = ruled("aegis.edge.fleet.invoke");
+    assert!(fleet.contains("landed files"), "{fleet}");
     let other = ruled("aegis.provider_state.apply");
     assert!(other.contains("lets every run of it call"), "{other}");
 }

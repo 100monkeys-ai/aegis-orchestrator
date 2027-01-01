@@ -3059,7 +3059,13 @@ impl ToolInvocationService {
                     _ => None,
                 };
                 let mut run_approval = self
-                    .approval_of_agent_call(tenant_id, execution_id, &tool_name, &args)
+                    .approval_of_agent_call(
+                        tenant_id,
+                        execution_id,
+                        &tool_name,
+                        &args,
+                        tenant_scope.workload.is_some(),
+                    )
                     .await;
                 // An App's connection is the agent's own choice here, and no
                 // registered version consented to it.

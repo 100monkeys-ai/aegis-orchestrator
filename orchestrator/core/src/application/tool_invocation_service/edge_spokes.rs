@@ -150,7 +150,7 @@ const TEAM_EDGE_CHANGE_REFUSED: &str =
 /// admin's (aegis-architecture ITEM-303, as ITEM-16, ITEM-183 and ITEM-213
 /// decided for enrolment, host-state secrets and provider registrations).
 /// Enrolment and bootstrap are checked by `may_enrol_in` as before.
-fn changes_the_edge_estate(tool_name: &str) -> bool {
+pub(super) fn changes_the_edge_estate(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "aegis.edge.host.update"

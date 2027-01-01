@@ -1846,9 +1846,51 @@ async fn who_stored_a_state_is_asked_in_the_team_the_call_names() {
         });
         let run = h
             .service
-            .approval_of_agent_call(&own, h.step_execution, APPLY, &args)
+            .approval_of_agent_call(&own, h.step_execution, APPLY, &args, false)
             .await
             .expect("an agent of a run");
         assert_eq!(run.approval, expected, "{author}");
+    }
+}
+
+/// A machine's unattended change of a host state or a daemon asks where it
+/// acts in a team, also from a session of another workspace, and goes on in a
+/// person's own. A person's release goes on by the same rule.
+#[tokio::test]
+async fn a_machines_unattended_change_of_a_host_asks_in_a_team_only() {
+    use super::super::approval_gate_tests::{STEP_RUN, USER};
+    use crate::domain::workflow::StepApproval;
+    const HOST_APPLY: &str = "aegis.host_state.apply";
+    const RELEASE: &str = "aegis.edge.daemon.release";
+    let (mut h, _states) = gate_in_a_team(crate::domain::team::MembershipRole::Admin).await;
+    let team = h.tenant.clone();
+    let own = TenantId::for_consumer_user(USER).unwrap();
+    let yaml = APPLY_BY_AGENT.replace("aegis.provider_state.apply", "aegis.*");
+    let (workflow, workflows) = stored_workflow(&yaml, &own).await;
+    let runs = stored_run(&workflow, ExecutionId(STEP_RUN), USER, &own).await;
+    h.service = h
+        .service
+        .with_workflow_repository(workflows)
+        .with_workflow_execution_repo(runs);
+    for (tool, in_the_team, by_a_machine, expected) in [
+        (HOST_APPLY, true, true, StepApproval::Ask),
+        (RELEASE, true, true, StepApproval::Ask),
+        (HOST_APPLY, false, true, StepApproval::Unattended),
+        (RELEASE, false, true, StepApproval::Unattended),
+        (RELEASE, true, false, StepApproval::Unattended),
+    ] {
+        let mut args = json!({ "name": "motd" });
+        if in_the_team {
+            args["tenant_id"] = json!(team.as_str());
+        }
+        let run = h
+            .service
+            .approval_of_agent_call(&own, h.step_execution, tool, &args, by_a_machine)
+            .await
+            .expect("an agent of a run");
+        assert_eq!(
+            run.approval, expected,
+            "{tool}, in the team: {in_the_team}, by a machine: {by_a_machine}"
+        );
     }
 }

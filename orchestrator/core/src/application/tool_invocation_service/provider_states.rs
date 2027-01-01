@@ -318,13 +318,17 @@ impl ToolInvocationService {
     /// [`Self::run_approval_of_agent_call`], with `args` read for the version
     /// of a saved state the call applies. The run is one of `tenant`, the
     /// call's session's; the state is the tenant's that `args` names, where
-    /// they name one, as its apply is.
+    /// they name one, as its apply is. `by_a_machine` when the call acts for
+    /// a workload: it holds no role in a team, so what it changes there of
+    /// the team's host states or edge estate goes on only on a manager's yes,
+    /// and its call asks for one whatever started the run.
     pub(super) async fn approval_of_agent_call(
         &self,
         tenant: &TenantId,
         execution_id: crate::domain::execution::ExecutionId,
         tool: &str,
         args: &Value,
+        by_a_machine: bool,
     ) -> Option<RunApproval> {
         let run = self
             .run_approval_of_agent_call(tenant, execution_id, tool)
@@ -336,6 +340,16 @@ impl ToolInvocationService {
             // The dispatch refuses a name that is no tenant's.
             Some(Err(_)) => return Some(run),
         };
+        if by_a_machine
+            && state_tenant.is_team()
+            && (super::host_states::changes_host_states(tool)
+                || super::edge_spokes::changes_the_edge_estate(tool))
+        {
+            return Some(RunApproval {
+                approval: crate::domain::workflow::StepApproval::Ask,
+                ..run
+            });
+        }
         Some(
             self.held_to_who_stored_it(state_tenant, tool, args, run)
                 .await,

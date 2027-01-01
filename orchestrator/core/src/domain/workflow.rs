@@ -1812,7 +1812,7 @@ fn agents_root_calls_wait(workflow: &Workflow, tool: &str) -> Option<&'static st
         return None;
     }
     if is_an_agents_root_call(tool, false) {
-        Some("An agent's call of it asks no one in a person's own workspace. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, started the run, or when CI started it by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); in any other run it waits for an owner or an admin. The agent works from what the run is given, by whoever holds the secret of a webhook that starts it too.")
+        Some("An agent's call of it asks no one in a person's own workspace. In a team's it asks no one when an owner or an admin, or a schedule or a webhook of theirs, started the run; in any other run, any run CI started included, it waits for an owner or an admin. The agent works from what the run is given, by whoever holds the secret of a webhook that starts it too.")
     } else if is_an_agents_root_call(tool, true) {
         Some("An agent's call of it in a run CI started asks no one in a person's own workspace. In a team's it asks no one when CI started that run by itself from landed files (at GitHub and GitLab: a push or a schedule on a protected branch, or on the branch its binding names); in any other CI run it waits for an owner or an admin.")
     } else {

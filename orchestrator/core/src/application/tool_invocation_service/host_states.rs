@@ -31,7 +31,7 @@ const TEAM_HOST_STATE_CHANGE_REFUSED: &str =
 /// ITEM-303 decided for enrolment, host-state secrets, provider
 /// registrations and the edge estate). List, get, validate and plan stay
 /// open to members.
-fn changes_host_states(tool_name: &str) -> bool {
+pub(super) fn changes_host_states(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "aegis.host_state.create"

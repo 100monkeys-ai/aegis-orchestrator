@@ -4849,7 +4849,7 @@ fn carbon_run(event: &str, run_on: &str) -> Value {
 /// A run of a team's workflow, by who or what started it.
 type StartedRun = fn(&TenantId, WorkflowId) -> WorkflowExecution;
 
-/// The runs in which an unattended call asks no one: a manager's, and one CI
+/// The runs in which an unattended step asks no one: a manager's, and one CI
 /// started by itself from landed files.
 const RUNS_THAT_ASK_NO_ONE: [(&str, StartedRun); 2] = [
     ("a manager's run", |team, workflow| {
@@ -5546,12 +5546,17 @@ fn motd_on(node: &str) -> String {
     )
 }
 
-/// Where a version's `unattended` holds, the apply raises no card, so the call
-/// of a machine's run is refused as one that waits for none.
+/// A machine holds no role in a team, so its unattended apply asks the team's
+/// managers also in a run whose steps ask no one: a yes runs it, a no does not.
 #[tokio::test]
-async fn a_machines_unattended_host_state_apply_is_refused_in_a_team() {
-    for (by, run) in RUNS_THAT_ASK_NO_ONE {
-        let (w, team, _gate, machine) = team_with_a_host_state_machine(Some(run)).await;
+async fn a_machines_unattended_host_state_apply_in_a_team_waits_for_a_manager() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    const ANSWERS: [ToolApprovalDecision; 2] =
+        [ToolApprovalDecision::Once, ToolApprovalDecision::Deny];
+    for (at, decision) in [0, 0, 1, 1].into_iter().zip(ANSWERS.into_iter().cycle()) {
+        let (by, run) = RUNS_THAT_ASK_NO_ONE[at];
+        let runs_it = decision == ToolApprovalDecision::Once;
+        let (w, team, gate, machine) = team_with_a_host_state_machine(Some(run)).await;
         let host = edge(&team, &[]);
         w.edges.upsert(&host).await.unwrap();
         let saved = host_state_in_team(
@@ -5563,9 +5568,12 @@ async fn a_machines_unattended_host_state_apply_is_refused_in_a_team() {
         )
         .await;
         assert_eq!(saved["host_state"]["version"], 1, "{saved}");
-        let (guard, seen) = hub(&w, host.node_id, installed);
+        let (guard, seen) = hub(&w, host.node_id, |_, args| {
+            let motd = json!({ "id": "motd", "kind": "file", "status": "changed", "diff": "" });
+            json!({ "check": args["check"], "changed": 1, "failed": 0, "resources": [motd] })
+        });
 
-        let refused = machine_calls_host_state(
+        let held = machine_calls_host_state(
             &w,
             &team,
             machine,
@@ -5573,13 +5581,49 @@ async fn a_machines_unattended_host_state_apply_is_refused_in_a_team() {
             json!({ "name": "motd" }),
         )
         .await;
-        let sentence = refused["error"].as_str().unwrap_or_default();
-        assert!(sentence.contains("owner or an admin"), "{by}: {refused}");
+        answered_by_a_manager(&w, &team, &gate, &held, decision, by).await;
         drop(guard);
-        assert!(
-            seen.await.unwrap().is_empty(),
-            "{by}: sent although refused"
+        assert_eq!(
+            seen.await.unwrap().len(),
+            usize::from(runs_it),
+            "{by}: applied once on a yes, never on a no"
         );
+    }
+}
+
+/// The card of the machine's call that answered `held`, which a plain member
+/// cannot answer, answered with `decision` by `BOB`: a yes runs the call
+/// without a failure, a no leaves it denied.
+async fn answered_by_a_manager(
+    w: &World,
+    team: &TenantId,
+    gate: &crate::application::tool_approval_service::ToolApprovalService,
+    held: &Value,
+    decision: crate::domain::tool_approval::ToolApprovalDecision,
+    by: &str,
+) {
+    use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId, ToolApprovalStatus};
+    assert_eq!(held["status"], "approval_pending", "{by}: {held}");
+    let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
+    let refused = gate
+        .decide(card, team, CAROL, ToolApprovalDecision::Once, &w.service)
+        .await;
+    assert!(
+        refused.is_err(),
+        "{by}: a plain member answered: {refused:?}"
+    );
+    let runs_it = decision == ToolApprovalDecision::Once;
+    let answered = gate
+        .decide(card, team, BOB, decision, &w.service)
+        .await
+        .unwrap();
+    if runs_it {
+        assert_eq!(answered.error, None, "{by}");
+        let result = answered.result.unwrap_or_default();
+        assert_eq!(result["failed_hosts"], 0, "{by}: {result}");
+    } else {
+        assert_eq!(answered.status, ToolApprovalStatus::Denied, "{by}");
+        assert_eq!(answered.result, None, "{by}");
     }
 }
 
@@ -5851,6 +5895,28 @@ async fn machine_calls(
     }
 }
 
+/// A hub of the team's and a host behind it that runs a daemon a release can
+/// replace.
+async fn a_hub_and_its_member(w: &World, team: &TenantId) -> (EdgeDaemon, EdgeDaemon) {
+    let hub_edge = edge(team, &[SSH_HUB_CAPABILITY]);
+    let member = edge(team, &[]);
+    w.edges.upsert(&hub_edge).await.unwrap();
+    w.edges.upsert(&member).await.unwrap();
+    let mut entry = registration("member-1", hub_edge.node_id);
+    entry["daemon"] = json!(member.node_id.to_string());
+    let registered = call_in_team(w, ALICE, team, "aegis.edge.spoke.register", entry).await;
+    assert!(registered.get("error").is_none(), "{registered}");
+    w.host_states
+        .put_secret(
+            team,
+            "ssh/member-1",
+            [("private_key".to_string(), KEY_MARKER.to_string())].into(),
+        )
+        .await
+        .unwrap();
+    (hub_edge, member)
+}
+
 /// A machine of the team has no role in it. Its daemon release waits for a
 /// card the team's managers alone answer, and runs on a manager's yes
 /// (ADR-164 W9).
@@ -5858,22 +5924,7 @@ async fn machine_calls(
 async fn a_machines_daemon_release_in_a_team_runs_on_a_managers_yes() {
     use crate::domain::tool_approval::{ToolApprovalDecision, ToolApprovalId};
     let (w, team, gate, machine) = team_with_a_machine(None).await;
-    let hub_edge = edge(&team, &[SSH_HUB_CAPABILITY]);
-    let member = edge(&team, &[]);
-    w.edges.upsert(&hub_edge).await.unwrap();
-    w.edges.upsert(&member).await.unwrap();
-    let mut entry = registration("member-1", hub_edge.node_id);
-    entry["daemon"] = json!(member.node_id.to_string());
-    let registered = call_in_team(&w, ALICE, &team, "aegis.edge.spoke.register", entry).await;
-    assert!(registered.get("error").is_none(), "{registered}");
-    w.host_states
-        .put_secret(
-            &team,
-            "ssh/member-1",
-            [("private_key".to_string(), KEY_MARKER.to_string())].into(),
-        )
-        .await
-        .unwrap();
+    let (hub_edge, member) = a_hub_and_its_member(&w, &team).await;
     let (guard, seen) = hub(&w, hub_edge.node_id, installed);
 
     let held = machine_calls(
@@ -5981,22 +6032,33 @@ async fn a_machines_spoke_registration_in_a_team_runs_on_a_managers_yes() {
     assert_eq!(stored.len(), 1, "{:?}", ran.result);
 }
 
-/// Where a version's `unattended` holds, the release raises no card, so the
-/// call of a machine's run is refused as one that waits for none.
+/// The release of a machine's run asks the team's managers in the same way.
 #[tokio::test]
-async fn a_machines_unattended_daemon_release_is_refused_in_a_team() {
-    for (by, run) in RUNS_THAT_ASK_NO_ONE {
-        let (w, team, _gate, machine) = team_with_a_machine(Some(run)).await;
-        let refused = machine_calls(
+async fn a_machines_unattended_daemon_release_in_a_team_waits_for_a_manager() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    const ANSWERS: [ToolApprovalDecision; 2] =
+        [ToolApprovalDecision::Once, ToolApprovalDecision::Deny];
+    for (at, decision) in [0, 0, 1, 1].into_iter().zip(ANSWERS.into_iter().cycle()) {
+        let (by, run) = RUNS_THAT_ASK_NO_ONE[at];
+        let runs_it = decision == ToolApprovalDecision::Once;
+        let (w, team, gate, machine) = team_with_a_machine(Some(run)).await;
+        let (hub_edge, member) = a_hub_and_its_member(&w, &team).await;
+        let (guard, seen) = hub(&w, hub_edge.node_id, installed);
+        let held = machine_calls(
             &w,
             &team,
             machine,
             "aegis.edge.daemon.release",
-            json!({ "target": { "Node": ENROLLED }, "release": release() }),
+            json!({ "target": { "Node": member.node_id.to_string() }, "release": release() }),
         )
         .await;
-        let sentence = refused["error"].as_str().unwrap_or_default();
-        assert!(sentence.contains("owner or an admin"), "{by}: {refused}");
+        answered_by_a_manager(&w, &team, &gate, &held, decision, by).await;
+        drop(guard);
+        assert_eq!(
+            seen.await.unwrap().len(),
+            usize::from(runs_it),
+            "{by}: released once on a yes, never on a no"
+        );
     }
 }
 
