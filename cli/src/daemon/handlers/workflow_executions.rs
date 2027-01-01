@@ -30,6 +30,7 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
 use aegis_orchestrator_core::infrastructure::temporal_event_listener::ENDED_BY_ENGINE_SEQUENCE;
 use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::common::v1::WorkflowExecution as TemporalWorkflowExecution;
 use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflowservice::v1::DeleteWorkflowExecutionRequest;
@@ -2507,12 +2508,9 @@ pub(crate) async fn remove_workflow_execution_handler(
     // On the daemon's core pool, never one opened for this request
     // (zaru ITEM-1461).
     let db_cleanup = if let Some(pool) = state.db_pool.as_ref() {
-        sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
-            .bind(execution_id)
-            .bind(tenant_id.as_str())
-            .execute(pool)
+        PostgresWorkflowExecutionRepository::new(pool.clone())
+            .delete_for_tenant(&tenant_id, ExecutionId(execution_id))
             .await
-            .map(|_| ())
     } else {
         Ok(())
     };

@@ -8,12 +8,16 @@
 //! CI (`CI` set) a missing URL fails the test; elsewhere the tests say they
 //! were skipped and pass.
 
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::step_log::{
-    LogBatch, LogPiece, LogStream, NewTry, Server, StepEnd, StepLogs, StepPhase, KEPT_DAYS,
-    KEPT_FIRST, KEPT_LAST, PIECE,
+    LogBatch, LogPiece, LogStream, NewTry, Server, StepEnd, StepLogs, StepPhase, TryRecord,
+    KEPT_DAYS, KEPT_FIRST, KEPT_LAST, PIECE,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_step_logs::PostgresStepLogs;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_step_logs::{
+    InMemoryStepLogs, PostgresStepLogs,
+};
+use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
 use chrono::Utc;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -207,6 +211,122 @@ async fn tries_are_numbered_by_visit_and_a_taken_over_one_goes_on() {
     enter(5).await.unwrap();
     let again = logs.begin(&new_try(run, "c2", false)).await.unwrap();
     assert_eq!((again.visit, again.attempt), (2, 1));
+    db.remove().await;
+}
+
+/// A step takes over or closes a try of its own tenant only.
+async fn a_try_is_its_tenants_own(logs: &dyn StepLogs) {
+    let run = Uuid::new_v4();
+    let other = TenantId::new("u-other").unwrap();
+    let of_other = |taken_over| NewTry {
+        tenant_id: other.clone(),
+        ..new_try(run, "c1", taken_over)
+    };
+    let first = logs.begin(&of_other(false)).await.unwrap();
+    for taken_over in [true, false] {
+        let own = logs.begin(&new_try(run, "c1", taken_over)).await.unwrap();
+        assert_ne!(own.log, first.log, "taken over: {taken_over}");
+        let kept = logs.find(&other, run, first.log).await.unwrap().unwrap();
+        assert!(
+            kept.ended_at.is_none() && kept.error.is_none(),
+            "taken over: {taken_over}"
+        );
+    }
+    // The reader's first try was closed by the reader's second.
+    let open = |tries: Vec<TryRecord>| tries.iter().filter(|t| t.ended_at.is_none()).count();
+    let own = logs.tries_of(&tenant(), run).await.unwrap();
+    assert_eq!((own.len(), open(own)), (2, 1));
+    let again = logs.begin(&of_other(true)).await.unwrap();
+    assert_eq!(again.log, first.log);
+}
+
+#[tokio::test]
+async fn a_kept_try_is_taken_over_and_closed_by_its_own_tenant() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    a_try_is_its_tenants_own(&PostgresStepLogs::new(db.pool.clone())).await;
+    db.remove().await;
+}
+
+#[tokio::test]
+async fn a_try_in_memory_is_taken_over_and_closed_by_its_own_tenant() {
+    a_try_is_its_tenants_own(&InMemoryStepLogs::default()).await;
+}
+
+/// A run of the reader, recorded.
+async fn recorded_run(pool: &PgPool) -> Uuid {
+    let (workflow, run) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, $1, 'zaru-consumer', $1) ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant().as_str())
+    .execute(pool)
+    .await
+    .expect("insert the tenant");
+    sqlx::query(
+        "INSERT INTO workflows (id, tenant_id, name, version, yaml_source, domain_json, temporal_def_json) \
+         VALUES ($1, $2, $3, '1.0.0', 'x', '{}', '{}')",
+    )
+    .bind(workflow)
+    .bind(tenant().as_str())
+    .bind(format!("w-{workflow}"))
+    .execute(pool)
+    .await
+    .expect("insert the workflow");
+    sqlx::query(
+        "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, temporal_run_id, started_at) \
+         VALUES ($1, $2, $3, 't', 'r', NOW())",
+    )
+    .bind(run)
+    .bind(tenant().as_str())
+    .bind(workflow)
+    .execute(pool)
+    .await
+    .expect("insert the run");
+    run
+}
+
+/// What a run's steps printed is removed with the run, and no other run's.
+#[tokio::test]
+async fn a_removed_run_leaves_nothing_its_steps_printed() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let logs = PostgresStepLogs::new(db.pool.clone());
+    let runs = PostgresWorkflowExecutionRepository::new(db.pool.clone());
+    let (run, stays) = (recorded_run(&db.pool).await, recorded_run(&db.pool).await);
+    let mut begun = Vec::new();
+    for id in [run, stays] {
+        let log = logs.begin(&new_try(id, "c1", false)).await.unwrap().log;
+        assert!(logs.write(log, &batch(0, "one\n")).await.unwrap());
+        begun.push(log);
+    }
+    // The runs, the tries and the pieces that are left.
+    let left = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM workflow_executions), \
+                    (SELECT count(*) FROM workflow_step_tries), \
+                    (SELECT count(*) FROM workflow_step_output)",
+        )
+        .fetch_one(&db.pool)
+    };
+
+    let other = TenantId::new("u-other").unwrap();
+    runs.delete_for_tenant(&other, ExecutionId(run))
+        .await
+        .unwrap();
+    assert_eq!(left().await.unwrap(), (2, 2, 2));
+
+    runs.delete_for_tenant(&tenant(), ExecutionId(run))
+        .await
+        .unwrap();
+    assert_eq!(left().await.unwrap(), (1, 1, 1));
+    // A step that still writes is told that its log takes no more.
+    assert!(!logs.write(begun[0], &batch(4, "two\n")).await.unwrap());
+    assert!(logs.write(begun[1], &batch(4, "two\n")).await.unwrap());
+    assert_eq!(left().await.unwrap(), (1, 1, 2));
     db.remove().await;
 }
 

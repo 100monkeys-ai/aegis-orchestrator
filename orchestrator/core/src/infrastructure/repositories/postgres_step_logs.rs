@@ -111,13 +111,14 @@ impl StepLogs for PostgresStepLogs {
                 "SELECT id, visit, attempt, written, stdout_told, stderr_told \
                  FROM workflow_step_tries \
                  WHERE execution_id = $1 AND state_name = $2 AND step_name = $3 \
-                   AND call = $4 AND ended_at IS NULL \
+                   AND call = $4 AND tenant_id = $5 AND ended_at IS NULL \
                  ORDER BY accepted_at DESC LIMIT 1",
             )
             .bind(new.execution_id)
             .bind(&new.state_name)
             .bind(&new.step_name)
             .bind(&new.call)
+            .bind(new.tenant_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(row) = open {
@@ -135,12 +136,14 @@ impl StepLogs for PostgresStepLogs {
         }
         sqlx::query(
             "UPDATE workflow_step_tries SET ended_at = now(), error = $4 \
-             WHERE execution_id = $1 AND state_name = $2 AND step_name = $3 AND ended_at IS NULL",
+             WHERE execution_id = $1 AND state_name = $2 AND step_name = $3 \
+               AND tenant_id = $5 AND ended_at IS NULL",
         )
         .bind(new.execution_id)
         .bind(&new.state_name)
         .bind(&new.step_name)
         .bind(LEFT_OPEN)
+        .bind(new.tenant_id.as_str())
         .execute(&mut *tx)
         .await?;
         // The worker tells that it enters a state before it asks for its step.
@@ -414,7 +417,7 @@ impl StepLogs for InMemoryStepLogs {
                 && held.record.state_name == new.state_name
                 && held.record.step_name == new.step_name
         }) {
-            if held.record.ended_at.is_none() {
+            if held.tenant == new.tenant_id && held.record.ended_at.is_none() {
                 if new.taken_over && held.call == new.call {
                     return Ok(Begun {
                         log: held.record.log,

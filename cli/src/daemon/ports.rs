@@ -23,6 +23,7 @@ use aegis_orchestrator_core::{
     domain::repository::WorkflowExecutionRepository,
     domain::tenant::TenantId,
     infrastructure::event_bus::EventBus,
+    infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository,
     infrastructure::temporal_proto::temporal::api::{
         common::v1::{Payloads, WorkflowExecution as TemporalWorkflowExecution},
         enums::v1::{HistoryEventFilterType, WorkflowExecutionStatus},
@@ -510,10 +511,8 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
         // The row goes too, on the daemon's own pool (ITEM-1461), and only
         // this tenant's.
         if let Some(pool) = &self.db_pool {
-            sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
-                .bind(execution_id.0)
-                .bind(tenant_id.as_str())
-                .execute(pool)
+            PostgresWorkflowExecutionRepository::new(pool.clone())
+                .delete_for_tenant(tenant_id, execution_id)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     e.to_string().into()
