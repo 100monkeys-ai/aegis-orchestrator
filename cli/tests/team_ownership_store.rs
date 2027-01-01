@@ -56,13 +56,16 @@ fn postgres_url() -> Option<String> {
 }
 
 /// Stripe as the drain sees it: it can be down, and keeps what it was told.
+/// Teams, each with how many members it has.
+type TeamSizes = Vec<(String, u32)>;
+
 #[derive(Default)]
 struct Stripe {
     down: AtomicBool,
     cancelled: Mutex<Vec<String>>,
     lowered: Mutex<Vec<(String, u32)>>,
     /// The owner's tenant, and each of their teams with its members.
-    billed: Mutex<Vec<(String, Vec<(String, u32)>)>>,
+    billed: Mutex<Vec<(String, TeamSizes)>>,
 }
 
 impl Stripe {

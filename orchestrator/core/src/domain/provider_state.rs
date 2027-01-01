@@ -1586,7 +1586,7 @@ impl ProviderStateRepository for InMemoryProviderStateRepository {
             .filter(|r| &r.tenant_id == tenant && r.name == name)
             .map(Into::into)
             .collect();
-        versions.sort_by(|a, b| b.version.cmp(&a.version));
+        versions.sort_by_key(|v| std::cmp::Reverse(v.version));
         Ok(versions)
     }
 

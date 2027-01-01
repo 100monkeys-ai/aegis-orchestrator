@@ -244,7 +244,7 @@ pub(crate) async fn tenant_storage_handler(
 ) -> Response {
     let (tenant, _, uses) = match tenant_named(&state, identity.as_ref(), slug).await {
         Ok(named) => named,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     let volumes = match uses.volumes(&tenant.slug).await {
         Ok(volumes) => volumes,
@@ -284,7 +284,7 @@ async fn rows_of(
     identity: Option<&Extension<UserIdentity>>,
     slug: String,
     params: Result<Query<ListParams>, QueryRejection>,
-) -> Result<(Tenant, Arc<dyn TenantUse>, i64, i64), Response> {
+) -> Result<(Tenant, Arc<dyn TenantUse>, i64, i64), Box<Response>> {
     let (tenant, _, uses) = tenant_named(state, identity, slug).await?;
     let (limit, offset) = page_of(params, DEFAULT_ROWS, MAX_ROWS)?;
     // Both are bounded far below i64's range.
@@ -309,7 +309,7 @@ pub(crate) async fn tenant_users_handler(
             uses.users(&tenant, limit, offset).await,
             "The tenant's users could not be read.",
         ),
-        Err(refusal) => refusal,
+        Err(refusal) => *refusal,
     }
 }
 
@@ -324,7 +324,7 @@ pub(crate) async fn tenant_agents_handler(
             uses.agents(&tenant.slug, limit, offset).await,
             "The tenant's agents could not be read.",
         ),
-        Err(refusal) => refusal,
+        Err(refusal) => *refusal,
     }
 }
 
@@ -339,6 +339,6 @@ pub(crate) async fn tenant_executions_handler(
             uses.runs(&tenant.slug, limit, offset).await,
             "The tenant's executions could not be read.",
         ),
-        Err(refusal) => refusal,
+        Err(refusal) => *refusal,
     }
 }

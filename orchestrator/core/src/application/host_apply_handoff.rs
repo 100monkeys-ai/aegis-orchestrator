@@ -454,7 +454,7 @@ impl HostApplyStore for InMemoryHostApplyStore {
         for &row in &of_version {
             approved.extend(opened(row).map(|at| (row.host.clone(), at)));
             let same = of_version.iter().filter(|r| r.apply_id == row.apply_id);
-            if let Some(began) = same.filter_map(|r| opened(*r)).min() {
+            if let Some(began) = same.filter_map(|r| opened(r)).min() {
                 approved.extend(row.planned.iter().map(|host| (host.clone(), began)));
             }
         }

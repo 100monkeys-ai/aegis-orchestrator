@@ -259,18 +259,18 @@ pub(super) async fn tenant_named(
     state: &AdminTenantsState,
     identity: Option<&Extension<UserIdentity>>,
     slug: String,
-) -> Result<(Tenant, Arc<dyn TenantRegistry>, Arc<dyn TenantUse>), Response> {
+) -> Result<(Tenant, Arc<dyn TenantRegistry>, Arc<dyn TenantUse>), Box<Response>> {
     operator_only(identity.map(|Extension(id)| id))?;
     let Ok(slug) = TenantId::new(slug) else {
-        return Err(bad_request("slug must be a tenant's id".to_string()));
+        return Err(bad_request("slug must be a tenant's id".to_string()).into());
     };
     let (Some(tenants), Some(uses)) = (state.tenants.clone(), state.uses.clone()) else {
-        return Err(no_database());
+        return Err(no_database().into());
     };
     match tenants.one(&slug).await {
         Ok(Some(tenant)) => Ok((tenant, tenants, uses)),
-        Ok(None) => Err(no_such_tenant()),
-        Err(e) => Err(store_failed("The tenant could not be read.", e)),
+        Ok(None) => Err(no_such_tenant().into()),
+        Err(e) => Err(store_failed("The tenant could not be read.", e).into()),
     }
 }
 
@@ -427,7 +427,7 @@ pub(crate) async fn read_tenant_handler(
 ) -> Response {
     let (tenant, tenants, uses) = match tenant_named(&state, identity.as_ref(), slug).await {
         Ok(named) => named,
-        Err(refusal) => return refusal,
+        Err(refusal) => return *refusal,
     };
     let tier = match tenants.tier(&tenant.slug).await {
         Ok(tier) => tier,

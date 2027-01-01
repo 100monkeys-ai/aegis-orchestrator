@@ -1798,10 +1798,7 @@ impl ContainerRuntime {
                 }
             } else {
                 // ── NFS volume driver path (ADR-036) ─────────────────────────────
-                let orchestrator_host = self
-                    .nfs_server_host
-                    .as_deref()
-                    .unwrap_or_else(|| "127.0.0.1");
+                let orchestrator_host = self.nfs_server_host.as_deref().unwrap_or("127.0.0.1");
 
                 let mounts: Vec<Mount> = config
                     .volumes

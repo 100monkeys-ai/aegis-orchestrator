@@ -26,7 +26,7 @@ pub enum TakenUp {
     /// What each host recorded, and what the hosts with no record answered
     /// when they were applied now. `stopped`: why some of those were not.
     Run {
-        run: HostStateRun,
+        run: Box<HostStateRun>,
         stopped: Option<String>,
     },
 }
@@ -135,7 +135,7 @@ impl HostStateService {
         };
         if left.is_empty() || done.iter().any(|run| !run.ok) {
             return Ok(TakenUp::Run {
-                run: so_far(EARLIER_FAILED),
+                run: Box::new(so_far(EARLIER_FAILED)),
                 stopped: None,
             });
         }
@@ -169,7 +169,7 @@ impl HostStateService {
                 match ran {
                     Ok(now) => {
                         return Ok(TakenUp::Run {
-                            run: joined(so_far(AWAY), now, &left),
+                            run: Box::new(joined(so_far(AWAY), now, &left)),
                             stopped: None,
                         })
                     }
@@ -186,7 +186,7 @@ impl HostStateService {
             }
         };
         Ok(TakenUp::Run {
-            run: so_far(&format!("not applied: {why}")),
+            run: Box::new(so_far(&format!("not applied: {why}"))),
             stopped: Some(why),
         })
     }

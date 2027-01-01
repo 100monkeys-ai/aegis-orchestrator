@@ -237,11 +237,22 @@ jobs:
         # --keep-going: one run reports every target's compile errors, not
         # only the first target's (one CI run per cut finds every failure).
         env:
-          # The test binaries each hold the whole workspace: four compilers and
-          # linkers side by side took more memory than the runner has, and it
-          # died without a word (run 51880481155).
-          CARGO_BUILD_JOBS: '2'
-        run: scripts/ci/say-why.sh compiler "Build the tests" cargo build --workspace --tests --locked --keep-going
+          # The runner died here without a word with four compilers and linkers
+          # side by side (run 51880481155), and again with two (run
+          # 53196448848), when core and core's own tests were compiled at once.
+          # So one at a time.
+          CARGO_BUILD_JOBS: '1'
+        # The memory left is told every half minute: a runner that is lost
+        # leaves only what its log already holds.
+        run: |
+          while true; do
+            free -m | awk '
+              /^Mem:/ { left = $7; all = $2 }
+              /^Swap:/ { printf "memory left: %d MiB of %d, swap left: %d MiB\n", left, all, $4 }'
+            sleep 30 >/dev/null 2>&1
+          done &
+          trap "kill $!" EXIT
+          scripts/ci/say-why.sh compiler "Build the tests" cargo build --workspace --tests --locked --keep-going
 
       # The workspace's test binaries each link the whole workspace: with full
       # debug info they took 80G of target/debug/deps and left 2.5G of the

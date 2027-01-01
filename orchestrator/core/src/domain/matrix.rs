@@ -238,7 +238,7 @@ impl MatrixStep {
         // By name, so the same manifest is always refused with the same
         // sentence.
         let mut env: Vec<(&String, &mut String)> = step.env.iter_mut().collect();
-        env.sort_by(|(a, _), (b, _)| a.cmp(b));
+        env.sort_by_key(|(variable, _)| *variable);
         for (variable, text) in env {
             fill(&format!("variable {variable}"), text)?;
         }

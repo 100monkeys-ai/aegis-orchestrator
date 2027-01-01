@@ -40,7 +40,7 @@ fn parts(key: &str) -> Result<Vec<Part<'_>>, String> {
         let end = after
             .find(CLOSE)
             .ok_or_else(|| format!("cache key '{key}' names files and does not end their names"))?;
-        let files: Vec<String> = url::form_urlencoded::parse(after[..end].as_bytes())
+        let files: Vec<String> = url::form_urlencoded::parse(&after.as_bytes()[..end])
             .filter(|(name, _)| name == "f")
             .map(|(_, file)| file.into_owned())
             .collect();

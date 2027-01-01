@@ -62,7 +62,7 @@ async fn taken_up(
 
 fn the_run(taken: TakenUp) -> (HostStateRun, Option<String>) {
     match taken {
-        TakenUp::Run { run, stopped } => (run, stopped),
+        TakenUp::Run { run, stopped } => (*run, stopped),
         other => panic!("the apply was recorded: {other:?}"),
     }
 }

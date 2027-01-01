@@ -28,6 +28,9 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 type BoxedLayer<S> = Box<dyn Layer<S> + Send + Sync>;
 
+/// Whether a setting's text is a level it can be set to.
+type Reads = fn(&str) -> bool;
+
 #[derive(Clone, Copy)]
 enum LogFormat {
     Text,
@@ -75,7 +78,7 @@ impl LogOutput {
     pub(crate) fn new(asked: &Asked, settings: Option<&LoggingConfig>) -> Self {
         let mut not_applied = Vec::new();
 
-        let levels: [(&str, Option<&str>, fn(&str) -> bool); 3] = [
+        let levels: [(&str, Option<&str>, Reads); 3] = [
             ("RUST_LOG", asked.rust_log.as_deref(), is_filter),
             (
                 "--log-level (AEGIS_LOG_LEVEL)",

@@ -3069,7 +3069,8 @@ mod tests {
     /// validation is announced, because none was finished.
     #[tokio::test]
     async fn the_scores_before_a_validator_that_errors_are_stored() {
-        let stops: [(fn() -> anyhow::Error, &str); 2] = [
+        type Stop = fn() -> anyhow::Error;
+        let stops: [(Stop, &str); 2] = [
             (a_judge_fault, "judge fault: judge agent 'second-judge'"),
             (
                 a_judges_time_limit,

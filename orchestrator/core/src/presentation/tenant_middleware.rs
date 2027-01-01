@@ -120,6 +120,48 @@ fn forbid(code: &'static str, message: &'static str) -> Response {
         .into_response()
 }
 
+/// Why the tenant an administrator names in `X-Aegis-Tenant` is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedTenantRefusal {
+    /// The header is not a tenant slug.
+    NotASlug,
+    /// This node has no tenant registry to look it up in.
+    NoRegistry,
+    /// No such tenant, or it is not active.
+    NotActive,
+    /// The lookup failed.
+    Unread,
+}
+
+impl IntoResponse for NamedTenantRefusal {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
+            NamedTenantRefusal::NotASlug => (
+                StatusCode::BAD_REQUEST,
+                "invalid_tenant_slug",
+                "X-Aegis-Tenant is not a tenant slug",
+            ),
+            NamedTenantRefusal::NoRegistry => (
+                StatusCode::FORBIDDEN,
+                "tenant_registry_unavailable",
+                "X-Aegis-Tenant cannot be looked up on this node",
+            ),
+            NamedTenantRefusal::NotActive => (
+                StatusCode::BAD_REQUEST,
+                "unknown_or_inactive_tenant",
+                "X-Aegis-Tenant names no active tenant",
+            ),
+            NamedTenantRefusal::Unread => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tenant_lookup_failed",
+                "The tenant could not be looked up. Try again.",
+            ),
+        };
+        let body = Json(serde_json::json!({ "error": code, "message": message }));
+        (status, body).into_response()
+    }
+}
+
 /// The tenant an administrator names in `X-Aegis-Tenant` (ADR-056 §Admin
 /// Cross-Tenant Access): one that exists and is active. Any other is refused,
 /// never served in the administrator's own tenant: a result in another tenant
@@ -128,44 +170,22 @@ fn forbid(code: &'static str, message: &'static str) -> Response {
 async fn named_tenant(
     state: &TenantMiddlewareState,
     named: &axum::http::HeaderValue,
-) -> Result<TenantId, Response> {
-    let refuse = |status: StatusCode, code: &'static str, message: &'static str| {
-        let body = Json(serde_json::json!({ "error": code, "message": message }));
-        (status, body).into_response()
-    };
+) -> Result<TenantId, NamedTenantRefusal> {
     let target = named
         .to_str()
         .ok()
         .and_then(|slug| TenantId::from_realm_slug(slug).ok())
-        .ok_or_else(|| {
-            refuse(
-                StatusCode::BAD_REQUEST,
-                "invalid_tenant_slug",
-                "X-Aegis-Tenant is not a tenant slug",
-            )
-        })?;
+        .ok_or(NamedTenantRefusal::NotASlug)?;
     let Some(tenants) = state.tenant_repo.as_ref() else {
         tracing::warn!(target_tenant = %target, "a tenant was named on a node with no tenant registry");
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            "tenant_registry_unavailable",
-            "X-Aegis-Tenant cannot be looked up on this node",
-        ));
+        return Err(NamedTenantRefusal::NoRegistry);
     };
     match tenants.find_by_slug(&target).await {
         Ok(Some(tenant)) if tenant.is_active() => Ok(target),
-        Ok(_) => Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "unknown_or_inactive_tenant",
-            "X-Aegis-Tenant names no active tenant",
-        )),
+        Ok(_) => Err(NamedTenantRefusal::NotActive),
         Err(e) => {
             tracing::error!(error = %e, target_tenant = %target, "the named tenant could not be read");
-            Err(refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tenant_lookup_failed",
-                "The tenant could not be looked up. Try again.",
-            ))
+            Err(NamedTenantRefusal::Unread)
         }
     }
 }
@@ -881,7 +901,7 @@ pub async fn tenant_context_middleware(
             if aegis_role.is_admin() {
                 let target_tenant = match named_tenant(&state, &named).await {
                     Ok(tenant) => tenant,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return refusal.into_response(),
                 };
                 tracing::info!(
                     admin_sub = %id.sub,

@@ -404,7 +404,8 @@ impl PostgresTenantUse {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<TenantAgent>, RepositoryError> {
-        let rows: Vec<(Uuid, String, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        type Row = (Uuid, String, String, DateTime<Utc>, DateTime<Utc>);
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, name, status, created_at, updated_at FROM agents \
              WHERE tenant_id = $1 \
              ORDER BY status <> 'active', name, id LIMIT $2 OFFSET $3",

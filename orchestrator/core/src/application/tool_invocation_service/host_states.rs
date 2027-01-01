@@ -1926,7 +1926,7 @@ impl ToolInvocationService {
             .await;
         let answer = match taken {
             Ok(TakenUp::Run { run: told, stopped }) => {
-                let mut told = service.told(tenant, told).await;
+                let mut told = service.told(tenant, *told).await;
                 if !matches!(wants_detail(step.args.get("verbosity")), Ok(true)) {
                     told = told.without_detail();
                 }

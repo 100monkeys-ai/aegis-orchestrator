@@ -4261,7 +4261,8 @@ mod workflow_run_tests {
     /// own code, can be called again, and lets its key go.
     #[tokio::test]
     async fn a_start_stopped_by_a_part_that_did_not_answer_can_be_called_again() {
-        let causes: [(fn() -> anyhow::Error, &str); 2] = [
+        type Cause = fn() -> anyhow::Error;
+        let causes: [(Cause, &str); 2] = [
             (
                 || crate::domain::run_tree::TreeHostUnavailable("no answer".to_string()).into(),
                 "repository_unavailable",

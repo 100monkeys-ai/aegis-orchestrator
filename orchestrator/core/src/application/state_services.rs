@@ -809,6 +809,9 @@ mod tests {
     use crate::domain::network_policy::{NetworkPolicy, PeerRule};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// The env and the secrets a service was started with.
+    type Given = (HashMap<String, String>, SecretValues);
+
     #[derive(Default)]
     struct FakeContainers {
         started: parking_lot::Mutex<Vec<String>>,
@@ -819,9 +822,8 @@ mod tests {
         refuses: Vec<String>,
         /// The memory each started service names, by its name.
         memory: parking_lot::Mutex<HashMap<String, Option<String>>>,
-        /// The env and the secrets each started service was given, by its
-        /// name.
-        given: parking_lot::Mutex<HashMap<String, (HashMap<String, String>, SecretValues)>>,
+        /// What each started service was given, by its name.
+        given: parking_lot::Mutex<HashMap<String, Given>>,
         /// What the last process left on the engine.
         left: Vec<LeftService>,
     }
