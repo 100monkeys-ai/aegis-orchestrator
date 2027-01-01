@@ -846,6 +846,27 @@ impl ExecutionRepository for InMemoryExecutionRepository {
         Ok(below.into_iter().map(|e| e.id).collect())
     }
 
+    async fn unfinished_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        let executions = self.executions.read().unwrap();
+        let mut unfinished: Vec<&Execution> = executions
+            .get(tenant_id)
+            .into_iter()
+            .flat_map(|tenant_execs| tenant_execs.values())
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    crate::domain::execution::ExecutionStatus::Running
+                        | crate::domain::execution::ExecutionStatus::Pending
+                )
+            })
+            .collect();
+        unfinished.sort_by_key(|e| e.started_at);
+        Ok(unfinished.into_iter().map(|e| e.id).collect())
+    }
+
     /// Every unfinished execution: this repository has no owners.
     async fn unfinished_of_this_process(&self) -> Result<Vec<Execution>, RepositoryError> {
         self.take_unfinished_left_by_earlier_process().await

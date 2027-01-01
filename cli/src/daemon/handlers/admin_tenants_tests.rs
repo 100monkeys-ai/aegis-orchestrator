@@ -1,8 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `GET /v1/admin/tenants` and `GET /v1/admin/tenants/{slug}` (AEGIS ADR-073
-//! §6, clause 13): who reads the tenants, what an answer holds, and what the
-//! routes refuse.
+//! The tenants, for operators (AEGIS ADR-073 §6, clause 13): who reads them,
+//! who suspends one and opens it again, what an answer holds, what becomes of
+//! a suspended tenant's runs, and what the routes refuse.
 
 use std::sync::Arc;
 
@@ -10,14 +10,17 @@ use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{json, Value};
 
+use super::admin_tenant_work::{TenantWork, UnfinishedRun};
 use super::admin_tenants::{admin_tenants_router, AdminTenantsState, TenantRegistry};
 use super::test_support::{
     consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
     tenant_user,
 };
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::AegisRole;
 use aegis_orchestrator_core::domain::tenancy::{Tenant, TenantStatus, TenantTier};
 use aegis_orchestrator_core::domain::tenant::TenantId;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::SuspensionChange;
 
 const TENANTS: &str = "/v1/admin/tenants";
 
@@ -52,6 +55,9 @@ struct Registry {
     reads: Mutex<usize>,
     /// Whether a tier cannot be read.
     tiers_fail: bool,
+    /// Each change asked for: the tenant, who asked, and the reason of a
+    /// suspension.
+    changes: Mutex<Vec<(String, String, Option<String>)>>,
 }
 
 impl Registry {
@@ -64,6 +70,7 @@ impl Registry {
             ],
             reads: Mutex::new(0),
             tiers_fail,
+            changes: Mutex::new(Vec::new()),
         })
     }
 }
@@ -96,12 +103,78 @@ impl TenantRegistry for Registry {
             _ => TenantTier::Pro,
         })
     }
+
+    async fn set_suspended(
+        &self,
+        tenant: &TenantId,
+        by: &str,
+        reason: Option<&str>,
+    ) -> anyhow::Result<SuspensionChange> {
+        self.changes.lock().push((
+            tenant.as_str().to_string(),
+            by.to_string(),
+            reason.map(str::to_string),
+        ));
+        let Some(held) = self.tenants.iter().find(|t| t.slug == *tenant) else {
+            return Ok(SuspensionChange::NoSuchTenant);
+        };
+        let suspended = held.status == TenantStatus::Suspended;
+        Ok(if suspended == reason.is_some() {
+            SuspensionChange::Unchanged
+        } else {
+            SuspensionChange::Changed
+        })
+    }
+}
+
+/// A tenant's unfinished runs, and what was done with them, in order.
+#[derive(Default)]
+struct Work {
+    runs: Mutex<Vec<UnfinishedRun>>,
+    /// Runs that cannot be ended.
+    stuck: Vec<UnfinishedRun>,
+    /// A run that comes on record while the others are being ended.
+    late: Mutex<Option<UnfinishedRun>>,
+    /// Whether the runs cannot be read.
+    unread: bool,
+    done: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl TenantWork for Work {
+    fn closed(&self, tenant: &TenantId, reason: &str) {
+        self.done.lock().push(format!("closed {tenant}: {reason}"));
+    }
+
+    async fn unfinished(&self, _: &TenantId) -> anyhow::Result<Vec<UnfinishedRun>> {
+        if self.unread {
+            anyhow::bail!("the runs cannot be read");
+        }
+        Ok(self.runs.lock().clone())
+    }
+
+    async fn end(&self, _: &TenantId, run: UnfinishedRun) -> anyhow::Result<()> {
+        self.done.lock().push(format!("{run:?}"));
+        if let Some(late) = self.late.lock().take() {
+            self.runs.lock().push(late);
+        }
+        if self.stuck.contains(&run) {
+            anyhow::bail!("the engine does not answer");
+        }
+        self.runs.lock().retain(|held| *held != run);
+        Ok(())
+    }
 }
 
 async fn served(registry: Option<Arc<Registry>>) -> String {
+    served_with(registry, Arc::new(Work::default())).await
+}
+
+async fn served_with(registry: Option<Arc<Registry>>, work: Arc<Work>) -> String {
     serve(
         admin_tenants_router(AdminTenantsState {
             tenants: registry.map(|registry| registry as Arc<dyn TenantRegistry>),
+            work,
         }),
         Some(identity_provider(&[
             ("admin", operator(AegisRole::Admin), ""),
@@ -240,6 +313,211 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"], "not_found", "{body}");
+}
+
+fn suspend(slug: &str) -> String {
+    format!("{TENANTS}/{slug}/suspend")
+}
+
+fn resume(slug: &str) -> String {
+    format!("{TENANTS}/{slug}/resume")
+}
+
+fn because(reason: &str) -> Option<Value> {
+    Some(json!({ "reason": reason }))
+}
+
+/// The tenant is closed before its runs are listed, and a run that comes on
+/// record meanwhile is ended too.
+#[tokio::test]
+async fn a_suspended_tenant_is_closed_and_then_every_run_of_it_is_ended() {
+    let workflow = UnfinishedRun::Workflow(ExecutionId::new());
+    let agent = UnfinishedRun::Agent(ExecutionId::new());
+    let late = UnfinishedRun::Agent(ExecutionId::new());
+    let registry = Registry::of_three(false);
+    let work = Arc::new(Work {
+        runs: Mutex::new(vec![workflow, agent]),
+        late: Mutex::new(Some(late)),
+        ..Work::default()
+    });
+    let base = served_with(Some(registry.clone()), work.clone()).await;
+    let (status, body) = send(
+        &base,
+        &Method::POST,
+        &suspend("acme"),
+        &because("  abuse  "),
+        Some("operator"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({"slug": "acme", "status": "suspended", "changed": true, "runs_ended": 3})
+    );
+    assert_eq!(
+        *registry.changes.lock(),
+        [(
+            "acme".to_string(),
+            operator(AegisRole::Operator).sub,
+            Some("abuse".to_string())
+        )]
+    );
+    assert_eq!(
+        *work.done.lock(),
+        [
+            "closed acme: abuse".to_string(),
+            format!("{workflow:?}"),
+            format!("{agent:?}"),
+            format!("{late:?}"),
+        ]
+    );
+}
+
+/// Runs that go on are never told as ended, and suspending again tries them
+/// again: a tenant that is suspended already has its runs ended too.
+#[tokio::test]
+async fn runs_that_could_not_be_ended_are_told_and_tried_again() {
+    let (stuck, other) = (
+        UnfinishedRun::Workflow(ExecutionId::new()),
+        UnfinishedRun::Agent(ExecutionId::new()),
+    );
+    let work = Arc::new(Work {
+        runs: Mutex::new(vec![stuck, other]),
+        stuck: vec![stuck],
+        ..Work::default()
+    });
+    let base = served_with(Some(Registry::of_three(false)), work.clone()).await;
+    for ended in [2, 1] {
+        let (status, body) = send(
+            &base,
+            &Method::POST,
+            &suspend("t-0123"),
+            &because("abuse"),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"], "runs_left", "{body}");
+        assert_eq!(body["runs_left"], 1, "{body}");
+        let tried = work.done.lock().drain(..).count();
+        assert_eq!(tried, 1 + ended, "closed, then each run left was tried");
+    }
+
+    let work = Arc::new(Work {
+        unread: true,
+        ..Work::default()
+    });
+    let base = served_with(Some(Registry::of_three(false)), work).await;
+    let (status, body) = send(
+        &base,
+        &Method::POST,
+        &suspend("acme"),
+        &because("abuse"),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"], "runs_unread", "{body}");
+}
+
+#[tokio::test]
+async fn a_tenant_is_opened_again_and_no_run_is_touched() {
+    let registry = Registry::of_three(false);
+    let work = Arc::new(Work::default());
+    let base = served_with(Some(registry.clone()), work.clone()).await;
+    for (slug, changed) in [("t-0123", true), ("acme", false)] {
+        let (status, body) =
+            send(&base, &Method::POST, &resume(slug), &None, Some("operator")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"slug": slug, "status": "active", "changed": changed})
+        );
+    }
+    let by = operator(AegisRole::Operator).sub;
+    assert_eq!(
+        *registry.changes.lock(),
+        [
+            ("t-0123".to_string(), by.clone(), None),
+            ("acme".to_string(), by, None),
+        ]
+    );
+    assert!(work.done.lock().is_empty());
+}
+
+/// Neither route changes anything for a caller or a request it refuses.
+#[tokio::test]
+async fn suspending_and_resuming_take_the_operator_role_a_reason_and_a_customers_tenant() {
+    let registry = Registry::of_three(false);
+    let work = Arc::new(Work::default());
+    let base = served_with(Some(registry.clone()), work.clone()).await;
+    for path in [suspend("acme"), resume("acme")] {
+        for (caller, error) in [
+            ("readonly", "operator_role_required"),
+            ("consumer", "operator_required"),
+            ("tenant", "operator_required"),
+            ("service", "operator_required"),
+        ] {
+            let (status, body) =
+                send(&base, &Method::POST, &path, &because("abuse"), Some(caller)).await;
+            assert_eq!(status, 403, "{path} as {caller}: {body}");
+            assert_eq!(body["error"], error, "{path} as {caller}");
+        }
+        let (status, _) = send(&base, &Method::POST, &path, &because("abuse"), None).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    for body in [
+        None,
+        Some(json!({})),
+        because("   "),
+        because(&"x".repeat(1_001)),
+        Some(json!({"reason": "abuse", "until": "2027-01-01"})),
+    ] {
+        let (status, answer) =
+            send(&base, &Method::POST, &suspend("acme"), &body, Some("admin")).await;
+        assert_eq!(status, 400, "{body:?}: {answer}");
+    }
+    for slug in ["aegis-system", "zaru-consumer"] {
+        for path in [suspend(slug), resume(slug)] {
+            let (status, body) = send(
+                &base,
+                &Method::POST,
+                &path,
+                &because("abuse"),
+                Some("admin"),
+            )
+            .await;
+            assert_eq!(status, 409, "{path}: {body}");
+            assert_eq!(body["error"], "platform_tenant", "{path}");
+        }
+    }
+    assert!(registry.changes.lock().is_empty());
+
+    for path in [suspend("u-nobody"), resume("u-nobody")] {
+        let (status, body) = send(
+            &base,
+            &Method::POST,
+            &path,
+            &because("abuse"),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, 404, "{path}: {body}");
+    }
+    assert!(work.done.lock().is_empty(), "an unknown tenant was closed");
+
+    let base = served(None).await;
+    for path in [suspend("acme"), resume("acme")] {
+        let (status, _) = send(
+            &base,
+            &Method::POST,
+            &path,
+            &because("abuse"),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, 503, "{path}");
+    }
 }
 
 #[tokio::test]

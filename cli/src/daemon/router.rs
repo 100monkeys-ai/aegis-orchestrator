@@ -1086,6 +1086,11 @@ mod tests {
             src.contains("admin_tenants::routes("),
             "the tenants are not routed"
         );
+        let routes = include_str!("handlers/admin_tenants.rs");
+        for route in ["suspend", "resume"] {
+            let path = format!("\"/v1/admin/tenants/{{slug}}/{route}\"");
+            assert!(routes.contains(&path), "{path} is not routed");
+        }
     }
 
     /// The repository routes are served by the daemon, once:

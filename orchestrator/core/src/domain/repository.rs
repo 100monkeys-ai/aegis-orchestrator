@@ -1002,6 +1002,21 @@ pub trait ExecutionRepository: Send + Sync {
         ))
     }
 
+    /// The tenant's executions that are still `pending` or `running`, on
+    /// whichever node, oldest first. A suspension of the tenant ends them
+    /// (ADR-073 §6).
+    ///
+    /// A repository that cannot list them answers an error rather than an
+    /// empty list, so none is taken for ended.
+    async fn unfinished_for_tenant(
+        &self,
+        _tenant_id: &TenantId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        Err(RepositoryError::Unknown(
+            "this execution repository does not list a tenant's unfinished executions".to_string(),
+        ))
+    }
+
     /// The executions this process may end that are still `pending` or
     /// `running`: outside a cluster every such execution of every tenant; on
     /// a cluster node those its current incarnation owns at epoch 0 (ADR-152

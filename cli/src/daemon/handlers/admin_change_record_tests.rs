@@ -240,6 +240,87 @@ async fn deleting_a_public_host_grant_leaves_one_row() {
     db.remove().await;
 }
 
+/// Suspending a tenant and opening it again each leave one row with the
+/// change; asked again, nothing changes and no row is written. A change whose
+/// row cannot be written is not made.
+#[tokio::test]
+async fn suspending_a_tenant_and_opening_it_again_each_leave_one_row() {
+    use aegis_orchestrator_core::domain::repository::TenantRepository;
+    use aegis_orchestrator_core::domain::tenancy::{Tenant, TenantStatus};
+    use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::{
+        PostgresTenantRepository, SuspensionChange,
+    };
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let tenants = PostgresTenantRepository::new(db.pool.clone());
+    let acme = TenantId::new("acme").unwrap();
+    tenants
+        .insert(&Tenant::new(
+            acme.clone(),
+            "Acme".into(),
+            "tenant-acme".into(),
+            "tenant-acme/".into(),
+        ))
+        .await
+        .expect("a tenant to suspend");
+    let before = rows(&db.pool).await.len();
+    for (reason, expected) in [
+        (Some("abuse"), SuspensionChange::Changed),
+        (Some("abuse"), SuspensionChange::Unchanged),
+        (None, SuspensionChange::Changed),
+        (None, SuspensionChange::Unchanged),
+    ] {
+        let change = tenants.set_suspended(&acme, "op-1", reason).await.unwrap();
+        assert_eq!(change, expected, "{reason:?}");
+        let held = tenants.find_by_slug(&acme).await.unwrap().unwrap().status;
+        assert_eq!(held == TenantStatus::Suspended, reason.is_some());
+    }
+    let log = rows(&db.pool).await;
+    let target = "tenant:acme".to_string();
+    assert_eq!(
+        log[before..],
+        [
+            (
+                "op-1".to_string(),
+                "tenant.suspend".to_string(),
+                target.clone(),
+                Some(json!({"status": "active"})),
+                Some(json!({"status": "suspended", "reason": "abuse"})),
+            ),
+            (
+                "op-1".to_string(),
+                "tenant.resume".to_string(),
+                target,
+                Some(json!({"status": "suspended"})),
+                Some(json!({"status": "active"})),
+            ),
+        ]
+    );
+
+    let nobody = TenantId::new("nobody").unwrap();
+    assert_eq!(
+        tenants
+            .set_suspended(&nobody, "op-1", Some("abuse"))
+            .await
+            .unwrap(),
+        SuspensionChange::NoSuchTenant
+    );
+
+    sqlx::query("ALTER TABLE admin_audit_log ADD CONSTRAINT no_rows CHECK (false) NOT VALID")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(tenants
+        .set_suspended(&acme, "op-1", Some("abuse"))
+        .await
+        .is_err());
+    let held = tenants.find_by_slug(&acme).await.unwrap().unwrap();
+    assert!(held.is_active(), "suspended without its row");
+    db.remove().await;
+}
+
 /// The routes that end an operator's escalations, over the store the daemon
 /// uses, and the service beneath them.
 async fn escalations(pool: &PgPool) -> (String, Arc<OperatorEscalationService>) {

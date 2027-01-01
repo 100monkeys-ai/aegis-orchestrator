@@ -16,6 +16,16 @@ pub struct PostgresTenantRepository {
     pool: PgPool,
 }
 
+/// What an operator's suspension of a tenant, or its lifting, did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspensionChange {
+    Changed,
+    /// The tenant had that status already; nothing was written.
+    Unchanged,
+    /// The tenant is unknown or deleted.
+    NoSuchTenant,
+}
+
 impl PostgresTenantRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -46,6 +56,60 @@ impl PostgresTenantRepository {
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
 
         rows.iter().map(row_to_tenant).collect()
+    }
+
+    /// Suspend `slug` for `reason`, or make it active again when there is
+    /// none (AEGIS ADR-073 §6). The change and its `admin_audit_log` row,
+    /// which names the operator `by`, are written in one transaction.
+    pub async fn set_suspended(
+        &self,
+        slug: &TenantId,
+        by: &str,
+        reason: Option<&str>,
+    ) -> Result<SuspensionChange, RepositoryError> {
+        let (action, to) = match reason {
+            Some(_) => ("tenant.suspend", status_to_str(&TenantStatus::Suspended)),
+            None => ("tenant.resume", status_to_str(&TenantStatus::Active)),
+        };
+        let failed = |e: sqlx::Error| {
+            RepositoryError::Database(format!("Failed to change a tenant's suspension: {e}"))
+        };
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let held: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM tenants WHERE slug = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(slug.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(held) = held else {
+            return Ok(SuspensionChange::NoSuchTenant);
+        };
+        if held == to {
+            return Ok(SuspensionChange::Unchanged);
+        }
+        sqlx::query("UPDATE tenants SET status = $2, updated_at = NOW() WHERE slug = $1")
+            .bind(slug.as_str())
+            .bind(to)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let mut after = serde_json::json!({ "status": to });
+        if let Some(reason) = reason {
+            after["reason"] = serde_json::json!(reason);
+        }
+        crate::infrastructure::admin_audit::append_admin_audit(
+            &mut tx,
+            by,
+            action,
+            &format!("tenant:{slug}"),
+            Some(serde_json::json!({ "status": held })),
+            Some(after),
+        )
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(SuspensionChange::Changed)
     }
 }
 

@@ -140,6 +140,7 @@ async fn the_unfinished_executions_below_one_are_read_at_every_depth() {
     }
 
     let read = repo.unfinished_below_for_tenant(&tenant, run.id).await;
+    let of_tenant = repo.unfinished_for_tenant(&tenant).await;
 
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&server)
@@ -150,4 +151,21 @@ async fn the_unfinished_executions_below_one_are_read_at_every_depth() {
         read.expect("the executions below are read"),
         [child.id, childs_child.id, below_finished.id]
     );
+    // Of the whole tenant: every unfinished one, and none of another's.
+    let mut of_tenant: Vec<Uuid> = of_tenant
+        .expect("the tenant's executions are read")
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    of_tenant.sort();
+    let mut expected = [
+        run.id.0,
+        other.id.0,
+        child.id.0,
+        childs_child.id.0,
+        below_finished.id.0,
+        others_child.id.0,
+    ];
+    expected.sort();
+    assert_eq!(of_tenant, expected);
 }

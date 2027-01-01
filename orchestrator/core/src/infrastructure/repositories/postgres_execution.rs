@@ -1720,6 +1720,24 @@ impl ExecutionRepository for PostgresExecutionRepository {
         Ok(ids.into_iter().map(ExecutionId).collect())
     }
 
+    async fn unfinished_for_tenant(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<Vec<ExecutionId>, RepositoryError> {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM executions
+            WHERE tenant_id = $1 AND status IN ('running', 'pending')
+            ORDER BY started_at
+            "#,
+        )
+        .bind(tenant_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(ids.into_iter().map(ExecutionId).collect())
+    }
+
     async fn take_unfinished_left_by_earlier_process(
         &self,
     ) -> Result<Vec<Execution>, RepositoryError> {

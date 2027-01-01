@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! `GET /v1/admin/tenants` and `GET /v1/admin/tenants/{slug}` (AEGIS ADR-073
-//! §6, clause 13; ADR-056): the tenants, for operators to read.
+//! `/v1/admin/tenants` (AEGIS ADR-073 §6, clause 13; ADR-056): the tenants,
+//! for operators to read, to suspend and to open again.
 //!
 //! - `GET /v1/admin/tenants?limit=&offset=` answers a JSON array of the
 //!   tenants that are not deleted, in the order of their slugs: `slug`,
@@ -16,30 +16,45 @@
 //!   an operator gave (`/v1/admin/tenants/{slug}/plan`, `handlers::team_plans`),
 //!   and the limits follow from the tier. A tier that cannot be read answers
 //!   500 and no guess.
-//! - Every operator role reads (ADR-073 §3e); a caller of any other kind is
-//!   refused 403, one with no identity 401. The tenants span the platform.
+//! - `POST /v1/admin/tenants/{slug}/suspend` `{reason}` closes the tenant:
+//!   nothing acts in it over REST, gRPC or SEAL, nothing starts in it, and
+//!   every unfinished run of it is ended ([`super::admin_tenant_work`]).
+//!   Answers `slug`, `status`, `changed` and `runs_ended`; 500 `runs_left`
+//!   with their number when some could not be ended. Suspending a suspended
+//!   tenant changes nothing and tries its runs again.
+//! - `POST /v1/admin/tenants/{slug}/resume` opens it again. Ended runs stay
+//!   ended. A team that nobody pays for stays closed all the same: that is
+//!   `teams.status`, which follows its plan.
+//! - The platform's own tenants are neither suspended nor resumed: 409.
+//! - Every operator role reads (ADR-073 §3e); suspending and resuming take
+//!   the Operator or Admin role. A caller of any other kind is refused 403,
+//!   one with no identity 401. The tenants span the platform.
+//! - Each change leaves its `admin_audit_log` row in its own transaction.
 //! - No answer holds a tenant's realm or its namespace in the vault.
-//! - Both routes only read.
 
 use std::sync::Arc;
 
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
 use aegis_orchestrator_core::application::person_tier::PersonTiers;
 use aegis_orchestrator_core::application::tenant_quota::quota_tier;
-use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::TenantRepository;
 use aegis_orchestrator_core::domain::tenancy::{Tenant, TenantQuotas, TenantTier};
 use aegis_orchestrator_core::domain::tenant::TenantId;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::{
+    PostgresTenantRepository, SuspensionChange,
+};
 use aegis_orchestrator_core::infrastructure::repositories::BillingRepository;
 
+use super::admin_tenant_work::{end_all, DaemonTenantWork, TenantWork};
+use crate::daemon::fault_answer::for_people;
 use crate::daemon::state::AppState;
 
 const DEFAULT_LIMIT: usize = 200;
@@ -47,6 +62,8 @@ const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1_000;
 /// The furthest a request may begin.
 const MAX_OFFSET: usize = 100_000;
+/// The longest reason of a suspension, in characters.
+const MAX_REASON: usize = 1_000;
 
 /// What the routes ask of the tenants' store.
 #[async_trait::async_trait]
@@ -59,6 +76,14 @@ pub(crate) trait TenantRegistry: Send + Sync {
     /// The tier the tenant is held to now. An error when any part of it
     /// cannot be read.
     async fn tier(&self, tenant: &TenantId) -> anyhow::Result<TenantTier>;
+    /// Suspend the tenant for `reason`, or open it again when there is none,
+    /// with the audit row of the operator `by` in the same transaction.
+    async fn set_suspended(
+        &self,
+        tenant: &TenantId,
+        by: &str,
+        reason: Option<&str>,
+    ) -> anyhow::Result<SuspensionChange>;
 }
 
 /// The tenants in the daemon's Postgres, and the tier each is held to as the
@@ -84,13 +109,24 @@ impl TenantRegistry for PgTenantRegistry {
     async fn tier(&self, tenant: &TenantId) -> anyhow::Result<TenantTier> {
         Ok(quota_tier(self.person_tiers.as_ref(), self.billing.as_ref(), tenant).await?)
     }
+
+    async fn set_suspended(
+        &self,
+        tenant: &TenantId,
+        by: &str,
+        reason: Option<&str>,
+    ) -> anyhow::Result<SuspensionChange> {
+        Ok(self.tenants.set_suspended(tenant, by, reason).await?)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct AdminTenantsState {
-    /// `None` when the node has no Postgres pool; both routes then answer
+    /// `None` when the node has no Postgres pool; every route then answers
     /// 503 to an authorised caller.
     pub(crate) tenants: Option<Arc<dyn TenantRegistry>>,
+    /// What a suspension ends.
+    pub(crate) work: Arc<dyn TenantWork>,
 }
 
 /// The routes over the daemon's own stores.
@@ -103,13 +139,24 @@ pub(crate) fn routes(state: &AppState) -> Router {
         }) as Arc<dyn TenantRegistry>),
         _ => None,
     };
-    admin_tenants_router(AdminTenantsState { tenants })
+    let work = Arc::new(DaemonTenantWork {
+        state: state.clone(),
+    });
+    admin_tenants_router(AdminTenantsState { tenants, work })
 }
 
 pub(crate) fn admin_tenants_router(state: AdminTenantsState) -> Router {
     Router::new()
         .route("/v1/admin/tenants", get(list_tenants_handler))
         .route("/v1/admin/tenants/{slug}", get(read_tenant_handler))
+        .route(
+            "/v1/admin/tenants/{slug}/suspend",
+            post(suspend_tenant_handler),
+        )
+        .route(
+            "/v1/admin/tenants/{slug}/resume",
+            post(resume_tenant_handler),
+        )
         .with_state(state)
 }
 
@@ -167,6 +214,63 @@ fn operator_only(identity: Option<&UserIdentity>) -> Result<(), Response> {
             "The tenants span the platform and are restricted to operators.",
         )),
     }
+}
+
+/// The tenant a suspension or its lifting names, the store it is written to
+/// and the operator who asks, or the refusal.
+#[allow(clippy::result_large_err)]
+fn change_of(
+    state: &AdminTenantsState,
+    identity: Option<&UserIdentity>,
+    slug: String,
+) -> Result<(TenantId, Arc<dyn TenantRegistry>, String), Response> {
+    operator_only(identity)?;
+    let writer = identity.filter(|identity| {
+        matches!(
+            &identity.identity_kind,
+            IdentityKind::Operator {
+                aegis_role: AegisRole::Admin | AegisRole::Operator,
+            }
+        )
+    });
+    let Some(writer) = writer else {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            "operator_role_required",
+            "Suspending a tenant and opening it again take the Operator or Admin role.",
+        ));
+    };
+    let Ok(slug) = TenantId::new(slug) else {
+        return Err(bad_request("slug must be a tenant's id".to_string()));
+    };
+    if slug.is_system() || slug.is_consumer() {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "platform_tenant",
+            "This tenant is the platform's own and is never suspended.",
+        ));
+    }
+    let Some(tenants) = state.tenants.clone() else {
+        return Err(no_database());
+    };
+    Ok((slug, tenants, writer.sub.clone()))
+}
+
+fn no_such_tenant() -> Response {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "There is no such tenant.",
+    )
+}
+
+fn not_changed(error: anyhow::Error) -> Response {
+    tracing::error!(error = %error, "A tenant's status could not be changed");
+    for_people(refusal(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "not_changed",
+        "The tenant's status could not be changed; it is as it was.",
+    ))
 }
 
 /// A tenant as every operator role is shown it: neither its realm nor its
@@ -249,7 +353,7 @@ pub(crate) async fn read_tenant_handler(
     };
     let tenant = match tenants.one(&slug).await {
         Ok(Some(tenant)) => tenant,
-        Ok(None) => return refusal(StatusCode::NOT_FOUND, "not_found", "There is no such tenant."),
+        Ok(None) => return no_such_tenant(),
         Err(e) => return store_failed("The tenant could not be read.", e),
     };
     let tier = match tenants.tier(&slug).await {
@@ -262,4 +366,101 @@ pub(crate) async fn read_tenant_handler(
         body[name] = limit;
     }
     no_store(body)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Suspension {
+    reason: String,
+}
+
+pub(crate) async fn suspend_tenant_handler(
+    State(state): State<AdminTenantsState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(slug): Path<String>,
+    body: Result<Json<Suspension>, JsonRejection>,
+) -> Response {
+    let identity = identity.as_ref().map(|Extension(id)| id);
+    let (slug, tenants, by) = match change_of(&state, identity, slug) {
+        Ok(change) => change,
+        Err(refusal) => return refusal,
+    };
+    let reason = match body {
+        Ok(Json(suspension)) => suspension.reason.trim().to_string(),
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    if reason.is_empty() || reason.chars().count() > MAX_REASON {
+        return bad_request(format!("reason must be 1 to {MAX_REASON} characters"));
+    }
+    // In a task of its own: a caller that goes away leaves no run unended.
+    let suspending =
+        tokio::spawn(async move { suspend(tenants, state.work, slug, by, reason).await });
+    match suspending.await {
+        Ok(answer) => answer,
+        Err(e) => store_failed("The suspension did not finish.", e.into()),
+    }
+}
+
+async fn suspend(
+    tenants: Arc<dyn TenantRegistry>,
+    work: Arc<dyn TenantWork>,
+    slug: TenantId,
+    by: String,
+    reason: String,
+) -> Response {
+    let changed = match tenants.set_suspended(&slug, &by, Some(&reason)).await {
+        Ok(SuspensionChange::Changed) => true,
+        Ok(SuspensionChange::Unchanged) => false,
+        Ok(SuspensionChange::NoSuchTenant) => return no_such_tenant(),
+        Err(e) => return not_changed(e),
+    };
+    work.closed(&slug, &reason);
+    match end_all(work.as_ref(), &slug).await {
+        Ok(runs) if runs.left == 0 => no_store(json!({
+            "slug": slug.as_str(),
+            "status": "suspended",
+            "changed": changed,
+            "runs_ended": runs.ended,
+        })),
+        Ok(runs) => for_people((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "runs_left",
+                "message": "The tenant is suspended, but some of its runs could not be ended. Suspend it again to try them again.",
+                "runs_ended": runs.ended,
+                "runs_left": runs.left,
+            })),
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, tenant_id = %slug, "A suspended tenant's runs could not be read");
+            for_people(refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runs_unread",
+                "The tenant is suspended, but its runs could not be read, so some may go on. Suspend it again to try again.",
+            ))
+        }
+    }
+}
+
+pub(crate) async fn resume_tenant_handler(
+    State(state): State<AdminTenantsState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let identity = identity.as_ref().map(|Extension(id)| id);
+    let (slug, tenants, by) = match change_of(&state, identity, slug) {
+        Ok(change) => change,
+        Err(refusal) => return refusal,
+    };
+    let changed = match tenants.set_suspended(&slug, &by, None).await {
+        Ok(SuspensionChange::Changed) => true,
+        Ok(SuspensionChange::Unchanged) => false,
+        Ok(SuspensionChange::NoSuchTenant) => return no_such_tenant(),
+        Err(e) => return not_changed(e),
+    };
+    no_store(json!({
+        "slug": slug.as_str(),
+        "status": "active",
+        "changed": changed,
+    }))
 }
