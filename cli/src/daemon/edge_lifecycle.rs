@@ -1522,9 +1522,7 @@ async fn read_output(
         return String::new();
     };
     let unsent = Arc::new(Unsent::default());
-    let mut capture = StreamCapture::of(&kept.told_to(unsent.clone()), stream)
-        .each_line_hidden()
-        .of_a_command();
+    let mut capture = StreamCapture::of(&kept.told_to(unsent.clone()), stream).of_a_command();
     let mut sequence = 0;
     let mut piece = vec![0; READ_AT_ONCE];
     let broke = loop {

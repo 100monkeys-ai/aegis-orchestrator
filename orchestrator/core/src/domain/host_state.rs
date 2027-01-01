@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use crate::domain::edge::EdgeTarget;
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
+use crate::domain::workspace_secrets::lines_sought;
 
 pub mod fields;
 mod tree_files;
@@ -426,19 +427,24 @@ pub fn manifest_sha256(manifest_yaml: &str) -> String {
     crate::domain::run_tree::sha256_hex(manifest_yaml.as_bytes())
 }
 
-/// Replace every occurrence of a secret's value in `v` with
-/// `[secret NAME]`, so a report that echoes content (a file's diff, an
-/// error) never carries it.
+/// Replace every occurrence of a secret's value in `v`, and of each line of
+/// one, with `[secret NAME]`, so a report that echoes content (a file's diff,
+/// an error) never carries it.
 pub fn redact_secrets(v: &Value, secrets: &BTreeMap<String, String>) -> Value {
-    let mut by_length: Vec<(&String, &String)> = secrets
+    let mut by_length: Vec<(&String, &str)> = secrets
         .iter()
         .filter(|(_, value)| !value.is_empty())
+        .flat_map(|(name, value)| {
+            std::iter::once(value.as_str())
+                .chain(lines_sought(value))
+                .map(move |sought| (name, sought))
+        })
         .collect();
-    by_length.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    by_length.sort_by_key(|(_, sought)| std::cmp::Reverse(sought.len()));
     map_strings(v, &|s| {
         let mut s = s.to_string();
-        for (name, value) in &by_length {
-            s = s.replace(value.as_str(), &format!("[secret {name}]"));
+        for (name, sought) in &by_length {
+            s = s.replace(sought, &format!("[secret {name}]"));
         }
         s
     })
@@ -575,7 +581,7 @@ impl HostStateSpec {
     /// Take out of a host's `report` the words that may tell a secret: a
     /// content's sizes, what a command runs, what a program said as it failed.
     /// An updated edge has done so itself; one that is not still sends them,
-    /// and [`redact_secrets`] knows only today's values, whole.
+    /// and [`redact_secrets`] knows only today's values.
     pub fn keep_back(&self, report: &mut Value) {
         let told = report.get_mut("resources").and_then(Value::as_array_mut);
         for told in told.into_iter().flatten().filter(|t| t.is_object()) {
@@ -1355,6 +1361,28 @@ spec:
             redact_secrets(&report, &secrets)["resources"][0]["output"],
             "login app\nkey [secret DB]\n"
         );
+    }
+
+    /// A host keeps the end of a long error, so a value of several lines can
+    /// arrive without its beginning.
+    #[test]
+    fn a_value_of_several_lines_is_masked_without_its_beginning_too() {
+        let value = "canary-first\ncanary-second\ncanary-third\nab\n";
+        let secrets = BTreeMap::from([
+            ("KEY".to_string(), value.to_string()),
+            ("PIN".to_string(), "907".to_string()),
+        ]);
+        for (error, left) in [
+            (format!("{value}failed"), "[secret KEY]failed"),
+            (
+                format!("{}failed", &value["canary-f".len()..]),
+                "irst\n[secret KEY]\n[secret KEY]\nab\nfailed",
+            ),
+            // A short value is masked whole, as before.
+            ("pin 907".to_string(), "pin [secret PIN]"),
+        ] {
+            assert_eq!(redact_secrets(&Value::String(error), &secrets), left);
+        }
     }
 
     const WITH_SECRETS: &str = r#"

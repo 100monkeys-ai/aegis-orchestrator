@@ -15,7 +15,7 @@
 //! step while it runs is told the text before it is cut.
 
 use crate::domain::step_log::{LiveOutput, LogStream};
-use crate::domain::workspace_secrets::{scrubbed_as, SecretRef, SHORTEST_SCRUBBED};
+use crate::domain::workspace_secrets::{lines_sought, scrubbed_as, SecretRef, SHORTEST_SCRUBBED};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -156,9 +156,7 @@ pub struct HiddenValues(Arc<Known>);
 
 impl HiddenValues {
     pub fn new(secrets: &HashMap<SecretRef, String>) -> Self {
-        let mut secrets = named(secrets);
-        secrets.extend(lines_of(&secrets));
-        Self(Arc::new(Known::new(secrets)))
+        Self(Arc::new(Known::new(looked_for(secrets))))
     }
 
     /// All of `text` with each value replaced by its name.
@@ -204,13 +202,6 @@ impl StreamCapture {
             live: keep.live.clone(),
             stream,
         }
-    }
-
-    /// Hide each line of a secret of several lines too, where it stands
-    /// alone: a program may print one line of a key.
-    pub fn each_line_hidden(mut self) -> Self {
-        self.secrets.hide_lines();
-        self
     }
 
     /// It is the output of a command on a host, not of a run's step: where it
@@ -266,8 +257,7 @@ impl StreamCapture {
     }
 }
 
-/// One value looked for in the stream.
-#[derive(Clone)]
+/// One value, or one line of one, looked for in the stream.
 struct Secret {
     value: Vec<u8>,
     shown: String,
@@ -282,27 +272,20 @@ impl Secret {
     }
 }
 
-/// The `secrets` that are long enough to be looked for.
-fn named(secrets: &HashMap<SecretRef, String>) -> Vec<Secret> {
-    secrets
-        .iter()
-        .filter(|(_, value)| value.len() >= SHORTEST_SCRUBBED)
-        .map(|(reference, value)| Secret::new(value, scrubbed_as(reference)))
-        .collect()
-}
-
-/// Each line of those of `secrets` that have several, by the same name.
-fn lines_of(secrets: &[Secret]) -> Vec<Secret> {
-    let mut lines = Vec::new();
-    for secret in secrets {
-        let value = String::from_utf8_lossy(&secret.value);
-        for line in value.lines() {
-            if line.len() >= SHORTEST_SCRUBBED && line.len() < value.len() {
-                lines.push(Secret::new(line, secret.shown.clone()));
-            }
-        }
-    }
-    lines
+/// The `secrets` that are long enough to be looked for, and after them each
+/// line of those that have several, by the same name. Of two that are equal
+/// the first gives its name, so a whole value comes before a line.
+fn looked_for(secrets: &HashMap<SecretRef, String>) -> Vec<Secret> {
+    let long_enough = || {
+        secrets
+            .iter()
+            .filter(|(_, value)| value.len() >= SHORTEST_SCRUBBED)
+    };
+    let whole = long_enough().map(|(name, value)| Secret::new(value, scrubbed_as(name)));
+    let lines = long_enough().flat_map(|(name, value)| {
+        lines_sought(value).map(move |line| Secret::new(line, scrubbed_as(name)))
+    });
+    whole.chain(lines).collect()
 }
 
 /// The values looked for, and what finds them.
@@ -462,7 +445,7 @@ struct SecretFilter {
 
 impl SecretFilter {
     fn new(secrets: &HashMap<SecretRef, String>) -> Self {
-        Self::of(Arc::new(Known::new(named(secrets))))
+        Self::of(Arc::new(Known::new(looked_for(secrets))))
     }
 
     /// Look for what is `known`, from the beginning of a stream.
@@ -475,13 +458,6 @@ impl SecretFilter {
             found: VecDeque::new(),
             hidden_to: 0,
         }
-    }
-
-    /// Look for each line of the secrets as well, by the same name.
-    fn hide_lines(&mut self) {
-        let mut secrets = self.known.secrets.clone();
-        secrets.extend(lines_of(&secrets));
-        self.known = Arc::new(Known::new(secrets));
     }
 
     fn take(&mut self, piece: &[u8], pass: &mut impl FnMut(&[u8])) {
@@ -812,13 +788,14 @@ mod tests {
             ("<BEGIN\nabcdef\nxy\nEND.>", "<[secret ci#key]>"),
             // Too short to be looked for alone.
             ("<xy>", "<xy>"),
+            (
+                "1: BEGIN\n2: abcdef\n3: xy\n4: END.\n",
+                "1: [secret ci#key]\n2: [secret ci#key]\n3: xy\n4: [secret ci#key]\n",
+            ),
         ] {
             for size in 1..=output.len() {
-                let mut stream = StreamCapture::of(&keep, LogStream::Stdout).each_line_hidden();
-                for piece in output.as_bytes().chunks(size) {
-                    stream.take(piece);
-                }
-                assert_eq!(stream.finish().text, text, "{output:?} in {size}");
+                let left = captured(output.as_bytes(), size, &keep);
+                assert_eq!(left, text, "{output:?} in {size}");
             }
         }
     }
@@ -832,11 +809,7 @@ mod tests {
         let mut output = "an ordinary line of a build\n".repeat(10_000);
         output.push_str("line-07999-of-a-key\nline-07999-of-another\n");
         let began = std::time::Instant::now();
-        let mut stream = StreamCapture::of(&keep, LogStream::Stdout).each_line_hidden();
-        for piece in output.as_bytes().chunks(4096) {
-            stream.take(piece);
-        }
-        let text = stream.finish().text;
+        let text = captured(output.as_bytes(), 4096, &keep);
         let took = began.elapsed();
         assert!(text.ends_with("build\n[secret ci#key]\nline-07999-of-another\n"));
         assert!(took < std::time::Duration::from_secs(3), "{took:?}");

@@ -278,16 +278,31 @@ pub fn scrubbed_as(reference: &SecretRef) -> String {
     format!("[secret {}#{}]", reference.path, reference.field)
 }
 
-/// `text` with every value replaced by [`scrubbed_as`], longest first.
+/// The lines of `value` that are looked for alone, beside the whole of it: a
+/// program may print a key line by line, or only a part of it. None that is
+/// too short, and none where the value is a single line.
+pub fn lines_sought(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .lines()
+        .filter(move |line| line.len() >= SHORTEST_SCRUBBED && line.len() < value.len())
+}
+
+/// `text` with every value, and each line of one, replaced by
+/// [`scrubbed_as`], longest first.
 pub fn scrub(text: &str, values: &std::collections::HashMap<SecretRef, String>) -> String {
-    let mut by_len: Vec<(&SecretRef, &String)> = values
+    let mut by_len: Vec<(&SecretRef, &str)> = values
         .iter()
-        .filter(|(_, v)| v.len() >= SHORTEST_SCRUBBED)
+        .filter(|(_, value)| value.len() >= SHORTEST_SCRUBBED)
+        .flat_map(|(r, value)| {
+            std::iter::once(value.as_str())
+                .chain(lines_sought(value))
+                .map(move |sought| (r, sought))
+        })
         .collect();
-    by_len.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    by_len.sort_by_key(|(_, sought)| std::cmp::Reverse(sought.len()));
     let mut s = text.to_string();
-    for (r, v) in by_len {
-        s = s.replace(v.as_str(), &scrubbed_as(r));
+    for (r, sought) in by_len {
+        s = s.replace(sought, &scrubbed_as(r));
     }
     s
 }
@@ -475,6 +490,27 @@ mod tests {
             "[secret deploy/key#pem]"
         );
         assert_eq!(scrub_lines("cab", &values), "cab");
+    }
+
+    /// A text that holds a value of several lines whole, or any part of it.
+    #[test]
+    fn a_value_of_several_lines_is_scrubbed_whole_and_line_by_line() {
+        let key = SecretRef::parse("deploy/key#pem").unwrap();
+        let values = HashMap::from([(key, "canary-first\ncanary-second\nab\n".to_string())]);
+        for (text, left) in [
+            (
+                "read canary-first\ncanary-second\nab\n.",
+                "read [secret deploy/key#pem].",
+            ),
+            (
+                "> canary-first\n> canary-second\n> ab\n",
+                "> [secret deploy/key#pem]\n> [secret deploy/key#pem]\n> ab\n",
+            ),
+            ("no canary-second here", "no [secret deploy/key#pem] here"),
+            ("a cab", "a cab"),
+        ] {
+            assert_eq!(scrub(text, &values), left);
+        }
     }
 
     /// aegis-architecture ITEM-584.

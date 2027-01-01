@@ -261,9 +261,7 @@ async fn read(
     let Some(mut source) = source else {
         return String::new();
     };
-    let mut capture = StreamCapture::of(&kept, stream)
-        .each_line_hidden()
-        .of_a_command();
+    let mut capture = StreamCapture::of(&kept, stream).of_a_command();
     let mut piece = vec![0; READ_AT_ONCE];
     let broke = loop {
         match source.read(&mut piece).await {
