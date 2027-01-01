@@ -369,7 +369,7 @@ impl ContainerStepRunner for PlacedRunner {
         call: Option<StepCall<'_>>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         match self.edge_runs_of(&config).await? {
-            Some(runs) => runs.run_step(config).await,
+            Some(runs) => runs.run_step_called(config, mounts, call).await,
             None => self.hosted.run_step_called(config, mounts, call).await,
         }
     }

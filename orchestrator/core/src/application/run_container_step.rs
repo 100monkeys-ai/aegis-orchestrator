@@ -282,12 +282,13 @@ pub trait StepNetworks: Send + Sync {
 }
 
 /// How a step starts: the id its volumes are mounted under, the worker's call
-/// it is for, which attempt it is, from 1, the container it takes over, if its
+/// it is for, when its own time ends, which attempt it is, from 1, the container it takes over, if its
 /// last try left one, whether all that container wrote before is known to be
 /// stored, the secrets its environment holds, and its log.
 struct StepStart {
     mounts: ExecutionId,
     call: Option<String>,
+    ends_at: Option<tokio::time::Instant>,
     attempt: u32,
     taken: Option<LeftStep>,
     files_stored: bool,
@@ -1792,6 +1793,20 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         call: Option<String>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
+        self.run_called_until(input, call, None).await
+    }
+
+    /// [`Self::run_called`] for a step whose own time ends at `ends_at`,
+    /// where its `call` is named. What comes before its container starts is
+    /// part of that time: an earlier step of its state that still ends, its
+    /// image's pull, its cache. Its state's wait for room on a server is not:
+    /// the worker asks for the step only after it.
+    pub async fn run_called_until(
+        &self,
+        input: RunContainerStepInput,
+        call: Option<String>,
+        ends_at: Option<tokio::time::Instant>,
+    ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let Some(networks) = self.networks.get().cloned() else {
             drop(StepTry::begin());
             return Err(RunContainerStepError::Refused(NO_NETWORK_LAYER.to_string()));
@@ -1925,6 +1940,7 @@ impl RunContainerStepUseCase {
                 .as_ref()
                 .map_or_else(|| mount_id_of(&input), |left| left.mounts),
             call,
+            ends_at,
             attempt,
             taken,
             files_stored,
@@ -1975,7 +1991,7 @@ impl RunContainerStepUseCase {
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let allowed = input.max_attempts.max(1);
         loop {
-            let call = start.call.clone();
+            let (call, ends_at) = (start.call.clone(), start.ends_at);
             let log = start.log.clone();
             let mut tried = start.attempt;
             let place = (endpoint.clone(), run_ca.clone());
@@ -2019,6 +2035,7 @@ impl RunContainerStepUseCase {
             start = StepStart {
                 mounts: mount_id_of(&input),
                 call,
+                ends_at,
                 attempt: tried + 1,
                 taken: None,
                 files_stored: true,
@@ -2818,6 +2835,7 @@ impl RunContainerStepUseCase {
         let start = StepStart {
             mounts: input.execution_id,
             call: None,
+            ends_at: None,
             attempt: 1,
             taken: None,
             files_stored: true,
@@ -2942,7 +2960,11 @@ impl RunContainerStepUseCase {
                 Some(outcome) => outcome,
                 None => {
                     let call = start.call.as_deref();
-                    let call = call.map(|call| StepCall { call, attempt });
+                    let call = call.map(|call| StepCall {
+                        call,
+                        attempt,
+                        ends_at: start.ends_at,
+                    });
                     self.runner
                         .run_step_called(config, start.mounts, call)
                         .await
@@ -4539,6 +4561,7 @@ spec:
                 let start = StepStart {
                     mounts: input.execution_id,
                     call: Some("call-7".to_string()),
+                    ends_at: None,
                     attempt: 1,
                     taken: Some(left_step("mine", "lint", "call-7")),
                     files_stored,
@@ -7312,6 +7335,49 @@ spec:
             assert!(gate.try_create_file("/v/a", 0o644));
             Ok(ok_result(0))
         }
+    }
+
+    /// A runner that keeps when the time of each step it is given ends.
+    #[derive(Default)]
+    struct KeepsTheEnd(Mutex<Vec<Option<tokio::time::Instant>>>);
+
+    #[async_trait]
+    impl ContainerStepRunner for KeepsTheEnd {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            unreachable!("a step of a run is run for its call")
+        }
+
+        async fn run_step_called(
+            &self,
+            _config: ContainerStepConfig,
+            _mounts: ExecutionId,
+            call: Option<StepCall<'_>>,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            let call = call.expect("the worker's call");
+            self.0.lock().unwrap().push(call.ends_at);
+            Ok(ok_result(0))
+        }
+    }
+
+    /// The runner is told when the step's own time ends, which is not
+    /// counted anew from when the step comes to it.
+    #[tokio::test]
+    async fn a_runner_is_told_when_a_steps_own_time_ends() {
+        let runner = Arc::new(KeepsTheEnd::default());
+        let use_case = RunContainerStepUseCase::new(runner.clone());
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        let ends_at = Some(tokio::time::Instant::now() + Duration::from_secs(600));
+        for ends_at in [ends_at, None] {
+            let call = Some("call-7".to_string());
+            use_case
+                .run_called_until(make_input("lint"), call, ends_at)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*runner.0.lock().unwrap(), [ends_at, None]);
     }
 
     /// How such a step ends when its state allows `allowed` attempts, and the

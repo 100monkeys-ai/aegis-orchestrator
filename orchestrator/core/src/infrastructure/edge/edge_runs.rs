@@ -44,8 +44,8 @@ use crate::domain::network_layer::{
 };
 use crate::domain::run_tree::{RunTreeFiles, NO_TREE_SERVICE, RUN_HOLDS_NO_TREE, RUN_TREE_VOLUME};
 use crate::domain::runtime::{
-    ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
-    ContainerVolumeMount,
+    limit_from_now, ContainerStepConfig, ContainerStepError, ContainerStepResult,
+    ContainerStepRunner, ContainerVolumeMount, StepCall,
 };
 use crate::domain::step_log::LogStream;
 use crate::domain::step_output::{KeptOutput, StreamCapture};
@@ -363,9 +363,16 @@ impl EdgeRuns {
         Ok(tree)
     }
 
+    /// Run `config`'s container on its run's host, within the step's own time
+    /// where that has an end, `ends_at`. The host is not told of the end: it
+    /// is given what is left as the container's limit, which it counts from
+    /// the container's start, and is told to stop it at the end, also while it
+    /// still pulls the image. Nothing of the container is read after its end;
+    /// if something is one day, that has to have its time beside this one.
     async fn run_on_host(
         &self,
         config: &ContainerStepConfig,
+        ends_at: Option<tokio::time::Instant>,
     ) -> Result<ContainerEnd, ContainerStepError> {
         let failed = ContainerStepError::DockerError;
         let run = self
@@ -415,11 +422,20 @@ impl EdgeRuns {
                 return Err(on_host("it was stopped before it started".to_string()));
             }
         }
+        let limit = order.timeout_secs.map(Duration::from_secs);
+        let limit = limit_from_now(limit, ends_at)?;
+        order.timeout_secs = limit.map(|limit| limit.as_secs().max(1));
         run.orders.run(&run.edge, &order).await.map_err(on_host)?;
         let ended = match order.timeout_secs {
             None => ended.await,
             Some(timeout_secs) => {
                 let within = Duration::from_secs(timeout_secs) + BEFORE_IT_STARTS;
+                let within = match ends_at {
+                    Some(at) => {
+                        within.min(at.saturating_duration_since(tokio::time::Instant::now()))
+                    }
+                    None => within,
+                };
                 tokio::time::timeout(within, ended)
                     .await
                     .map_err(|_| ContainerStepError::TimeoutExpired { timeout_secs })?
@@ -923,11 +939,13 @@ impl SidecarRuntime for EdgeRuns {
     }
 }
 
-#[async_trait]
-impl ContainerStepRunner for EdgeRuns {
-    async fn run_step(
+impl EdgeRuns {
+    /// Run the step of `config`, whose own time ends at `ends_at` if that is
+    /// given, and publish its start and its end.
+    async fn run_step_until(
         &self,
         config: ContainerStepConfig,
+        ends_at: Option<tokio::time::Instant>,
     ) -> Result<ContainerStepResult, ContainerStepError> {
         let (execution_id, step_name) = (config.execution_id, config.name.clone());
         let state_name = config.state_name.to_string();
@@ -943,7 +961,7 @@ impl ContainerStepRunner for EdgeRuns {
                 started_at: Utc::now(),
                 edge_id,
             });
-        let ended = self.run_on_host(&config).await;
+        let ended = self.run_on_host(&config, ends_at).await;
         let reason = match &ended {
             Ok(end) if end.exit_code == 0 => None,
             Ok(end) => Some(ContainerRunFailureReason::NonZeroExitCode {
@@ -987,6 +1005,26 @@ impl ContainerStepRunner for EdgeRuns {
             duration_ms: end.duration_ms,
             collected: Vec::new(),
         })
+    }
+}
+
+#[async_trait]
+impl ContainerStepRunner for EdgeRuns {
+    async fn run_step(
+        &self,
+        config: ContainerStepConfig,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step_until(config, None).await
+    }
+
+    async fn run_step_called(
+        &self,
+        config: ContainerStepConfig,
+        _mounts: ExecutionId,
+        call: Option<StepCall<'_>>,
+    ) -> Result<ContainerStepResult, ContainerStepError> {
+        self.run_step_until(config, call.and_then(|call| call.ends_at))
+            .await
     }
 
     /// A step of `execution_id` running now, which no one has stopped yet.

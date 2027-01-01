@@ -890,7 +890,31 @@ pub enum ContainerStepError {
     DockerError(String),
 }
 
+/// The limit of a container that starts now: its own `limit`, or what is left
+/// until `ends_at` where that is less. Out of time once nothing is left.
+pub fn limit_from_now(
+    limit: Option<Duration>,
+    ends_at: Option<tokio::time::Instant>,
+) -> Result<Option<Duration>, ContainerStepError> {
+    let Some(ends_at) = ends_at else {
+        return Ok(limit);
+    };
+    let left = ends_at.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err(ContainerStepError::out_of_time(limit));
+    }
+    Ok(Some(limit.map_or(left, |limit| limit.min(left))))
+}
+
 impl ContainerStepError {
+    /// The error of a step that was given `limit` and whose own time was over
+    /// before its container started.
+    pub fn out_of_time(limit: Option<Duration>) -> Self {
+        Self::TimeoutExpired {
+            timeout_secs: limit.unwrap_or_default().as_secs(),
+        }
+    }
+
     /// The error with each value of `secrets` taken out of its text, as it is
     /// taken out of the step's output.
     pub fn scrubbed(self, secrets: &HashMap<SecretRef, String>) -> Self {
@@ -919,6 +943,10 @@ impl ContainerStepError {
 pub struct StepCall<'a> {
     pub call: &'a str,
     pub attempt: u32,
+    /// When the step's own time ends, where the worker says so. No container
+    /// starts after it, and one that runs is stopped at it, however long the
+    /// step waited for its image, its cache or an earlier step.
+    pub ends_at: Option<tokio::time::Instant>,
 }
 
 /// A run step's container that a process that has since died started, as the
@@ -1032,4 +1060,34 @@ pub trait ContainerStepRunner: Send + Sync {
 
     /// Remove `left` and unmount its volumes.
     async fn remove_left(&self, _left: &LeftStep) {}
+}
+
+#[cfg(test)]
+mod step_time_tests {
+    use super::{limit_from_now, ContainerStepError};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// A pull that takes a part of a step's own time leaves its container the
+    /// rest. A shorter limit of the container's own is kept whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_container_is_given_what_is_left_when_it_starts() {
+        let secs = |secs| Some(Duration::from_secs(secs));
+        let ends_at = Some(Instant::now() + Duration::from_secs(600));
+        tokio::time::advance(Duration::from_secs(180)).await;
+        assert_eq!(limit_from_now(secs(600), ends_at).unwrap(), secs(420));
+        assert_eq!(limit_from_now(None, ends_at).unwrap(), secs(420));
+        assert_eq!(limit_from_now(secs(60), ends_at).unwrap(), secs(60));
+        assert_eq!(limit_from_now(secs(600), None).unwrap(), secs(600));
+
+        tokio::time::advance(Duration::from_secs(420)).await;
+        let over = limit_from_now(secs(600), ends_at);
+        assert!(
+            matches!(
+                over,
+                Err(ContainerStepError::TimeoutExpired { timeout_secs: 600 })
+            ),
+            "{over:?}"
+        );
+    }
 }

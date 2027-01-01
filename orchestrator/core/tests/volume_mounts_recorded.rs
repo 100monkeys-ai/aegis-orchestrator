@@ -439,6 +439,7 @@ async fn a_left_steps_container_is_found_taken_over_and_removed_behind_the_recor
     let call = StepCall {
         call: "call-1",
         attempt: 2,
+        ends_at: None,
     };
     steps
         .run_step_called(config.clone(), ExecutionId::new(), Some(call))

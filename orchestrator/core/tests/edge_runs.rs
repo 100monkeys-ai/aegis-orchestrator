@@ -21,7 +21,8 @@ use aegis_orchestrator_core::domain::network_layer::{
     RunNetwork, RunNetworkKind, RunNetworkProvider, Subnet,
 };
 use aegis_orchestrator_core::domain::runtime::{
-    ContainerResources, ContainerStepConfig, ContainerStepRunner, ContainerVolumeMount, RunEndpoint,
+    ContainerResources, ContainerStepConfig, ContainerStepError, ContainerStepResult,
+    ContainerStepRunner, ContainerVolumeMount, RunEndpoint, StepCall,
 };
 use aegis_orchestrator_core::domain::shared_kernel::{ImagePullPolicy, NodeId, TenantId};
 use aegis_orchestrator_core::domain::step_log::{LiveOutput, LogStream, StepPhase};
@@ -352,6 +353,67 @@ async fn a_step_runs_on_its_host_and_answers_its_end() {
         told += usize::from(message == ToEdge::ContainerEndedReceived(step));
     }
     assert_eq!(open.host.has_heard(&format!("stop {step}")), 0);
+}
+
+/// Run `step`, limited to a minute, for a call whose own time ends in
+/// `ends_in`.
+fn called(
+    open: &Open,
+    ends_in: Duration,
+) -> tokio::task::JoinHandle<Result<ContainerStepResult, ContainerStepError>> {
+    let (runs, config) = (open.runs.clone(), step(open.run));
+    let ends_at = Some(tokio::time::Instant::now() + ends_in);
+    tokio::spawn(async move {
+        let call = StepCall {
+            call: "call-1",
+            attempt: 1,
+            ends_at,
+        };
+        let mounts = config.execution_id;
+        runs.run_step_called(config, mounts, Some(call)).await
+    })
+}
+
+/// A host counts a container's limit from its start, after the image is
+/// pulled. So it is given no more than what is left of the step's own time.
+#[tokio::test]
+async fn a_host_is_given_what_is_left_of_a_steps_own_time() {
+    let open = open().await;
+    let running = called(&open, Duration::from_secs(30));
+    until(|| !open.host.containers.lock().is_empty()).await;
+    let order = open.host.containers.lock()[0].clone();
+    let limit = order.timeout_secs.expect("a limit");
+    assert!((20..=30).contains(&limit), "{limit} s");
+    open.host.ends(order.step);
+    assert_eq!(within(running).await.unwrap().unwrap().exit_code, 0);
+}
+
+/// A host that still pulls the image when the step's own time is over is told
+/// to stop, so the container never starts there.
+#[tokio::test]
+async fn a_step_is_stopped_on_its_host_once_its_own_time_is_over() {
+    let open = open().await;
+    let running = called(&open, Duration::from_millis(1500));
+    until(|| !open.host.containers.lock().is_empty()).await;
+    let step = open.host.containers.lock()[0].step;
+    let ended = within(running).await.unwrap();
+    assert!(
+        matches!(ended, Err(ContainerStepError::TimeoutExpired { .. })),
+        "{ended:?}"
+    );
+    until(|| open.host.has_heard(&format!("stop {step}")) == 1).await;
+}
+
+/// A step whose own time is over is not sent to its host.
+#[tokio::test]
+async fn a_step_out_of_time_is_not_sent_to_its_host() {
+    let open = open().await;
+    let ended = within(called(&open, Duration::ZERO)).await.unwrap();
+    assert!(
+        matches!(ended, Err(ContainerStepError::TimeoutExpired { .. })),
+        "{ended:?}"
+    );
+    assert!(open.host.containers.lock().is_empty());
 }
 
 /// What a step keeps of its output, and the values taken out of it first, go

@@ -28,7 +28,7 @@ use crate::domain::runtime::{
     ContainerStepConfig, ContainerStepError, ContainerStepResult, ContainerStepRunner,
     ContainerVolumeMount, InstanceId,
 };
-use crate::domain::runtime::{LeftStep, StepCall};
+use crate::domain::runtime::{limit_from_now, LeftStep, StepCall};
 use crate::domain::secrets::AccessContext;
 use crate::domain::step_log::{LogStream, StepPhase};
 use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
@@ -556,6 +556,10 @@ fn step_labels(
         .as_ref()
         .and_then(|resources| resources.timeout)
         .unwrap_or(LEFT_STEP_KEPT);
+    let limit = match call.and_then(|call| call.ends_at) {
+        Some(at) => limit.min(at.saturating_duration_since(tokio::time::Instant::now())),
+        None => limit,
+    };
     let volumes: Vec<&str> = config.volumes.iter().map(|v| v.name.as_str()).collect();
     let mut labels = HashMap::from([
         (STEP_RUN_LABEL.to_string(), run.to_string()),
@@ -569,7 +573,7 @@ fn step_labels(
             (now.timestamp() + limit.as_secs() as i64).to_string(),
         ),
     ]);
-    if let Some(StepCall { call, attempt }) = call {
+    if let Some(StepCall { call, attempt, .. }) = call {
         labels.insert(STEP_CALL_LABEL.to_string(), call.to_string());
         labels.insert(STEP_ATTEMPT_LABEL.to_string(), attempt.to_string());
     }
@@ -848,19 +852,27 @@ impl ContainerStepRunnerImpl {
         if let Some(live) = live {
             live.phase(StepPhase::PullingImage);
         }
-        if let Err(e) = self
-            .image_manager
-            .ensure_image(
-                &config.image,
-                config.image_pull_policy,
-                credentials_override,
-            )
-            .await
-        {
-            let error = ContainerStepError::ImagePullFailed {
+        // The pull is part of the step's own time, where that has an end.
+        let own_limit = config.resources.as_ref().and_then(|r| r.timeout);
+        let ends_at = call.and_then(|call| call.ends_at);
+        let pull = self.image_manager.ensure_image(
+            &config.image,
+            config.image_pull_policy,
+            credentials_override,
+        );
+        let pulled = match ends_at {
+            Some(ends_at) => tokio::time::timeout_at(ends_at, pull).await.ok(),
+            None => Some(pull.await),
+        };
+        let not_pulled = match pulled {
+            Some(Ok(_)) => None,
+            Some(Err(e)) => Some(ContainerStepError::ImagePullFailed {
                 image: config.image.clone(),
                 error: pull_failure(&e),
-            };
+            }),
+            None => Some(ContainerStepError::out_of_time(own_limit)),
+        };
+        if let Some(error) = not_pulled {
             self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
             return Err(error);
         }
@@ -1402,6 +1414,16 @@ impl ContainerStepRunnerImpl {
             }
         };
 
+        // The container is given what is left of the step's own time now, and
+        // does not start once that is over.
+        let limit = match limit_from_now(own_limit, ends_at) {
+            Ok(limit) => limit,
+            Err(error) => {
+                self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
+                return Err(error);
+            }
+        };
+
         // ─── 7. Start container ───────────────────────────────────────────────
         if let Err(e) = self
             .docker
@@ -1423,14 +1445,13 @@ impl ContainerStepRunnerImpl {
         }
 
         // ─── 8. Hand it its input, read its output, wait for its end ──────────
-        let timeout_duration = config.resources.as_ref().and_then(|r| r.timeout);
         let meter = StepMeter::start(&self.docker, &container_id);
         let capture_result = capture_attached(
             &self.docker,
             &container_id,
             attached,
             config.stdin.as_ref().map(|bytes| bytes.expose()),
-            timeout_duration,
+            limit,
             &config.output,
         )
         .await;
@@ -3034,8 +3055,19 @@ mod tests {
         let call = StepCall {
             call: "call-7",
             attempt: 2,
+            ends_at: None,
         };
         let mut labels = step_labels("dead", &config, mounts, Some(call), now).unwrap();
+
+        // A core that takes it over holds it to the end of the step's time.
+        let ending = StepCall {
+            ends_at: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(100)),
+            ..call
+        };
+        let of_ending = step_labels("dead", &config, mounts, Some(ending), now).unwrap();
+        let left = left_step_of("c1", "running", &of_ending, "living").expect("a left step");
+        let within = (left.ends_at - now).num_seconds();
+        assert!((90..=100).contains(&within), "{within} s");
 
         let left = left_step_of("c1", "running", &labels, "living").expect("a left step");
         assert_eq!(left.container, "c1");
@@ -3683,11 +3715,15 @@ mod tests {
         Start,
         /// The attach is never answered.
         Silence,
+        /// The image is not there, and its pull never ends.
+        Pull,
+        /// Nowhere, but the attach is answered after two seconds.
+        LateAttach,
     }
 
     /// An engine stand-in that takes a step as far as `at` and refuses there.
-    /// It records what it was asked: `create`, `files`, `look` for each
-    /// volume, `attach`, `start`, `remove`.
+    /// It records what it was asked: `pull`, `create`, `files`, `look` for
+    /// each volume, `attach`, `start`, `remove`.
     async fn stopping_engine(
         socket: &std::path::Path,
         at: StopsAt,
@@ -3712,7 +3748,14 @@ mod tests {
                 let json = |status: StatusCode, body: &'static str| {
                     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
                 };
+                if path.ends_with("/images/create") {
+                    seen.lock().unwrap().push("pull");
+                    return std::future::pending().await;
+                }
                 if method == Method::GET && path.contains("/images/") {
+                    if at == StopsAt::Pull {
+                        return json(StatusCode::NOT_FOUND, r#"{"message":"no such image"}"#);
+                    }
                     return json(StatusCode::OK, r#"{"Id":"sha256:0","Config":{"User":""}}"#);
                 }
                 let (what, stop) = if path.ends_with("/containers/create") {
@@ -3735,6 +3778,9 @@ mod tests {
                 if at == stop {
                     let refusal = r#"{"message":"refused by the stand-in"}"#;
                     return json(StatusCode::INTERNAL_SERVER_ERROR, refusal);
+                }
+                if what == "attach" && at == StopsAt::LateAttach {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
                 match what {
                     "create" => json(StatusCode::CREATED, r#"{"Id":"step","Warnings":[]}"#),
@@ -3827,7 +3873,45 @@ mod tests {
         }
     }
 
-    /// So does a step whose caller goes away before it ends.
+    /// What comes before a step's container starts is part of the step's own
+    /// time: once that is over its image is pulled no further and its
+    /// container is not started, and the step is told as out of time.
+    #[tokio::test]
+    async fn a_step_whose_time_ends_before_its_start_never_starts() {
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerStepError, ContainerStepRunner, StepCall};
+        use std::time::Duration;
+
+        for (at, reached) in [
+            (StopsAt::Pull, vec!["pull"]),
+            (StopsAt::LateAttach, vec!["create", "attach", "remove"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (docker, asked) = stopping_engine(&dir.path().join("engine.sock"), at).await;
+            let execution_id = ExecutionId::new();
+            let (runner, _bus, _unmounts) = runner_mounting(docker, execution_id, &[], None).await;
+            let step = step_mounting(execution_id, Vec::new());
+            let call = StepCall {
+                call: "call-1",
+                attempt: 1,
+                ends_at: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+            };
+
+            let running = runner.run_step_called(step, execution_id, Some(call));
+            let ended = tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .unwrap_or_else(|_| panic!("{at:?}: the step went on past its time"));
+
+            assert!(
+                matches!(ended, Err(ContainerStepError::TimeoutExpired { .. })),
+                "{at:?}: {ended:?}"
+            );
+            assert_eq!(*asked.lock().unwrap(), reached, "{at:?}");
+        }
+    }
+
+    /// A step whose caller goes away before it ends lets go of what it held
+    /// too.
     #[tokio::test]
     async fn a_step_whose_caller_goes_away_unmounts_its_volumes() {
         use crate::domain::execution::ExecutionId;

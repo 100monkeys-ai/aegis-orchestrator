@@ -188,6 +188,25 @@ fn service_from_wire(
     })
 }
 
+/// When the step's own time ends, by the worker's word of how many
+/// milliseconds are left of it: counted from now, so that the two machines'
+/// clocks need not agree. `None` where the worker says nothing of it.
+fn step_time_ends_at(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<tokio::time::Instant>, Status> {
+    let Some(left) = metadata.get("x-aegis-step-ends-in-ms") else {
+        return Ok(None);
+    };
+    let left: u64 = left
+        .to_str()
+        .ok()
+        .and_then(|left| left.parse().ok())
+        .ok_or_else(|| {
+            Status::invalid_argument("x-aegis-step-ends-in-ms is no number of milliseconds")
+        })?;
+    Ok(tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(left)))
+}
+
 /// The status a container step's failure is answered with. The worker sends
 /// the step again for every one but `FAILED_PRECONDITION` and
 /// `INVALID_ARGUMENT`.
@@ -1316,8 +1335,10 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteContainerRunRequest>,
     ) -> Result<Response<ExecuteContainerRunResponse>, Status> {
+        let ends_at = step_time_ends_at(request.metadata());
         let auth = self.authorize(&request, "ExecuteContainerRun").await?;
         Self::service_account_only(&auth, "ExecuteContainerRun")?;
+        let ends_at = ends_at?;
         // The tenant the step's run is read in (AEGIS ADR-141 F6): the
         // service account's delegation, by `x-tenant-id` or else the
         // request's own `tenant_id`.
@@ -1455,7 +1476,7 @@ impl AegisRuntime for AegisRuntimeService {
                 }),
         };
 
-        match use_case.run_called(input, call).await {
+        match use_case.run_called_until(input, call, ends_at).await {
             Ok(output) => Ok(Response::new(ExecuteContainerRunResponse {
                 exit_code: output.exit_code,
                 stdout: output.stdout,
@@ -7803,13 +7824,35 @@ mod container_run_security_tests {
         assert_eq!(container_run_security(&blank), (false, None));
     }
 
+    /// What the worker says is left of a step's own time is counted from when
+    /// the call came. Text that is no number is refused, never taken as no
+    /// end.
+    #[tokio::test(start_paused = true)]
+    async fn a_steps_own_time_ends_when_its_worker_says() {
+        let now = tokio::time::Instant::now();
+        let said = |left: &str| {
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert("x-aegis-step-ends-in-ms", left.parse().unwrap());
+            step_time_ends_at(&metadata)
+        };
+        let in_90_s = now + std::time::Duration::from_secs(90);
+        assert_eq!(said("90000").unwrap(), Some(in_90_s));
+        assert_eq!(said("0").unwrap(), Some(now));
+        for no_number in ["", "-1", "soon"] {
+            let refused = said(no_number).expect_err(no_number);
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
+        let unsaid = step_time_ends_at(&tonic::metadata::MetadataMap::new());
+        assert_eq!(unsaid.unwrap(), None);
+    }
+
     /// The handler takes both from the request, not from a constant.
     #[test]
     fn execute_container_run_reads_the_security_fields_from_the_request() {
         let src = include_str!("server.rs");
         let start = src.find("async fn execute_container_run(").unwrap();
         // In two parts, so that this line is not what is found.
-        let call = concat!("use_case.", "run_called(");
+        let call = concat!("use_case.", "run_called_until(");
         let end = start + src[start..].find(call).unwrap();
         let body = &src[start..end];
         assert!(
