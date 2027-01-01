@@ -16,6 +16,7 @@ use aegis_orchestrator_core::application::register_workflow::RegisterWorkflowUse
 use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase,
 };
+use aegis_orchestrator_core::application::workflow_scope::ScopeChangeError;
 use aegis_orchestrator_core::domain::global_scope::{
     append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
 };
@@ -825,6 +826,35 @@ pub(crate) async fn set_workflow_status_handler(
     }
 }
 
+/// The answer to a scope change that was not made.
+fn scope_change_refusal(refusal: ScopeChangeError) -> (StatusCode, Json<serde_json::Value>) {
+    match refusal {
+        ScopeChangeError::NameCollision {
+            existing_id,
+            name,
+            version,
+        } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("Name collision: workflow '{name}' v{version} already exists at target scope"),
+                "existing_id": existing_id.0,
+            })),
+        ),
+        ScopeChangeError::Unauthorized { reason } => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": reason})),
+        ),
+        e @ ScopeChangeError::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": e.to_string()})),
+        ),
+        e => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        ),
+    }
+}
+
 /// POST /v1/workflows/:id_or_name/scope - Change workflow scope (promote/demote)
 pub(crate) async fn update_workflow_scope_handler(
     State(state): State<Arc<AppState>>,
@@ -925,34 +955,7 @@ pub(crate) async fn update_workflow_scope_handler(
             })),
         )
             .into_response()),
-        Err(
-            aegis_orchestrator_core::application::workflow_scope::ScopeChangeError::NameCollision {
-                existing_id,
-                name,
-                version,
-            },
-        ) => Ok((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!("Name collision: workflow '{name}' v{version} already exists at target scope"),
-                "existing_id": existing_id.0,
-            })),
-        )
-            .into_response()),
-        Err(
-            aegis_orchestrator_core::application::workflow_scope::ScopeChangeError::Unauthorized {
-                reason,
-            },
-        ) => Ok((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": reason})),
-        )
-            .into_response()),
-        Err(e) => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response()),
+        Err(e) => Ok(scope_change_refusal(e).into_response()),
     }
 }
 
@@ -1279,6 +1282,48 @@ mod global_scope_tests {
             false
         )
         .is_none());
+    }
+}
+
+/// What `POST /v1/workflows/{name}/scope` answers when the scope was not
+/// changed.
+#[cfg(test)]
+mod scope_change_refusals {
+    use super::{scope_change_refusal, ScopeChangeError};
+    use aegis_orchestrator_core::domain::workflow::WorkflowId;
+    use axum::http::StatusCode;
+
+    /// A workflow that is gone when its scope is written answers 404, as an
+    /// agent does.
+    #[test]
+    fn a_workflow_that_is_gone_answers_404() {
+        let (status, body) = scope_change_refusal(ScopeChangeError::NotFound);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+        assert_eq!(body["error"], "Workflow not found");
+    }
+
+    #[test]
+    fn the_other_refusals_keep_their_answers() {
+        let existing_id = WorkflowId::new();
+        let (status, body) = scope_change_refusal(ScopeChangeError::NameCollision {
+            existing_id,
+            name: "report".to_string(),
+            version: "1.0.0".to_string(),
+        });
+        assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+        assert_eq!(body["existing_id"], existing_id.0.to_string());
+
+        let (status, body) = scope_change_refusal(ScopeChangeError::Unauthorized {
+            reason: "operators only".to_string(),
+        });
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+        assert_eq!(body["error"], "operators only");
+
+        let (status, body) = scope_change_refusal(ScopeChangeError::InvalidTransition {
+            from: "global".to_string(),
+            to: "global".to_string(),
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
     }
 }
 
