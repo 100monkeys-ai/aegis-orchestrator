@@ -822,6 +822,9 @@ mod prod_handler_stubs {
         NodeConfigAssignment, NodePeer, NodePeerStatus, NodeRegistryRepository, NodeRouter,
         NodeRouterError, RegisteredNode, ResourceSnapshot, RuntimeRegistryAssignment,
     };
+    use aegis_orchestrator_core::domain::node_config_versions::{
+        ConfigVersion, NodeConfigStanding, NodeConfigVersions,
+    };
     use aegis_orchestrator_core::domain::secrets::{SecretStore, SecretsError};
     use aegis_orchestrator_core::domain::shared_kernel::NodeId;
 
@@ -861,16 +864,6 @@ mod prod_handler_stubs {
             unimplemented!("test stub")
         }
         async fn deregister(&self, _node_id: &NodeId, _reason: &str) -> anyhow::Result<()> {
-            unimplemented!("test stub")
-        }
-        async fn get_config_version(&self, _node_id: &NodeId) -> anyhow::Result<Option<String>> {
-            unimplemented!("test stub")
-        }
-        async fn record_config_version(
-            &self,
-            _node_id: &NodeId,
-            _hash: &str,
-        ) -> anyhow::Result<()> {
             unimplemented!("test stub")
         }
         async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
@@ -1020,6 +1013,20 @@ mod prod_handler_stubs {
         }
     }
 
+    pub struct NoOpConfigVersions;
+    #[async_trait]
+    impl NodeConfigVersions for NoOpConfigVersions {
+        async fn standing(&self, _: &NodeId) -> anyhow::Result<Option<NodeConfigStanding>> {
+            unimplemented!("test stub")
+        }
+        async fn record_distributed(&self, _: &NodeId, _: ConfigVersion) -> anyhow::Result<()> {
+            unimplemented!("test stub")
+        }
+        async fn acknowledge(&self, _: &NodeId, _: ConfigVersion) -> anyhow::Result<bool> {
+            unimplemented!("test stub")
+        }
+    }
+
     pub struct NoOpSecretStore;
     #[async_trait]
     impl SecretStore for NoOpSecretStore {
@@ -1131,10 +1138,7 @@ mod prod_handler_stubs {
         let exec_svc: Arc<dyn aegis_orchestrator_core::application::execution::ExecutionService> =
             Arc::new(NoOpExecutionService);
         let forward_uc = Arc::new(ForwardExecutionUseCase::new(exec_svc));
-        let sync_config_uc = Arc::new(SyncConfigUseCase::new(
-            Arc::new(NoOpConfigRepo),
-            cluster_repo.clone(),
-        ));
+        let sync_config_uc = Arc::new(SyncConfigUseCase::new(Arc::new(NoOpConfigVersions)));
         let push_config_uc = Arc::new(PushConfigUseCase::new(config_repo));
 
         (
@@ -1894,10 +1898,9 @@ mod node_role_mapping_stubs {
         let exec_svc: Arc<dyn aegis_orchestrator_core::application::execution::ExecutionService> =
             Arc::new(prod_handler_stubs::NoOpExecutionService);
         let forward_uc = Arc::new(ForwardExecutionUseCase::new(exec_svc));
-        let sync_config_uc = Arc::new(SyncConfigUseCase::new(
-            Arc::new(prod_handler_stubs::NoOpConfigRepo),
-            cluster_repo.clone(),
-        ));
+        let sync_config_uc = Arc::new(SyncConfigUseCase::new(Arc::new(
+            prod_handler_stubs::NoOpConfigVersions,
+        )));
         let push_config_uc = Arc::new(PushConfigUseCase::new(config_repo));
 
         RealAttestUseCases {
@@ -2537,16 +2540,6 @@ mod worker_token_refresh {
             self.peers.lock().retain(|p| &p.node_id != node_id);
             Ok(())
         }
-        async fn get_config_version(&self, _node_id: &NodeId) -> anyhow::Result<Option<String>> {
-            Ok(None)
-        }
-        async fn record_config_version(
-            &self,
-            _node_id: &NodeId,
-            _hash: &str,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
         async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
             Ok(self.peers.lock().clone())
         }
@@ -2630,10 +2623,9 @@ mod worker_token_refresh {
         let forward_uc = Arc::new(ForwardExecutionUseCase::new(Arc::new(
             prod_handler_stubs::NoOpExecutionService,
         )));
-        let sync_config_uc = Arc::new(SyncConfigUseCase::new(
-            Arc::new(prod_handler_stubs::NoOpConfigRepo),
-            cluster_repo.clone(),
-        ));
+        let sync_config_uc = Arc::new(SyncConfigUseCase::new(Arc::new(
+            prod_handler_stubs::NoOpConfigVersions,
+        )));
         let push_config_uc = Arc::new(PushConfigUseCase::new(Arc::new(
             prod_handler_stubs::NoOpConfigRepo,
         )));
@@ -2984,16 +2976,6 @@ mod push_config_caller_role {
         }
         async fn deregister(&self, node_id: &NodeId, _reason: &str) -> anyhow::Result<()> {
             self.peers.lock().retain(|p| &p.node_id != node_id);
-            Ok(())
-        }
-        async fn get_config_version(&self, _node_id: &NodeId) -> anyhow::Result<Option<String>> {
-            Ok(None)
-        }
-        async fn record_config_version(
-            &self,
-            _node_id: &NodeId,
-            _hash: &str,
-        ) -> anyhow::Result<()> {
             Ok(())
         }
         async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {

@@ -7,6 +7,7 @@
 use crate::domain::cluster::{
     ConfigLayerRepository, ConfigScope, ConfigSnapshot, ConfigType, MergedConfig, NodeId,
 };
+use crate::domain::node_config_versions::merge_layer;
 use crate::infrastructure::admin_audit::append_admin_audit;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -148,21 +149,21 @@ impl ConfigLayerRepository for PgConfigLayerRepository {
             .get_layer(&ConfigScope::Global, "", config_type)
             .await?
         {
-            json_deep_merge(&mut merged, &global.payload);
+            merge_layer(&mut merged, &global.payload);
         }
         if let Some(tid) = tenant_id {
             if let Some(tenant) = self
                 .get_layer(&ConfigScope::Tenant, tid, config_type)
                 .await?
             {
-                json_deep_merge(&mut merged, &tenant.payload);
+                merge_layer(&mut merged, &tenant.payload);
             }
         }
         if let Some(node) = self
             .get_layer(&ConfigScope::Node, &node_id.to_string(), config_type)
             .await?
         {
-            json_deep_merge(&mut merged, &node.payload);
+            merge_layer(&mut merged, &node.payload);
         }
 
         let version = Self::compute_version(&merged);
@@ -346,23 +347,6 @@ fn collect_changed(
         }
         (before, after) if before != after => fields.push(path.to_string()),
         _ => {}
-    }
-}
-
-/// Deep merge two JSON objects. Values in `overlay` override `base`.
-fn json_deep_merge(base: &mut serde_json::Value, overlay: &serde_json::Value) {
-    match (base, overlay) {
-        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
-            for (key, overlay_value) in overlay_map {
-                let base_value = base_map
-                    .entry(key.clone())
-                    .or_insert(serde_json::Value::Null);
-                json_deep_merge(base_value, overlay_value);
-            }
-        }
-        (base, overlay) => {
-            *base = overlay.clone();
-        }
     }
 }
 

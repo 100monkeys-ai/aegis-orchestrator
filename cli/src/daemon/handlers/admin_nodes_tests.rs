@@ -21,6 +21,9 @@ use aegis_orchestrator_core::domain::cluster::{
     NodeRole, RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
 };
 use aegis_orchestrator_core::domain::iam::AegisRole;
+use aegis_orchestrator_core::domain::node_config_versions::{
+    ConfigVersion, NodeConfigSnapshot, NodeConfigStanding, NodeConfigVersions,
+};
 use aegis_orchestrator_core::infrastructure::cluster::overview::NodeRun;
 
 const NODES: &str = "/v1/admin/nodes";
@@ -95,6 +98,33 @@ impl NodeRuns for Runs {
             status: "running".to_string(),
             started_at: "2026-12-31T10:00:00Z".parse()?,
         }])
+    }
+}
+
+/// Every node's newest configuration is version 8, and each confirmed the
+/// version given here; `Err` when the versions cannot be read.
+struct Versions(Result<Option<i64>, ()>);
+
+#[async_trait::async_trait]
+impl NodeConfigVersions for Versions {
+    async fn standing(&self, _: &NodeId) -> anyhow::Result<Option<NodeConfigStanding>> {
+        let acknowledged = self.0.map_err(|()| anyhow::anyhow!("no answer"))?;
+        Ok(Some(NodeConfigStanding {
+            assigned: NodeConfigSnapshot {
+                version: ConfigVersion::new(8).unwrap(),
+                aegis_config: json!({ "llm": { "api_key": "sk-1" } }),
+                runtime_registry: json!({}),
+                assigned_at: "2026-12-02T00:00:00Z".parse().unwrap(),
+            },
+            distributed: false,
+            acknowledged: acknowledged.and_then(ConfigVersion::new),
+        }))
+    }
+    async fn record_distributed(&self, _: &NodeId, _: ConfigVersion) -> anyhow::Result<()> {
+        unreachable!("not written by these routes")
+    }
+    async fn acknowledge(&self, _: &NodeId, _: ConfigVersion) -> anyhow::Result<bool> {
+        unreachable!("only the node confirms")
     }
 }
 
@@ -182,10 +212,20 @@ async fn served(registry: Option<Arc<Registry>>) -> String {
 }
 
 async fn served_with(registry: Option<Arc<Registry>>, runs: Option<Arc<Runs>>) -> String {
+    let versions = registry.as_ref().map(|_| Versions(Ok(Some(7))));
+    served_with_versions(registry, runs, versions).await
+}
+
+async fn served_with_versions(
+    registry: Option<Arc<Registry>>,
+    runs: Option<Arc<Runs>>,
+    versions: Option<Versions>,
+) -> String {
     serve(
         admin_nodes_router(AdminNodesState {
             registry: registry.map(|registry| registry as Arc<dyn NodeRegistryRepository>),
             runs: runs.map(|runs| runs as Arc<dyn NodeRuns>),
+            versions: versions.map(|versions| Arc::new(versions) as Arc<dyn NodeConfigVersions>),
         }),
         Some(identity_provider(&[
             ("admin", operator(AegisRole::Admin), ""),
@@ -227,6 +267,8 @@ async fn every_operator_role_reads_the_registry_and_no_one_else_does() {
             "scope": "node",
             "assigned_at": "2026-12-02T00:00:00Z",
         }]);
+        node["assignment_state"] = json!("stale");
+        node["pending_config_version"] = json!("8");
         assert_eq!(body, node, "{role}");
     }
     assert_eq!(*registry.reads.lock(), 4);
@@ -241,6 +283,40 @@ async fn every_operator_role_reads_the_registry_and_no_one_else_does() {
         assert_eq!(status, 401, "{path}");
     }
     assert_eq!(*registry.reads.lock(), 4, "a refused caller reads nothing");
+}
+
+/// ADR-073 §5d: the state of a node's configuration and the version that
+/// waits for it, never the configuration itself. An edge daemon keeps its own
+/// configuration, so it has neither.
+#[tokio::test]
+async fn a_node_is_read_with_the_state_of_its_configuration() {
+    for (confirmed, state, pending) in [
+        (None, "assigned", json!("8")),
+        (Some(7), "stale", json!("8")),
+        (Some(8), "acknowledged", Value::Null),
+    ] {
+        let versions = Some(Versions(Ok(confirmed)));
+        let base = served_with_versions(Some(Registry::of_two()), None, versions).await;
+        for role in ["admin", "operator", "readonly"] {
+            let path = format!("{NODES}/{WORKER}");
+            let (status, body) = send(&base, &Method::GET, &path, &None, Some(role)).await;
+            assert_eq!(status, 200, "{role}: {body}");
+            assert_eq!(body["assignment_state"], state, "{role}: {body}");
+            assert_eq!(body["pending_config_version"], pending, "{role}: {body}");
+            assert!(!body.to_string().contains("sk-1"), "{role}: {body}");
+        }
+        let path = format!("{NODES}/{EDGE}");
+        let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["assignment_state"], Value::Null, "{body}");
+        assert_eq!(body["pending_config_version"], Value::Null, "{body}");
+    }
+
+    let unread = Some(Versions(Err(())));
+    let base = served_with_versions(Some(Registry::of_two()), None, unread).await;
+    let path = format!("{NODES}/{WORKER}");
+    let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+    assert_eq!(status, 500, "a state not read is not left out: {body}");
 }
 
 /// What a node reports of itself may hold a credential: a role that only

@@ -13,6 +13,12 @@
 //!   [`MAX_LIMIT`].
 //! - `GET /v1/admin/nodes/{node_id}` answers one node so, with its
 //!   `config_assignments`; 404 for a node the registry does not know.
+//!   `config_version` is the version of its configuration the node confirmed
+//!   that it runs, `assignment_state` how far it is with the newest one
+//!   (`assigned`, `distributed`, `acknowledged`, `stale`), and
+//!   `pending_config_version` the newest one while the node does not run it.
+//!   An edge daemon and a relay coordinator have no such versions: both are
+//!   `null`.
 //! - `GET /v1/admin/nodes/{node_id}/executions?limit=` answers a JSON array of
 //!   the unfinished executions on the node, the newest first, with the same
 //!   `limit`: whose each is and which agent runs, never its input or output.
@@ -38,8 +44,11 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
-use aegis_orchestrator_core::domain::cluster::{NodeId, NodeRegistryRepository, RegisteredNode};
+use aegis_orchestrator_core::domain::cluster::{
+    NodeId, NodeRegistryRepository, NodeRole, RegisteredNode,
+};
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::node_config_versions::NodeConfigVersions;
 use aegis_orchestrator_core::infrastructure::cluster::overview::{NodeRun, PgClusterOverview};
 
 use super::cluster::{set_decommissioned, NodeRegistryState};
@@ -68,6 +77,7 @@ impl NodeRuns for PgClusterOverview {
 pub(crate) struct AdminNodesState {
     pub(crate) registry: Option<Arc<dyn NodeRegistryRepository>>,
     pub(crate) runs: Option<Arc<dyn NodeRuns>>,
+    pub(crate) versions: Option<Arc<dyn NodeConfigVersions>>,
 }
 
 pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
@@ -263,7 +273,7 @@ pub(crate) async fn read_node_handler(
     let Ok(node_id) = NodeId::from_string(&node_id) else {
         return bad_request("node_id must be a node's id, a UUID".to_string());
     };
-    let Some(registry) = &state.registry else {
+    let (Some(registry), Some(versions)) = (&state.registry, &state.versions) else {
         return no_database();
     };
     let node = match registry.find_registered_node(&node_id).await {
@@ -281,7 +291,21 @@ pub(crate) async fn read_node_handler(
         Ok(assignments) => assignments,
         Err(e) => return registry_failed(e),
     };
+    let standing = match node.role {
+        NodeRole::Controller | NodeRole::Worker | NodeRole::Hybrid => {
+            match versions.standing(&node_id).await {
+                Ok(standing) => standing,
+                Err(e) => return registry_failed(e),
+            }
+        }
+        NodeRole::Edge | NodeRole::RelayCoordinator => None,
+    };
     let mut body = shown(role, &node);
+    body["assignment_state"] = json!(standing.as_ref().map(|s| s.state()));
+    body["pending_config_version"] = json!(standing
+        .as_ref()
+        .and_then(|s| s.pending())
+        .map(|version| version.to_string()));
     body["config_assignments"] = Value::Array(
         assignments
             .iter()

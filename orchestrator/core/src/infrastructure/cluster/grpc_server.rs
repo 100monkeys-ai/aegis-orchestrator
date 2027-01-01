@@ -992,10 +992,11 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .authenticate_node(request.into_inner().envelope)
             .await?;
 
-        let tenant_id = inner.tenant_id.as_deref();
+        // `inner.tenant_id` chooses nothing: a version holds the layers the
+        // registry assigns to the node, whatever the node asks for.
         let result = self
             .sync_config_use_case
-            .execute(&node_id, tenant_id, &inner.current_config_version)
+            .execute(&node_id, &inner.current_config_version)
             .await
             .map_err(|e| Status::internal(told("reading a node's configuration", &e)))?;
 
@@ -1013,6 +1014,9 @@ impl NodeClusterService for NodeClusterServiceHandler {
                 latest_version,
                 config_delta: config_delta.into_bytes(),
             })),
+            SyncConfigResult::NotRegistered => Err(Status::failed_precondition(
+                "this node is not in the node registry; it registers first",
+            )),
         }
     }
 

@@ -653,6 +653,8 @@ struct StoredLayers {
     closed: Vec<ClosedContext>,
     /// How much of the set that all nodes share was read.
     shared: SharedContexts,
+    /// A setting of a layer could not be read and is not in force.
+    left_out: bool,
 }
 
 /// Applies the configuration layers stored in the database over the file's,
@@ -668,6 +670,7 @@ fn apply_stored_layers(
 ) -> StoredLayers {
     let mut closed = Vec::new();
     let mut shared = SharedContexts::Whole;
+    let mut left_out = false;
     for stored in layers {
         let mut payload = stored.payload.clone();
         let own_contexts = if stored.scope == ConfigScope::Node {
@@ -693,6 +696,7 @@ fn apply_stored_layers(
             config.close_contexts_of_node_layer(&layer, &contexts, &mut closed);
         }
         for reason in config.apply_stored_layer(&layer, &payload, &mut closed) {
+            left_out = true;
             tracing::error!(
                 %layer,
                 %reason,
@@ -711,7 +715,11 @@ fn apply_stored_layers(
     if !layers.is_empty() {
         config.warn_of_limits_not_enforced();
     }
-    StoredLayers { closed, shared }
+    StoredLayers {
+        closed,
+        shared,
+        left_out,
+    }
 }
 
 /// The node's security contexts (DEC-168 C2). With a database they are the
@@ -723,7 +731,7 @@ async fn security_context_store(
     config: &NodeConfigManifest,
     stored: StoredLayers,
 ) -> Result<Arc<dyn SecurityContextRepository>> {
-    let StoredLayers { closed, shared } = stored;
+    let StoredLayers { closed, shared, .. } = stored;
     let mut declared = Vec::new();
     for def in config.spec.security_contexts.iter().flatten() {
         declared.push(def.to_security_context());
@@ -1334,6 +1342,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
     let mut stored_layers = StoredLayers::default();
+    let mut started_config = crate::daemon::started_config::StartedConfig::default();
     if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository;
 
@@ -1344,6 +1353,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
 
         let mut layers = Vec::new();
+        let mut unread = false;
         let mut global_unread = false;
         for (scope, key) in [
             (ConfigScope::Global, String::new()),
@@ -1355,6 +1365,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             {
                 Ok(layer) => layers.extend(layer),
                 Err(e) => {
+                    unread = true;
                     global_unread |= scope == ConfigScope::Global;
                     tracing::error!(
                         error = %e,
@@ -1370,6 +1381,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         stored_layers = apply_stored_layers(&mut config, &layers);
         if global_unread {
             stored_layers.shared = SharedContexts::Unread;
+        }
+        let whole = !unread
+            && !stored_layers.left_out
+            && stored_layers.closed.is_empty()
+            && (layers.is_empty() || stored_layers.shared == SharedContexts::Whole);
+        if whole {
+            started_config.took_layers(&layers);
         }
     }
 
@@ -2153,6 +2171,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         };
 
         if let Some(ref merged) = merged_registry {
+            started_config.took_runtime_registry(merged);
             match StandardRuntimeRegistry::from_merged_config(merged) {
                 Ok(registry) => {
                     info!("StandardRuntime registry loaded from merged config");
@@ -6058,8 +6077,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         if let (Some(pool), Some(cluster_repo)) = (db_pool.as_ref(), cluster_repo.clone()) {
             use aegis_orchestrator_core::infrastructure::cluster::{
                 NodeClusterServiceHandler, PgClusterEnrolmentTokenRepository,
-                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeRegistryRepository,
-                RoundRobinNodeRouter,
+                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeConfigVersions,
+                PgNodeRegistryRepository, RoundRobinNodeRouter,
             };
             use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::NodeClusterServiceServer;
 
@@ -6167,10 +6186,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             > = Arc::new(PgConfigLayerRepository::new(Arc::new(pool.clone())));
 
             let sync_config_uc = Arc::new(
-                aegis_orchestrator_core::application::cluster::SyncConfigUseCase::new(
-                    config_layer_repo.clone(),
-                    cluster_repo.clone(),
-                ),
+                aegis_orchestrator_core::application::cluster::SyncConfigUseCase::new(Arc::new(
+                    PgNodeConfigVersions::new(pool.clone()),
+                )),
             );
             let push_config_uc = Arc::new(
                 aegis_orchestrator_core::application::cluster::PushConfigUseCase::new(
@@ -7050,6 +7068,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .start(&listener, builtin_workflows);
     }
 
+    // The node registry learns which configuration version this member runs.
+    if let Some(joined) = joined_cluster.as_ref() {
+        tokio::spawn(started_config.confirm_started(
+            Arc::new(
+                aegis_orchestrator_core::infrastructure::cluster::PgNodeConfigVersions::new(
+                    joined.pool.clone(),
+                ),
+            ),
+            joined.membership.process().node_id,
+        ));
+    }
+
     // Work on what is stored that no start waits for: each on its own, since
     // a build may wait long for transactions that began before it.
     if let Some(pool) = db_pool.clone() {
@@ -7392,7 +7422,11 @@ mod tests {
     fn a_stored_layer_that_cannot_be_read_closes_what_it_governs() {
         use super::{apply_stored_layers, ConfigScope, NodeConfigManifest, SharedContexts};
         let mut config = NodeConfigManifest::default();
-        let super::StoredLayers { closed, shared } = apply_stored_layers(
+        let super::StoredLayers {
+            closed,
+            shared,
+            left_out,
+        } = apply_stored_layers(
             &mut config,
             &[
                 layer(
@@ -7419,6 +7453,7 @@ mod tests {
             Some(1)
         );
         assert_eq!(shared, SharedContexts::Whole);
+        assert!(left_out, "`runtime` is no text");
         assert_eq!(closed.len(), 1, "{closed:?}");
         let refused = closed[0].to_string();
         for part in ["npm-only", "`global`", "denylist"] {

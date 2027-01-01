@@ -519,8 +519,6 @@ pub trait NodeClusterRepository: Send + Sync {
     /// Transition a node to Draining status without marking it unhealthy.
     async fn start_drain(&self, node_id: &NodeId) -> anyhow::Result<()>;
     async fn deregister(&self, node_id: &NodeId, reason: &str) -> anyhow::Result<()>;
-    async fn get_config_version(&self, node_id: &NodeId) -> anyhow::Result<Option<String>>;
-    async fn record_config_version(&self, node_id: &NodeId, hash: &str) -> anyhow::Result<()>;
     async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>>;
     async fn count_by_status(&self) -> anyhow::Result<HashMap<NodePeerStatus, usize>>;
 }

@@ -107,6 +107,7 @@ mod local_config_tests;
 pub mod network_layer;
 pub mod network_policy;
 pub mod node_config;
+pub mod node_config_versions;
 pub mod operator_escalation;
 pub mod output_handler;
 pub mod own_mcp;

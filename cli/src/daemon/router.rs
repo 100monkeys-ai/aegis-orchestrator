@@ -433,6 +433,16 @@ pub(crate) fn create_router(
                 .cluster_overview
                 .clone()
                 .map(|runs| runs as Arc<dyn crate::daemon::handlers::admin_nodes::NodeRuns>),
+            versions: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgNodeConfigVersions::new(
+                        pool,
+                    ),
+                )
+                    as Arc<
+                        dyn aegis_orchestrator_core::domain::node_config_versions::NodeConfigVersions,
+                    >
+            }),
         },
     ));
 

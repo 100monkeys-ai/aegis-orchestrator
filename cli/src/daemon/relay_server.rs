@@ -279,7 +279,8 @@ pub(crate) fn build_relay_cluster(
     use aegis_orchestrator_core::application::edge::enroll_edge::EnrollEdgeService;
     use aegis_orchestrator_core::infrastructure::cluster::{
         PgClusterEnrolmentTokenRepository, PgConfigLayerRepository, PgNodeChallengeRepository,
-        PgNodeClusterRepository, PgNodeRegistryRepository, RoundRobinNodeRouter,
+        PgNodeClusterRepository, PgNodeConfigVersions, PgNodeRegistryRepository,
+        RoundRobinNodeRouter,
     };
     use aegis_orchestrator_core::infrastructure::edge::{
         EdgeConnectionRegistry, PgEdgeDaemonRepository, PgEnrollmentTokenRepository,
@@ -342,10 +343,9 @@ pub(crate) fn build_relay_cluster(
     let config_layer_repo: Arc<
         dyn aegis_orchestrator_core::domain::cluster::ConfigLayerRepository,
     > = Arc::new(PgConfigLayerRepository::new(Arc::new(pool.clone())));
-    let sync_config_uc = Arc::new(SyncConfigUseCase::new(
-        config_layer_repo.clone(),
-        cluster_repo.clone(),
-    ));
+    let sync_config_uc = Arc::new(SyncConfigUseCase::new(Arc::new(PgNodeConfigVersions::new(
+        pool.clone(),
+    ))));
     let push_config_uc = Arc::new(PushConfigUseCase::new(config_layer_repo));
 
     // ADR-117: edge enrollment service — verifies the bootstrap JWT,

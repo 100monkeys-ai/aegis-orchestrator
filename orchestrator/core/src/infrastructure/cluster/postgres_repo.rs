@@ -211,24 +211,6 @@ impl NodeClusterRepository for PgNodeClusterRepository {
         Ok(())
     }
 
-    async fn get_config_version(&self, node_id: &NodeId) -> anyhow::Result<Option<String>> {
-        let row =
-            sqlx::query("SELECT current_config_version FROM registered_nodes WHERE node_id = $1")
-                .bind(node_id.0)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.and_then(|r| r.get::<Option<String>, _>("current_config_version")))
-    }
-
-    async fn record_config_version(&self, node_id: &NodeId, hash: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE registered_nodes SET current_config_version = $2 WHERE node_id = $1")
-            .bind(node_id.0)
-            .bind(hash)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
         let rows = sqlx::query(
             r#"

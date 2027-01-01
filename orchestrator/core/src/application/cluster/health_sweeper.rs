@@ -181,12 +181,6 @@ mod tests {
         async fn deregister(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn get_config_version(&self, _: &NodeId) -> anyhow::Result<Option<String>> {
-            unimplemented!()
-        }
-        async fn record_config_version(&self, _: &NodeId, _: &str) -> anyhow::Result<()> {
-            unimplemented!()
-        }
         async fn list_all_peers(&self) -> anyhow::Result<Vec<NodePeer>> {
             unimplemented!()
         }

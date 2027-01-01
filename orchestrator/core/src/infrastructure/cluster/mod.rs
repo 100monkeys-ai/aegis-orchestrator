@@ -13,6 +13,7 @@ pub mod grpc_client;
 pub mod grpc_server;
 pub mod host_cpu;
 pub mod membership_repo;
+pub mod node_config_versions_repo;
 pub mod node_envelope;
 pub mod node_registry_repo;
 pub mod overview;
@@ -33,6 +34,7 @@ pub use membership_repo::{PgClusterDutyRepository, PgNodeLeaseRepository, PgPlac
 pub use node_envelope::{
     ClusterNodeKeys, EdgeDaemonKeys, EnvelopeError, NodeEnvelopeVerifier, NodeKeys,
 };
+pub use node_config_versions_repo::PgNodeConfigVersions;
 pub use node_registry_repo::PgNodeRegistryRepository;
 pub use peer_transport::{
     ClusterEdgeInvoker, GrpcCancelForwarder, GrpcExecutionForwarder, GrpcFleetCancelForwarder,
