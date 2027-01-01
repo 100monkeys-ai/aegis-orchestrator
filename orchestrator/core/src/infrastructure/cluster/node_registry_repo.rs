@@ -9,8 +9,8 @@
 //! rows, and `node_runtime_registry_assignments`.
 
 use crate::domain::cluster::{
-    ConfigScope, ConfigType, NodeConfigAssignment, NodeId, NodeRegistryRepository, RegisteredNode,
-    RegistryStatus, RuntimeRegistryAssignment,
+    ConfigScope, ConfigType, NodeConfigAssignment, NodeHardware, NodeId, NodeRegistryRepository,
+    RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
 };
 use crate::infrastructure::cluster::postgres_repo::parse_role_str;
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             r#"
             SELECT node_id, hostname, role, software_version, metadata,
                    registry_status, current_config_version,
-                   registered_at, decommissioned_at
+                   registered_at, decommissioned_at, region, hardware, tags
             FROM registered_nodes
             WHERE node_id = $1
             "#,
@@ -56,7 +56,7 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             r#"
             SELECT node_id, hostname, role, software_version, metadata,
                    registry_status, current_config_version,
-                   registered_at, decommissioned_at
+                   registered_at, decommissioned_at, region, hardware, tags
             FROM registered_nodes
             ORDER BY registered_at
             "#,
@@ -69,6 +69,11 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
 
     async fn upsert_registered_node(&self, node: &RegisteredNode) -> anyhow::Result<()> {
         let metadata_json = serde_json::to_value(&node.metadata)?;
+        let hardware = node
+            .hardware
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
         let status_str = match node.registry_status {
             RegistryStatus::Pending => "pending",
             RegistryStatus::Active => "active",
@@ -79,8 +84,8 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             INSERT INTO registered_nodes (
                 node_id, hostname, role, software_version, metadata,
                 registry_status, current_config_version,
-                registered_at, decommissioned_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                registered_at, decommissioned_at, region, hardware, tags
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (node_id) DO UPDATE SET
                 hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), registered_nodes.hostname),
                 role = EXCLUDED.role,
@@ -90,7 +95,13 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
                 metadata = registered_nodes.metadata || EXCLUDED.metadata,
                 current_config_version = COALESCE(
                     EXCLUDED.current_config_version, registered_nodes.current_config_version
-                )
+                ),
+                region = COALESCE(EXCLUDED.region, registered_nodes.region),
+                hardware = COALESCE(EXCLUDED.hardware, registered_nodes.hardware),
+                tags = CASE
+                    WHEN EXCLUDED.tags = '{}' THEN registered_nodes.tags
+                    ELSE EXCLUDED.tags
+                END
             "#,
         )
         .bind(node.node_id.0)
@@ -102,6 +113,9 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
         .bind(&node.config_version)
         .bind(node.registered_at)
         .bind(node.decommissioned_at)
+        .bind(&node.region)
+        .bind(hardware)
+        .bind(&node.tags)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -118,7 +132,7 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             r#"
             SELECT node_id, hostname, role, software_version, metadata,
                    registry_status, current_config_version,
-                   registered_at, decommissioned_at
+                   registered_at, decommissioned_at, region, hardware, tags
             FROM registered_nodes
             WHERE node_id = $1
             FOR UPDATE
@@ -298,6 +312,10 @@ fn row_to_registered_node(r: &sqlx::postgres::PgRow) -> anyhow::Result<Registere
     let metadata_json: serde_json::Value = r.get("metadata");
     let config_version: Option<String> = r.get("current_config_version");
     let decommissioned_at: Option<DateTime<Utc>> = r.get("decommissioned_at");
+    let hardware: Option<NodeHardware> = r
+        .get::<Option<serde_json::Value>, _>("hardware")
+        .map(serde_json::from_value)
+        .transpose()?;
 
     let metadata: HashMap<String, String> = metadata_json
         .as_object()
@@ -330,5 +348,8 @@ fn row_to_registered_node(r: &sqlx::postgres::PgRow) -> anyhow::Result<Registere
         config_version,
         registered_at: r.get("registered_at"),
         decommissioned_at,
+        region: r.get("region"),
+        hardware,
+        tags: r.get("tags"),
     })
 }

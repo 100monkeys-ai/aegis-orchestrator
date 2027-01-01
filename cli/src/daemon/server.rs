@@ -6812,6 +6812,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                                                 .unwrap_or_else(|_| t.to_string())
                                         })
                                         .unwrap_or_default();
+                                    let runs = execution_service.clone();
                                     let lifecycle = super::worker_lifecycle::WorkerLifecycle::new(
                                         client,
                                         worker_node_id,
@@ -6822,6 +6823,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                                         token_refresh_margin,
                                         signing_key,
                                         enrolment_token,
+                                        Arc::new(move || {
+                                            u32::try_from(runs.runs_here_count())
+                                                .unwrap_or(u32::MAX)
+                                        }),
                                     );
 
                                     let (shutdown_tx, shutdown_rx) =

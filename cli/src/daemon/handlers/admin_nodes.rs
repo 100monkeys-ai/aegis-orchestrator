@@ -7,10 +7,16 @@
 //! - `GET /v1/admin/nodes?limit=&offset=` answers a JSON array of the
 //!   registered nodes, the first registered first: `node_id`, `hostname`,
 //!   `role`, `registry_status`, `software_version`, `metadata`,
-//!   `config_version`, `registered_at`, `decommissioned_at`. `limit` is
-//!   [`DEFAULT_LIMIT`] unless given and at most [`MAX_LIMIT`].
+//!   `config_version`, `registered_at`, `decommissioned_at`, `region`,
+//!   `hardware`, `tags`; a region or hardware the node has not named is
+//!   `null`. `limit` is [`DEFAULT_LIMIT`] unless given and at most
+//!   [`MAX_LIMIT`].
 //! - `GET /v1/admin/nodes/{node_id}` answers one node so, with its
 //!   `config_assignments`; 404 for a node the registry does not know.
+//! - `GET /v1/admin/nodes/{node_id}/executions?limit=` answers a JSON array of
+//!   the unfinished executions on the node, the newest first, with the same
+//!   `limit`: whose each is and which agent runs, never its input or output.
+//!   A node that has none, or that nobody knows, answers an empty one.
 //! - Every operator role reads (ADR-073 §3e); a caller of any other kind is
 //!   refused 403, one with no identity 401. The registry spans every tenant.
 //! - `metadata` is what a node reports of itself. `aegis:readonly` is shown
@@ -34,6 +40,7 @@ use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::cluster::{NodeId, NodeRegistryRepository, RegisteredNode};
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
+use aegis_orchestrator_core::infrastructure::cluster::overview::{NodeRun, PgClusterOverview};
 
 use super::cluster::{set_decommissioned, NodeRegistryState};
 use super::config_layers::without_secrets;
@@ -42,11 +49,25 @@ const DEFAULT_LIMIT: usize = 200;
 /// The most nodes one request answers.
 const MAX_LIMIT: usize = 1_000;
 
+/// The unfinished executions on a node, the newest first.
+#[async_trait::async_trait]
+pub(crate) trait NodeRuns: Send + Sync {
+    async fn runs_on(&self, node_id: &NodeId, limit: i64) -> anyhow::Result<Vec<NodeRun>>;
+}
+
+#[async_trait::async_trait]
+impl NodeRuns for PgClusterOverview {
+    async fn runs_on(&self, node_id: &NodeId, limit: i64) -> anyhow::Result<Vec<NodeRun>> {
+        PgClusterOverview::runs_on(self, node_id, limit).await
+    }
+}
+
+/// Each is `None` when the node has no Postgres pool; every route then
+/// answers 503 to an authorised caller.
 #[derive(Clone)]
 pub(crate) struct AdminNodesState {
-    /// `None` when the node has no Postgres pool; every route then answers
-    /// 503 to an authorised caller.
     pub(crate) registry: Option<Arc<dyn NodeRegistryRepository>>,
+    pub(crate) runs: Option<Arc<dyn NodeRuns>>,
 }
 
 pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
@@ -56,6 +77,10 @@ pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
             "/v1/admin/nodes/{node_id}",
             get(read_node_handler).delete(decommission_node_handler),
         )
+        .route(
+            "/v1/admin/nodes/{node_id}/executions",
+            get(runs_on_node_handler),
+        )
         .with_state(state)
 }
 
@@ -64,6 +89,12 @@ pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
 pub(crate) struct ListParams {
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunsParams {
+    limit: Option<usize>,
 }
 
 fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
@@ -132,6 +163,9 @@ fn shown(role: &AegisRole, node: &RegisteredNode) -> Value {
         "config_version": node.config_version,
         "registered_at": node.registered_at,
         "decommissioned_at": node.decommissioned_at,
+        "region": node.region,
+        "hardware": node.hardware,
+        "tags": node.tags,
     })
 }
 
@@ -166,6 +200,41 @@ pub(crate) async fn list_nodes_handler(
                 .collect(),
         )),
         Err(e) => registry_failed(e),
+    }
+}
+
+pub(crate) async fn runs_on_node_handler(
+    State(state): State<AdminNodesState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+    params: Result<Query<RunsParams>, QueryRejection>,
+) -> Response {
+    if let Err(refusal) = operator_role(identity.as_deref()) {
+        return refusal;
+    }
+    let Ok(node_id) = NodeId::from_string(&node_id) else {
+        return bad_request("node_id must be a node's id, a UUID".to_string());
+    };
+    let limit = match params {
+        Ok(Query(params)) => params.limit.unwrap_or(DEFAULT_LIMIT),
+        Err(rejection) => return bad_request(rejection.body_text()),
+    };
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return bad_request(format!("limit must be from 1 to {MAX_LIMIT}"));
+    }
+    let Some(runs) = &state.runs else {
+        return no_database();
+    };
+    match runs.runs_on(&node_id, limit as i64).await {
+        Ok(runs) => no_store(json!(runs)),
+        Err(error) => {
+            tracing::error!(node_id = %node_id, error = %error, "Reading the runs on a node failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "The runs on the node could not be read."})),
+            )
+                .into_response()
+        }
     }
 }
 

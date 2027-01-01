@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! The operator's view of the cluster (ADR-152): members with their leases,
 //! load and edge streams, the duties and who holds them, and executions by
-//! owner. Read-only, one round of queries per call.
+//! owner; and the runs on one node. Read-only, one round of queries per call.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::domain::cluster::{NodeHardware, NodeId};
 
 pub const MEMBERS_SQL: &str = r#"
 SELECT n.node_id, n.display_name, n.role, n.status, n.incarnation, n.vrack_address,
@@ -21,8 +24,11 @@ SELECT n.node_id, n.display_name, n.role, n.status, n.incarnation, n.vrack_addre
        (SELECT count(*) FROM executions e
           WHERE e.owner_node_id = n.node_id AND e.status IN ('failed', 'cancelled')
             AND e.started_at > now() - interval '24 hours') AS failed_24h,
-       (SELECT count(*) FROM edge_stream_owners s WHERE s.member_node_id = n.node_id) AS edge_streams
+       (SELECT count(*) FROM edge_stream_owners s WHERE s.member_node_id = n.node_id) AS edge_streams,
+       n.cpu_utilization_percent, n.active_executions,
+       r.region, r.hardware, COALESCE(r.tags, '{}') AS tags
 FROM cluster_nodes n
+LEFT JOIN registered_nodes r ON r.node_id = n.node_id
 ORDER BY n.vrack_address NULLS LAST, n.node_id
 "#;
 
@@ -31,6 +37,18 @@ SELECT d.duty, d.holder_node_id, d.epoch, d.lease_expires_at,
        COALESCE(d.lease_expires_at > now(), false) AS held
 FROM cluster_duties d
 ORDER BY d.duty
+"#;
+
+/// The unfinished executions a node owns: those `MEMBERS_SQL` counts as
+/// running there.
+pub const RUNS_ON_SQL: &str = r#"
+SELECT e.id, e.tenant_id, e.agent_id, a.name AS agent_name, e.workflow_execution_id,
+       e.status, e.started_at
+FROM executions e
+LEFT JOIN agents a ON a.id = e.agent_id
+WHERE e.owner_node_id = $1 AND e.status IN ('pending', 'running')
+ORDER BY e.started_at DESC, e.id
+LIMIT $2
 "#;
 
 pub const EXECUTIONS_SQL: &str = r#"
@@ -56,6 +74,29 @@ pub struct MemberView {
     pub completed_24h: i64,
     pub failed_24h: i64,
     pub edge_streams: i64,
+    /// The CPU of its server in use at its last heartbeat; `None` when it
+    /// reported none.
+    pub cpu_percent: Option<f32>,
+    /// The runs its last heartbeat reported; `None` when it sent none.
+    pub reported_executions: Option<i32>,
+    /// From the node registry; `None` when the node has not said.
+    pub region: Option<String>,
+    /// From the node registry; `None` when the node has not said.
+    pub hardware: Option<NodeHardware>,
+    pub tags: Vec<String>,
+}
+
+/// One unfinished execution, as an operator sees it on its node: whose it is
+/// and what runs, never what it was given or said.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NodeRun {
+    pub execution_id: Uuid,
+    pub tenant_id: String,
+    pub agent_id: Uuid,
+    pub agent_name: Option<String>,
+    pub workflow_execution_id: Option<Uuid>,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +147,13 @@ impl PgClusterOverview {
                 completed_24h: r.get("completed_24h"),
                 failed_24h: r.get("failed_24h"),
                 edge_streams: r.get("edge_streams"),
+                cpu_percent: r.get("cpu_utilization_percent"),
+                reported_executions: r.get("active_executions"),
+                region: r.get("region"),
+                hardware: r
+                    .get::<Option<serde_json::Value>, _>("hardware")
+                    .and_then(|hardware| serde_json::from_value(hardware).ok()),
+                tags: r.get("tags"),
             })
             .collect();
         let duties = sqlx::query(DUTIES_SQL)
@@ -134,6 +182,28 @@ impl PgClusterOverview {
             duties,
             executions_24h,
         })
+    }
+
+    /// The unfinished executions on `node`, the newest first, at most
+    /// `limit`.
+    pub async fn runs_on(&self, node: &NodeId, limit: i64) -> Result<Vec<NodeRun>> {
+        let rows = sqlx::query(RUNS_ON_SQL)
+            .bind(node.0)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| NodeRun {
+                execution_id: r.get("id"),
+                tenant_id: r.get("tenant_id"),
+                agent_id: r.get("agent_id"),
+                agent_name: r.get("agent_name"),
+                workflow_execution_id: r.get("workflow_execution_id"),
+                status: r.get("status"),
+                started_at: r.get("started_at"),
+            })
+            .collect())
     }
 }
 
@@ -168,6 +238,18 @@ pub const METRIC_SERIES: &[(&str, &str)] = &[
     (
         "lease_renewal_failures_rate",
         "sum by (member) (rate(aegis_cluster_lease_renewal_failures_total[5m]))",
+    ),
+    // A member's health over time: how many percent of its services answer.
+    ("services_up", "100 * avg by (member) (up)"),
+    (
+        "host_cpu_used",
+        "100 * sum by (member) (rate(aegis_host_cpu_seconds_total{mode=\"busy\"}[5m])) \
+         / sum by (member) (rate(aegis_host_cpu_seconds_total[5m]))",
+    ),
+    (
+        "host_memory_used",
+        "100 * (1 - sum by (member) (aegis_host_memory_available_bytes) \
+         / sum by (member) (aegis_host_memory_total_bytes))",
     ),
 ];
 

@@ -85,6 +85,12 @@ fn ticks_per_second() -> u64 {
         .unwrap_or(100)
 }
 
+/// The busy and the idle clock ticks of all CPUs since the server's start.
+pub(crate) fn cpu_ticks() -> Option<(u64, u64)> {
+    let Cpu { busy, idle, .. } = cpu_of(&std::fs::read_to_string("/proc/stat").ok()?)?;
+    Some((busy, idle))
+}
+
 /// `/proc/meminfo`'s total and available memory; its figures are in KiB.
 fn memory_of(meminfo: &str) -> Option<Memory> {
     let bytes = |name: &str| -> Option<u64> {

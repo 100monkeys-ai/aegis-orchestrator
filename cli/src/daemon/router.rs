@@ -429,6 +429,10 @@ pub(crate) fn create_router(
                 )
                     as Arc<dyn aegis_orchestrator_core::domain::cluster::NodeRegistryRepository>
             }),
+            runs: app_state
+                .cluster_overview
+                .clone()
+                .map(|runs| runs as Arc<dyn crate::daemon::handlers::admin_nodes::NodeRuns>),
         },
     ));
 

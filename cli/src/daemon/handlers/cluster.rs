@@ -329,6 +329,9 @@ mod decommission_tests {
                 config_version: None,
                 registered_at: chrono::Utc::now(),
                 decommissioned_at: None,
+                region: None,
+                hardware: None,
+                tags: vec![],
             }),
             by: Mutex::new(Vec::new()),
         });

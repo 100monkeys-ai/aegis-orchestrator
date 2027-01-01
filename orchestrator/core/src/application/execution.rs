@@ -1283,6 +1283,11 @@ impl StandardExecutionService {
         runs
     }
 
+    /// How many runs this node has at work or is still starting.
+    pub fn runs_here_count(&self) -> usize {
+        self.runs_here().len()
+    }
+
     /// Drain this node (ADR-152 D5.9): from now on no new execution starts
     /// here ([`NodeDraining`]), but for the children and the judges of work
     /// already begun; the runs this process supervises or is still starting

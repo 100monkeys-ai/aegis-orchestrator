@@ -11,16 +11,17 @@ use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use super::admin_nodes::{admin_nodes_router, AdminNodesState};
+use super::admin_nodes::{admin_nodes_router, AdminNodesState, NodeRuns};
 use super::test_support::{
     consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
     tenant_user,
 };
 use aegis_orchestrator_core::domain::cluster::{
-    ConfigScope, ConfigType, NodeConfigAssignment, NodeId, NodeRegistryRepository, NodeRole,
-    RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
+    ConfigScope, ConfigType, NodeConfigAssignment, NodeHardware, NodeId, NodeRegistryRepository,
+    NodeRole, RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
 };
 use aegis_orchestrator_core::domain::iam::AegisRole;
+use aegis_orchestrator_core::infrastructure::cluster::overview::NodeRun;
 
 const NODES: &str = "/v1/admin/nodes";
 const WORKER: &str = "7b0c4a7e-2f0b-4d57-9a43-0c1d2e3f4a5b";
@@ -40,6 +41,14 @@ fn node(id: &str, hostname: &str, role: NodeRole) -> RegisteredNode {
         config_version: Some("abc".to_string()),
         registered_at: "2026-12-01T00:00:00Z".parse().unwrap(),
         decommissioned_at: None,
+        region: Some("eu-west".to_string()),
+        hardware: Some(NodeHardware {
+            cpu_cores: 8,
+            memory_gb: 32,
+            gpu_count: 1,
+            vram_gb: 24,
+        }),
+        tags: vec!["ssd".to_string()],
     }
 }
 
@@ -55,7 +64,38 @@ fn answered(id: &str, hostname: &str, role: &str, join_token: &str) -> Value {
         "config_version": "abc",
         "registered_at": "2026-12-01T00:00:00Z",
         "decommissioned_at": null,
+        "region": "eu-west",
+        "hardware": { "cpu_cores": 8, "memory_gb": 32, "gpu_count": 1, "vram_gb": 24 },
+        "tags": ["ssd"],
     })
+}
+
+/// One run, on [`WORKER`], and each read that was asked for.
+#[derive(Default)]
+struct Runs {
+    asked: Mutex<Vec<(String, i64)>>,
+}
+
+const RUN: &str = "3f0e6f5a-52a5-4f1c-8f0e-2b1f3d4c5e6f";
+const AGENT: &str = "5b2d7c1e-9a4f-4c3b-8d2e-1f0a9b8c7d6e";
+
+#[async_trait::async_trait]
+impl NodeRuns for Runs {
+    async fn runs_on(&self, node_id: &NodeId, limit: i64) -> anyhow::Result<Vec<NodeRun>> {
+        self.asked.lock().push((node_id.to_string(), limit));
+        if node_id.to_string() != WORKER {
+            return Ok(vec![]);
+        }
+        Ok(vec![NodeRun {
+            execution_id: RUN.parse()?,
+            tenant_id: "acme".to_string(),
+            agent_id: AGENT.parse()?,
+            agent_name: Some("reviewer".to_string()),
+            workflow_execution_id: None,
+            status: "running".to_string(),
+            started_at: "2026-12-31T10:00:00Z".parse()?,
+        }])
+    }
 }
 
 /// A registry of two nodes that counts its reads and notes each node taken
@@ -137,9 +177,15 @@ impl NodeRegistryRepository for Registry {
 }
 
 async fn served(registry: Option<Arc<Registry>>) -> String {
+    let runs = registry.as_ref().map(|_| Arc::new(Runs::default()));
+    served_with(registry, runs).await
+}
+
+async fn served_with(registry: Option<Arc<Registry>>, runs: Option<Arc<Runs>>) -> String {
     serve(
         admin_nodes_router(AdminNodesState {
             registry: registry.map(|registry| registry as Arc<dyn NodeRegistryRepository>),
+            runs: runs.map(|runs| runs as Arc<dyn NodeRuns>),
         }),
         Some(identity_provider(&[
             ("admin", operator(AegisRole::Admin), ""),
@@ -248,6 +294,64 @@ async fn the_list_is_paged_and_a_request_the_routes_cannot_serve_is_refused() {
     let path = format!("{NODES}/{}", uuid::Uuid::new_v4());
     let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
     assert_eq!(status, 404, "{body}");
+}
+
+#[tokio::test]
+async fn every_operator_role_reads_the_runs_on_a_node_and_no_one_else_does() {
+    let runs = Arc::new(Runs::default());
+    let base = served_with(Some(Registry::of_two()), Some(runs.clone())).await;
+    let path = format!("{NODES}/{WORKER}/executions");
+    for role in ["admin", "operator", "readonly"] {
+        let (status, headers, body) =
+            send_with_headers(&base, &Method::GET, &path, &None, Some(role)).await;
+        assert_eq!(status, 200, "{role}: {body}");
+        assert_eq!(headers["cache-control"], "no-store", "{role}");
+        assert_eq!(
+            body,
+            json!([{
+                "execution_id": RUN,
+                "tenant_id": "acme",
+                "agent_id": AGENT,
+                "agent_name": "reviewer",
+                "workflow_execution_id": null,
+                "status": "running",
+                "started_at": "2026-12-31T10:00:00Z",
+            }]),
+            "{role}"
+        );
+    }
+    let idle = format!("{NODES}/{EDGE}/executions?limit=5");
+    let (status, body) = send(&base, &Method::GET, &idle, &None, Some("admin")).await;
+    assert_eq!((status, body), (200, json!([])));
+    let asked = |id: &str, limit| (id.to_string(), limit);
+    let expected = [
+        asked(WORKER, 200),
+        asked(WORKER, 200),
+        asked(WORKER, 200),
+        asked(EDGE, 5),
+    ];
+    assert_eq!(*runs.asked.lock(), expected);
+
+    for caller in ["consumer", "tenant", "service"] {
+        let (status, body) = send(&base, &Method::GET, &path, &None, Some(caller)).await;
+        assert_eq!(status, 403, "{caller}: {body}");
+    }
+    let (status, _) = send(&base, &Method::GET, &path, &None, None).await;
+    assert_eq!(status, 401);
+    for bad in [
+        format!("{NODES}/worker-7/executions"),
+        format!("{path}?limit=0"),
+        format!("{path}?limit=1001"),
+        format!("{path}?tenant=acme"),
+    ] {
+        let (status, body) = send(&base, &Method::GET, &bad, &None, Some("admin")).await;
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(runs.asked.lock().len(), 4, "a refused request read the runs");
+
+    let base = served(None).await;
+    let (status, _) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+    assert_eq!(status, 503);
 }
 
 #[tokio::test]

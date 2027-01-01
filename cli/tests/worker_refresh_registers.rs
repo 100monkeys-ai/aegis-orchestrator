@@ -7,6 +7,9 @@
 //! comes back only by registering. It refreshes its token by attesting again,
 //! and must register then too, or a pause of a minute would keep it out of
 //! work until it is restarted.
+//!
+//! Its heartbeat tells the controller how many runs it has and how busy its
+//! server's CPUs are.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine;
 use parking_lot::Mutex;
+use prost::Message;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::Stream;
@@ -33,6 +37,7 @@ use proto::node_cluster_service_server::{NodeClusterService, NodeClusterServiceS
 #[derive(Clone, Default)]
 struct Controller {
     calls: Arc<Mutex<Vec<&'static str>>>,
+    heartbeats: Arc<Mutex<Vec<proto::NodeHeartbeatInner>>>,
 }
 
 impl Controller {
@@ -97,8 +102,11 @@ impl NodeClusterService for Controller {
     }
     async fn heartbeat(
         &self,
-        _r: Request<proto::NodeHeartbeatRequest>,
+        r: Request<proto::NodeHeartbeatRequest>,
     ) -> Result<Response<proto::NodeHeartbeatResponse>, Status> {
+        let envelope = r.into_inner().envelope.expect("a sealed heartbeat");
+        let inner = proto::NodeHeartbeatInner::decode(&envelope.payload[..]).expect("a heartbeat");
+        self.heartbeats.lock().push(inner);
         Ok(Response::new(proto::NodeHeartbeatResponse {
             pending_commands: vec![],
         }))
@@ -229,6 +237,7 @@ async fn a_worker_registers_again_after_it_refreshes_its_token() {
         Duration::from_secs(7200),
         key,
         "admission-token".to_string(),
+        Arc::new(|| 3),
     );
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let running = tokio::spawn(worker.run(stopped));
@@ -251,4 +260,15 @@ async fn a_worker_registers_again_after_it_refreshes_its_token() {
         "the worker attested again and did not register: {:?}",
         controller.calls.lock()
     );
+    let heartbeats = controller.heartbeats.lock();
+    assert!(!heartbeats.is_empty(), "the worker sent no heartbeat");
+    for heartbeat in heartbeats.iter() {
+        assert_eq!(heartbeat.active_executions, 3, "its runs");
+        #[cfg(target_os = "linux")]
+        assert!(
+            (0.0..=100.0).contains(&heartbeat.cpu_utilization_percent),
+            "its server's CPU: {}",
+            heartbeat.cpu_utilization_percent
+        );
+    }
 }

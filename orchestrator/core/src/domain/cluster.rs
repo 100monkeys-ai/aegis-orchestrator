@@ -347,6 +347,7 @@ pub struct ExecutionRoute {
 /// Snapshot of current node resource utilization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
+    /// Percent of all CPUs; not a number when the node could not read it.
     pub cpu_utilization: f32,
     pub gpu_utilization: f32,
     pub active_executions: u32,
@@ -539,7 +540,8 @@ pub trait NodeRegistryRepository: Send + Sync {
     async fn list_registered_nodes(&self) -> anyhow::Result<Vec<RegisteredNode>>;
     /// Record a node that registers. A node already in the registry keeps
     /// what this registration does not report (an empty hostname or version,
-    /// no metadata, no config version), and always its registry status, its
+    /// no metadata, no config version, no region, hardware or tags), and
+    /// always its registry status, its
     /// decommission and when it first registered: it registers each time it
     /// starts, and a restart changes none of them.
     async fn upsert_registered_node(&self, node: &RegisteredNode) -> anyhow::Result<()>;
@@ -837,6 +839,30 @@ pub enum NodeRegistryEvent {
     },
 }
 
+/// The hardware a node's configuration says it has (ADR-061).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeHardware {
+    pub cpu_cores: u32,
+    pub memory_gb: u32,
+    pub gpu_count: u32,
+    pub vram_gb: u32,
+}
+
+impl NodeHardware {
+    /// `None` when every figure is 0: a node that names no resources
+    /// advertises zeros, and has not said what it has.
+    pub fn reported(cpu_cores: u32, memory_gb: u32, gpu_count: u32, vram_gb: u32) -> Option<Self> {
+        let hardware = Self {
+            cpu_cores,
+            memory_gb,
+            gpu_count,
+            vram_gb,
+        };
+        let nothing = [cpu_cores, memory_gb, gpu_count, vram_gb] == [0; 4];
+        (!nothing).then_some(hardware)
+    }
+}
+
 /// Aggregate root for the durable node registry (ADR-061).
 ///
 /// Separates operator-managed registration state from transient cluster peer
@@ -852,10 +878,17 @@ pub struct RegisteredNode {
     pub config_version: Option<String>,
     pub registered_at: DateTime<Utc>,
     pub decommissioned_at: Option<DateTime<Utc>>,
+    /// `None`: the node has not said.
+    pub region: Option<String>,
+    /// `None`: the node has not said.
+    pub hardware: Option<NodeHardware>,
+    /// The capability tags of the node's configuration.
+    pub tags: Vec<String>,
 }
 
 impl RegisteredNode {
-    /// Create from an existing NodePeer with additional registry metadata
+    /// Create from an existing NodePeer with additional registry metadata.
+    /// A peer advertises its hardware and tags, and no region.
     pub fn from_peer(
         peer: &NodePeer,
         hostname: String,
@@ -873,6 +906,14 @@ impl RegisteredNode {
             config_version,
             registered_at: peer.registered_at,
             decommissioned_at: None,
+            region: None,
+            hardware: NodeHardware::reported(
+                peer.capabilities.cpu_cores,
+                peer.capabilities.available_memory_gb,
+                peer.capabilities.gpu_count,
+                peer.capabilities.vram_gb,
+            ),
+            tags: peer.capabilities.tags.clone(),
         }
     }
 

@@ -162,7 +162,7 @@ impl NodeClusterRepository for PgNodeClusterRepository {
             "#,
         )
         .bind(node_id.0)
-        .bind(snapshot.cpu_utilization)
+        .bind(Some(snapshot.cpu_utilization).filter(|percent| percent.is_finite()))
         .bind(snapshot.gpu_utilization)
         .bind(snapshot.active_executions as i32)
         .execute(&self.pool)

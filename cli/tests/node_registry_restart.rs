@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use aegis_orchestrator_core::domain::cluster::{
-    NodeId, NodeRegistryRepository, NodeRole, RegisteredNode, RegistryStatus,
+    NodeHardware, NodeId, NodeRegistryRepository, NodeRole, RegisteredNode, RegistryStatus,
 };
 use aegis_orchestrator_core::infrastructure::cluster::PgNodeRegistryRepository;
 use chrono::{Duration, Utc};
@@ -85,8 +85,18 @@ fn registering(node_id: NodeId) -> RegisteredNode {
         config_version: None,
         registered_at: Utc::now(),
         decommissioned_at: None,
+        region: None,
+        hardware: None,
+        tags: vec![],
     }
 }
+
+const FOUR_CORES: NodeHardware = NodeHardware {
+    cpu_cores: 4,
+    memory_gb: 16,
+    gpu_count: 0,
+    vram_gb: 0,
+};
 
 /// The same node as the registry knows it after a day.
 fn known(node_id: NodeId, registry_status: RegistryStatus) -> RegisteredNode {
@@ -97,6 +107,9 @@ fn known(node_id: NodeId, registry_status: RegistryStatus) -> RegisteredNode {
         metadata: HashMap::from([("region".to_string(), "eu".to_string())]),
         config_version: Some("c0ffee".to_string()),
         registered_at: Utc::now() - Duration::days(1),
+        region: Some("eu-west".to_string()),
+        hardware: Some(FOUR_CORES),
+        tags: vec!["ssd".to_string()],
         ..registering(node_id)
     }
 }
@@ -129,6 +142,9 @@ async fn a_node_that_registers_again_keeps_what_the_registry_knew() {
     assert_eq!(after.software_version, "0.31.0");
     assert_eq!(after.metadata.get("region").map(String::as_str), Some("eu"));
     assert_eq!(after.config_version.as_deref(), Some("c0ffee"));
+    assert_eq!(after.region.as_deref(), Some("eu-west"));
+    assert_eq!(after.hardware, Some(FOUR_CORES));
+    assert_eq!(after.tags, ["ssd"]);
     assert_eq!(after.registry_status, RegistryStatus::Active);
     assert_eq!(after.registered_at, before.registered_at);
     db.remove().await;
@@ -172,6 +188,14 @@ async fn what_a_registration_reports_replaces_what_was_there() {
     upgraded.role = NodeRole::Hybrid;
     upgraded.software_version = "0.32.0".to_string();
     upgraded.metadata = HashMap::from([("gpu".to_string(), "a100".to_string())]);
+    let hardware = NodeHardware {
+        gpu_count: 2,
+        vram_gb: 80,
+        ..FOUR_CORES
+    };
+    upgraded.region = Some("us-east".to_string());
+    upgraded.hardware = Some(hardware.clone());
+    upgraded.tags = vec!["gpu".to_string()];
     repo.upsert_registered_node(&upgraded)
         .await
         .expect("the upgraded node registers");
@@ -181,5 +205,8 @@ async fn what_a_registration_reports_replaces_what_was_there() {
     assert_eq!(after.software_version, "0.32.0");
     assert_eq!(after.hostname, "worker-7");
     assert_eq!(after.metadata.len(), 2);
+    assert_eq!(after.region.as_deref(), Some("us-east"));
+    assert_eq!(after.hardware, Some(hardware));
+    assert_eq!(after.tags, ["gpu"]);
     db.remove().await;
 }

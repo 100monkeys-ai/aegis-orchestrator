@@ -11,6 +11,7 @@ pub mod enrolment_token_repo;
 pub mod event_relay;
 pub mod grpc_client;
 pub mod grpc_server;
+pub mod host_cpu;
 pub mod membership_repo;
 pub mod node_envelope;
 pub mod node_registry_repo;

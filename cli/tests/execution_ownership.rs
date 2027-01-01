@@ -1122,6 +1122,120 @@ fn the_cluster_overview_statements_and_migration_065_pass_pg_strict() {
 }
 
 #[test]
+fn the_node_detail_migration_passes_pg_strict() {
+    let migration = MIGRATOR
+        .iter()
+        .find(|m| m.sql.contains("ALTER TABLE registered_nodes ADD COLUMN IF NOT EXISTS hardware"))
+        .expect("the migration ships");
+    let sql = migration.sql.as_ref();
+    assert!(unbounded_writes(sql).is_empty(), "{sql}");
+}
+
+/// The cluster's view and the runs on one node agree, and what no node
+/// reported is absent, never 0 (ADR-073 §7, ADR-061).
+#[tokio::test]
+async fn an_operator_reads_a_nodes_hardware_load_and_runs() {
+    use aegis_orchestrator_core::domain::cluster::{
+        NodeClusterRepository, NodeHardware, NodeRegistryRepository, NodeRole, RegisteredNode,
+        RegistryStatus, ResourceSnapshot,
+    };
+    use aegis_orchestrator_core::infrastructure::cluster::overview::PgClusterOverview;
+    use aegis_orchestrator_core::infrastructure::cluster::{
+        PgNodeClusterRepository, PgNodeRegistryRepository,
+    };
+    let Some(db) = Db::new().await else { return };
+    let busy = node_with(&db.pool, Some(5), 2).await;
+    let silent = node_with(&db.pool, Some(5), 0).await;
+    let (repo, _) = owned(&db.pool, busy);
+    let tenant = TenantId::for_consumer_user("placement").unwrap();
+    let mut ended = running(&db.pool, &tenant).await;
+    ended.complete();
+    repo.save_for_tenant(&tenant, &ended).await.unwrap();
+
+    let hardware = NodeHardware {
+        cpu_cores: 8,
+        memory_gb: 32,
+        gpu_count: 0,
+        vram_gb: 0,
+    };
+    PgNodeRegistryRepository::new(db.pool.clone())
+        .upsert_registered_node(&RegisteredNode {
+            node_id: busy.node_id,
+            hostname: "core-1".to_string(),
+            role: NodeRole::Hybrid,
+            registry_status: RegistryStatus::Pending,
+            software_version: String::new(),
+            metadata: Default::default(),
+            config_version: None,
+            registered_at: chrono::Utc::now(),
+            decommissioned_at: None,
+            region: Some("eu-west".to_string()),
+            hardware: Some(hardware.clone()),
+            tags: vec!["ssd".to_string()],
+        })
+        .await
+        .unwrap();
+    let peers = PgNodeClusterRepository::new(db.pool.clone());
+    let beat = |cpu_utilization| ResourceSnapshot {
+        cpu_utilization,
+        gpu_utilization: 0.0,
+        active_executions: 2,
+    };
+    peers
+        .record_heartbeat(&busy.node_id, beat(42.5))
+        .await
+        .unwrap();
+
+    let overview = PgClusterOverview::new(db.pool.clone());
+    let view = overview.overview().await.unwrap();
+    let member = |node: NodeId| {
+        view.members
+            .iter()
+            .find(|m| m.node_id == node.0.to_string())
+            .unwrap()
+    };
+    let of_busy = member(busy.node_id);
+    assert_eq!(of_busy.region.as_deref(), Some("eu-west"));
+    assert_eq!(of_busy.hardware, Some(hardware));
+    assert_eq!(of_busy.tags, ["ssd"]);
+    assert_eq!(of_busy.cpu_percent, Some(42.5));
+    assert_eq!(of_busy.reported_executions, Some(2));
+    let of_silent = member(silent.node_id);
+    assert_eq!(of_silent.region, None);
+    assert_eq!(of_silent.hardware, None);
+    assert_eq!(of_silent.cpu_percent, None, "nobody reported it");
+    assert_eq!(of_silent.reported_executions, None, "nobody reported it");
+
+    let runs = overview.runs_on(&busy.node_id, 10).await.unwrap();
+    assert_eq!(runs.len() as i64, of_busy.running_executions);
+    assert!(runs.iter().all(|r| r.execution_id != ended.id.0));
+    assert!(runs
+        .iter()
+        .all(|r| r.status == "running" && r.tenant_id == tenant.as_str()));
+    assert!(runs.iter().all(|r| r.agent_name.is_some()));
+    assert_eq!(overview.runs_on(&busy.node_id, 1).await.unwrap().len(), 1);
+    assert!(overview
+        .runs_on(&silent.node_id, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A worker that cannot read its CPU says so; it is not one at rest.
+    peers
+        .record_heartbeat(&busy.node_id, beat(f32::NAN))
+        .await
+        .unwrap();
+    let view = overview.overview().await.unwrap();
+    let of_busy = view
+        .members
+        .iter()
+        .find(|m| m.node_id == busy.node_id.0.to_string())
+        .unwrap();
+    assert_eq!(of_busy.cpu_percent, None);
+    db.drop().await;
+}
+
+#[test]
 fn the_host_state_statements_and_migration_066_pass_pg_strict() {
     use aegis_orchestrator_core::infrastructure::repositories::postgres_host_state::{
         ARCHIVE_ACTIVE_SQL, INSERT_SQL, NEXT_VERSION_SQL,

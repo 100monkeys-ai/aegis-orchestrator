@@ -178,7 +178,8 @@ impl NodeClusterClient {
         Ok(resp.cluster_id)
     }
 
-    /// Send a periodic heartbeat to the controller.
+    /// Send a periodic heartbeat to the controller: the percentage of its CPUs
+    /// in use, not a number when that is not known, and its runs at work.
     ///
     /// Returns any pending commands the controller wants this node to execute.
     pub async fn heartbeat(

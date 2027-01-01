@@ -33,7 +33,11 @@ use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     node_command::Command, NodeCapabilities, NodeCommand,
 };
+use aegis_orchestrator_core::infrastructure::cluster::host_cpu::HostCpu;
 use aegis_orchestrator_core::infrastructure::cluster::NodeClusterClient;
+
+/// How many runs this process has at work, asked at each heartbeat.
+pub type RunsHere = Arc<dyn Fn() -> u32 + Send + Sync>;
 
 /// Manages the full worker-side cluster lifecycle.
 ///
@@ -54,6 +58,8 @@ pub struct WorkerLifecycle {
     /// with the node key pinned at admission and presents none (ITEM-76).
     /// Sourced from `spec.cluster.controller.token` in the node config.
     enrolment_token: String,
+    runs_here: RunsHere,
+    host_cpu: HostCpu,
 }
 
 impl WorkerLifecycle {
@@ -68,6 +74,7 @@ impl WorkerLifecycle {
         token_refresh_margin: Duration,
         signing_key: Arc<ed25519_dalek::SigningKey>,
         enrolment_token: String,
+        runs_here: RunsHere,
     ) -> Self {
         Self {
             client,
@@ -79,6 +86,8 @@ impl WorkerLifecycle {
             token_refresh_margin,
             signing_key,
             enrolment_token,
+            runs_here,
+            host_cpu: HostCpu::default(),
         }
     }
 
@@ -178,7 +187,8 @@ impl WorkerLifecycle {
                         }
                     }
 
-                    match self.client.heartbeat(0.0, 0).await {
+                    let cpu = self.host_cpu.used_percent().unwrap_or(f64::NAN);
+                    match self.client.heartbeat(cpu, (self.runs_here)()).await {
                         Ok(commands) => {
                             for cmd in commands {
                                 self.process_command(cmd).await;
@@ -294,6 +304,7 @@ mod tests {
             margin,
             signing_key,
             "test-enrolment-token".to_string(),
+            Arc::new(|| 0),
         );
 
         // The field is accessible without an underscore prefix — this would fail

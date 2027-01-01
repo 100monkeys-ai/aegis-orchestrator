@@ -15,13 +15,15 @@ use anyhow::{bail, Context, Result};
 use sqlx::PgPool;
 
 use aegis_orchestrator_core::application::cluster::{DutyLeasing, LeaseTiming, NodeMembership};
-use aegis_orchestrator_core::domain::cluster::{NodeId, NodeRole};
+use aegis_orchestrator_core::domain::cluster::{
+    NodeHardware, NodeId, NodeRegistryRepository, NodeRole, RegisteredNode, RegistryStatus,
+};
 use aegis_orchestrator_core::domain::cluster_membership::NodeJoin;
 use aegis_orchestrator_core::domain::node_config::{
     resolve_env_value, ClusterConfig, NodeConfigManifest,
 };
 use aegis_orchestrator_core::infrastructure::cluster::{
-    PgClusterDutyRepository, PgNodeLeaseRepository,
+    PgClusterDutyRepository, PgNodeLeaseRepository, PgNodeRegistryRepository,
 };
 
 /// This process's membership, and what its peers' probes and its own need.
@@ -86,6 +88,32 @@ pub(crate) async fn read_signing_key(cluster: &ClusterConfig) -> Result<ed25519_
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
+/// This node as the node registry records it (AEGIS ADR-061): the region,
+/// hardware and tags its own configuration names. A node the registry knows
+/// keeps its status there.
+fn own_record(config: &NodeConfigManifest, node_id: NodeId, role: NodeRole) -> RegisteredNode {
+    let node = &config.spec.node;
+    RegisteredNode {
+        node_id,
+        hostname: hostname::get()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        role,
+        registry_status: RegistryStatus::Pending,
+        software_version: env!("CARGO_PKG_VERSION").to_string(),
+        metadata: Default::default(),
+        config_version: None,
+        registered_at: chrono::Utc::now(),
+        decommissioned_at: None,
+        region: node.region.clone().filter(|region| !region.is_empty()),
+        hardware: node
+            .resources
+            .as_ref()
+            .and_then(|r| NodeHardware::reported(r.cpu_cores, r.memory_gb, r.gpu_count, r.vram_gb)),
+        tags: node.tags.clone(),
+    }
+}
+
 /// Join when this node is a leasing peer with a database; `None` otherwise.
 pub(crate) async fn join_cluster(
     config: &NodeConfigManifest,
@@ -132,6 +160,14 @@ pub(crate) async fn join_cluster(
     .await
     .context("joining the cluster (cluster_nodes)")?;
     membership.clone().spawn_renewal();
+    // A node is a member whatever the registry holds of it, so a record that
+    // cannot be written is reported, and the next start writes it.
+    if let Err(e) = PgNodeRegistryRepository::new(pool.clone())
+        .upsert_registered_node(&own_record(config, node_id, cluster.role))
+        .await
+    {
+        tracing::error!(node_id = %node_id, error = %e, "the node registry could not record this member");
+    }
     Ok(Some(JoinedCluster {
         membership,
         leases,
@@ -187,6 +223,30 @@ mod tests {
         );
         let (address, vrack) = peer_address(&cluster(None), "10.0.0.5").unwrap();
         assert_eq!((address.as_str(), vrack), ("10.0.0.5:50056", None));
+    }
+
+    /// What an operator sees of a member is what its configuration says, and
+    /// what it does not say is absent, never 0.
+    #[test]
+    fn a_member_records_its_region_hardware_and_tags() {
+        let mut config = NodeConfigManifest::default();
+        config.spec.node.region = None;
+        config.spec.node.resources = None;
+        config.spec.node.tags = vec![];
+        let id = NodeId(uuid::Uuid::new_v4());
+        let silent = own_record(&config, id, NodeRole::Hybrid);
+        assert_eq!((silent.region, silent.hardware), (None, None));
+
+        config.spec.node.region = Some("eu-west".to_string());
+        config.spec.node.tags = vec!["ssd".to_string()];
+        config.spec.node.resources =
+            Some(serde_yaml::from_str("cpu_cores: 8\nmemory_gb: 32\ndisk_gb: 100\n").unwrap());
+        let told = own_record(&config, id, NodeRole::Hybrid);
+        assert_eq!(told.node_id, id);
+        assert_eq!(told.region.as_deref(), Some("eu-west"));
+        assert_eq!(told.hardware, NodeHardware::reported(8, 32, 0, 0));
+        assert!(told.hardware.is_some());
+        assert_eq!(told.tags, ["ssd"]);
     }
 
     #[test]
