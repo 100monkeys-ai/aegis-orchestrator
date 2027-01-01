@@ -820,6 +820,159 @@ fn a_buckets_rules_that_cannot_be_read_or_written_fail() {
     }
 }
 
+const LOCK: &str = "{ id: kept, kind: r2_bucket_lock, bucket: copies, keep_days: 365 }";
+
+fn locks(id: &str, condition: Value) -> Value {
+    json!({ "id": id, "enabled": true, "condition": condition })
+}
+
+fn for_days(days: u64) -> Value {
+    json!({ "type": "Age", "maxAgeSeconds": days * 86_400 })
+}
+
+/// The account's buckets, the lock rules of `copies` and what a write answers.
+fn lock_rules(buckets: Value, rules: Value, written: Value) -> Value {
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets");
+    let rules_path = format!("{path}/copies/lock");
+    json!([
+        { "path": path, "query": { "name_contains": "copies" }, "answer": ok(json!({ "buckets": buckets })) },
+        { "path": rules_path, "answer": ok(json!({ "rules": rules })) },
+        { "method": "PUT", "path": rules_path, "answer": written },
+    ])
+}
+
+/// A bucket whose every object is kept as long as declared, or longer, is in
+/// place, by whatever name the rule goes.
+#[test]
+fn a_bucket_that_keeps_its_objects_long_enough_is_in_place() {
+    let mut empty_prefix = locks("by hand", for_days(365));
+    empty_prefix["prefix"] = json!("");
+    for held in [
+        locks("by hand", for_days(365)),
+        empty_prefix,
+        locks("longer", for_days(400)),
+        locks("for good", json!({ "type": "Indefinite" })),
+    ] {
+        for check in [true, false] {
+            let ran = run(
+                &code_of(LOCK, check),
+                lock_rules(copies(), json!([held]), refused()),
+            );
+            assert_eq!(
+                (ran.status(), ran.diff()),
+                ("ok", "in place"),
+                "{held}: {}",
+                ran.out
+            );
+            assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+        }
+    }
+}
+
+/// Cloudflare replaces all of a bucket's lock rules in one write, so every
+/// rule that is held is sent back as it was read: this kind lengthens what a
+/// bucket keeps and never shortens it. The plan writes nothing.
+#[test]
+fn a_buckets_lock_is_added_beside_every_rule_it_has() {
+    let mut folder = locks("folder", for_days(3650));
+    folder["prefix"] = json!("bundle/");
+    let held = json!([folder, locks("short", for_days(30))]);
+    let rules = lock_rules(copies(), held.clone(), ok(json!({})));
+    let change = "keep every object for 365 days";
+    let plan = run(&code_of(LOCK, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        ("changed", format!("would {change}").as_str()),
+        "{}",
+        plan.out
+    );
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(LOCK, false), rules);
+    assert_eq!((apply.status(), apply.diff()), ("changed", change));
+    assert_eq!(
+        apply.bodies,
+        [json!({ "rules": [held[0], held[1], locks("keep-365-days", for_days(365))] })]
+    );
+}
+
+/// A rule that is switched off, or that covers one folder alone, does not keep
+/// the bucket. One of this kind's own name is switched on again, not doubled.
+#[test]
+fn a_lock_that_is_off_or_covers_a_folder_is_not_the_buckets() {
+    let mut off = locks("keep-365-days", for_days(365));
+    off["enabled"] = json!(false);
+    let ran = run(
+        &code_of(LOCK, false),
+        lock_rules(copies(), json!([off]), ok(json!({}))),
+    );
+    assert_eq!(ran.status(), "changed", "{}", ran.out);
+    assert_eq!(
+        ran.bodies,
+        [json!({ "rules": [locks("keep-365-days", for_days(365))] })]
+    );
+
+    let mut folder = locks("folder", for_days(365));
+    folder["prefix"] = json!("gone/");
+    let ran = run(
+        &code_of(LOCK, true),
+        lock_rules(copies(), json!([folder]), refused()),
+    );
+    assert_eq!(ran.diff(), "would keep every object for 365 days");
+}
+
+/// A state may declare the bucket and its lock together: the plan says the
+/// bucket is not there yet, and an apply without it fails.
+#[test]
+fn a_lock_of_a_bucket_that_is_not_there_yet() {
+    let rules = lock_rules(json!([{ "name": "old-copies" }]), json!([]), refused());
+    let plan = run(&code_of(LOCK, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        (
+            "changed",
+            "no bucket copies yet; would keep every object for 365 days"
+        )
+    );
+    let apply = run(&code_of(LOCK, false), rules);
+    assert_eq!(apply.status(), "failed", "{}", apply.out);
+    assert!(apply.diff().contains("no bucket copies"), "{}", apply.out);
+    assert!(!apply.wrote(), "wrote {:?}", apply.sent);
+}
+
+/// Lock rules that cannot be read are never taken for none, or a write would
+/// drop them; and a write that is refused is never answered as set.
+#[test]
+fn a_buckets_lock_that_cannot_be_read_or_written_fails() {
+    let path = format!("/accounts/{ACCOUNT}/r2/buckets");
+    let read = |answer: Value| {
+        json!([
+            { "path": path, "answer": ok(json!({ "buckets": copies() })) },
+            { "path": format!("{path}/copies/lock"), "answer": answer },
+            { "method": "PUT", "path": format!("{path}/copies/lock"), "answer": ok(json!({})) },
+        ])
+    };
+    for (check, rules) in [
+        (true, json!([{ "path": path, "answer": refused() }])),
+        (true, read(refused())),
+        (false, read(refused())),
+        (false, lock_rules(copies(), json!([]), refused())),
+    ] {
+        let ran = run(&code_of(LOCK, check), rules);
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+    }
+    for answer in [
+        ok(json!({})),
+        ok(json!({ "rules": "none" })),
+        ok(Value::Null),
+    ] {
+        let ran = run(&code_of(LOCK, false), read(answer));
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+}
+
 /// A write Cloudflare refuses is the object's failure, not a change.
 #[test]
 fn a_refused_load_balancing_write_fails_with_cloudflares_errors() {

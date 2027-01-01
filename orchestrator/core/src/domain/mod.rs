@@ -56,6 +56,7 @@ pub mod api_scope;
 pub mod app_connection;
 pub mod billing;
 pub mod bucket_lifecycle;
+pub mod bucket_lock;
 pub mod cache_pool;
 pub mod canvas;
 pub mod carbon_pipelines;

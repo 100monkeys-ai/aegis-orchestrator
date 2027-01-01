@@ -517,6 +517,42 @@ spec:
     }
 }
 
+/// A lock that names no time, or that a state would take away, is refused
+/// before anything is asked.
+#[test]
+fn a_bad_bucket_lock_is_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-lock }
+spec:
+  provider: cloudflare
+  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  resources:
+    - { id: a, kind: r2_bucket_lock, keep_days: 365 }
+    - { id: b, kind: r2_bucket_lock, bucket: "../copies", keep_days: 365 }
+    - { id: c, kind: r2_bucket_lock, bucket: copies }
+    - { id: d, kind: r2_bucket_lock, bucket: copies, keep_days: 0 }
+    - { id: e, kind: r2_bucket_lock, bucket: copies, keep_days: "365" }
+    - { id: f, kind: r2_bucket_lock, bucket: copies, keep_days: 3651 }
+    - { id: g, kind: r2_bucket_lock, bucket: copies, keep_days: 365, state: absent }
+    - { id: h, kind: r2_bucket_lock, bucket: copies, keep_days: 365, prefix: gone/ }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (r2_bucket_lock): needs bucket",
+        "[1] (r2_bucket_lock): bucket \"../copies\"",
+        "[2] (r2_bucket_lock): needs keep_days",
+        "[3] (r2_bucket_lock): needs keep_days",
+        "[4] (r2_bucket_lock): needs keep_days",
+        "[5] (r2_bucket_lock): needs keep_days",
+        "[6] (r2_bucket_lock): cannot be absent",
+        "[7] (r2_bucket_lock): does not take prefix",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"

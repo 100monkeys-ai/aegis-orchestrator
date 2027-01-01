@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::domain::bucket_lifecycle::BucketLifecycle;
+use crate::domain::bucket_lock::BucketLock;
 use crate::domain::provider_api::ApiKind;
 use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
 use crate::domain::provider_registration::{
@@ -307,6 +308,7 @@ fn generate(
         ("cloudflare", "r2_bucket_lifecycle") => {
             Ok(BucketLifecycle::from_resource(r, spec)?.code(check))
         }
+        ("cloudflare", "r2_bucket_lock") => Ok(BucketLock::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
         )),
