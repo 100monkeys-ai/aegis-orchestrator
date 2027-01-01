@@ -1787,7 +1787,8 @@ pub trait WorkflowExecutionRepository: Send + Sync {
     }
 
     /// A page of the tenant's workflow executions that `initiating_user_sub`
-    /// started and that posted at least one Human gate, running or ended,
+    /// started (with [`GatedRunsPage::workload_runs`], or that a workload
+    /// did) and that posted at least one Human gate, running or ended,
     /// each with its gate trail: the events of [`GATE_TRAIL_EVENT_TYPES`],
     /// which open and close its gates, in sequence order. Read-only.
     ///
@@ -1821,7 +1822,8 @@ pub trait WorkflowExecutionRepository: Send + Sync {
                 .await?;
             let read = executions.len();
             for execution in executions {
-                if execution.initiating_user_sub.as_deref() != Some(initiating_user_sub) {
+                let own = execution.initiating_user_sub.as_deref() == Some(initiating_user_sub);
+                if !own && !(page.workload_runs && execution.workload_initiator.is_some()) {
                     continue;
                 }
                 let mut trail = Vec::new();
@@ -1913,6 +1915,9 @@ pub struct GatedRunsPage {
     pub after: Option<(chrono::DateTime<chrono::Utc>, ExecutionId)>,
     /// At most this many runs; none: every one.
     pub runs: Option<usize>,
+    /// Also the runs of the tenant a workload started, for a person who
+    /// answers their gates.
+    pub workload_runs: bool,
 }
 
 /// A run with Human gates, as the gate list reads it.

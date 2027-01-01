@@ -660,6 +660,7 @@ async fn world(
         workflow_gates_router(WorkflowGatesState {
             executions,
             workflows,
+            approvals: None,
         }),
         Some(iam),
         None,
@@ -1178,6 +1179,7 @@ async fn crowded_world(runs: usize) -> String {
         workflow_gates_router(WorkflowGatesState {
             executions,
             workflows,
+            approvals: None,
         }),
         Some(identity_provider(&[("owner", consumer(OWNER), READ)])),
         None,
@@ -1386,6 +1388,7 @@ async fn repository_row_world(
         workflow_gates_router(WorkflowGatesState {
             executions,
             workflows,
+            approvals: None,
         }),
         Some(iam),
         None,
@@ -1539,6 +1542,8 @@ async fn the_postgres_repository_lists_the_same_gates() {
         TenantId::from_realm_slug(TEAM).unwrap(),
         TenantId::for_consumer_user(REPOSITORY_OWNER).unwrap(),
         TenantId::for_consumer_user(CROWD_OWNER).unwrap(),
+        TenantId::for_consumer_user(WORKLOAD_PERSON).unwrap(),
+        TenantId::from_realm_slug(MANAGED_TEAM).unwrap(),
     ] {
         sqlx::query(
             "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
@@ -1589,6 +1594,13 @@ async fn the_postgres_repository_lists_the_same_gates() {
     .await;
     let crowd_listed = crowd_listings(&crowd_base, &crowd_gates).await;
 
+    let workloads = workload_world(
+        Arc::new(PostgresWorkflowExecutionRepository::new(pool.clone())),
+        Arc::new(PostgresWorkflowRepository::new_with_pool(pool.clone())),
+    )
+    .await;
+    let workloads_listed = workload_listings(&workloads).await;
+
     pool.close().await;
     sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&server)
@@ -1638,6 +1650,11 @@ async fn the_postgres_repository_lists_the_same_gates() {
         "the Postgres repository's answered gates differ from the trail's"
     );
     assert_eq!(
+        workloads_listed,
+        expected_workload_listings(&workloads),
+        "the Postgres repository lists the gates of workloads' runs wrongly"
+    );
+    assert_eq!(
         repository_rows,
         (
             vec![repository_row_pending_view(&rows)],
@@ -1658,6 +1675,285 @@ async fn the_postgres_repository_lists_the_same_gates() {
         crowd_listings(&memory_base, &memory_gates).await,
         "the Postgres repository pages the sixty gated runs unlike the trail"
     );
+}
+
+/// The person whose own workspace holds runs a workload started.
+const WORKLOAD_PERSON: &str = "workload-person-sub";
+/// A team with runs a workload started, its manager and another member.
+const MANAGED_TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const MANAGER: &str = "manager-sub";
+const TEAM_MEMBER: &str = "team-member-sub";
+
+struct OneManager;
+
+#[async_trait::async_trait]
+impl aegis_orchestrator_core::application::workload_identity_service::TeamManagers for OneManager {
+    async fn manages(&self, _: &TenantId, user_sub: &str) -> anyhow::Result<bool> {
+        Ok(user_sub == MANAGER)
+    }
+}
+
+/// The approval service, whose approvers are a personal workspace's person
+/// and [`MANAGER`].
+fn approvals() -> Arc<super::ToolApprovalService> {
+    use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository;
+    Arc::new(
+        super::ToolApprovalService::new(
+            Arc::new(InMemoryToolApprovalRepository::new()),
+            Arc::new(EventBus::new(16)),
+        )
+        .with_workload_approvers(Arc::new(
+            aegis_orchestrator_core::application::workload_identity_service::RegistryApprovers {
+                managers: Arc::new(OneManager),
+            },
+        )),
+    )
+}
+
+fn a_workload() -> aegis_orchestrator_core::domain::workload_identity_exchange::WorkloadInitiator {
+    aegis_orchestrator_core::domain::workload_identity_exchange::WorkloadInitiator {
+        binding: aegis_orchestrator_core::domain::workload_identity_exchange::MachineTokenBinding {
+            id: uuid::Uuid::from_u128(7),
+            revision: 2,
+        },
+        issuer: uuid::Uuid::from_u128(8),
+        src: json!({ "repository": "acme/app", "sha": "0123abcd" }),
+    }
+}
+
+/// Runs a workload started, by where they are, and one a member started.
+struct WorkloadWorld {
+    base: String,
+    personal_waiting: ExecutionId,
+    personal_answered: ExecutionId,
+    team_waiting: ExecutionId,
+    team_answered: ExecutionId,
+    members_own: ExecutionId,
+}
+
+async fn workload_world(
+    executions: Arc<dyn WorkflowExecutionRepository>,
+    workflows: Arc<dyn WorkflowRepository>,
+) -> WorkloadWorld {
+    let personal = TenantId::for_consumer_user(WORKLOAD_PERSON).unwrap();
+    let team = TenantId::from_realm_slug(MANAGED_TEAM).unwrap();
+    let mut forges = HashMap::new();
+    for tenant in [&personal, &team] {
+        let workflow = forge();
+        workflows.save_for_tenant(tenant, &workflow).await.unwrap();
+        forges.insert(tenant.clone(), workflow);
+    }
+    let workload = a_workload();
+    let mut ids = Vec::new();
+    for (tenant, by_workload, answered) in [
+        (&personal, true, false),
+        (&personal, true, true),
+        (&team, true, false),
+        (&team, true, true),
+        (&team, false, false),
+    ] {
+        let id = ExecutionId::new();
+        let workflow = &forges[tenant];
+        let mut execution =
+            WorkflowExecution::new(workflow, id, json!({}), "aegis-system-operator".to_string());
+        execution.tenant_id = tenant.clone();
+        execution.status = ExecutionStatus::Running;
+        if by_workload {
+            execution.initiating_user_sub = Some(workload.subject(tenant));
+            execution.workload_initiator = Some(workload.clone());
+        } else {
+            execution.initiating_user_sub = Some(TEAM_MEMBER.to_string());
+        }
+        executions
+            .save_for_tenant(tenant, &execution)
+            .await
+            .unwrap();
+        let mut events = vec![(
+            "HumanInputRequested",
+            json!({
+                "state_name": "AWAIT_REQUIREMENTS_APPROVAL",
+                "prompt": "Release it?",
+                "responses": ["yes", "no"],
+            }),
+        )];
+        if answered {
+            events.push((
+                "WorkflowStateExited",
+                json!({
+                    "state_name": "AWAIT_REQUIREMENTS_APPROVAL",
+                    "output": { "response": "yes", "timeout": false },
+                }),
+            ));
+            events.push(("WorkflowStateEntered", json!({ "state_name": "END" })));
+        }
+        for (index, (event_type, extra)) in events.into_iter().enumerate() {
+            let sequence = index as i64 + 1;
+            executions
+                .append_event(
+                    id,
+                    sequence,
+                    event_type.to_string(),
+                    persisted(
+                        id,
+                        workflow,
+                        sequence,
+                        event_type,
+                        "2026-12-31T06:00:00.000Z",
+                        extra,
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        ids.push(id);
+    }
+    let base = serve(
+        workflow_gates_router(WorkflowGatesState {
+            executions,
+            workflows,
+            approvals: Some(approvals()),
+        }),
+        Some(identity_provider(&[
+            ("person", consumer(WORKLOAD_PERSON), READ),
+            ("stranger", consumer("stranger-sub"), READ),
+            ("manager", tenant_user(MANAGER, MANAGED_TEAM), READ),
+            ("member", tenant_user(TEAM_MEMBER, MANAGED_TEAM), READ),
+        ])),
+        None,
+    )
+    .await;
+    WorkloadWorld {
+        base,
+        personal_waiting: ids[0],
+        personal_answered: ids[1],
+        team_waiting: ids[2],
+        team_answered: ids[3],
+        members_own: ids[4],
+    }
+}
+
+async fn workload_gates(world: &WorkloadWorld, who: &str, status: &str) -> Vec<Value> {
+    let path = format!("/v1/workflow-gates?status={status}");
+    let (code, body) = send(&world.base, &Method::GET, &path, &None, Some(who)).await;
+    assert_eq!(code, 200, "{who}, {status}: {body}");
+    body["gates"].as_array().cloned().unwrap_or_default()
+}
+
+/// Who is listed which runs: the caller, the pending and the answered.
+type Listed = Vec<(&'static str, Vec<String>, Vec<String>)>;
+
+async fn workload_listings(world: &WorkloadWorld) -> Listed {
+    let mut listed = Vec::new();
+    for who in ["person", "stranger", "manager", "member"] {
+        listed.push((
+            who,
+            ids(&workload_gates(world, who, "pending").await),
+            ids(&workload_gates(world, who, "answered").await),
+        ));
+    }
+    listed
+}
+
+fn expected_workload_listings(world: &WorkloadWorld) -> Listed {
+    vec![
+        (
+            "person",
+            vec![world.personal_waiting.to_string()],
+            vec![world.personal_answered.to_string()],
+        ),
+        ("stranger", vec![], vec![]),
+        (
+            "manager",
+            vec![world.team_waiting.to_string()],
+            vec![world.team_answered.to_string()],
+        ),
+        ("member", vec![world.members_own.to_string()], vec![]),
+    ]
+}
+
+/// The gates of a run a workload started are listed to the workspace's
+/// approvers, pending and answered: a personal workspace's person, a team's
+/// managers. Another member is not listed them, and a manager is not listed
+/// the gates of a run a member started.
+#[tokio::test]
+async fn the_gates_of_a_workloads_run_are_listed_to_the_workspaces_approvers() {
+    let world = workload_world(
+        Arc::new(TrailRepository {
+            executions: InMemoryWorkflowExecutionRepository::new(),
+            events: Mutex::new(HashMap::new()),
+        }),
+        Arc::new(InMemoryWorkflowRepository::new()),
+    )
+    .await;
+    assert_eq!(
+        workload_listings(&world).await,
+        expected_workload_listings(&world)
+    );
+    // Each says which workload started its run.
+    for status in ["pending", "answered"] {
+        let listed = workload_gates(&world, "manager", status).await;
+        assert_eq!(listed[0]["workload"]["sha"], "0123abcd", "{listed:?}");
+    }
+}
+
+/// The answer route takes the answer of the same people, and of nobody else.
+#[tokio::test]
+async fn a_workloads_run_takes_the_answer_of_the_workspaces_approvers() {
+    use crate::daemon::handlers::test_support::operator;
+    use crate::daemon::handlers::workflow_executions::run_takes_answer;
+    use aegis_orchestrator_core::domain::iam::AegisRole;
+
+    let approvals = approvals();
+    let personal = TenantId::for_consumer_user(WORKLOAD_PERSON).unwrap();
+    let team = TenantId::from_realm_slug(MANAGED_TEAM).unwrap();
+    let run_in = |tenant: &TenantId, workload: bool| {
+        let mut run = WorkflowExecution::new(
+            &forge(),
+            ExecutionId::new(),
+            json!({}),
+            "aegis-system-operator".to_string(),
+        );
+        run.tenant_id = tenant.clone();
+        run.initiating_user_sub = Some(TEAM_MEMBER.to_string());
+        if workload {
+            run.initiating_user_sub = Some(a_workload().subject(tenant));
+            run.workload_initiator = Some(a_workload());
+        }
+        run
+    };
+    let person = consumer(WORKLOAD_PERSON);
+    let stranger = consumer("stranger-sub");
+    let manager = consumer(MANAGER);
+    let member = consumer(TEAM_MEMBER);
+    let itself = a_workload().identity(&a_workload().subject(&team), &team);
+    let service = service_account();
+    let admin = operator(AegisRole::Operator);
+    let reader = operator(AegisRole::Readonly);
+    for (who, tenant, by_workload, caller, taken) in [
+        ("the person", &personal, true, &person, true),
+        ("a stranger", &personal, true, &stranger, false),
+        ("a manager", &team, true, &manager, true),
+        ("a member", &team, true, &member, false),
+        ("the workload", &team, true, &itself, false),
+        ("a service", &team, true, &service, false),
+        ("an operator", &team, true, &admin, true),
+        ("a reader", &team, true, &reader, false),
+        ("a member's manager", &team, false, &manager, false),
+        ("its starter", &team, false, &member, true),
+    ] {
+        let run = run_in(tenant, by_workload);
+        assert_eq!(
+            run_takes_answer(tenant, &run, Some(caller), Some(&approvals)).await,
+            taken,
+            "{who}"
+        );
+    }
+    // Nobody is an approver where no approval store says who is.
+    let run = run_in(&personal, true);
+    assert!(!run_takes_answer(&personal, &run, Some(&person), None).await);
+    assert!(!run_takes_answer(&personal, &run, None, Some(&approvals)).await);
 }
 
 /// The gate listing answers an authenticated caller a `Server-Timing` of the
@@ -1832,6 +2128,7 @@ async fn crowd(
         workflow_gates_router(WorkflowGatesState {
             executions,
             workflows,
+            approvals: None,
         }),
         Some(identity_provider(&[("crowd", consumer(CROWD_OWNER), READ)])),
         None,

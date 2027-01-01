@@ -369,6 +369,23 @@ impl ToolApprovalService {
         self.answers_workloads(tenant, user_sub).await
     }
 
+    /// Whether `caller` answers the Human gates of the runs `tenant`'s
+    /// workloads started: the same people as their gated calls (AEGIS
+    /// ADR-141, Update of 2026-12-31 on the gate of a workload's run), and
+    /// only as a person. An operator answers a gate by
+    /// [`crate::domain::gate_answer::may_answer_gate`].
+    pub async fn answers_workload_gates(
+        &self,
+        tenant: &TenantId,
+        caller: &crate::domain::iam::UserIdentity,
+    ) -> bool {
+        use crate::domain::iam::IdentityKind;
+        matches!(
+            caller.identity_kind,
+            IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. }
+        ) && self.is_approver(tenant, &caller.sub).await
+    }
+
     /// Whether `user_sub` answers `tenant`'s workloads' calls.
     async fn answers_workloads(&self, tenant: &TenantId, user_sub: &str) -> bool {
         match &self.workload_approvers {

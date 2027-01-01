@@ -20,6 +20,7 @@ use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
 use aegis_orchestrator_core::application::run_steps::{childs_group_is_told, is_told, Rendered};
+use aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
@@ -1279,13 +1280,35 @@ pub(crate) fn signal_reaches_run(
     )
 }
 
+/// Whether `run`, of `tenant_id`, takes a gate's answer from `identity`: its
+/// starter's or an operator's ([`signal_reaches_run`]) and, for a run a
+/// workload started, one of the workspace's approvers'
+/// ([`ToolApprovalService::answers_workload_gates`]).
+pub(crate) async fn run_takes_answer(
+    tenant_id: &TenantId,
+    run: &aegis_orchestrator_core::domain::workflow::WorkflowExecution,
+    identity: Option<&UserIdentity>,
+    approvals: Option<&ToolApprovalService>,
+) -> bool {
+    if signal_reaches_run(run.initiating_user_sub.as_deref(), identity) {
+        return true;
+    }
+    match (approvals, identity) {
+        (Some(approvals), Some(caller)) if run.workload_initiator.is_some() => {
+            approvals.answers_workload_gates(tenant_id, caller).await
+        }
+        _ => false,
+    }
+}
+
 /// POST /v1/workflows/executions/:execution_id/signal
 ///
 /// The Temporal signal names the caller as `answered_by` (see
 /// [`signal_answerer`]), beside the response and feedback.
 ///
 /// Within the caller's tenant, only the person who started the run or an
-/// operator answers its gate ([`signal_reaches_run`]); anyone else, such as
+/// operator answers its gate and, for a run a workload started, the
+/// workspace's approvers ([`run_takes_answer`]); anyone else, such as
 /// another member of a team tenant calling the orchestrator directly, is
 /// answered 404 as for a run they cannot see (security W93).
 pub(crate) async fn signal_workflow_execution_handler(
@@ -1316,23 +1339,12 @@ pub(crate) async fn signal_workflow_execution_handler(
                 .into_response());
         }
     };
-    match state
+    let run = match state
         .workflow_execution_repo
         .find_by_id_for_tenant(&tenant_id, ExecutionId(exec_uuid))
         .await
     {
-        Ok(Some(execution))
-            if signal_reaches_run(
-                execution.initiating_user_sub.as_deref(),
-                identity.as_ref().map(|identity| &identity.0),
-            ) => {}
-        Ok(_) => {
-            return Ok((
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "workflow execution not found"})),
-            )
-                .into_response());
-        }
+        Ok(run) => run,
         Err(error) => {
             return Ok((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1340,6 +1352,26 @@ pub(crate) async fn signal_workflow_execution_handler(
             )
                 .into_response());
         }
+    };
+    let approvals = state.tool_invocation_service.tool_approvals();
+    let taken = match &run {
+        Some(run) => {
+            run_takes_answer(
+                &tenant_id,
+                run,
+                identity.as_ref().map(|identity| &identity.0),
+                approvals.as_deref(),
+            )
+            .await
+        }
+        None => false,
+    };
+    if !taken {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "workflow execution not found"})),
+        )
+            .into_response());
     }
     let guard = state.temporal_client_container.read().await;
     let client = match guard.as_ref() {

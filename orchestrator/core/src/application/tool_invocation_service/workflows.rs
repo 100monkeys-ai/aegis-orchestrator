@@ -1521,26 +1521,13 @@ impl ToolInvocationService {
 
         // Pre-flight tenant validation against the workflow execution
         // repository — a foreign-tenant execution must not receive a signal.
-        // Within the tenant, only the run's starter or an operator answers
-        // its gate (security W93); anyone else is answered as for a run
-        // they cannot see.
+        // Within the tenant, only the run's starter, an operator or, for a
+        // run a workload started, the workspace's approvers answer its gate
+        // (security W93); anyone else is answered as for a run they cannot
+        // see.
         if let Some(repo) = &self.workflow_execution_repo {
-            match repo.find_by_id_for_tenant(&tenant_id, exec_id).await {
-                Ok(Some(execution))
-                    if crate::domain::gate_answer::may_answer_gate(
-                        execution.initiating_user_sub.as_deref(),
-                        caller_identity,
-                        // An operator answers by role, identity or
-                        // escalation (DEC-73 c14, ITEM-260).
-                        scope.decides_approvals(),
-                    ) => {}
-                Ok(_) => {
-                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                        "tool": "aegis.workflow.signal",
-                        "signalled": false,
-                        "error": format!("Workflow execution '{exec_id_str}' not found")
-                    })));
-                }
+            let run = match repo.find_by_id_for_tenant(&tenant_id, exec_id).await {
+                Ok(run) => run,
                 Err(error) => {
                     return Ok(ToolInvocationResult::Direct(serde_json::json!({
                         "tool": "aegis.workflow.signal",
@@ -1548,6 +1535,29 @@ impl ToolInvocationService {
                         "error": format!("Failed to verify workflow execution tenancy: {error}")
                     })));
                 }
+            };
+            let starter_or_operator = run.as_ref().is_some_and(|run| {
+                crate::domain::gate_answer::may_answer_gate(
+                    run.initiating_user_sub.as_deref(),
+                    caller_identity,
+                    // An operator answers by role, identity or escalation
+                    // (DEC-73 c14, ITEM-260).
+                    scope.decides_approvals(),
+                )
+            });
+            let by_workload = run.is_some_and(|run| run.workload_initiator.is_some());
+            let approver = match (&self.tool_approval_service, caller_identity) {
+                (Some(approvals), Some(caller)) if by_workload && !starter_or_operator => {
+                    approvals.answers_workload_gates(&tenant_id, caller).await
+                }
+                _ => false,
+            };
+            if !starter_or_operator && !approver {
+                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": "aegis.workflow.signal",
+                    "signalled": false,
+                    "error": format!("Workflow execution '{exec_id_str}' not found")
+                })));
             }
         }
 

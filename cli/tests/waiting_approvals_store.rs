@@ -352,13 +352,11 @@ async fn a_request_the_approvers_answer_waits_for_each_of_them() {
     dropped(server, name, pool).await;
 }
 
-/// A Human gate of a run a workload started is answered by an operator alone:
-/// the run's starter is the workload's own subject, and a workload never
-/// answers (`domain::gate_answer::may_answer_gate`). So it waits for no
-/// person of the workspace, its managers included (zaru ITEM-2579). This
-/// held before that item's change to the count as well.
+/// A Human gate of a run a workload started waits for the people who answer
+/// the workload's calls: the person of a personal workspace, a team's owner
+/// and its admins, and no other member.
 #[tokio::test]
-async fn a_gate_of_a_run_a_workload_started_waits_for_no_person() {
+async fn a_gate_of_a_run_a_workload_started_waits_for_each_approver() {
     let Some((server, name, pool)) = database().await else {
         return;
     };
@@ -367,45 +365,62 @@ async fn a_gate_of_a_run_a_workload_started_waits_for_no_person() {
     team(
         &pool,
         TEAM,
-        &[("owner", "owner", "active"), ("admin", "admin", "active")],
+        &[
+            ("owner", "owner", "active"),
+            ("admin", "admin", "active"),
+            ("member", "member", "active"),
+            ("left", "admin", "revoked"),
+        ],
     )
     .await;
-    let id = Uuid::new_v4();
-    let mut tx = pool.begin().await.unwrap();
-    // No workflow and no tenant of its own.
-    sqlx::query("SET LOCAL session_replication_role = replica")
+    const PERSON: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+    const PERSONAL: &str = "u-0f0e0d0c0b0a49088706050403020100";
+    // A tenant that is neither a person's nor a team's has nobody to tell.
+    for tenant in [TEAM, PERSONAL, "zaru-consumer"] {
+        let id = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        // No workflow and no tenant of its own.
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
+             temporal_run_id, status, security_context_name, initiating_user_sub, \
+             workload_initiator) \
+             VALUES ($1, $2, $3, 'w', 'r', 'running', 'zaru-free', $4, '{}'::jsonb)",
+        )
+        .bind(id)
+        .bind(tenant)
+        .bind(Uuid::new_v4())
+        .bind(format!("wi:{tenant}:{}", Uuid::nil()))
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO workflow_executions (id, tenant_id, workflow_id, temporal_workflow_id, \
-         temporal_run_id, status, security_context_name, initiating_user_sub, \
-         workload_initiator) \
-         VALUES ($1, $2, $3, 'w', 'r', 'running', 'zaru-free', $4, '{}'::jsonb)",
-    )
-    .bind(id)
-    .bind(TEAM)
-    .bind(Uuid::new_v4())
-    .bind(format!("wi:{TEAM}:{}", Uuid::nil()))
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO execution_events (execution_id, sequence_number, event_type, created_at) \
-         VALUES ($1, 1, 'HumanInputRequested', $2)",
-    )
-    .bind(id)
-    .bind(at(0))
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+        sqlx::query(
+            "INSERT INTO execution_events (execution_id, sequence_number, event_type, created_at) \
+             VALUES ($1, 1, 'HumanInputRequested', $2)",
+        )
+        .bind(id)
+        .bind(at(0))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
 
-    let people = PostgresWaitingApprovals::new(pool.clone())
+    let mut people = PostgresWaitingApprovals::new(pool.clone())
         .waited_on(at(10))
         .await
         .unwrap();
-    assert!(people.is_empty(), "{people:?}");
+    people.sort_by(|a, b| a.user_sub.cmp(&b.user_sub));
+    let once = |user_sub: &str| PersonWaitedOn {
+        user_sub: user_sub.to_string(),
+        waiting: 1,
+        newest_at: at(0),
+        newest_due_at: at(0),
+    };
+    assert_eq!(people, vec![once(PERSON), once("admin"), once("owner")]);
 
     dropped(server, name, pool).await;
 }

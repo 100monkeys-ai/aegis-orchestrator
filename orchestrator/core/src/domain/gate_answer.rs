@@ -16,6 +16,13 @@
 //! (`IdentityKind::Workload`), so neither answers a gate, whatever its
 //! subject. A run that records no starter is answered by an operator alone.
 //!
+//! A run a workload started has no person as its starter. Its gate is
+//! answered by the workspace's approvers, a personal workspace's person or a
+//! team's owner and admins, as the workload's gated calls are (AEGIS ADR-141,
+//! Update of 2026-12-31 on the gate of a workload's run). Who they are is
+//! read from the team's memberships, so both answer paths ask
+//! `ToolApprovalService::answers_workload_gates` beside [`may_answer_gate`].
+//!
 //! An `aegis:readonly` operator answers no gate at all (AEGIS DEC-73 c14,
 //! CLAUSE-1075: it cannot approve or reject a human-approval request).
 

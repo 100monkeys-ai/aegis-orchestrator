@@ -7020,6 +7020,106 @@ async fn aegis_workflow_signal_answers_only_the_runs_starter_or_an_operator() {
     }
 }
 
+/// Who manages a team: `manager-sub` alone.
+struct OneTeamManager;
+
+#[async_trait]
+impl crate::application::workload_identity_service::TeamManagers for OneTeamManager {
+    async fn manages(&self, _: &TenantId, user_sub: &str) -> anyhow::Result<bool> {
+        Ok(user_sub == "manager-sub")
+    }
+}
+
+/// A Human gate of a run a workload started is answered over
+/// `aegis.workflow.signal` by the workspace's approvers, as the workload's
+/// gated calls are: a team's manager, and not another member, who is
+/// answered as for a run they cannot see.
+#[tokio::test]
+async fn aegis_workflow_signal_answers_a_workloads_run_for_the_teams_managers() {
+    use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    let workload = WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: serde_json::json!({}),
+    };
+    for (sub, delivered) in [("manager-sub", true), ("member-sub", false)] {
+        let kind = crate::domain::iam::IdentityKind::ConsumerUser {
+            zaru_tier: crate::domain::iam::ZaruTier::Pro,
+            tenant_id: TenantId::for_consumer_user(sub).unwrap(),
+        };
+        let caller = crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind.clone(),
+        };
+        let mut run = crate::domain::workflow::WorkflowExecution::new(
+            &build_test_workflow("gated"),
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "zaru-business".to_string(),
+        );
+        run.initiating_user_sub = Some(workload.subject(&team));
+        run.workload_initiator = Some(workload.clone());
+        let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        runs.save_for_tenant(&team, &run).await.expect("saved");
+        let approvals = crate::application::tool_approval_service::ToolApprovalService::new(
+            Arc::new(
+                crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+            ),
+            Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+        )
+        .with_workload_approvers(Arc::new(
+            crate::application::workload_identity_service::RegistryApprovers {
+                managers: Arc::new(OneTeamManager),
+            },
+        ));
+        let signals = Arc::new(RecordedSignals::default());
+        let service = build_minimal_tool_invocation_service()
+            .with_tool_approvals(Arc::new(approvals))
+            .with_workflow_execution_repo(runs)
+            .with_workflow_execution_control(signals.clone());
+        let scope = crate::domain::iam::TenantScope::new(team.clone(), kind);
+        let mut args = serde_json::json!({
+            "execution_id": run.id.to_string(),
+            "response": "yes",
+        });
+
+        let answer = service
+            .invoke_aegis_workflow_signal_tool(&mut args, Some(&caller), &scope)
+            .await
+            .unwrap();
+
+        let ToolInvocationResult::Direct(value) = &answer else {
+            panic!("{sub}: the answer is not direct: {answer:?}");
+        };
+        assert_eq!(value["signalled"], serde_json::json!(delivered), "{value}");
+        let sent: Vec<Option<String>> = signals
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, answered_by)| answered_by.clone())
+            .collect();
+        let expected = if delivered {
+            vec![Some(sub.to_string())]
+        } else {
+            assert_eq!(
+                value["error"],
+                serde_json::json!(format!("Workflow execution '{}' not found", run.id))
+            );
+            vec![]
+        };
+        assert_eq!(sent, expected, "{sub}");
+    }
+}
+
 /// The one execution a call is made in, or a store that does not answer.
 struct CallingExecution {
     held: Option<Execution>,

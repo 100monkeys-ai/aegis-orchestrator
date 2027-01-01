@@ -4,7 +4,7 @@
 //!
 //! | Route | Caller | Scope |
 //! |-------|--------|-------|
-//! | `GET /v1/workflow-gates?status=pending\|answered\|any` | a person (the runs they started) | `workflow:read` |
+//! | `GET /v1/workflow-gates?status=pending\|answered\|any` | a person (the runs they started; an approver, their workspace's workloads' runs too) | `workflow:read` |
 //!
 //! A workflow run waits on a Human gate from the moment the worker posts
 //! `HumanInputRequested` until its next event.
@@ -53,14 +53,21 @@
 //! several people share, another member's run is not listed, nor a run that
 //! records no starter. A service account is refused (403).
 //!
+//! A run a workload started has no person as its starter. Its gates are
+//! listed to the people who answer them, the workspace's approvers: a
+//! personal workspace's person, a team's owner and admins. Such a gate
+//! carries `workload`, which names the workload as a gated call's card does;
+//! the gate of a person's run has no such field.
+//!
 //! The answer to a gate is `POST /v1/workflows/executions/{id}/signal`,
-//! which, as this listing does, reaches only the caller's own runs: it
-//! answers 404 unless the caller started the run or is an operator
-//! (security W93).
+//! which reaches the runs this listing shows the caller: it answers 404
+//! unless the caller started the run, is an operator, or is an approver and
+//! a workload started it (security W93).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::ExecutionStatus;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
@@ -120,6 +127,9 @@ pub(crate) struct WorkflowGatesState {
     pub(crate) executions: Arc<dyn WorkflowExecutionRepository>,
     /// The workflows, for each gate's workflow name.
     pub(crate) workflows: Arc<dyn WorkflowRepository>,
+    /// Who answers a workload's requests; `None` on a node with no approval
+    /// store.
+    pub(crate) approvals: Option<Arc<ToolApprovalService>>,
 }
 
 /// The `/v1/workflow-gates` route, merged into the daemon router by
@@ -205,6 +215,17 @@ impl std::fmt::Display for GateKey {
 struct ListedGate {
     key: GateKey,
     view: Value,
+}
+
+impl ListedGate {
+    /// The gate of `execution`, whose view says which workload started the
+    /// run, where one did.
+    fn of(execution: &WorkflowExecution, key: GateKey, mut view: Value) -> Self {
+        if let Some(workload) = &execution.workload_initiator {
+            view["workload"] = workload.card();
+        }
+        Self { key, view }
+    }
 }
 
 /// A gate as the worker posted it.
@@ -293,20 +314,18 @@ fn pending_gate(
     let state_name = gate
         .state_name
         .unwrap_or_else(|| execution.current_state.as_str().to_string());
-    Some(ListedGate {
-        key,
-        view: json!({
-            "execution_id": execution.id.to_string(),
-            "workflow_name": workflow_name,
-            "state_name": state_name,
-            "prompt": gate.prompt,
-            "responses": gate.responses,
-            "default_response": gate.default_response,
-            "expires_at": gate.expires_at.map(|time| time.to_rfc3339()),
-            "sequence": gate.sequence,
-            "requested_at": gate.requested_at.to_rfc3339(),
-        }),
-    })
+    let view = json!({
+        "execution_id": execution.id.to_string(),
+        "workflow_name": workflow_name,
+        "state_name": state_name,
+        "prompt": gate.prompt,
+        "responses": gate.responses,
+        "default_response": gate.default_response,
+        "expires_at": gate.expires_at.map(|time| time.to_rfc3339()),
+        "sequence": gate.sequence,
+        "requested_at": gate.requested_at.to_rfc3339(),
+    });
+    Some(ListedGate::of(execution, key, view))
 }
 
 /// How a closed gate closed.
@@ -330,23 +349,21 @@ fn answered_view(
         .state_name
         .or_else(|| closing.state_name.map(str::to_string))
         .unwrap_or_else(|| execution.current_state.as_str().to_string());
-    ListedGate {
-        key,
-        view: json!({
-            "execution_id": execution.id.to_string(),
-            "workflow_name": workflow_name,
-            "state_name": state_name,
-            "prompt": gate.prompt,
-            "responses": gate.responses,
-            "response": closing.response,
-            "feedback": closing.feedback,
-            "answered_at": closing.answered_at.to_rfc3339(),
-            "answered_by": closing.answered_by,
-            "sequence": gate.sequence,
-            "requested_at": gate.requested_at.to_rfc3339(),
-            "outcome": closing.outcome,
-        }),
-    }
+    let view = json!({
+        "execution_id": execution.id.to_string(),
+        "workflow_name": workflow_name,
+        "state_name": state_name,
+        "prompt": gate.prompt,
+        "responses": gate.responses,
+        "response": closing.response,
+        "feedback": closing.feedback,
+        "answered_at": closing.answered_at.to_rfc3339(),
+        "answered_by": closing.answered_by,
+        "sequence": gate.sequence,
+        "requested_at": gate.requested_at.to_rfc3339(),
+        "outcome": closing.outcome,
+    });
+    ListedGate::of(execution, key, view)
 }
 
 fn run_has_ended(execution: &WorkflowExecution) -> bool {
@@ -482,8 +499,9 @@ impl WorkflowNames<'_> {
     }
 }
 
-/// `GET /v1/workflow-gates`: the gates of the caller's workflow executions,
-/// pending, answered or both, newest first.
+/// `GET /v1/workflow-gates`: the gates of the caller's workflow executions
+/// and, for an approver, of those a workload started, pending, answered or
+/// both, newest first.
 pub(crate) async fn list_workflow_gates_handler(
     State(state): State<WorkflowGatesState>,
     scope_guard: ScopeGuard,
@@ -533,6 +551,14 @@ pub(crate) async fn list_workflow_gates_handler(
     };
 
     let tenant_id = tenant_for_request(Some(identity), workspace.as_ref().map(|w| &w.0));
+    let approver = match &state.approvals {
+        Some(approvals) => approvals.answers_workload_gates(&tenant_id, identity).await,
+        None => false,
+    };
+    let answers = |run: &WorkflowExecution| {
+        run.initiating_user_sub.as_deref() == Some(identity.sub.as_str())
+            || (approver && run.workload_initiator.is_some())
+    };
     let mut names = WorkflowNames {
         workflows: state.workflows.as_ref(),
         tenant_id: &tenant_id,
@@ -564,6 +590,7 @@ pub(crate) async fn list_workflow_gates_handler(
         posted_until,
         after: None,
         runs: runs_per_read,
+        workload_runs: approver,
     };
     let answered_read = async {
         if listing == Listing::Pending {
@@ -580,7 +607,7 @@ pub(crate) async fn list_workflow_gates_handler(
 
     let mut gates = Vec::new();
     for (execution, latest) in running {
-        if execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
+        if !answers(&execution) {
             continue;
         }
         if !latest
@@ -602,9 +629,9 @@ pub(crate) async fn list_workflow_gates_handler(
             .last()
             .map(|run| (run.newest_gate_at, run.execution.id));
         for run in runs {
-            // The repository answers the caller's own runs; the check holds
-            // whatever a repository answers.
-            if run.execution.initiating_user_sub.as_deref() != Some(identity.sub.as_str()) {
+            // The repository answers the runs whose gates the caller answers;
+            // the check holds whatever a repository answers.
+            if !answers(&run.execution) {
                 continue;
             }
             let workflow_name = match run.workflow_name {
@@ -649,6 +676,7 @@ pub(crate) async fn list_workflow_gates_handler(
                     posted_until,
                     after: Some((last_at, last_id)),
                     runs: runs_per_read,
+                    workload_runs: approver,
                 },
             )
             .await

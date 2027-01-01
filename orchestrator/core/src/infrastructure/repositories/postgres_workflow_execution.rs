@@ -1122,7 +1122,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                     FROM execution_events e
                     JOIN workflow_executions w ON w.id = e.execution_id
                     WHERE w.tenant_id = $1
-                      AND w.initiating_user_sub = $2
+                      AND (w.initiating_user_sub = $2
+                           OR ($7 AND w.workload_initiator IS NOT NULL))
                       AND e.event_type = 'HumanInputRequested'
                 ) g
                 WHERE $3::timestamptz IS NULL OR g.posted_at <= $3
@@ -1154,6 +1155,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         .bind(page.after.as_ref().map(|(at, _)| *at))
         .bind(page.after.as_ref().map(|(_, id)| id.0))
         .bind(page.runs.map(|runs| runs as i64))
+        .bind(page.workload_runs)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| {

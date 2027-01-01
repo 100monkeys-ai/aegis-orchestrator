@@ -538,6 +538,7 @@ pub(crate) fn create_router(
     let router = router.merge(workflow_gates_router(WorkflowGatesState {
         executions: app_state.workflow_execution_repo.clone(),
         workflows: app_state.workflow_repo.clone(),
+        approvals: app_state.tool_invocation_service.tool_approvals(),
     }));
 
     // Schedules (AEGIS ADR-139 N10) and the worker's fire route (N6), over
