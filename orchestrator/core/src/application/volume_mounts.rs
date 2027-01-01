@@ -329,6 +329,13 @@ impl ContainerStepRunner for MountRecordingStepRunner {
         self.inner.left_steps(run).await
     }
 
+    async fn env_of_left(
+        &self,
+        left: &LeftStep,
+    ) -> Result<std::collections::HashMap<String, String>, ContainerStepError> {
+        self.inner.env_of_left(left).await
+    }
+
     /// The mounts the dead process recorded are on record still: they stop
     /// counting with their run, or at the step's own time limit.
     async fn take_over_step(

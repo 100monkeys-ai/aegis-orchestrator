@@ -269,6 +269,50 @@ pub fn render(
     Ok(out)
 }
 
+/// The values that the references of `written`, an env as its step writes it,
+/// had in a container that holds `held`, each under a name no reference has: a
+/// value may have changed since the container was started. Where a variable has
+/// several references, its text is parted at what is written between them, so a
+/// value that holds such a text itself is answered in its parts.
+pub fn earlier_values(
+    written: &std::collections::HashMap<String, String>,
+    held: &std::collections::HashMap<String, String>,
+) -> SecretValues {
+    let mut earlier = SecretValues::new();
+    for (variable, written) in written {
+        // A step with a malformed reference is refused where its values are
+        // read.
+        let named = references(written).unwrap_or_default();
+        let (Some((first, _)), Some((last, _)), Some(text)) =
+            (named.first(), named.last(), held.get(variable))
+        else {
+            continue;
+        };
+        let values = text
+            .strip_prefix(&written[..first.start])
+            .and_then(|text| text.strip_suffix(&written[last.end..]))
+            .unwrap_or(text.as_str());
+        let mut parts = vec![values];
+        for pair in named.windows(2) {
+            let between = &written[pair[0].0.end..pair[1].0.start];
+            if !between.is_empty() {
+                parts = parts
+                    .into_iter()
+                    .flat_map(|part| part.split(between))
+                    .collect();
+            }
+        }
+        for (index, value) in parts.into_iter().enumerate() {
+            let name = SecretRef {
+                path: variable.clone(),
+                field: format!("earlier value {}", index + 1),
+            };
+            earlier.insert(name, value.to_string());
+        }
+    }
+    earlier
+}
+
 /// The shortest value taken out of an output: a shorter one is no secret and
 /// would be found everywhere.
 pub const SHORTEST_SCRUBBED: usize = 4;
@@ -510,6 +554,48 @@ mod tests {
             ("a cab", "a cab"),
         ] {
             assert_eq!(scrub(text, &values), left);
+        }
+    }
+
+    #[test]
+    fn the_values_a_container_holds_are_told_from_the_text_around_them() {
+        for (written, held, values) in [
+            ("((secret.a#k))", "canary-1", vec!["canary-1"]),
+            ("Bearer ((secret.a#k))!", "Bearer canary-1!", vec!["canary-1"]),
+            (
+                "x://((secret.a#k)):((secret.b#k))@h",
+                "x://canary-1:canary-2@h",
+                vec!["canary-1", "canary-2"],
+            ),
+            // A value that holds the text between is hidden in its parts.
+            (
+                "((secret.a#k)):((secret.b#k))",
+                "canary-1:canary-2:canary-3",
+                vec!["canary-1", "canary-2", "canary-3"],
+            ),
+            // Nothing between them: they are one.
+            (
+                "((secret.a#k))((secret.b#k))",
+                "canary-1canary-2",
+                vec!["canary-1canary-2"],
+            ),
+            // Another text around it than is written: all of it.
+            ("Bearer ((secret.a#k))", "canary-1", vec!["canary-1"]),
+            ("plain", "plain", vec![]),
+            ("((secret.a#k", "canary-1", vec![]),
+        ] {
+            let env = |text: &str| HashMap::from([("V".to_string(), text.to_string())]);
+            let earlier = earlier_values(&env(written), &env(held));
+            let mut found: Vec<&str> = earlier.values().map(String::as_str).collect();
+            found.sort_unstable();
+            assert_eq!(found, values, "{written}");
+            assert!(
+                earlier
+                    .keys()
+                    .all(|name| SecretRef::parse(&name.to_string()).is_none()),
+                "{written}"
+            );
+            assert!(earlier_values(&env(written), &HashMap::new()).is_empty());
         }
     }
 

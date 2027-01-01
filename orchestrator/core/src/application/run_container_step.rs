@@ -284,7 +284,8 @@ pub trait StepNetworks: Send + Sync {
 /// How a step starts: the id its volumes are mounted under, the worker's call
 /// it is for, when its own time ends, which attempt it is, from 1, the container it takes over, if its
 /// last try left one, whether all that container wrote before is known to be
-/// stored, the secrets its environment holds, and its log.
+/// stored, the secrets its environment holds, and its log. Until the step's
+/// secrets are read, `secrets` are those the container it takes over holds.
 struct StepStart {
     mounts: ExecutionId,
     call: Option<String>,
@@ -301,8 +302,8 @@ enum Left {
     /// No container the step may take over.
     Nothing,
     /// Its container, bound to its place again, with whether all it wrote
-    /// before is known to be stored.
-    Taken(Box<(RunEndpoint, LeftStep, bool)>),
+    /// before is known to be stored, and the secrets it was started with.
+    Taken(Box<(RunEndpoint, LeftStep, bool, SecretValues)>),
     /// Its container could not be bound again and is removed, and files it
     /// wrote may be missing. The attempt it was, where that is known.
     Lost(Option<u32>),
@@ -1922,13 +1923,15 @@ impl RunContainerStepUseCase {
                 attempt = numbered(tried) + 1;
             }
         }
-        let (endpoint, taken, files_stored) = match taken {
-            Some((endpoint, left, files_stored)) => (endpoint, Some(left), files_stored),
+        let (endpoint, taken, files_stored, secrets) = match taken {
+            Some((endpoint, left, files_stored, secrets)) => {
+                (endpoint, Some(left), files_stored, secrets)
+            }
             None => match networks
                 .place_step(run, &input.tenant_id, &input.state_name, &input.network)
                 .await
             {
-                Ok(endpoint) => (endpoint, None, true),
+                Ok(endpoint) => (endpoint, None, true, SecretValues::new()),
                 Err(refusal) => {
                     log.end(None, Some(&refusal)).await;
                     return Err(RunContainerStepError::Refused(refusal));
@@ -1944,7 +1947,7 @@ impl RunContainerStepUseCase {
             attempt,
             taken,
             files_stored,
-            secrets: Default::default(),
+            secrets,
             log: log.clone(),
         };
         let attempts = async {
@@ -2090,10 +2093,29 @@ impl RunContainerStepUseCase {
         Ok(true)
     }
 
+    /// The secrets the container of `left` was started with: one may have
+    /// changed since, and the container prints the one it has. An error when
+    /// the engine does not say: the container is left as it is, for the step
+    /// sent again.
+    async fn secrets_of_left(
+        &self,
+        input: &RunContainerStepInput,
+        left: &LeftStep,
+    ) -> Result<SecretValues, RunContainerStepError> {
+        use crate::domain::workspace_secrets::{earlier_values, openings};
+        if !input.env.values().any(|value| openings(value) > 0) {
+            return Ok(SecretValues::new());
+        }
+        let held = self.runner.env_of_left(left).await.inspect_err(|e| {
+            warn!(step_name = %input.name, container_id = %left.container, error = %e, "what a left container was started with could not be read; it is left as it is");
+        })?;
+        Ok(earlier_values(&input.env, &held))
+    }
+
     /// The container a dead core left for this very step, bound to its place
-    /// again, with whether all it wrote before is known to be stored; any
-    /// other it left for the same step is removed, and those of the run's
-    /// other steps keep their addresses.
+    /// again, with whether all it wrote before is known to be stored and the
+    /// secrets it was started with; any other it left for the same step is
+    /// removed, and those of the run's other steps keep their addresses.
     async fn take_or_remove_left(
         &self,
         networks: &dyn StepNetworks,
@@ -2135,6 +2157,7 @@ impl RunContainerStepUseCase {
                     .any(|volume| volume.name == RUN_ATTACHMENTS_VOLUME);
             if let (true, Some(endpoint)) = (same && taken.is_none(), left.endpoint.clone()) {
                 let files_stored = self.files_stored_before(input, &left).await?;
+                let secrets = self.secrets_of_left(input, &left).await?;
                 match networks
                     .adopt_step(
                         run,
@@ -2147,7 +2170,7 @@ impl RunContainerStepUseCase {
                 {
                     Ok(()) => {
                         info!(run = %run, state_name = %input.state_name, step_name = %input.name, container_id = %left.container, "a step sent again after a restart takes over its container");
-                        taken = Some((endpoint, left, files_stored));
+                        taken = Some((endpoint, left, files_stored, secrets));
                         continue;
                     }
                     Err(e) => {
@@ -2238,13 +2261,19 @@ impl RunContainerStepUseCase {
                 return Err(refused);
             }
         }
-        let secrets = match self.resolve_step_secrets(&mut input, environment).await {
+        let mut secrets = match self.resolve_step_secrets(&mut input, environment).await {
             Ok(values) => values,
             Err(refused) => {
                 self.put_back(step);
                 return Err(refused);
             }
         };
+        // One that has not changed keeps the name of its reference.
+        for (name, value) in std::mem::take(&mut start.secrets) {
+            if !secrets.values().any(|now| *now == value) {
+                secrets.insert(name, value);
+            }
+        }
         start.log.hide(&secrets);
         start.secrets = secrets.clone();
         let staged = match self.mount_run_attachments(&mut input, step).await {

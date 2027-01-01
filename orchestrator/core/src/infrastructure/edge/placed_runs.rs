@@ -404,6 +404,13 @@ impl ContainerStepRunner for PlacedRunner {
         self.hosted.left_steps(run).await
     }
 
+    async fn env_of_left(
+        &self,
+        left: &LeftStep,
+    ) -> Result<std::collections::HashMap<String, String>, ContainerStepError> {
+        self.hosted.env_of_left(left).await
+    }
+
     async fn take_over_step(
         &self,
         left: &LeftStep,

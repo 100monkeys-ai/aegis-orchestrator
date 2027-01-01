@@ -1046,6 +1046,17 @@ pub trait ContainerStepRunner: Send + Sync {
         Vec::new()
     }
 
+    /// The environment the container of `left` was started with, by variable.
+    /// It may hold secrets.
+    async fn env_of_left(
+        &self,
+        _left: &LeftStep,
+    ) -> Result<HashMap<String, String>, ContainerStepError> {
+        Err(ContainerStepError::DockerError(
+            "this step runner reads no container it did not start".to_string(),
+        ))
+    }
+
     /// Wait for the end of `left` and answer as [`Self::run_step`] does;
     /// `config` is the step's own, its timeout what it has left.
     async fn take_over_step(

@@ -1591,6 +1591,28 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
         }
     }
 
+    async fn env_of_left(
+        &self,
+        left: &LeftStep,
+    ) -> Result<HashMap<String, String>, ContainerStepError> {
+        use bollard::query_parameters::InspectContainerOptions;
+        let unread =
+            |why: String| ContainerStepError::DockerError(format!("read a left container: {why}"));
+        let env = self
+            .docker
+            .inspect_container(&left.container, None::<InspectContainerOptions>)
+            .await
+            .map_err(|e| unread(e.to_string()))?
+            .config
+            .and_then(|config| config.env)
+            .ok_or_else(|| unread("the engine names no environment".to_string()))?;
+        Ok(env
+            .iter()
+            .filter_map(|held| held.split_once('='))
+            .map(|(variable, value)| (variable.to_string(), value.to_string()))
+            .collect())
+    }
+
     async fn take_over_step(
         &self,
         left: &LeftStep,
@@ -3089,6 +3111,265 @@ mod tests {
 
         config.workflow_execution_id = None;
         assert!(step_labels("dead", &config, mounts, None, now).is_none());
+    }
+
+    /// A node whose one run has a step left by a dead core: its network, its
+    /// manifest and what its run may read.
+    struct LeftRun(HashMap<String, String>);
+
+    #[async_trait::async_trait]
+    impl crate::application::run_container_step::StepNetworks for LeftRun {
+        async fn place_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &crate::domain::workflow::StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+        ) -> Result<crate::domain::runtime::RunEndpoint, String> {
+            Err("the step is not started anew".to_string())
+        }
+
+        async fn release_step(
+            &self,
+            _run: uuid::Uuid,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) {
+        }
+
+        async fn adopt_step(
+            &self,
+            _run: uuid::Uuid,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            _state: &crate::domain::workflow::StateName,
+            _declared: &crate::domain::network_policy::NetworkPolicy,
+            _endpoint: &crate::domain::runtime::RunEndpoint,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::application::run_container_step::StepManifests for LeftRun {
+        async fn declared_env(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+            _state: &crate::domain::workflow::StateName,
+            _of: crate::application::run_container_step::EnvOf<'_>,
+        ) -> Result<HashMap<String, String>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::proposed_run::ProposedRuns for LeftRun {
+        async fn vault_refusal(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(None)
+        }
+    }
+
+    /// A step is sent again after a restart, and its container, which printed
+    /// `printed`, was started with `held` in its environment; `None`: the
+    /// engine does not say with what. Answers how the step ended, and how
+    /// often the engine was asked to remove a container.
+    async fn taken_over_with(
+        held: Option<Vec<&'static str>>,
+        printed: &'static str,
+    ) -> (Result<String, String>, usize) {
+        use super::{step_labels, StepCall};
+        use crate::application::git_test_server::container_runner;
+        use crate::application::run_container_step::{
+            RunContainerStepInput, RunContainerStepUseCase,
+        };
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::RunEndpoint;
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workspace_secrets::SecretRef;
+        use crate::infrastructure::event_bus::EventBus;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use axum::http::{header, Method, StatusCode, Uri};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let run = uuid::Uuid::new_v4();
+        let person =
+            crate::domain::tenant::TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(600));
+        step.workflow_execution_id = Some(run);
+        step.run_endpoint = Some(RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: std::net::Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: std::net::Ipv4Addr::new(10, 89, 0, 2),
+        });
+        let call = StepCall {
+            call: "call-7",
+            attempt: 1,
+        };
+        let labels = step_labels(
+            "dead",
+            &step,
+            ExecutionId::new(),
+            Some(call),
+            chrono::Utc::now(),
+        );
+
+        let removed = Arc::new(AtomicUsize::new(0));
+        let asked = removed.clone();
+        let answer = move |method: Method, uri: Uri| {
+            let (asked, labels, held) = (asked.clone(), labels.clone(), held.clone());
+            async move {
+                let path = uri.path();
+                let (status, kind, body) = if method == Method::DELETE {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NO_CONTENT, "application/json", Vec::new())
+                } else if path.ends_with("/containers/json") {
+                    let listed = json!([{ "Id": "c1", "State": "exited", "Labels": labels }]);
+                    (StatusCode::OK, "application/json", listed.to_string().into())
+                } else if path.ends_with("/containers/c1/json") {
+                    match held {
+                        Some(held) => {
+                            let inspected = json!({
+                                "Id": "c1",
+                                "State": { "Running": false, "ExitCode": 0 },
+                                "Config": { "Tty": false, "Env": held },
+                            });
+                            let body = inspected.to_string().into();
+                            (StatusCode::OK, "application/json", body)
+                        }
+                        None => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "application/json",
+                            br#"{"message":"try again"}"#.to_vec(),
+                        ),
+                    }
+                } else if path.ends_with("/wait") {
+                    let ended = br#"{"StatusCode":0}"#.to_vec();
+                    (StatusCode::OK, "application/json", ended)
+                } else if path.ends_with("/logs") {
+                    let log = frame(printed.as_bytes());
+                    (StatusCode::OK, "application/octet-stream", log)
+                } else {
+                    let missing = br#"{"message":"not in the stand-in"}"#.to_vec();
+                    (StatusCode::NOT_FOUND, "application/json", missing)
+                };
+                (status, [(header::CONTENT_TYPE, kind)], body)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 10, bollard::API_DEFAULT_VERSION).unwrap();
+
+        let events = Arc::new(EventBus::new(16));
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            events.clone(),
+        ));
+        for (reference, fields) in [
+            ("api/key#value", vec![("value", "new-key-5678")]),
+            (
+                "db/zaru#user",
+                vec![("user", "zaru-user"), ("password", "new-pa55")],
+            ),
+        ] {
+            let at = SecretRef::parse(reference).unwrap().location(&person);
+            let fields = fields
+                .into_iter()
+                .map(|(field, value)| (field.to_string(), SensitiveString::new(value)))
+                .collect();
+            store
+                .write_secret(
+                    &at.effective_mount(),
+                    at.path(),
+                    fields,
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+        }
+        let env = HashMap::from([
+            ("API_KEY".to_string(), "((secret.api/key#value))".to_string()),
+            (
+                "DATABASE_URL".to_string(),
+                "postgres://((secret.db/zaru#user)):((secret.db/zaru#password))@db/zaru"
+                    .to_string(),
+            ),
+            ("MODE".to_string(), "fast".to_string()),
+        ]);
+        let node = Arc::new(LeftRun(env.clone()));
+        let use_case = RunContainerStepUseCase::new(container_runner(docker, events))
+            .with_secrets(store, node.clone());
+        use_case.set_step_manifests(node.clone());
+        use_case.set_step_networks(node);
+        let input = RunContainerStepInput {
+            execution_id: ExecutionId(run),
+            state_name: step.state_name.clone(),
+            name: step.name.clone(),
+            image: "rust:1.88".to_string(),
+            image_pull_policy: step.image_pull_policy,
+            command: step.command.clone(),
+            env,
+            workdir: None,
+            volumes: Vec::new(),
+            resources: None,
+            registry_credentials: None,
+            max_attempts: 1,
+            shell: false,
+            read_only_root_filesystem: false,
+            run_as_user: None,
+            network: crate::domain::network_policy::NetworkPolicy::deny_all(),
+            workflow_execution_id: Some(run),
+            tenant_id: person,
+            cache: None,
+            artifacts: None,
+        };
+        let ended = use_case
+            .run_called(input, Some("call-7".to_string()))
+            .await
+            .map(|output| output.stdout)
+            .map_err(|e| e.to_string());
+        (ended, removed.load(Ordering::SeqCst))
+    }
+
+    /// The output of a step that is taken over after a restart reads as it
+    /// would have without one, whatever its secrets are by then.
+    #[tokio::test]
+    async fn a_step_taken_over_reads_as_it_began() {
+        let held = vec![
+            "PATH=/usr/bin",
+            "API_KEY=old-key-1234",
+            "DATABASE_URL=postgres://zaru-user:old-pa55@db/zaru",
+            "MODE=fast",
+        ];
+        let printed = "key old-key-1234, url postgres://zaru-user:old-pa55@db/zaru\n\
+                       password old-pa55, now new-key-5678, mode fast\n";
+        let (ended, _) = taken_over_with(Some(held), printed).await;
+        let shown = ended.expect("the step is taken over");
+        for hidden in ["old-key-1234", "zaru-user", "old-pa55", "new-key-5678"] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+        // What has not changed keeps its name, and no other text is lost.
+        assert!(
+            shown.contains("url postgres://[secret db/zaru#user]:"),
+            "{shown}"
+        );
+        assert!(shown.contains("now [secret api/key#value], mode fast\n"), "{shown}");
+    }
+
+    /// Where the engine does not say what the container was started with, its
+    /// output is not read, and the container is left for the step sent again.
+    #[tokio::test]
+    async fn a_left_step_whose_start_cannot_be_read_is_left_as_it_is() {
+        let (ended, removed) = taken_over_with(None, "done\n").await;
+        assert!(ended.is_err(), "{ended:?}");
+        assert_eq!(removed, 0);
     }
 
     /// An engine that answers a wait, and a log request, only when the
