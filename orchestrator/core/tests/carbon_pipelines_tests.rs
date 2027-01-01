@@ -221,6 +221,27 @@ fn an_unformatted_file_fails_the_formatter_which_prints_the_patch() {
     assert!(stdout.contains("lanes.import_patch"), "{stdout}");
 }
 
+/// rustfmt names a file that another one includes by `#[path]` with `..` in
+/// its path. The patch names it as the tree does, and once.
+#[test]
+fn a_file_named_through_another_folder_is_printed_by_its_own_path() {
+    let out = run_the_formatter(
+        "mkdir other\n\
+         echo 'fn main() {}' > core/main.rs\n\
+         echo \"$PWD/other/../core/main.rs\"\n\
+         echo \"$PWD/core/main.rs\"",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let named: Vec<&str> = stdout.lines().filter(|l| l.starts_with("--- ")).collect();
+    assert_eq!(
+        named,
+        ["--- a/trees/repos/aegis-orchestrator/core/main.rs"],
+        "{stdout}{stderr}"
+    );
+}
+
 #[test]
 fn a_formatted_tree_passes_the_formatter() {
     let out = run_the_formatter(":");

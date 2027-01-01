@@ -63,8 +63,10 @@ spec:
             cp -a /workspace/. /src/
             cd /src
             cargo fmt --all -- -l > /tmp/changed
+            # A file included by #[path] is named with `..` in its path.
+            xargs -r -d '\n' realpath -s < /tmp/changed > /tmp/files
             : > /tmp/patch
-            sort -u /tmp/changed | while read -r file; do
+            sort -u /tmp/files | while read -r file; do
               path="${file#/src/}"
               name="trees/repos/aegis-orchestrator/$path"
               case "$path" in
