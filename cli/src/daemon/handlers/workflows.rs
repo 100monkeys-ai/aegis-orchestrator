@@ -848,8 +848,12 @@ fn scope_change_refusal(refusal: ScopeChangeError) -> (StatusCode, Json<serde_js
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": e.to_string()})),
         ),
-        e => (
+        e @ ScopeChangeError::InvalidTransition { .. } => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        ),
+        e @ ScopeChangeError::Repository(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
         ),
     }
@@ -1290,6 +1294,7 @@ mod global_scope_tests {
 #[cfg(test)]
 mod scope_change_refusals {
     use super::{scope_change_refusal, ScopeChangeError};
+    use aegis_orchestrator_core::domain::repository::RepositoryError;
     use aegis_orchestrator_core::domain::workflow::WorkflowId;
     use axum::http::StatusCode;
 
@@ -1300,6 +1305,16 @@ mod scope_change_refusals {
         let (status, body) = scope_change_refusal(ScopeChangeError::NotFound);
         assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
         assert_eq!(body["error"], "Workflow not found");
+    }
+
+    /// A store that cannot be read or written is no mistake of the caller: it
+    /// answers 500, as an agent's scope change does.
+    #[test]
+    fn a_store_that_fails_answers_500() {
+        let (status, body) = scope_change_refusal(ScopeChangeError::Repository(
+            RepositoryError::Database("no connection".to_string()),
+        ));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
     }
 
     #[test]
