@@ -91,6 +91,7 @@ pub mod validation_service;
 pub mod vault_delete_outbox;
 pub mod vault_orphans;
 pub mod webhook_source_service;
+pub mod workspace_suspension;
 
 pub mod output_handler_service;
 pub mod policy;

@@ -24,6 +24,7 @@ use crate::application::ports::{ScheduleEnginePort, TemporalScheduleSpec};
 use crate::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase,
 };
+use crate::application::workspace_suspension::{Suspension, Suspensions};
 use crate::domain::execution::{ExecutionError, ExecutionId, ExecutionInput, ExecutionStatus};
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::{ArchivedTarget, RepositoryError, WorkflowExecutionRepository};
@@ -107,8 +108,12 @@ pub enum ScheduleReader {
 #[derive(Debug, Clone)]
 pub struct ScheduleView {
     pub schedule: Schedule,
-    /// Temporal's next action time; `None` when paused or completed.
+    /// Temporal's next action time; `None` when paused or completed, and
+    /// while its workspace is suspended.
     pub next_run_at: Option<DateTime<Utc>>,
+    /// Its workspace's suspension, during which it starts nothing. Its own
+    /// state stays its owner's, so it goes on when the workspace does.
+    pub suspension: Option<Suspension>,
     /// The newest fire.
     pub last_run: Option<ScheduleFire>,
 }
@@ -139,6 +144,9 @@ pub struct ScheduleService {
         Arc<dyn crate::domain::team::TeamRepository>,
         Arc<dyn crate::domain::team::MembershipRepository>,
     )>,
+    /// Where a workspace's suspension is read. Unset, as on a node with no
+    /// database, no workspace is suspended.
+    suspensions: std::sync::OnceLock<Suspensions>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -181,6 +189,24 @@ impl ScheduleService {
             person_tiers: None,
             profiles: std::sync::OnceLock::new(),
             teams: std::sync::OnceLock::new(),
+            suspensions: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Start nothing in a suspended workspace, as a node wires it after the
+    /// schedule service is built; a second call keeps the first.
+    pub fn set_suspensions(&self, suspensions: Suspensions) {
+        let _ = self.suspensions.set(suspensions);
+    }
+
+    /// The suspension of the schedule's workspace now.
+    async fn suspension(
+        &self,
+        schedule: &Schedule,
+    ) -> Result<Option<Suspension>, RepositoryError> {
+        match self.suspensions.get() {
+            Some(suspensions) => suspensions.of(&schedule.tenant_id).await,
+            None => Ok(None),
         }
     }
 
@@ -342,7 +368,15 @@ impl ScheduleService {
     }
 
     async fn view(&self, schedule: Schedule) -> Result<ScheduleView, ScheduleError> {
-        let next_run_at = if schedule.state == ScheduleState::Active {
+        let suspension = if schedule.state == ScheduleState::Completed {
+            None
+        } else {
+            self.suspension(&schedule).await.unwrap_or_else(|e| {
+                tracing::warn!(schedule_id = %schedule.id, error = %e, "whether a schedule's workspace is suspended could not be read");
+                None
+            })
+        };
+        let next_run_at = if schedule.state == ScheduleState::Active && suspension.is_none() {
             match self
                 .engine
                 .describe_schedule(&schedule.temporal_schedule_id)
@@ -364,6 +398,7 @@ impl ScheduleService {
         Ok(ScheduleView {
             schedule,
             next_run_at,
+            suspension,
             last_run,
         })
     }
@@ -572,7 +607,10 @@ impl ScheduleService {
     }
 
     /// `POST /v1/internal/schedules/{id}/fire` (N6, N7): decided once per
-    /// scheduled time, in the tenant the worker names.
+    /// scheduled time, in the tenant the worker names. A time that comes
+    /// while the schedule's workspace is suspended is recorded as skipped,
+    /// which is no refusal, and is not run later. While that cannot be read
+    /// the time is not decided, and the worker asks again.
     pub async fn fire(
         &self,
         tenant: &TenantId,
@@ -585,6 +623,7 @@ impl ScheduleService {
             .await?
             .filter(|s| s.deleted_at.is_none() && &s.tenant_id == tenant)
             .ok_or(ScheduleError::NotFound)?;
+        let suspension = self.suspension(&schedule).await?;
         let mut fire = match self
             .repo
             .claim_fire(id, Some(scheduled_time), Utc::now())
@@ -597,6 +636,12 @@ impl ScheduleService {
         if schedule.state != ScheduleState::Active {
             fire.outcome = FireOutcome::SkippedPaused;
             self.repo.finish_fire(&fire).await?;
+            return Ok(fire);
+        }
+
+        if let Some(suspension) = suspension {
+            self.skip_suspended(&mut fire, &suspension).await?;
+            self.complete_once(&mut schedule).await?;
             return Ok(fire);
         }
 
@@ -638,12 +683,29 @@ impl ScheduleService {
                 }
             }
         }
+        self.complete_once(&mut schedule).await?;
+        Ok(fire)
+    }
+
+    /// Record `fire` as skipped because its workspace is suspended.
+    async fn skip_suspended(
+        &self,
+        fire: &mut ScheduleFire,
+        suspension: &Suspension,
+    ) -> Result<(), ScheduleError> {
+        fire.outcome = FireOutcome::SkippedSuspended;
+        fire.detail = Some(suspension.sentence().to_string());
+        Ok(self.repo.finish_fire(fire).await?)
+    }
+
+    /// A one-time schedule is over once its time has come.
+    async fn complete_once(&self, schedule: &mut Schedule) -> Result<(), ScheduleError> {
         if schedule.is_once() && schedule.state == ScheduleState::Active {
             schedule.state = ScheduleState::Completed;
             schedule.updated_at = Utc::now();
-            self.repo.update(&schedule).await?;
+            self.repo.update(schedule).await?;
         }
-        Ok(fire)
+        Ok(())
     }
 
     /// `POST /v1/schedules/{id}/run`: one run of the owner's schedule
@@ -656,7 +718,9 @@ impl ScheduleService {
     /// schedule's workspace is refused as a fire is. A schedule whose last run is still running is
     /// refused with [`OVERLAP_REFUSAL`], its press recorded as a skipped
     /// overlap; a refused start is recorded as refused and answered with its
-    /// sentence. Nothing else of the schedule changes: a run asked for now
+    /// sentence. While the schedule's workspace is suspended the press is
+    /// refused and recorded as skipped. Nothing else of the schedule changes:
+    /// a run asked for now
     /// never pauses the schedule after refusals and never completes a
     /// one-time schedule.
     pub async fn run_now(
@@ -665,9 +729,15 @@ impl ScheduleService {
         id: ScheduleId,
     ) -> Result<ScheduleRunView, ScheduleError> {
         let schedule = self.owned(owner, id).await?;
+        let suspension = self.suspension(&schedule).await?;
         let mut fire = match self.repo.claim_fire(id, None, Utc::now()).await? {
             FireClaim::Claimed(fire) | FireClaim::Repeated(fire) => fire,
         };
+
+        if let Some(suspension) = suspension {
+            self.skip_suspended(&mut fire, &suspension).await?;
+            return Err(ScheduleError::Refused(suspension.sentence().to_string()));
+        }
 
         if self.last_run_is_running(&schedule).await {
             fire.outcome = FireOutcome::SkippedOverlap;

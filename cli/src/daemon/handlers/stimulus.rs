@@ -493,6 +493,11 @@ async fn registered_delivery(
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };
+    // Before anything of the delivery is recorded, and after its signature,
+    // so that only the source's own sender is told.
+    if let Some(refused) = refused_while_suspended(sources.as_ref(), &guard).await {
+        return refused;
+    }
     // The same signed body is accepted once per (tenant, source) for 24
     // hours, whatever unsigned headers it carries (aegis-architecture
     // ITEM-14): a replay answers 409 and starts nothing.
@@ -516,6 +521,42 @@ async fn registered_delivery(
         delivery.as_deref(),
     )
     .await
+}
+
+/// The answer to a delivery while its source's workspace is suspended, so
+/// that the sender can see why nothing starts (ADR-111, Update
+/// `a-plan-ends-2026-12-23`, E4): 402 `colony_suspended` for a team nothing
+/// pays for, and for a workspace an operator suspended what every way in
+/// answers, 403 `tenant_suspended`. `None` while the workspace is open.
+async fn refused_while_suspended(
+    sources: &aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService,
+    guard: &WebhookHmacGuard,
+) -> Option<axum::response::Response> {
+    use aegis_orchestrator_core::application::tenant_standing::TenantRefusal;
+    use aegis_orchestrator_core::application::workspace_suspension::SuspendedBy;
+    let suspension = match sources.suspension(&guard.tenant_id).await {
+        Ok(suspension) => suspension?,
+        Err(e) => {
+            error!(source = %guard.source, tenant = %guard.tenant_id, error = %e,
+                "whether a webhook source's workspace is suspended could not be read");
+            let body = json!({ "error": "unavailable",
+                "message": "the webhook source's workspace could not be read; send the delivery again" });
+            return Some((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response());
+        }
+    };
+    info!(source = %guard.source, tenant = %guard.tenant_id, reason = suspension.sentence(),
+        "webhook delivery refused: its source's workspace is suspended");
+    Some(match suspension.by {
+        SuspendedBy::Operator => TenantRefusal::Suspended.into_response(),
+        SuspendedBy::Plan => {
+            let body = json!({
+                "error": "colony_suspended",
+                "message": suspension.sentence(),
+                "reason": aegis_orchestrator_core::domain::team::SUSPENSION_REASON,
+            });
+            (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response()
+        }
+    })
 }
 
 /// Settles a delivery's records with its answer (aegis-architecture
@@ -1284,9 +1325,13 @@ mod registered_delivery_tests {
     use serde_json::{json, Value};
     use sha2::Sha256;
 
+    use aegis_orchestrator_core::application::workspace_suspension::Suspensions;
+    use aegis_orchestrator_core::domain::team::Team;
+    use aegis_orchestrator_core::domain::tenancy::TenantTier;
+
     use super::request_auth_tests::Starts;
     use super::{registered_delivery, DeliveryState};
-    use crate::daemon::handlers::test_support::consumer;
+    use crate::daemon::handlers::test_support::{consumer, Teams};
 
     const SOURCE: &str = "ci";
     const BODY: &str = r#"{"ref":"refs/heads/main"}"#;
@@ -1341,6 +1386,8 @@ mod registered_delivery_tests {
 
     /// A node on which alice registered [`SOURCE`] for the workflow `triage`.
     struct Node {
+        registry: Arc<OneSource>,
+        secrets: Arc<SecretsManager>,
         sources: Arc<WebhookSourceService>,
         secret: String,
         digests: Arc<dyn NonceStore>,
@@ -1351,22 +1398,27 @@ mod registered_delivery_tests {
 
     impl Node {
         async fn with_a_source() -> Self {
-            let sources = Arc::new(WebhookSourceService::new(
-                Arc::new(OneSource::default()),
-                Arc::new(SecretsManager::from_store(
-                    Arc::new(TestSecretStore::new()),
-                    Arc::new(EventBus::new(16)),
-                )),
-            ));
             let alice = TenantId::for_consumer_user("alice").expect("per-user tenant id");
+            Self::with_a_source_in(&alice).await
+        }
+
+        async fn with_a_source_in(workspace: &TenantId) -> Self {
+            let registry = Arc::new(OneSource::default());
+            let secrets = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(EventBus::new(16)),
+            ));
+            let sources = Arc::new(WebhookSourceService::new(registry.clone(), secrets.clone()));
             let spec: WebhookSourceSpec =
                 serde_json::from_value(json!({ "workflow": "triage" })).unwrap();
             let (_, secret) = sources
-                .register(&alice, SOURCE, spec, &consumer("alice"))
+                .register(workspace, SOURCE, spec, &consumer("alice"))
                 .await
                 .expect("alice registers the source");
             let day = Duration::from_secs(24 * 3600);
             Self {
+                registry,
+                secrets,
                 sources,
                 secret: secret.expect("a new source's secret is answered once"),
                 digests: Arc::new(InMemoryNonceStore::with_ttl(day)),
@@ -1374,6 +1426,15 @@ mod registered_delivery_tests {
                 person_tiers: None,
                 starts: Starts::default(),
             }
+        }
+
+        /// The node reads `team` as it is given from now on.
+        fn reads(&mut self, team: &Team) {
+            let teams = Arc::new(Teams(vec![team.clone()]));
+            self.sources = Arc::new(
+                WebhookSourceService::new(self.registry.clone(), self.secrets.clone())
+                    .with_suspensions(Suspensions::new(None, Some(teams))),
+            );
         }
 
         /// Sends `body` signed with `secret`, named `id` in
@@ -1454,6 +1515,35 @@ mod registered_delivery_tests {
         let (status, answer) = node.deliver(&node.secret, another, Some("d-3")).await;
         assert_eq!(status, 202, "{answer}");
         assert_eq!(node.started().len(), 2);
+    }
+
+    /// A delivery to a suspended team's source answers its sender 402
+    /// `colony_suspended`, starts nothing and is not stored: sent again once
+    /// the team goes on, it is taken as new. Who cannot sign is not told of
+    /// the suspension (ADR-111, Update `a-plan-ends-2026-12-23`, E4).
+    #[tokio::test]
+    async fn a_delivery_to_a_suspended_team_is_answered_402_and_not_stored() {
+        let mut team =
+            Team::provision("Night Shift".into(), "alice".into(), TenantTier::Business).unwrap();
+        let mut node = Node::with_a_source_in(&team.tenant_id).await;
+        team.suspend().unwrap();
+        node.reads(&team);
+
+        for _ in 0..2 {
+            let (status, answer) = node.deliver(&node.secret, BODY, Some("d-1")).await;
+            assert_eq!(status, 402, "{answer}");
+            assert_eq!(answer["error"], "colony_suspended");
+        }
+        let (status, answer) = node.deliver("another-secret", BODY, Some("d-1")).await;
+        assert_eq!(status, 401, "{answer}");
+        assert!(node.started().is_empty(), "a suspended team started a run");
+
+        team.resume().unwrap();
+        node.reads(&team);
+        assert!(node.started().is_empty(), "a missed delivery was run");
+        let (status, answer) = node.deliver(&node.secret, BODY, Some("d-1")).await;
+        assert_eq!(status, 202, "{answer}");
+        assert_eq!(node.started().len(), 1);
     }
 
     /// A delivery signed with another secret answers 401 and starts nothing.

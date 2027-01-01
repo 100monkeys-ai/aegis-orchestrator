@@ -6,7 +6,8 @@
 //! `schedules` and `schedule_fires` tables of migration `048_schedules.sql`
 //! (with the `profile_id` column of `050_profile_scoping.sql`, the
 //! `profile_bounds` of `089_profile_bounds.sql`, the
-//! `input_chooser_unknown` of `144_schedule_input_chooser.sql`, and the
+//! `input_chooser_unknown` of `144_schedule_input_chooser.sql`, the
+//! `skipped_suspended` outcome of `224_schedule_skipped_suspended.sql`, and the
 //! nullable `scheduled_time` of `051_schedule_run_now.sql`),
 //! and records a started run's schedule by the `schedule_id` column that
 //! migration adds to `executions` and `workflow_executions` (as a goal's id

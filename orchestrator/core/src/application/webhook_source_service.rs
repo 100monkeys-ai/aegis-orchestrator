@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::application::registration_authority::holds_registration_authority;
 use crate::application::vault_delete_outbox::LATE_WRITE;
+use crate::application::workspace_suspension::{Suspension, Suspensions};
 use crate::domain::iam::UserIdentity;
 use crate::domain::repository::RepositoryError;
 use crate::domain::schedule::ScheduleOwner;
@@ -203,6 +204,8 @@ pub struct WebhookSourceService {
     /// changes it.
     teams: Option<Arc<dyn TeamRepository>>,
     memberships: Option<Arc<dyn MembershipRepository>>,
+    /// Where a workspace's suspension is read; without it none is suspended.
+    suspensions: Option<Suspensions>,
 }
 
 /// Where a source's secret lives: `webhooks/<name>/<secret_id>` in the
@@ -240,6 +243,25 @@ impl WebhookSourceService {
             secrets,
             teams: None,
             memberships: None,
+            suspensions: None,
+        }
+    }
+
+    /// Start nothing in a suspended workspace.
+    pub fn with_suspensions(mut self, suspensions: Suspensions) -> Self {
+        self.suspensions = Some(suspensions);
+        self
+    }
+
+    /// The suspension of `tenant` now: while it holds, no delivery to its
+    /// sources starts anything.
+    pub async fn suspension(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Option<Suspension>, RepositoryError> {
+        match &self.suspensions {
+            Some(suspensions) => suspensions.of(tenant).await,
+            None => Ok(None),
         }
     }
 

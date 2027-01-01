@@ -977,6 +977,9 @@ pub enum FireOutcome {
     Refused,
     SkippedPaused,
     SkippedOverlap,
+    /// The schedule's workspace was suspended (ADR-111, Update
+    /// `a-plan-ends-2026-12-23`, E4). It is no refusal and pauses nothing.
+    SkippedSuspended,
 }
 
 impl FireOutcome {
@@ -987,6 +990,7 @@ impl FireOutcome {
             Self::Refused => "refused",
             Self::SkippedPaused => "skipped_paused",
             Self::SkippedOverlap => "skipped_overlap",
+            Self::SkippedSuspended => "skipped_suspended",
         }
     }
 
@@ -997,6 +1001,7 @@ impl FireOutcome {
             "refused" => Some(Self::Refused),
             "skipped_paused" => Some(Self::SkippedPaused),
             "skipped_overlap" => Some(Self::SkippedOverlap),
+            "skipped_suspended" => Some(Self::SkippedSuspended),
             _ => None,
         }
     }

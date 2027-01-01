@@ -126,6 +126,9 @@ mod postgres {
     const MIGRATION_144: &str =
         include_str!("../../../cli/migrations/144_schedule_input_chooser.sql");
 
+    const MIGRATION_224: &str =
+        include_str!("../../../cli/migrations/224_schedule_skipped_suspended.sql");
+
     /// The two run tables, in the columns migration 048 touches.
     const RUN_TABLES: &str = "
         CREATE TABLE executions (id UUID PRIMARY KEY, status VARCHAR(50) NOT NULL);
@@ -208,5 +211,45 @@ mod postgres {
             expected(),
             "the Postgres store did not keep each press as its own fire, newest first"
         );
+    }
+
+    /// Migration 224, applied twice, lets a due time be stored as skipped
+    /// because the workspace was suspended.
+    #[tokio::test]
+    async fn migration_224_applied_twice_keeps_a_time_skipped_in_a_suspension() {
+        use aegis_orchestrator_core::domain::schedule::{FireClaim, FireOutcome};
+        let Ok(url) = std::env::var("AEGIS_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: no AEGIS_TEST_POSTGRES_URL");
+            return;
+        };
+        let (pool, _) = pool_in_fresh_schema(&url).await;
+        for sql in [
+            RUN_TABLES,
+            MIGRATION_036,
+            MIGRATION_048,
+            MIGRATION_050,
+            MIGRATION_051,
+            MIGRATION_089,
+            MIGRATION_144,
+            MIGRATION_224,
+            MIGRATION_224,
+        ] {
+            pool.execute(sql).await.expect("migration");
+        }
+        let store = PostgresScheduleRepository::new(pool);
+        let schedule = schedule();
+        store.insert(&schedule).await.expect("insert");
+        let now = chrono::Utc::now();
+        let FireClaim::Claimed(mut fire) = store
+            .claim_fire(schedule.id, Some(now), now)
+            .await
+            .expect("claim")
+        else {
+            panic!("a first fire was repeated");
+        };
+        fire.outcome = FireOutcome::SkippedSuspended;
+        store.finish_fire(&fire).await.expect("finish");
+        let kept = store.fires(schedule.id, 1).await.expect("fires");
+        assert_eq!(kept[0].outcome, FireOutcome::SkippedSuspended);
     }
 }

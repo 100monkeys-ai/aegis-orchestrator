@@ -325,6 +325,12 @@ impl Tenant {
         self.updated_at = Utc::now();
     }
 
+    /// When this tenant was suspended; `None` for one that is not. Its row is
+    /// written again only when its status changes, so its last change is that.
+    pub fn suspended_since(&self) -> Option<DateTime<Utc>> {
+        (self.status == TenantStatus::Suspended).then_some(self.updated_at)
+    }
+
     pub fn soft_delete(&mut self) {
         self.status = TenantStatus::Deleted;
         self.deleted_at = Some(Utc::now());

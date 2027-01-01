@@ -214,6 +214,17 @@ fn brings_a_run_to_its_end(method: &Method, path: &str) -> bool {
     run.is_some_and(|run| !run.is_empty() && !run.contains('/'))
 }
 
+/// The workflow worker's call when a schedule's time has come. It is let in
+/// to a suspended workspace, where the schedule service starts nothing and
+/// records the time as skipped (ADR-111, Update `a-plan-ends-2026-12-23`, E4).
+fn tells_of_a_due_time(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && path
+            .strip_prefix("/v1/internal/schedules/")
+            .and_then(|rest| rest.strip_suffix("/fire"))
+            .is_some_and(|schedule| !schedule.is_empty() && !schedule.contains('/'))
+}
+
 /// Recovery allowlist for suspended team tenants.
 ///
 /// A suspended colony MUST remain reachable on a narrow set of paths so its
@@ -226,6 +237,9 @@ fn suspension_allowlisted(method: &Method, path: &str) -> bool {
         // The caller's own teams, each with its suspension: the one page of
         // a suspended team (aegis-architecture ITEM-33).
         || (method == Method::GET && path == "/v1/colony/teams")
+        // The team's webhook sources, each shown as paused with the reason
+        // and the date (ADR-111, Update `a-plan-ends-2026-12-23`, E6).
+        || (method == Method::GET && path == "/v1/webhook-sources")
 }
 
 /// Apply the ADR-111 colony suspension gate.
@@ -908,13 +922,18 @@ pub async fn tenant_context_middleware(
                 // ADR-100: service-account delegation.
                 if !header_val.is_empty() {
                     if let Ok(target) = TenantId::from_realm_slug(&header_val) {
-                        if !brings_a_run_to_its_end(&method, &path) {
+                        let due_time = tells_of_a_due_time(&method, &path);
+                        if !due_time && !brings_a_run_to_its_end(&method, &path) {
                             if let Some(refusal) = tenant_refusal(&state, &target).await {
                                 return refusal.into_response();
                             }
                         }
-                        if let Some(gate) = suspension_gate(&state, &method, &path, &target).await {
-                            return gate;
+                        if !due_time {
+                            if let Some(gate) =
+                                suspension_gate(&state, &method, &path, &target).await
+                            {
+                                return gate;
+                            }
                         }
                         let mut request = request;
                         request.extensions_mut().insert(target);
@@ -2117,12 +2136,64 @@ pub(crate) mod tests {
         assert_eq!(body, tenant_id.as_str());
     }
 
+    /// The worker's call for a due time is let in to a suspended workspace,
+    /// where the time is recorded as skipped (ADR-111, Update
+    /// `a-plan-ends-2026-12-23`, E4). Nothing else of the worker's is, and no
+    /// person's call is.
+    #[tokio::test]
+    async fn only_the_call_for_a_due_time_reaches_a_suspended_workspace() {
+        let fire = "/v1/internal/schedules/abc/fire";
+        for (who, method, uri, open) in [
+            (service_account_identity(), Method::POST, fire, true),
+            (service_account_identity(), Method::GET, fire, false),
+            (
+                service_account_identity(),
+                Method::POST,
+                "/v1/internal/schedules/a/b/fire",
+                false,
+            ),
+            (
+                service_account_identity(),
+                Method::POST,
+                "/v1/schedules/abc/run",
+                false,
+            ),
+            (consumer_identity("user-1"), Method::POST, fire, false),
+        ] {
+            for by_an_operator in [false, true] {
+                let (team_repo, membership_repo, slug, _, _) = suspended_team_fixture();
+                let mut state = state_with_repos(team_repo, membership_repo);
+                if by_an_operator {
+                    state.tenant_repo = registry(&[(slug.as_str(), TenantStatus::Suspended)]);
+                }
+                let app = build_suspension_app(state, Some(who.clone()));
+                let req = HttpRequest::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header("x-tenant-id", slug)
+                    .body(Body::empty())
+                    .unwrap();
+                let (status, body) = call(app, req).await;
+                assert_eq!(
+                    status == StatusCode::OK,
+                    open,
+                    "{method} {uri} by {}: {status} {body}",
+                    who.sub
+                );
+            }
+        }
+    }
+
     /// aegis-architecture ITEM-33: a suspended team's people list their teams,
-    /// which says why the team is closed, and reach billing. Its members, its
+    /// which says why the team is closed, and reach billing. They read its
+    /// webhook sources, each shown as paused (ITEM-402). Its members, its
     /// invitations, its settings and every write stay closed.
     #[tokio::test]
-    async fn a_suspended_team_opens_its_list_of_teams_and_billing_alone() {
+    async fn a_suspended_team_opens_its_teams_its_sources_and_billing_alone() {
         for (method, uri, open) in [
+            (Method::GET, "/v1/webhook-sources", true),
+            (Method::POST, "/v1/webhook-sources", false),
+            (Method::DELETE, "/v1/webhook-sources/ci", false),
             (Method::GET, "/v1/colony/teams", true),
             (Method::GET, "/v1/billing/subscription", true),
             (Method::POST, "/v1/billing/checkout", true),

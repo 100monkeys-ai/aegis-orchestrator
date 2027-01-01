@@ -207,6 +207,7 @@ fn schedule_view(view: &ScheduleView) -> Value {
         "recurrence": recurrence,
         "state": s.state.as_str(),
         "paused_reason": s.paused_reason,
+        "suspended": view.suspension.as_ref().map(|suspension| suspension.shown()),
         "next_run_at": view.next_run_at,
         "last_run": view.last_run.as_ref().map(|fire| json!({
             "time": fire.scheduled_time.unwrap_or(fire.fired_at),

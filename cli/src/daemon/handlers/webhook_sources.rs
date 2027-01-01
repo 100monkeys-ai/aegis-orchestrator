@@ -22,6 +22,7 @@ use aegis_orchestrator_core::application::webhook_source_service::{
     OldSecrets, RotatedSecret, WebhookSourceError, WebhookSourceService,
     MAX_OLD_SECRET_GRACE_HOURS,
 };
+use aegis_orchestrator_core::application::workspace_suspension::Suspension;
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
 use aegis_orchestrator_core::domain::webhook_source::{WebhookSource, WebhookSourceSpec};
@@ -51,7 +52,16 @@ fn refused(e: WebhookSourceError) -> Answer {
     )
 }
 
-fn view(s: &WebhookSource) -> serde_json::Value {
+/// The suspension `tenant`'s sources are shown with. A delivery reads it
+/// again, so one that cannot be read here is only logged.
+async fn shown_suspension(service: &WebhookSourceService, tenant: &TenantId) -> Option<Suspension> {
+    service.suspension(tenant).await.unwrap_or_else(|e| {
+        tracing::warn!(tenant = %tenant, error = %e, "whether a webhook source's workspace is suspended could not be read");
+        None
+    })
+}
+
+fn view(s: &WebhookSource, suspension: Option<&Suspension>) -> serde_json::Value {
     json!({
         "name": s.name,
         "url_path": format!("/v1/webhooks/{}", s.name),
@@ -61,6 +71,7 @@ fn view(s: &WebhookSource) -> serde_json::Value {
         "when": s.spec.when,
         "inputs": s.spec.inputs,
         "note": s.spec.note(),
+        "suspended": suspension.map(Suspension::shown),
         "owner": s.owner.sub,
         "created_by": s.created_by,
         "created_at": s.created_at.to_rfc3339(),
@@ -78,8 +89,11 @@ pub(crate) async fn list_webhook_sources_handler(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<TenantId>,
 ) -> Result<impl IntoResponse, Answer> {
-    let list = service(&state)?.list(&tenant).await.map_err(refused)?;
-    Ok(Json(json!(list.iter().map(view).collect::<Vec<_>>())))
+    let service = service(&state)?;
+    let list = service.list(&tenant).await.map_err(refused)?;
+    let suspension = shown_suspension(&service, &tenant).await;
+    let views = list.iter().map(|s| view(s, suspension.as_ref()));
+    Ok(Json(json!(views.collect::<Vec<_>>())))
 }
 
 /// Register or update a source. The secret of a new source, or of one whose
@@ -90,11 +104,13 @@ pub(crate) async fn register_webhook_source_handler(
     Extension(identity): Extension<UserIdentity>,
     Json(body): Json<RegisterBody>,
 ) -> Result<impl IntoResponse, Answer> {
-    let (saved, secret) = service(&state)?
+    let service = service(&state)?;
+    let (saved, secret) = service
         .register(&tenant, &body.name, body.spec, &identity)
         .await
         .map_err(refused)?;
-    let mut answer = view(&saved);
+    let suspension = shown_suspension(&service, &tenant).await;
+    let mut answer = view(&saved, suspension.as_ref());
     if let Some(secret) = secret {
         answer["secret"] = json!(secret);
         answer["secret_note"] =
@@ -108,11 +124,10 @@ pub(crate) async fn get_webhook_source_handler(
     Extension(tenant): Extension<TenantId>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, Answer> {
-    let s = service(&state)?
-        .get(&tenant, &name)
-        .await
-        .map_err(refused)?;
-    Ok(Json(view(&s)))
+    let service = service(&state)?;
+    let s = service.get(&tenant, &name).await.map_err(refused)?;
+    let suspension = shown_suspension(&service, &tenant).await;
+    Ok(Json(view(&s, suspension.as_ref())))
 }
 
 /// Delete a source: its owner, or a team's owner or an admin (ITEM-214).
@@ -214,6 +229,41 @@ pub(crate) async fn end_old_webhook_source_secrets_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source is shown as paused, with the reason and the date, while its
+    /// team is suspended, and without them otherwise.
+    #[tokio::test]
+    async fn a_source_of_a_suspended_team_is_shown_with_the_reason_and_the_date() {
+        use crate::daemon::handlers::test_support::{consumer, Teams};
+        use aegis_orchestrator_core::application::workspace_suspension::Suspensions;
+        use aegis_orchestrator_core::domain::schedule::ScheduleOwner;
+        use aegis_orchestrator_core::domain::team::Team;
+        use aegis_orchestrator_core::domain::tenancy::TenantTier;
+
+        let mut team =
+            Team::provision("Night Shift".into(), "alice".into(), TenantTier::Business).unwrap();
+        let source = WebhookSource {
+            tenant_id: team.tenant_id.clone(),
+            name: "ci".to_string(),
+            spec: serde_json::from_value(json!({ "workflow": "triage" })).unwrap(),
+            owner: ScheduleOwner::from_identity(&consumer("alice")).unwrap(),
+            created_by: "alice".to_string(),
+            created_at: chrono::Utc::now(),
+            secret_id: None,
+        };
+        assert!(view(&source, None)["suspended"].is_null());
+
+        team.suspend().unwrap();
+        let since = team.suspended_since().unwrap();
+        let suspension = Suspensions::new(None, Some(Arc::new(Teams(vec![team]))))
+            .of(&source.tenant_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            view(&source, suspension.as_ref())["suspended"],
+            json!({ "reason": "the team is suspended", "since": since })
+        );
+    }
 
     /// A rotation keeps the old secret for a day unless the caller names
     /// other hours, and a body it does not understand changes nothing: a

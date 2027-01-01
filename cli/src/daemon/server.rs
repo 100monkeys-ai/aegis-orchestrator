@@ -5128,6 +5128,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     if let (Some(teams), Some(memberships)) = (team_repo_opt.clone(), membership_repo_opt.clone()) {
         schedule_service.set_teams(teams, memberships);
     }
+    // What starts by itself in a workspace, its schedules and its webhook
+    // sources, starts nothing while the workspace is suspended (ADR-111).
+    let suspensions =
+        aegis_orchestrator_core::application::workspace_suspension::Suspensions::new(
+            colony_tenant_repo.clone(),
+            team_repo_opt.clone(),
+        );
+    schedule_service.set_suspensions(suspensions.clone());
 
     // Effective tier service (ADR-111 Phase 3). Constructed BEFORE TeamService
     // so membership transitions (accept_invitation / revoke_membership) can
@@ -5618,7 +5626,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     ),
                     secrets_manager.clone(),
-                );
+                )
+                .with_suspensions(suspensions.clone());
             // A team's owner or admin may change any of its sources, not
             // only their own (aegis-architecture ITEM-214).
             Arc::new(match (team_repo_opt.clone(), membership_repo_opt.clone()) {
