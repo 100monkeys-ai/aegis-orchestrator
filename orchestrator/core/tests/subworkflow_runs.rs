@@ -887,7 +887,8 @@ async fn a_two_level_tree_is_built_again_from_the_records_and_from_the_events() 
     f.starts(first, 1, below, &f.child).await.unwrap();
     let tree = HashMap::from([(first, f.root), (second, f.root), (below, first)]);
 
-    let runs = f.runs.list_paginated_for_tenant(&tenant(TENANT), 10, 0);
+    let owner = tenant(TENANT);
+    let runs = f.runs.list_paginated_for_tenant(&owner, 10, 0);
     let recorded: HashMap<ExecutionId, ExecutionId> = runs
         .await
         .unwrap()

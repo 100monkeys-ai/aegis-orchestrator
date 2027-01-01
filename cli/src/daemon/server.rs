@@ -172,7 +172,7 @@ use aegis_orchestrator_core::{
         execution::ExecutionService,
         execution::StandardExecutionService,
         lifecycle::StandardAgentLifecycleService,
-        register_workflow::{RegisterWorkflowUseCase, StandardRegisterWorkflowUseCase},
+        register_workflow::StandardRegisterWorkflowUseCase,
         start_workflow_execution::StandardStartWorkflowExecutionUseCase,
         validation_service::ValidationService,
         CorrelatedActivityStreamService,

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
 
 use crate::commands::secret::{call_and_wait, Outcome};
@@ -20,45 +20,51 @@ pub enum SpokeCommand {
     /// Register a spoke: a host a hub reaches over SSH, with its pinned host
     /// key and the path#field of the hub's SSH private key in the
     /// workspace's host-state secrets (never the key itself).
-    Register {
-        /// A name unique among the workspace's spokes.
-        #[arg(long)]
-        name: String,
-        /// The node id of the hub edge that reaches it.
-        #[arg(long)]
-        hub: String,
-        /// Its address, as the hub dials it.
-        #[arg(long)]
-        address: String,
-        /// Its SSH port (default 22). Not `--port`, which is the API's.
-        #[arg(long = "ssh-port", id = "ssh_port")]
-        port: Option<u16>,
-        /// The SSH user. A user other than root applies under `sudo -n`.
-        #[arg(long)]
-        user: String,
-        /// Its pinned host key, `ssh-ed25519 AAAA...`. Any other key is refused.
-        #[arg(long)]
-        host_key: String,
-        /// path#field of the hub's SSH private key in host-state secrets.
-        #[arg(long)]
-        ssh_key: String,
-        /// The node id of the edge daemon this host runs, when it runs one.
-        #[arg(long)]
-        daemon: Option<String>,
-        /// Tags a target selector matches (repeatable).
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// How long to wait for your answer in Zaru, in seconds.
-        #[arg(long, default_value_t = 3600)]
-        wait_seconds: u64,
-    },
+    Register(Box<RegisterArgs>),
     /// List the workspace's spokes.
     List,
 }
 
+#[derive(Debug, Args)]
+pub struct RegisterArgs {
+    /// A name unique among the workspace's spokes.
+    #[arg(long)]
+    name: String,
+    /// The node id of the hub edge that reaches it.
+    #[arg(long)]
+    hub: String,
+    /// Its address, as the hub dials it.
+    #[arg(long)]
+    address: String,
+    /// Its SSH port (default 22). Not `--port`, which is the API's.
+    #[arg(long = "ssh-port", id = "ssh_port")]
+    port: Option<u16>,
+    /// The SSH user. A user other than root applies under `sudo -n`.
+    #[arg(long)]
+    user: String,
+    /// Its pinned host key, `ssh-ed25519 AAAA...`. Any other key is refused.
+    #[arg(long)]
+    host_key: String,
+    /// path#field of the hub's SSH private key in host-state secrets.
+    #[arg(long)]
+    ssh_key: String,
+    /// The node id of the edge daemon this host runs, when it runs one.
+    #[arg(long)]
+    daemon: Option<String>,
+    /// Tags a target selector matches (repeatable).
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// How long to wait for your answer in Zaru, in seconds.
+    #[arg(long, default_value_t = 3600)]
+    wait_seconds: u64,
+}
+
 /// The arguments `aegis.edge.spoke.register` takes for `command`.
 pub fn register_arguments(command: &SpokeCommand) -> Option<Value> {
-    let SpokeCommand::Register {
+    let SpokeCommand::Register(register) = command else {
+        return None;
+    };
+    let RegisterArgs {
         name,
         hub,
         address,
@@ -69,10 +75,7 @@ pub fn register_arguments(command: &SpokeCommand) -> Option<Value> {
         daemon,
         tags,
         ..
-    } = command
-    else {
-        return None;
-    };
+    } = register.as_ref();
     let mut args = Map::new();
     args.insert("name".into(), json!(name));
     args.insert("hub".into(), json!(hub));
@@ -133,7 +136,7 @@ pub(crate) fn refused(tool: &str, answer: &Value) -> Result<()> {
 
 pub async fn run(command: SpokeCommand, host: &str, port: u16, output: OutputFormat) -> Result<()> {
     match &command {
-        SpokeCommand::Register { wait_seconds, .. } => {
+        SpokeCommand::Register(register) => {
             let workspace = crate::auth::explicit_workspace("aegis edge spoke register")?;
             let args = register_arguments(&command).expect("a registration");
             let session = session(host, port, workspace).await?;
@@ -141,7 +144,7 @@ pub async fn run(command: SpokeCommand, host: &str, port: u16, output: OutputFor
                 &session,
                 "aegis.edge.spoke.register",
                 args,
-                Duration::from_secs(*wait_seconds),
+                Duration::from_secs(register.wait_seconds),
                 Duration::from_secs(5),
             )
             .await?;

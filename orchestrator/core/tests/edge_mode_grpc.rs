@@ -3126,7 +3126,6 @@ mod push_config_caller_role {
             target_node_id: target.0.to_string(),
             config_version: "v-test".to_string(),
             config_payload: br#"{"cluster":{"enabled":false}}"#.to_vec(),
-            ..Default::default()
         };
         let envelope = seal(key, node_token(from, role).await, inner.encode_to_vec());
         let mut client = NodeClusterServiceClient::connect(url.to_string())
@@ -3135,7 +3134,6 @@ mod push_config_caller_role {
         client
             .push_config(PushConfigRequest {
                 envelope: Some(envelope),
-                ..Default::default()
             })
             .await
             .map(|response| response.into_inner().accepted)

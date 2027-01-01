@@ -412,7 +412,10 @@ impl Verifier {
         // Remembered while freshness still admits the envelope, through
         // `now == timestamp + MAX_SKEW_SECONDS`: a store drops a key at
         // `expires_at`, so the record ends one second after that.
-        if !self.replay.first_use(&key, now, envelope.timestamp + MAX_SKEW_SECONDS + 1) {
+        if !self
+            .replay
+            .first_use(&key, now, envelope.timestamp + MAX_SKEW_SECONDS + 1)
+        {
             return refuse(Check::Freshness, "the envelope was already used");
         }
         Ok(())

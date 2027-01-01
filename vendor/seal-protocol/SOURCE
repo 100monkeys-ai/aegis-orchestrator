@@ -2,7 +2,7 @@
 # byte for byte, every file MANIFEST lists. Vendor a new revision whole and
 # write its manifest; never edit a vendored file here.
 tree: aegis-architecture/repos/seal-protocol
-revision: 9323
-manifest_sha256: 6af3db645bca15b6953a9f9235e4d594ffb58fe17b490ff2f82eaf5b1e12cb8f
-changeset: 631b6192-93f1-4099-91a4-d6a692ac1eb3
+revision: 11260
+manifest_sha256: 6c7261a594dd68789daf72246ce432a7a109e6f201a1be10e36283ed276e1536
+changeset: bf27a077-ad25-4962-aff5-eca3d15b912e
 files: rust/ (without Cargo.lock), test-vectors/service-envelope.json, LICENSE

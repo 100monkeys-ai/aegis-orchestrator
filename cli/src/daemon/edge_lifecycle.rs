@@ -1800,10 +1800,14 @@ mod tests {
         if !record.exists() {
             std::fs::write(&record, r#"{"ended":0,"ids":{}}"#).unwrap();
         }
-        admit_with_the_record_as_it_is(dir, inv).await
+        admit_with_the_record_as_it_is(dir, inv, closed_contexts).await
     }
 
-    async fn admit_with_the_record_as_it_is(dir: &Path, inv: &InvokeToolCommand) -> EdgeResult {
+    async fn admit_with_the_record_as_it_is(
+        dir: &Path,
+        inv: &InvokeToolCommand,
+        closed_contexts: Vec<ClosedContext>,
+    ) -> EdgeResult {
         let mut probe = build_test_security_context("probe");
         probe.capabilities.push(Capability {
             tool_pattern: "host.facts".to_string(),
@@ -2436,18 +2440,18 @@ mod tests {
         let record = dir.path().join(USED_COMMANDS_FILE);
         std::fs::remove_file(&record).unwrap();
         assert_refused(
-            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            &admit_with_the_record_as_it_is(dir.path(), &inv, Vec::new()).await,
             "no record",
         );
         std::fs::write(&record, "{").unwrap();
         assert_refused(
-            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            &admit_with_the_record_as_it_is(dir.path(), &inv, Vec::new()).await,
             "a damaged record",
         );
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
         assert_refused(
-            &admit_with_the_record_as_it_is(dir.path(), &inv).await,
+            &admit_with_the_record_as_it_is(dir.path(), &inv, Vec::new()).await,
             "a record it cannot read",
         );
     }
