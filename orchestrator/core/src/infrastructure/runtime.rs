@@ -49,9 +49,9 @@ use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, Mount, MountType};
 use bollard::query_parameters::{
-    CreateContainerOptions, KillContainerOptions, ListContainersOptionsBuilder, PruneImagesOptions,
-    RemoveContainerOptions, RemoveVolumeOptions, StartContainerOptions, StatsOptions,
-    StopContainerOptions, UploadToContainerOptions,
+    KillContainerOptions, ListContainersOptionsBuilder, PruneImagesOptions, RemoveContainerOptions,
+    RemoveVolumeOptions, StartContainerOptions, StatsOptions, StopContainerOptions,
+    UploadToContainerOptions,
 };
 use bollard::Docker;
 use chrono::Utc;
@@ -1791,10 +1791,7 @@ impl ContainerRuntime {
             }
         }
 
-        let options = CreateContainerOptions {
-            name: Some(format!("aegis-agent-{}", uuid::Uuid::new_v4())),
-            platform: String::new(),
-        };
+        let name = format!("aegis-agent-{}", uuid::Uuid::new_v4());
 
         // Filter env vars to prevent orchestrator-internal variables from leaking
         let (filtered_env, blocked_vars) =
@@ -1845,13 +1842,14 @@ impl ContainerRuntime {
 
         // Create the container
         info!(target: "runtime_spawn", step = "create_container", "creating container");
-        let res = self
-            .docker
-            .create_container(Some(options), container_config)
-            .await
-            .map_err(|e| RuntimeError::SpawnFailed(e.to_string()))?;
-
-        let id = res.id;
+        let id = crate::infrastructure::network_layer::create_contained(
+            &self.docker,
+            Some(name),
+            container_config,
+            Some(&placement.endpoint),
+        )
+        .await
+        .map_err(|e| RuntimeError::SpawnFailed(e.to_string()))?;
         info!(target: "runtime_spawn", step = "container_created", container_id = %id);
 
         // Store FUSE mount handles keyed by container ID (ADR-107).
@@ -3730,6 +3728,64 @@ mod tests {
 
         assert!(
             refused.to_string().contains("spec.network_layer"),
+            "{refused}"
+        );
+        assert!(creates.lock().unwrap().is_empty());
+    }
+
+    /// Places every agent on its host's own network, as no node does.
+    struct HostsNetwork;
+
+    #[async_trait::async_trait]
+    impl crate::domain::runtime::AgentNetworks for HostsNetwork {
+        async fn place_agent(
+            &self,
+            execution_id: ExecutionId,
+        ) -> Result<crate::domain::runtime::AgentPlacement, String> {
+            let run = OneRunNetwork::default();
+            let mut placement =
+                crate::domain::runtime::AgentNetworks::place_agent(&run, execution_id).await?;
+            placement.endpoint.network = "host".to_string();
+            Ok(placement)
+        }
+
+        async fn release_agent(&self, _: &crate::domain::runtime::AgentPlacement) {}
+    }
+
+    /// AEGIS ADR-169 D8: an agent's container is read before the engine is
+    /// asked for it, as a step's is, and the refusal names the setting.
+    #[tokio::test]
+    async fn the_engine_is_not_asked_for_a_widened_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let bootstrap = dir.path().join("bootstrap.py");
+        std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+        let runtime = ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(socket.display().to_string()),
+            nfs_server_host: None,
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: None,
+        })
+        .await
+        .unwrap();
+        runtime.set_agent_networks(std::sync::Arc::new(HostsNetwork));
+
+        let refused =
+            crate::domain::runtime::AgentRuntime::spawn(&runtime, sample_runtime_config())
+                .await
+                .expect_err("no agent starts on its host's network");
+
+        assert!(
+            refused.to_string().contains("the network 'host'"),
             "{refused}"
         );
         assert!(creates.lock().unwrap().is_empty());

@@ -36,7 +36,7 @@ use crate::domain::volume::VolumeId;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::DockerImageManager;
 use crate::infrastructure::network_layer::{
-    contained_host_config, tenant_host_config, widened_setting,
+    contained_host_config, create_contained, tenant_host_config, NotCreated,
 };
 use crate::infrastructure::secrets_manager::SecretsManager;
 use crate::infrastructure::step_meter::StepMeter;
@@ -44,8 +44,8 @@ use async_trait::async_trait;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, Mount, MountType};
 use bollard::query_parameters::{
-    AttachContainerOptions, CreateContainerOptions, LogsOptions, RemoveContainerOptions,
-    StartContainerOptions, UploadToContainerOptions, WaitContainerOptions,
+    AttachContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
+    UploadToContainerOptions, WaitContainerOptions,
 };
 use bollard::Docker;
 use chrono::Utc;
@@ -1240,14 +1240,6 @@ impl ContainerStepRunnerImpl {
             log_config: Some(step_log_config()),
             ..host_config
         };
-        if let Some(setting) = widened_setting(&host_config, config.run_endpoint.as_ref()) {
-            let error = ContainerStepError::DockerError(format!(
-                "step '{}' was not run: its container would have {setting}",
-                config.name
-            ));
-            self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
-            return Err(error);
-        }
 
         // A step handed a secret gets it on standard input (see
         // `ContainerStepConfig::stdin`), opened here and closed once written.
@@ -1281,35 +1273,35 @@ impl ContainerStepRunnerImpl {
             ..Default::default()
         };
 
-        let options = CreateContainerOptions {
-            name: Some(container_name.clone()),
-            platform: String::new(),
-        };
-
-        let container = self
-            .docker
-            .create_container(Some(options), container_config)
-            .await
-            .map_err(|e| {
-                if e.to_string().to_lowercase().contains("mount") {
-                    ContainerStepError::VolumeMountFailed {
-                        volume: "unknown".to_string(),
-                        error: format!("create_container: {e}"),
-                    }
-                } else {
-                    ContainerStepError::DockerError(format!("create_container: {e}"))
+        let created = create_contained(
+            &self.docker,
+            Some(container_name.clone()),
+            container_config,
+            config.run_endpoint.as_ref(),
+        )
+        .await
+        .map_err(|e| match e {
+            NotCreated::Widened(_) => {
+                ContainerStepError::DockerError(format!("step '{}' was not run: {e}", config.name))
+            }
+            NotCreated::Engine(e) if e.to_string().to_lowercase().contains("mount") => {
+                ContainerStepError::VolumeMountFailed {
+                    volume: "unknown".to_string(),
+                    error: format!("create_container: {e}"),
                 }
-            });
+            }
+            NotCreated::Engine(e) => {
+                ContainerStepError::DockerError(format!("create_container: {e}"))
+            }
+        });
 
-        let container = match container {
-            Ok(container) => container,
+        let container_id = match created {
+            Ok(id) => id,
             Err(error) => {
                 self.publish_failed_event(&config, Self::failure_reason_for_error(&error));
                 return Err(error);
             }
         };
-
-        let container_id = container.id.clone();
         held.container = Some(container_id.clone());
 
         // ─── 6b. Place the step's files before the process starts ────────────
@@ -2816,33 +2808,18 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
             }),
             ..Default::default()
         };
-        let widened = body.host_config.as_ref();
-        if let Some(setting) = widened.and_then(|host| widened_setting(host, Some(endpoint))) {
-            return Err(format!(
-                "it was not started: its container would have {setting}"
-            ));
-        }
-        let created = self
-            .docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name.clone()),
-                    platform: String::new(),
-                }),
-                body,
-            )
+        let id = create_contained(&self.docker, Some(name.clone()), body, Some(endpoint))
             .await
-            .map_err(|e| format!("its container could not be created: {e}"))?;
+            .map_err(|e| match e {
+                NotCreated::Widened(_) => format!("it was not started: {e}"),
+                NotCreated::Engine(e) => format!("its container could not be created: {e}"),
+            })?;
         if let Err(e) = self
             .docker
-            .start_container(&created.id, None::<StartContainerOptions>)
+            .start_container(&id, None::<StartContainerOptions>)
             .await
         {
-            crate::application::state_services::ServiceContainers::remove_service(
-                self,
-                &created.id,
-            )
-            .await;
+            crate::application::state_services::ServiceContainers::remove_service(self, &id).await;
             return Err(format!("its container could not be started: {e}"));
         }
         info!(
@@ -2852,7 +2829,7 @@ impl crate::application::state_services::ServiceContainers for ContainerStepRunn
             container = %name,
             "a state's service started"
         );
-        Ok(created.id)
+        Ok(id)
     }
 
     async fn exited(
@@ -3330,6 +3307,61 @@ mod tests {
             assert!(!added.contains("NET_ADMIN"), "{host}");
         }
         assert_eq!(asked[0]["HostConfig"]["CapDrop"], json!(["ALL"]));
+    }
+
+    /// ADR-169 D8: a step's and a service's container are read before the
+    /// engine is asked for them, and the refusal names the setting.
+    #[tokio::test]
+    async fn the_engine_is_not_asked_for_a_widened_step_or_service() {
+        use crate::application::git_test_server::container_runner;
+        use crate::application::state_services::ServiceContainers;
+        use crate::domain::runtime::{ContainerStepRunner, RunEndpoint};
+        use crate::domain::workflow::{ContainerService, StateName};
+        use crate::infrastructure::event_bus::EventBus;
+        use std::net::Ipv4Addr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let creates = recording_engine(socket.clone()).await;
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().unwrap(),
+            10,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let runner = container_runner(docker, std::sync::Arc::new(EventBus::new(16)));
+        // No run's network is the host's own.
+        let endpoint = RunEndpoint {
+            network: "host".to_string(),
+            address: Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: Ipv4Addr::new(10, 89, 0, 2),
+        };
+
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(5));
+        step.run_endpoint = Some(endpoint.clone());
+        let refused = runner.run_step(step).await.expect_err("a refused step");
+        let refused = refused.to_string();
+        assert!(refused.contains("the network 'host'"), "{refused}");
+
+        let service: ContainerService = serde_json::from_value(serde_json::json!({
+            "name": "postgres",
+            "image": "postgres:17",
+            "ports": [5432],
+        }))
+        .unwrap();
+        let refused = runner
+            .start_service(
+                uuid::Uuid::new_v4(),
+                &crate::domain::tenant::TenantId::consumer(),
+                &StateName::new("TEST").unwrap(),
+                &service,
+                &endpoint,
+                &HashMap::new(),
+            )
+            .await
+            .expect_err("a refused service");
+        assert!(refused.contains("the network 'host'"), "{refused}");
+        assert!(creates.lock().unwrap().is_empty());
     }
 
     /// aegis-architecture ITEM-666: a service's container says whose it is and

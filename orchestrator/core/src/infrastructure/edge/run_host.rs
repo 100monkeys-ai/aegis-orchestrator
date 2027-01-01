@@ -31,7 +31,7 @@ use crate::domain::edge_run::{
 use crate::domain::network_layer::{
     RunNetwork, RunNetworkError, RunNetworkKind, RunNetworkProvider,
 };
-use crate::domain::runtime::ContainerStepFile;
+use crate::domain::runtime::{ContainerStepFile, RunEndpoint};
 use crate::infrastructure::container_step_runner::{
     capabilities_at_start, capture_attached, step_log_config, with_image_roots, CaptureError,
     CapturedOutput,
@@ -40,8 +40,8 @@ use crate::infrastructure::network_layer::forwarder::{CONN_SOCKET, CONTROL_SOCKE
 use crate::infrastructure::network_layer::nal::PROXY_PORT;
 use crate::infrastructure::network_layer::run::SidecarRuntime;
 use crate::infrastructure::network_layer::{
-    endpoint_settings, EngineRunNetworkProvider, EngineSidecars, EDGE_HOST_LABEL, OLDEST_DOCKER,
-    RUN_NETWORK_EXECUTION_LABEL,
+    create_contained, endpoint_settings, EngineRunNetworkProvider, EngineSidecars, EDGE_HOST_LABEL,
+    OLDEST_DOCKER, RUN_NETWORK_EXECUTION_LABEL,
 };
 use crate::infrastructure::runtime::{ContainerEngine, AGENT_PIDS_LIMIT};
 use bollard::models::{
@@ -49,9 +49,9 @@ use bollard::models::{
     VolumeCreateRequest,
 };
 use bollard::query_parameters::{
-    AttachContainerOptions, CreateContainerOptions, CreateImageOptions, InspectImageOptions,
-    ListContainersOptions, ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions,
-    StartContainerOptions, UploadToContainerOptions,
+    AttachContainerOptions, CreateImageOptions, InspectImageOptions, ListContainersOptions,
+    ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions, StartContainerOptions,
+    UploadToContainerOptions,
 };
 use bollard::Docker;
 use futures::StreamExt;
@@ -449,16 +449,14 @@ impl RunHost {
                 .await
                 .map_err(|e| format!("make the shared volume at {}: {e}", shared.path))?;
         }
-        self.docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name.clone()),
-                    platform: String::new(),
-                }),
-                container_body(order, capabilities, self.labels(order.run)),
-            )
-            .await
-            .map_err(|e| format!("create it: {e}"))?;
+        create_contained(
+            &self.docker,
+            Some(name.clone()),
+            container_body(order, capabilities, self.labels(order.run)),
+            Some(&endpoint_of(order)),
+        )
+        .await
+        .map_err(|e| format!("create it: {e}"))?;
         self.place_files(order, &name).await?;
         // Attached before it starts, as a hosted step is: its output is read
         // from the first byte, and its standard input is written there.
@@ -906,6 +904,15 @@ fn shared_mount(run: Uuid, shared: &OrderedShared) -> Mount {
     }
 }
 
+/// Where `order`'s container is: on its own network of its run.
+fn endpoint_of(order: &ContainerOrder) -> RunEndpoint {
+    RunEndpoint {
+        network: RunNetwork::name_of(order.network(), order.run),
+        address: order.address,
+        nal_address: order.nal_address,
+    }
+}
+
 /// The engine's request for `order`'s container, as a hosted one is made: on
 /// its own network of its run alone, the network layer its DNS server and
 /// proxy, every capability dropped but `capabilities`.
@@ -914,7 +921,7 @@ fn container_body(
     capabilities: Vec<String>,
     labels: HashMap<String, String>,
 ) -> ContainerCreateBody {
-    let network = RunNetwork::name_of(order.network(), order.run);
+    let network = endpoint_of(order).network;
     // A service that names no command keeps its image's.
     let keeps_command = order.service.is_some() && order.command.is_empty();
     let proxy = format!("http://{}:{PROXY_PORT}", order.nal_address);
@@ -999,4 +1006,42 @@ fn owned_directory(user: Option<&str>) -> std::io::Result<Vec<u8>> {
     let mut archive = tar::Builder::new(Vec::new());
     archive.append_data(&mut header, "./", std::io::empty())?;
     archive.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::network_layer::NotCreated;
+
+    /// A host asks its engine for a run's container as it makes one, and not
+    /// for one with a capability no container of a run is given.
+    #[tokio::test]
+    async fn a_widened_container_of_a_run_is_not_asked_for() {
+        let order: ContainerOrder = serde_json::from_value(serde_json::json!({
+            "run": Uuid::new_v4(),
+            "step": Uuid::new_v4(),
+            "image": format!("ghcr.io/example/agent@sha256:{}", "a".repeat(64)),
+            "address": "10.90.0.5",
+            "nal_address": "10.90.0.2",
+            "output": { "first": 1024, "last": 1024 },
+        }))
+        .expect("an order");
+        let endpoint = endpoint_of(&order);
+        // Nothing listens there, so what is asked of it is the engine's error.
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let create = |capability: &str| {
+            let body = container_body(&order, vec![capability.to_string()], HashMap::new());
+            create_contained(&docker, None, body, Some(&endpoint))
+        };
+
+        let asked = create("CHOWN").await;
+        assert!(matches!(asked, Err(NotCreated::Engine(_))), "{asked:?}");
+        let refused = create("NET_RAW").await;
+        assert!(
+            matches!(&refused, Err(NotCreated::Widened(what)) if what.contains("NET_RAW")),
+            "{refused:?}"
+        );
+    }
 }

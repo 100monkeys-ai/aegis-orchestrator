@@ -21,8 +21,8 @@ use crate::domain::network_layer::{
 use crate::domain::runtime::RunEndpoint;
 use crate::infrastructure::runtime::ContainerEngine;
 use bollard::models::{
-    EndpointIpamConfig, EndpointSettings, HostConfig, Ipam, IpamConfig, NetworkConnectRequest,
-    NetworkCreateRequest, NetworkDisconnectRequest,
+    ContainerCreateBody, EndpointIpamConfig, EndpointSettings, HostConfig, Ipam, IpamConfig,
+    NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest,
 };
 use bollard::Docker;
 use std::collections::HashMap;
@@ -381,8 +381,8 @@ impl run::SidecarRuntime for EngineSidecars {
         steps: &RunNetwork,
         services: &RunNetwork,
     ) -> Result<String, RunNetworkError> {
-        use bollard::models::{ContainerCreateBody, NetworkingConfig};
-        use bollard::query_parameters::{CreateContainerOptions, StartContainerOptions};
+        use bollard::models::NetworkingConfig;
+        use bollard::query_parameters::StartContainerOptions;
         let refused = |what: &str, e: bollard::errors::Error| {
             RunNetworkError::Runtime(format!("the network layer's sidecar: {what}: {e}"))
         };
@@ -411,18 +411,11 @@ impl run::SidecarRuntime for EngineSidecars {
             ..Default::default()
         };
         let name = Self::name_for(execution_id);
-        let created = self
-            .docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name),
-                    platform: String::new(),
-                }),
-                body,
-            )
+        let id = create_contained(&self.docker, Some(name), body, None)
             .await
-            .map_err(|e| refused("create", e))?;
-        let id = created.id;
+            .map_err(|e| {
+                RunNetworkError::Runtime(format!("the network layer's sidecar: create: {e}"))
+            })?;
         let connected = self
             .docker
             .connect_network(
@@ -502,13 +495,14 @@ pub fn contained_host_config(run_as_user: Option<&str>) -> HostConfig {
     }
 }
 
-/// The capabilities no step or service is ever given.
+/// The capabilities no container is ever given.
 const REFUSED_CAPABILITIES: [&str; 4] = ["ALL", "NET_ADMIN", "NET_RAW", "SYS_ADMIN"];
 
-/// The setting of `host` that would let a step or a service out of its
+/// The setting of `host` that would let what runs in it out of its
 /// container, or none (ADR-169 D8). At `endpoint` any network but its own is
-/// one too. Nothing a manifest or the node's configuration says leads to one,
-/// so a refusal is a fault in this program.
+/// one too, and so is its own where that is shared with the host or another
+/// container. Nothing a manifest or the node's configuration says leads to
+/// one, so a refusal is a fault in this program.
 pub fn widened_setting(host: &HostConfig, endpoint: Option<&RunEndpoint>) -> Option<String> {
     if host.privileged == Some(true) {
         return Some("privileged mode".to_string());
@@ -520,6 +514,11 @@ pub fn widened_setting(host: &HostConfig, endpoint: Option<&RunEndpoint>) -> Opt
     };
     if let Some(added) = host.cap_add.iter().flatten().find(refused) {
         return Some(format!("the capability {added}"));
+    }
+    // What is not dropped stays, and Docker's default holds NET_RAW.
+    let mut dropped = host.cap_drop.iter().flatten();
+    if !dropped.any(|name| name.eq_ignore_ascii_case("ALL")) {
+        return Some("the engine's default capabilities".to_string());
     }
     let mut options = host.security_opt.iter().flatten();
     if !options.any(|option| option == "no-new-privileges") {
@@ -544,29 +543,150 @@ pub fn widened_setting(host: &HostConfig, endpoint: Option<&RunEndpoint>) -> Opt
     }
     let network = host.network_mode.as_deref().unwrap_or_default();
     match endpoint {
-        Some(endpoint) if endpoint.network != network => Some(format!("the network '{network}'")),
+        Some(endpoint) if endpoint.network != network || shared(&host.network_mode) => {
+            Some(format!("the network '{network}'"))
+        }
         _ => None,
     }
+}
+
+/// Why [`create_contained`] made no container.
+#[derive(Debug, thiserror::Error)]
+pub enum NotCreated {
+    /// Its host configuration has this setting, and the engine was not asked.
+    #[error("its container would have {0}")]
+    Widened(String),
+    #[error(transparent)]
+    Engine(#[from] bollard::errors::Error),
+}
+
+/// Ask the engine for the container `body` describes, and answer its id.
+/// Refused before the engine is asked where its host configuration has a
+/// [`widened_setting`] at `endpoint`, its place on its run's network.
+///
+/// Every container this program makes is made here, whoever it is for: a
+/// step, a service, an agent, one on an edge host, and the program's own.
+pub async fn create_contained(
+    docker: &Docker,
+    name: Option<String>,
+    body: ContainerCreateBody,
+    endpoint: Option<&RunEndpoint>,
+) -> Result<String, NotCreated> {
+    // A body that names no host configuration gets the engine's defaults.
+    let defaults = HostConfig::default();
+    let host = body.host_config.as_ref().unwrap_or(&defaults);
+    if let Some(setting) = widened_setting(host, endpoint) {
+        return Err(NotCreated::Widened(setting));
+    }
+    let options = name.map(|name| bollard::query_parameters::CreateContainerOptions {
+        name: Some(name),
+        platform: String::new(),
+    });
+    Ok(docker.create_container(options, body).await?.id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn endpoint() -> RunEndpoint {
+        RunEndpoint {
+            network: "aegis-run-test".to_string(),
+            address: Ipv4Addr::new(10, 89, 0, 3),
+            nal_address: Ipv4Addr::new(10, 89, 0, 2),
+        }
+    }
+
+    /// The engine is asked for a contained container, and never for one that
+    /// is not, or that says nothing of how it is held.
+    #[tokio::test]
+    async fn the_engine_is_not_asked_for_a_widened_container() {
+        let endpoint = endpoint();
+        // Nothing listens there, so what is asked of it is the engine's error.
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let create = |host_config: Option<HostConfig>| {
+            let body = ContainerCreateBody {
+                host_config,
+                ..Default::default()
+            };
+            create_contained(&docker, None, body, Some(&endpoint))
+        };
+
+        let asked = create(Some(tenant_host_config(&endpoint, None))).await;
+        assert!(matches!(asked, Err(NotCreated::Engine(_))), "{asked:?}");
+
+        let mut privileged = tenant_host_config(&endpoint, None);
+        privileged.privileged = Some(true);
+        for host in [Some(privileged), None] {
+            let refused = create(host).await;
+            assert!(
+                matches!(refused, Err(NotCreated::Widened(_))),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// Whoever creates a container does it through [`create_contained`], so
+    /// none is made whose host configuration was not read. A new place that
+    /// asks the engine itself is named here.
+    #[test]
+    fn only_one_place_asks_an_engine_for_a_container() {
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut read = 0;
+        let mut found = Vec::new();
+        for source in [core.join("src"), core.join("../../cli/src")] {
+            for file in walkdir::WalkDir::new(source) {
+                let file = file.expect("a source file").into_path();
+                let shown = file.display().to_string();
+                if !shown.ends_with(".rs") || shown.ends_with("tests.rs") {
+                    continue;
+                }
+                read += 1;
+                let text = std::fs::read_to_string(&file).expect("read a source file");
+                // A file's own tests stand at its end.
+                let code = text.split("\nmod tests {").next().unwrap_or_default();
+                for (at, _) in code.match_indices(".create_container(") {
+                    let line = code[..at].matches('\n').count() + 1;
+                    found.push(format!("{shown}:{line}"));
+                }
+            }
+        }
+        assert!(read > 500, "only {read} source files were read");
+        assert!(
+            matches!(&found[..], [one] if one.contains("infrastructure/network_layer.rs:")),
+            "{found:#?}"
+        );
+    }
+
+    /// A run's network is its own: one that is the host's, or another
+    /// container's, is refused also where the endpoint names it.
+    #[test]
+    fn an_endpoint_on_a_shared_network_is_refused() {
+        for network in ["host", "container:c1"] {
+            let endpoint = RunEndpoint {
+                network: network.to_string(),
+                ..endpoint()
+            };
+            let host = tenant_host_config(&endpoint, None);
+            let said = widened_setting(&host, Some(&endpoint)).unwrap_or_default();
+            assert!(said.contains(network), "{network}: {said:?}");
+        }
+    }
+
     /// ADR-169 D8: a run's container may not be created with any of these,
     /// whoever asked for it, and the refusal names the setting.
     #[test]
     fn a_widened_container_is_refused_and_the_setting_is_named() {
-        let endpoint = RunEndpoint {
-            network: "aegis-run-test".to_string(),
-            address: Ipv4Addr::new(10, 89, 0, 3),
-            nal_address: Ipv4Addr::new(10, 89, 0, 2),
-        };
+        let endpoint = endpoint();
         let host = tenant_host_config(&endpoint, None);
         assert_eq!(widened_setting(&host, Some(&endpoint)), None);
 
         type Widen = fn(&mut HostConfig);
-        let cases: [(Widen, &str); 12] = [
+        let cases: [(Widen, &str); 14] = [
+            (|h| h.cap_drop = None, "default capabilities"),
+            (|h| h.cap_drop = one("NET_RAW"), "default capabilities"),
             (|h| h.privileged = Some(true), "privileged"),
             (|h| h.cap_add = one("NET_ADMIN"), "NET_ADMIN"),
             (|h| h.cap_add = one("cap_net_raw"), "cap_net_raw"),

@@ -39,7 +39,7 @@ use bollard::models::{
     ContainerCreateBody, HostConfig, NetworkingConfig, SystemInfoCgroupVersionEnum,
 };
 use bollard::query_parameters::{
-    BuildImageOptions, BuildImageOptionsBuilder, CreateContainerOptions, CreateImageOptionsBuilder,
+    BuildImageOptions, BuildImageOptionsBuilder, CreateImageOptionsBuilder,
     InspectContainerOptions, InspectImageOptions, KillContainerOptions,
     ListContainersOptionsBuilder, PushImageOptionsBuilder, RemoveContainerOptions,
     RemoveImageOptionsBuilder, StartContainerOptions, TagImageOptionsBuilder,
@@ -68,7 +68,7 @@ use crate::domain::secrets::AccessContext;
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{StateKind, StateName, Workflow};
 use crate::domain::workspace_secrets::SecretRef;
-use crate::infrastructure::network_layer::endpoint_settings;
+use crate::infrastructure::network_layer::{create_contained, endpoint_settings, NotCreated};
 use crate::infrastructure::secrets_manager::SecretsManager;
 
 /// The name a build file outside its build context is sent under, inside
@@ -530,19 +530,17 @@ impl NodeImageEngine {
             ..Default::default()
         };
         let docker = &self.docker;
-        let create = || docker.create_container(None::<CreateContainerOptions>, body.clone());
+        let create = || create_contained(docker, None, body.clone(), endpoint);
         let created = match create().await {
-            Err(bollard::errors::Error::DockerResponseServerError {
+            Err(NotCreated::Engine(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
-            }) => {
+            })) => {
                 self.pull_holder().await?;
                 create().await
             }
             created => created,
         };
-        let id = created
-            .map_err(|e| format!("its holder ({}): {e}", self.holder_image))?
-            .id;
+        let id = created.map_err(|e| format!("its holder ({}): {e}", self.holder_image))?;
         let mut held = HeldNamespaces {
             docker: docker.clone(),
             holder: id.clone(),

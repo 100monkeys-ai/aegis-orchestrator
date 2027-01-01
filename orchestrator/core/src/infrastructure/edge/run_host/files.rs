@@ -14,9 +14,9 @@ use super::{is_ending, owned_directory, RunHost};
 use crate::domain::edge_run::RunFiles;
 use crate::domain::run_tree::{checkout_digest, verified_files};
 use crate::domain::runtime::ContainerStepFile;
+use crate::infrastructure::network_layer::create_contained;
 use crate::infrastructure::runtime::container_files_archive;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, VolumeCreateRequest};
-use bollard::query_parameters::CreateContainerOptions;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -147,14 +147,7 @@ impl RunHost {
             }),
             ..Default::default()
         };
-        self.docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(filler.clone()),
-                    platform: String::new(),
-                }),
-                body,
-            )
+        create_contained(&self.docker, Some(filler.clone()), body, None)
             .await
             .map_err(|e| format!("make the container that fills it: {e}"))?;
         // Its files are root's, and every user of the run's containers may
