@@ -638,6 +638,77 @@ impl ContainerRuntime {
         }
     }
 
+    /// Unmount the volumes mounted for a container that is gone or going
+    /// (ADR-107). They are taken off the record first, so that a second end
+    /// of the same container unmounts nothing twice.
+    async fn unmount_volumes_of(&self, container_id: &str) {
+        // Dropping a handle triggers FUSE_DESTROY + unmount on its host
+        // mountpoint.
+        let handles = self.fuse_mount_handles.write().await.remove(container_id);
+        if let Some(handles) = handles {
+            debug!(
+                container_id = container_id,
+                count = handles.len(),
+                "Dropping FUSE mount handles after container termination"
+            );
+            drop(handles);
+        }
+
+        // A volume mounted through the gRPC FuseMountService lives in the
+        // remote daemon process, so the daemon is asked to unmount it.
+        let grpc_pairs = self.grpc_fuse_mounts.write().await.remove(container_id);
+        let (Some(grpc_pairs), Some(fuse_mount_client)) = (grpc_pairs, &self.fuse_mount_client)
+        else {
+            return;
+        };
+        let mut client = fuse_mount_client.clone();
+        for (execution_id, volume_id) in &grpc_pairs {
+            let unmount_req = crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
+                volume_id: volume_id.clone(),
+                execution_id: execution_id.clone(),
+            };
+            let unmount_started = std::time::Instant::now();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(FUSE_UNMOUNT_TIMEOUT_SECS),
+                client.unmount(unmount_req),
+            )
+            .await
+            {
+                Err(_elapsed) => {
+                    error!(
+                        target: "fuse_health",
+                        step = "unmount_timeout",
+                        execution_id = %execution_id,
+                        volume_id = %volume_id,
+                        container_id = container_id,
+                        timeout_secs = FUSE_UNMOUNT_TIMEOUT_SECS,
+                        "FUSE unmount RPC timed out — mount may be leaked"
+                    );
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        error = %e,
+                        volume_id = %volume_id,
+                        execution_id = %execution_id,
+                        container_id = container_id,
+                        "gRPC FUSE unmount failed — mount may linger"
+                    );
+                }
+                Ok(Ok(_)) => {
+                    info!(
+                        target: "fuse_health",
+                        step = "unmount_complete",
+                        execution_id = %execution_id,
+                        volume_id = %volume_id,
+                        container_id = container_id,
+                        elapsed_ms = unmount_started.elapsed().as_millis() as u64,
+                        "FUSE unmount complete"
+                    );
+                }
+            }
+        }
+    }
+
     /// Engine detected at startup; used by callers and tests that need to
     /// reason about the live runtime kind.
     pub fn engine(&self) -> &ContainerEngine {
@@ -2214,6 +2285,10 @@ impl AgentRuntime for ContainerRuntime {
                 container_id = id.as_str(),
                 "Container already in removing/dead state; skipping additional remove call"
             );
+            // The engine ends the container, but only this process knows what
+            // was mounted for it. What the container still binds is a mount of
+            // its own and does not keep the host's mount busy.
+            self.unmount_volumes_of(id.as_str()).await;
             self.release_placement(id.as_str()).await;
             return Ok(());
         }
@@ -2303,73 +2378,7 @@ impl AgentRuntime for ContainerRuntime {
             }
         }
 
-        // Drop FUSE mount handles (ADR-107). Dropping triggers FUSE_DESTROY +
-        // unmount on each host mountpoint now that the container is gone.
-        if let Some(handles) = self.fuse_mount_handles.write().await.remove(id.as_str()) {
-            debug!(
-                container_id = id.as_str(),
-                count = handles.len(),
-                "Dropping FUSE mount handles after container termination"
-            );
-            drop(handles);
-        }
-
-        // Unmount gRPC FUSE mounts (ADR-107). When the gRPC FuseMountService
-        // path was used, the FUSE mounts live in the remote daemon process —
-        // dropping local handles does nothing. We must explicitly call unmount
-        // for each volume that was gRPC-mounted during spawn().
-        if let Some(grpc_pairs) = self.grpc_fuse_mounts.write().await.remove(id.as_str()) {
-            if let Some(ref fuse_mount_client) = self.fuse_mount_client {
-                let mut client = fuse_mount_client.clone();
-                for (execution_id, volume_id) in &grpc_pairs {
-                    let unmount_req =
-                        crate::infrastructure::aegis_runtime_proto::FuseUnmountRequest {
-                            volume_id: volume_id.clone(),
-                            execution_id: execution_id.clone(),
-                        };
-                    let unmount_started = std::time::Instant::now();
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(FUSE_UNMOUNT_TIMEOUT_SECS),
-                        client.unmount(unmount_req),
-                    )
-                    .await
-                    {
-                        Err(_elapsed) => {
-                            error!(
-                                target: "fuse_health",
-                                step = "unmount_timeout",
-                                execution_id = %execution_id,
-                                volume_id = %volume_id,
-                                container_id = id.as_str(),
-                                timeout_secs = FUSE_UNMOUNT_TIMEOUT_SECS,
-                                "FUSE unmount RPC timed out — mount may be leaked"
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            warn!(
-                                error = %e,
-                                volume_id = %volume_id,
-                                execution_id = %execution_id,
-                                container_id = id.as_str(),
-                                "gRPC FUSE unmount failed — mount may linger"
-                            );
-                        }
-                        Ok(Ok(_)) => {
-                            info!(
-                                target: "fuse_health",
-                                step = "unmount_complete",
-                                execution_id = %execution_id,
-                                volume_id = %volume_id,
-                                container_id = id.as_str(),
-                                elapsed_ms = unmount_started.elapsed().as_millis() as u64,
-                                "FUSE unmount complete"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
+        self.unmount_volumes_of(id.as_str()).await;
         self.release_placement(id.as_str()).await;
         info!("Terminated agent container: {}", id.as_str());
         Ok(())
@@ -4037,10 +4046,12 @@ mod tests {
 
     /// An engine that creates a container and sees at its volumes' paths a
     /// folder modified at `modified`; it records each request and starts
-    /// nothing.
+    /// nothing. Asked about the container, it reports it in the state `found`,
+    /// or knows none when that is `None`.
     async fn engine_seeing(
         socket: std::path::PathBuf,
         modified: &'static str,
+        found: Option<&'static str>,
     ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
         use axum::http::{Method, StatusCode, Uri};
         use axum::response::IntoResponse;
@@ -4072,6 +4083,10 @@ mod tests {
                     (StatusCode::OK, [("X-Docker-Container-Path-Stat", stat)]).into_response()
                 } else if method == Method::DELETE {
                     StatusCode::NO_CONTENT.into_response()
+                } else if let Some(status) =
+                    found.filter(|_| path.ends_with("/containers/fake-container/json"))
+                {
+                    (StatusCode::OK, podman_inspect(status)).into_response()
                 } else {
                     let missing = r#"{"message":"not in the stand-in"}"#;
                     (StatusCode::NOT_FOUND, missing).into_response()
@@ -4099,7 +4114,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("engine.sock");
-            let requests = engine_seeing(socket.clone(), modified).await;
+            let requests = engine_seeing(socket.clone(), modified, None).await;
             let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let fuse_addr = listener.local_addr().unwrap();
@@ -4179,6 +4194,63 @@ mod tests {
                 vec![(execution_id, volume.0.to_string())],
                 "its volume is unmounted"
             );
+        }
+    }
+
+    /// An agent whose container the engine is already removing when core ends
+    /// it leaves nothing mounted: each of its volumes is unmounted once, and
+    /// the engine is not asked to stop or remove the container again.
+    #[tokio::test]
+    async fn an_agent_whose_container_is_already_being_removed_unmounts_its_volumes() {
+        use crate::domain::volume::VolumeId;
+
+        for status in ["removing", "dead"] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("engine.sock");
+            let requests = engine_seeing(socket, "1969-12-31T16:00:00-08:00", Some(status)).await;
+            let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let runtime = runtime_mounting_by(
+                dir.path(),
+                FakeFuseDaemon {
+                    failing: String::new(),
+                    answer: tonic::Code::Internal,
+                    unmounts: unmounts.clone(),
+                },
+            )
+            .await;
+            runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
+            let volumes = [VolumeId::new(), VolumeId::new()];
+            let mut config = sample_runtime_config();
+            let execution_id = config.execution_id.0.to_string();
+            config.volumes = volumes.map(workspace_mount).to_vec();
+
+            // The engine makes the container and does not start it, so the
+            // spawn ends it; the second end finds nothing left to unmount.
+            crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
+                .await
+                .expect_err("the engine starts nothing");
+            let id = super::InstanceId::new("fake-container".to_string());
+            crate::domain::runtime::AgentRuntime::terminate(&runtime, &id)
+                .await
+                .unwrap();
+
+            let requests = requests.lock().unwrap().clone();
+            let asked = |what: &str| requests.iter().any(|request| request.ends_with(what));
+            assert!(
+                asked("/containers/fake-container/start"),
+                "{status}: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.starts_with("DELETE "))
+                    && !asked("/containers/fake-container/stop")
+                    && !asked("/containers/fake-container/kill"),
+                "{status}: {requests:?}"
+            );
+            let mut unmounted = unmounts.lock().unwrap().clone();
+            unmounted.sort();
+            let mut mounted = volumes.map(|id| (execution_id.clone(), id.0.to_string()));
+            mounted.sort();
+            assert_eq!(unmounted, mounted, "{status}");
         }
     }
 
