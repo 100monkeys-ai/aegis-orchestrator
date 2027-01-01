@@ -141,6 +141,10 @@ struct StoredSession {
     zaru_tier: Option<String>,
     tenant_id: String,
     operator_escalation: Option<(uuid::Uuid, crate::domain::iam::AegisRole)>,
+    /// The workspace the escalation moved the key out of (ADR-129 —
+    /// Updates, Y3). A body written before it was recorded has none.
+    #[serde(default)]
+    escalation_left_workspace: Option<String>,
     attested_by: crate::domain::seal_session::AttestingCredential,
     /// The client the person signed in with. A body written before it was
     /// recorded has none.
@@ -155,6 +159,29 @@ struct StoredSession {
     #[serde(default)]
     workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     status: crate::domain::seal_session::SessionStatus,
+}
+
+impl StoredSession {
+    fn of(session: &SealSession) -> Self {
+        let escalation = session.operator_escalation.as_ref();
+        Self {
+            agent_public_key: session.agent_public_key.clone(),
+            security_context: session.security_context.clone(),
+            principal_subject: session.principal_subject.clone(),
+            user_id: session.user_id.clone(),
+            caller_identity_kind: session.caller_identity_kind.clone(),
+            workload_id: session.workload_id.clone(),
+            zaru_tier: session.zaru_tier.clone(),
+            tenant_id: session.tenant_id.as_str().to_string(),
+            operator_escalation: escalation.map(|e| (e.escalation_id, e.aegis_role.clone())),
+            escalation_left_workspace: escalation.and_then(|e| e.left_workspace.clone()),
+            attested_by: session.attested_by,
+            sign_in_client: session.sign_in_client.clone(),
+            key_scopes: session.key_scopes.clone(),
+            workload: session.workload.clone(),
+            status: session.status.clone(),
+        }
+    }
 }
 
 /// The SHA-256 of a session's bearer token, by which it is found.
@@ -213,6 +240,7 @@ impl PostgresSealSessionRepository {
     ) -> Result<SealSession> {
         let (id, agent_id, execution_id, body, created_at, expires_at) = row;
         let stored: StoredSession = serde_json::from_value(body)?;
+        let left_workspace = stored.escalation_left_workspace;
         Ok(SealSession {
             id: SessionId(id),
             agent_id: AgentId(agent_id),
@@ -233,6 +261,7 @@ impl PostgresSealSessionRepository {
                     crate::domain::seal_session::SealOperatorEscalation {
                         escalation_id,
                         aegis_role,
+                        left_workspace,
                     }
                 }),
             attested_by: stored.attested_by,
@@ -265,25 +294,7 @@ LIMIT 500
 #[async_trait]
 impl SealSessionRepository for PostgresSealSessionRepository {
     async fn save(&self, session: SealSession) -> Result<()> {
-        let body = serde_json::to_value(StoredSession {
-            agent_public_key: session.agent_public_key.clone(),
-            security_context: session.security_context.clone(),
-            principal_subject: session.principal_subject.clone(),
-            user_id: session.user_id.clone(),
-            caller_identity_kind: session.caller_identity_kind.clone(),
-            workload_id: session.workload_id.clone(),
-            zaru_tier: session.zaru_tier.clone(),
-            tenant_id: session.tenant_id.as_str().to_string(),
-            operator_escalation: session
-                .operator_escalation
-                .as_ref()
-                .map(|e| (e.escalation_id, e.aegis_role.clone())),
-            attested_by: session.attested_by,
-            sign_in_client: session.sign_in_client.clone(),
-            key_scopes: session.key_scopes.clone(),
-            workload: session.workload.clone(),
-            status: session.status.clone(),
-        })?;
+        let body = serde_json::to_value(StoredSession::of(&session))?;
         sqlx::query(SAVE_SESSION_SQL)
             .bind(session.id.0)
             .bind(session.agent_id.0)
@@ -388,5 +399,76 @@ impl SealSessionRepository for PostgresSealSessionRepository {
             self.save(session).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stored_session_tests {
+    use super::*;
+    use crate::domain::seal_session::SealOperatorEscalation;
+    use crate::domain::tenant::TenantId;
+
+    fn escalated(left_workspace: Option<&str>) -> SealSession {
+        let now = chrono::Utc::now();
+        SealSession::new(
+            AgentId::new(),
+            ExecutionId::new(),
+            vec![],
+            "token".to_string(),
+            crate::domain::security_context::SecurityContext {
+                name: "aegis-system-operator".to_string(),
+                description: String::new(),
+                capabilities: vec![],
+                deny_list: vec![],
+                metadata: crate::domain::security_context::SecurityContextMetadata {
+                    created_at: now,
+                    updated_at: now,
+                    version: 1,
+                },
+            },
+            TenantId::for_consumer_user("5a1e0000-consumer").unwrap(),
+        )
+        .with_operator_escalation(SealOperatorEscalation {
+            escalation_id: uuid::Uuid::new_v4(),
+            aegis_role: crate::domain::iam::AegisRole::Operator,
+            left_workspace: left_workspace.map(str::to_string),
+        })
+    }
+
+    fn read(session: &SealSession, body: serde_json::Value) -> SealSession {
+        PostgresSealSessionRepository::from_row(
+            (
+                session.id.0,
+                session.agent_id.0,
+                session.execution_id.0,
+                body,
+                session.created_at,
+                session.expires_at,
+            ),
+            session.security_token_raw.clone(),
+        )
+        .unwrap()
+    }
+
+    /// ADR-129 — Updates, Y3: a session read back on any member still knows
+    /// the workspace its key left; a body written before it was recorded
+    /// reads as none.
+    #[test]
+    fn the_workspace_an_escalated_key_left_is_stored_with_its_session() {
+        for left in [Some("t-platform"), None] {
+            let session = escalated(left);
+            let body = serde_json::to_value(StoredSession::of(&session)).unwrap();
+            assert_eq!(
+                read(&session, body.clone()).operator_escalation,
+                session.operator_escalation
+            );
+            let mut before = body;
+            before
+                .as_object_mut()
+                .unwrap()
+                .remove("escalation_left_workspace");
+            let older = read(&session, before).operator_escalation.unwrap();
+            assert_eq!(older.left_workspace, None);
+        }
     }
 }

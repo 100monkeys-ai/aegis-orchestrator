@@ -123,10 +123,17 @@ pub(crate) struct ResolvedApiKey {
     pub(crate) profile_id: Option<Uuid>,
     /// The scopes stored for the key (AEGIS DEC-93 clause 7).
     pub(crate) scopes: Vec<String>,
-    /// The workspace the key's calls act in (AEGIS ADR-111's entry of
-    /// 2026-12-07), for a key with no stored role and no escalation; an
-    /// operator's key and an escalated one resolve their tenant as before.
+    /// The workspace stored for the key (AEGIS ADR-111's entry of
+    /// 2026-12-07), for a key with no stored role; an operator's key has
+    /// none. The key's calls act there, but while it holds an escalation
+    /// they act in `home_tenant` (ADR-129 — Updates, Y1).
     pub(crate) workspace: Option<String>,
+}
+
+/// The workspace an escalation moves a key out of: the one stored for it,
+/// when that is not its owner's own (ADR-129 — Updates, Y2 and Y3).
+pub(crate) fn left_workspace<'a>(stored: Option<&'a str>, home_tenant: &str) -> Option<&'a str> {
+    stored.filter(|workspace| *workspace != home_tenant)
 }
 
 /// Returns the first 12 hex chars of the SHA-256 hash of an API key for
@@ -268,8 +275,10 @@ pub(crate) async fn resolve_api_key(
             tenant_id,
         }
     };
-    let workspace =
-        (row.aegis_role.is_none() && escalation.is_none()).then(|| row.workspace_tenant_id.clone());
+    let workspace = row
+        .aegis_role
+        .is_none()
+        .then(|| row.workspace_tenant_id.clone());
     Some(ResolvedApiKey {
         identity: UserIdentity {
             sub: row.user_id.clone(),
@@ -440,6 +449,7 @@ mod tests {
         assert_eq!(during.identity.realm_slug, "aegis-system");
         assert_eq!(during.api_key_id, row.id);
         assert_eq!(during.home_tenant, tenant());
+        assert_eq!(during.workspace, Some(tenant()));
 
         escalations
             .end_for_api_key(

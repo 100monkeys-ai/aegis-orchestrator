@@ -631,6 +631,16 @@ impl Harness {
     /// tenant, the consumer sub as user, bound to the escalation. Returns
     /// its token.
     async fn escalated_session(&self, escalation: &OperatorEscalation) -> String {
+        self.escalated_session_of_key_in(escalation, None).await
+    }
+
+    /// [`Self::escalated_session`] for a key kept in the workspace `left`,
+    /// which the escalation moved it out of.
+    async fn escalated_session_of_key_in(
+        &self,
+        escalation: &OperatorEscalation,
+        left: Option<&str>,
+    ) -> String {
         let token = format!("token-{}", uuid::Uuid::new_v4());
         let session = SealSession::new(
             AgentId::new(),
@@ -644,6 +654,7 @@ impl Harness {
         .with_operator_escalation(SealOperatorEscalation {
             escalation_id: escalation.id,
             aegis_role: escalation.aegis_role.clone(),
+            left_workspace: left.map(str::to_string),
         });
         self.sessions.save(session).await.unwrap();
         token
@@ -969,6 +980,85 @@ async fn a_runs_steps_are_read_in_its_own_tenant_under_escalation_only() {
     let answered = h.call(&token, "aegis.workflow.status", steps).await;
     let answered = answered.unwrap();
     assert!(answered.get("blackboard").is_none(), "{answered}");
+}
+
+/// ADR-129 — Updates, Y3: a key kept in a team acts in its owner's own
+/// workspace while it is escalated, so what it asked for in the team is not
+/// found. The refusal keeps its code and names the workspace the key left
+/// and how to work there again; a key the escalation did not move reads the
+/// refusal alone.
+#[tokio::test]
+async fn a_refusal_under_an_escalation_that_moved_the_key_says_so() {
+    const TEAM: &str = "t-platform";
+    let h = harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let moved = h.escalated_session_of_key_in(&e, Some(TEAM)).await;
+    let stayed = h.escalated_session(&e).await;
+    let note = crate::domain::operator_escalation::workspace_note(TEAM);
+    assert!(note.contains(TEAM), "{note}");
+
+    for (tool, args, status, code) in [
+        (
+            "aegis.approval.status",
+            json!({ "approval_id": uuid::Uuid::new_v4().to_string() }),
+            404,
+            "NOT_FOUND",
+        ),
+        (
+            "aegis.workflow.logs",
+            json!({
+                "execution_id": h.other_workflow_execution.0.to_string(),
+                "tenant_id": other().as_str(),
+            }),
+            403,
+            "TENANT_MISMATCH",
+        ),
+    ] {
+        let told = h
+            .call(&moved, tool, args.clone())
+            .await
+            .unwrap_err()
+            .refusal();
+        assert_eq!((told.http_status, told.code), (status, code), "{told:?}");
+        assert!(told.message.ends_with(&note), "{}", told.message);
+        let plain = h.call(&stayed, tool, args).await.unwrap_err().refusal();
+        assert_eq!((plain.http_status, plain.code), (status, code), "{plain:?}");
+        assert!(!plain.message.contains(&note), "{}", plain.message);
+    }
+}
+
+/// Y3: a tool that answers an `error` instead of a refusal carries the same
+/// sentence as `escalation_note`, but not where the read reached every tenant
+/// (D17), nor on an answer with no error.
+#[tokio::test]
+async fn an_error_answer_under_an_escalation_that_moved_the_key_carries_the_note() {
+    const TEAM: &str = "t-platform";
+    let h = harness().await;
+    let e = h.escalate(AegisRole::Operator).await;
+    let moved = h.escalated_session_of_key_in(&e, Some(TEAM)).await;
+    let stayed = h.escalated_session(&e).await;
+    let run = json!({ "execution_id": h.other_workflow_execution.0.to_string() });
+
+    let told = h
+        .call(&moved, "aegis.workflow.status", run.clone())
+        .await
+        .unwrap();
+    assert!(told["error"].is_string(), "{told}");
+    assert_eq!(
+        told["escalation_note"],
+        crate::domain::operator_escalation::workspace_note(TEAM),
+        "{told}"
+    );
+    let plain = h.call(&stayed, "aegis.workflow.status", run).await.unwrap();
+    assert!(plain["error"].is_string(), "{plain}");
+    assert!(plain.get("escalation_note").is_none(), "{plain}");
+
+    let nowhere = json!({ "execution_id": uuid::Uuid::new_v4().to_string() });
+    let everywhere = h.call(&moved, "aegis.task.status", nowhere).await.unwrap();
+    assert!(everywhere["error"].is_string(), "{everywhere}");
+    assert!(everywhere.get("escalation_note").is_none(), "{everywhere}");
+    let listed = h.call(&moved, "aegis.task.list", json!({})).await.unwrap();
+    assert!(listed.get("escalation_note").is_none(), "{listed}");
 }
 
 #[tokio::test]
@@ -1614,6 +1704,7 @@ async fn key_session(
         session = session.with_operator_escalation(SealOperatorEscalation {
             escalation_id: escalation.id,
             aegis_role: escalation.aegis_role.clone(),
+            left_workspace: None,
         });
     }
     h.sessions.save(session).await.unwrap();

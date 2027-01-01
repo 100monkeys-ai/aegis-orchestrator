@@ -27,7 +27,7 @@ use aegis_orchestrator_core::domain::seal_session::{
 };
 
 use crate::daemon::api_key_identity::{
-    key_hash_prefix, lookup_from_repo, resolve_api_key, ResolvedApiKey,
+    key_hash_prefix, left_workspace, lookup_from_repo, resolve_api_key, ResolvedApiKey,
 };
 use crate::daemon::handlers::mcp_connections::connection_unconfirmed_response;
 use crate::daemon::state::AppState;
@@ -795,9 +795,10 @@ pub(crate) fn key_credential(resolved: &ResolvedApiKey) -> AttestingCredential {
 pub(crate) struct AttestCaller {
     pub(crate) identity: UserIdentity,
     pub(crate) escalation: Option<(OperatorEscalation, String)>,
-    /// For an `aegis_*` key with no stored role and no escalation, the
-    /// workspace stored for it: the session acts there and nowhere else
-    /// (AEGIS ADR-111's entry of 2026-12-07).
+    /// For an `aegis_*` key with no stored role, the workspace stored for it:
+    /// the session acts there and nowhere else (AEGIS ADR-111's entry of
+    /// 2026-12-07), but under an escalation in the key's home tenant, and the
+    /// session then knows what it left (ADR-129 — Updates, Y1 and Y3).
     pub(crate) key_workspace: Option<String>,
 }
 
@@ -905,6 +906,7 @@ where
 {
     if let Some(AttestCaller {
         escalation: Some((escalation, home_tenant)),
+        key_workspace,
         ..
     }) = caller
     {
@@ -945,6 +947,8 @@ where
             escalation: Some(SealOperatorEscalation {
                 escalation_id: escalation.id,
                 aegis_role: escalation.aegis_role.clone(),
+                left_workspace: left_workspace(key_workspace.as_deref(), home_tenant)
+                    .map(str::to_string),
             }),
             // No kind: the key's identity is an operator only for as long
             // as its escalation, which the session carries and re-checks on
@@ -2169,6 +2173,7 @@ mod operator_escalation_attest_tests {
                 escalation: Some(SealOperatorEscalation {
                     escalation_id: e.id,
                     aegis_role: AegisRole::Operator,
+                    left_workspace: None,
                 }),
                 caller_identity_kind: None,
             }
@@ -2319,6 +2324,32 @@ mod operator_escalation_attest_tests {
             },
             escalation: Some((escalation(AegisRole::Operator), home().as_str().to_string())),
             key_workspace: None,
+        }
+    }
+
+    /// ADR-129 — Updates, Y1 and Y3: an escalated key kept in a team attests
+    /// in its owner's own tenant, and its session knows the team it left; one
+    /// kept in its owner's own workspace left nothing.
+    #[tokio::test]
+    async fn an_escalated_keys_session_knows_the_workspace_it_left() {
+        for (kept_in, left) in [
+            ("t-platform".to_string(), Some("t-platform".to_string())),
+            (home().as_str().to_string(), None),
+        ] {
+            let caller = AttestCaller {
+                key_workspace: Some(kept_in),
+                ..escalated_caller()
+            };
+            let binding = attest_binding(
+                no_lookup(),
+                Some(&caller),
+                None,
+                &req("aegis-system-operator"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(binding.tenant_id, home());
+            assert_eq!(binding.escalation.unwrap().left_workspace, left);
         }
     }
 
@@ -2554,6 +2585,7 @@ mod listing_person_tests {
             escalation: escalated.then(|| SealOperatorEscalation {
                 escalation_id: uuid::Uuid::new_v4(),
                 aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Operator,
+                left_workspace: None,
             }),
             caller_identity_kind: None,
         }

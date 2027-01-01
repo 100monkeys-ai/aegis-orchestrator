@@ -7144,6 +7144,7 @@ async fn an_escalated_sessions_context_listing_holds_what_its_call_is_admitted_t
     .with_operator_escalation(crate::domain::seal_session::SealOperatorEscalation {
         escalation_id: escalation.id,
         aegis_role: escalation.aegis_role.clone(),
+        left_workspace: None,
     });
     h.sessions.save(session).await.unwrap();
     let lookup = format!("{CARBON_FORGE}.lookup");

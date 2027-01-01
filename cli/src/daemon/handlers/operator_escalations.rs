@@ -8,7 +8,7 @@
 //! | `GET /v1/admin/operator-escalations` | the same session | 200 `{escalations: [...]}`, the caller's active ones (Update U5) |
 //! | `DELETE /v1/admin/operator-escalations/{id}` | the same session | 200 `{ended_at}` (U5) |
 //! | `POST /v1/admin/operator-escalations/end-for-operator` | the same session, `aegis:admin` | 200 `{ended}` (U6) |
-//! | `POST /v1/operator-escalations` | an `aegis_*` key (D10, D11) | 200 `{aegis_role, expires_at}` (D14) |
+//! | `POST /v1/operator-escalations` | an `aegis_*` key (D10, D11) | 200 `{aegis_role, expires_at, workspace}` (D14), and a `message` for a key kept in another workspace (Updates, Y2) |
 //! | `DELETE /v1/operator-escalations/current` | the escalated key | 200 `{ended_at}` (U5) |
 //!
 //! "The operator web interface's session" is exactly what D13 admits: an
@@ -40,7 +40,7 @@ use aegis_orchestrator_core::application::operator_escalation_service::{
 };
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::operator_escalation::{
-    EscalationEndReason, OperatorEscalation, MINTING_CLIENT_ID,
+    workspace_note, EscalationEndReason, OperatorEscalation, MINTING_CLIENT_ID,
 };
 use aegis_orchestrator_core::presentation::keycloak_auth::TokenClaims;
 use axum::extract::{Extension, Path, State};
@@ -51,7 +51,9 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::daemon::api_key_identity::{resolve_api_key, ApiKeyLookup, ResolvedApiKey};
+use crate::daemon::api_key_identity::{
+    left_workspace, resolve_api_key, ApiKeyLookup, ResolvedApiKey,
+};
 
 /// State of the operator escalation sub-router.
 #[derive(Clone)]
@@ -428,14 +430,17 @@ async fn redeem_handler(
         has_stored_role: key.has_stored_role,
     };
     match service.redeem(&redeeming, code).await {
-        Ok(e) => (
-            StatusCode::OK,
-            Json(json!({
+        Ok(e) => {
+            let mut answer = json!({
                 "aegis_role": e.aegis_role.as_claim_str(),
                 "expires_at": e.expires_at,
-            })),
-        )
-            .into_response(),
+                "workspace": key.home_tenant,
+            });
+            if let Some(left) = left_workspace(key.workspace.as_deref(), &key.home_tenant) {
+                answer["message"] = json!(workspace_note(left));
+            }
+            (StatusCode::OK, Json(answer)).into_response()
+        }
         Err(OperatorEscalationError::InvalidCode) => refuse(
             StatusCode::BAD_REQUEST,
             "invalid_code",
@@ -492,6 +497,7 @@ mod tests {
         audit_action, OperatorRecord, OperatorRoleLookup, RoleLookupError,
     };
     use aegis_orchestrator_core::domain::tenant::TenantId;
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_api_key::ApiKeyRow;
     use aegis_orchestrator_core::infrastructure::repositories::postgres_operator_escalation::InMemoryOperatorEscalationRepository;
     use reqwest::Method;
 
@@ -509,6 +515,9 @@ mod tests {
     const SECOND_KEY: &str = "aegis_operator-second-key";
     const OTHER_KEY: &str = "aegis_other-user-key";
     const ROLE_KEY: &str = "aegis_role-bearing-key";
+    /// The operator's key kept in a team's workspace.
+    const TEAM_KEY: &str = "aegis_operator-team-key";
+    const TEAM: &str = "t-platform";
 
     /// The operator's federated record holds `aegis:operator` (ADR-129 —
     /// Updates, V9's stub).
@@ -565,6 +574,10 @@ mod tests {
             rows: vec![
                 operator_key,
                 key_row(SECOND_KEY, CONSUMER_SUB, &tenant_of(CONSUMER_SUB), None),
+                ApiKeyRow {
+                    workspace_tenant_id: TEAM.to_string(),
+                    ..key_row(TEAM_KEY, CONSUMER_SUB, &tenant_of(CONSUMER_SUB), None)
+                },
                 key_row(OTHER_KEY, OTHER_SUB, &tenant_of(OTHER_SUB), None),
                 // Created from the operator identity: user_id is the system
                 // sub, the role stored (D10).
@@ -700,6 +713,27 @@ mod tests {
             serde_json::from_value(body["expires_at"].clone()).unwrap();
         let in_seconds = (expires - chrono::Utc::now()).num_seconds();
         assert!((1790..=1800).contains(&in_seconds), "{in_seconds}");
+    }
+
+    /// ADR-129 — Updates, Y2: the redemption names the workspace the key now
+    /// acts in, its owner's own, and tells a key kept elsewhere what it left
+    /// and how to work there again, also when the key is escalated anew.
+    #[tokio::test]
+    async fn redeem_says_which_workspace_the_key_acts_in() {
+        let h = harness().await;
+        for _ in 0..2 {
+            let code = minted_code(&h).await;
+            let (status, body) = redeem(&h, TEAM_KEY, &code).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["workspace"], tenant_of(CONSUMER_SUB), "{body}");
+            assert_eq!(body["message"], workspace_note(TEAM), "{body}");
+        }
+
+        let code = minted_code(&h).await;
+        let (status, body) = redeem(&h, OPERATOR_KEY, &code).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["workspace"], tenant_of(CONSUMER_SUB), "{body}");
+        assert!(body.get("message").is_none(), "{body}");
     }
 
     #[tokio::test]

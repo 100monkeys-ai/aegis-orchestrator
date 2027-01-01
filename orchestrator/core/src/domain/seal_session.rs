@@ -100,6 +100,10 @@ pub enum SessionStatus {
 pub struct SealOperatorEscalation {
     pub escalation_id: uuid::Uuid,
     pub aegis_role: crate::domain::iam::AegisRole,
+    /// The workspace the key is kept in, when it is not the home tenant the
+    /// session acts in: what the escalation moved the key out of (ADR-129 —
+    /// Updates, Y3).
+    pub left_workspace: Option<String>,
 }
 
 /// Errors that can occur when evaluating an SEAL envelope against a session.
@@ -571,6 +575,23 @@ impl SealSessionError {
             answer,
             shown: Box::new(self),
         }
+    }
+
+    /// This refusal with `note` after its own sentence, when it says that a
+    /// thing was not found or is another tenant's; any other is unchanged.
+    /// Its status, code and `needs` stay, and so does what the log sees.
+    pub fn noting_workspace(self, note: &str) -> Self {
+        let refusal = self.refusal();
+        let message = format!("{}. {note}", refusal.message.trim_end_matches('.'));
+        let answer = match refusal.code {
+            "NOT_FOUND" => CallerAnswer::NotFound(message),
+            "TENANT_MISMATCH" => CallerAnswer::TenantMismatch(message),
+            _ => return self,
+        };
+        self.answered(match refusal.needs {
+            Some(needs) => answer.needing(needs),
+            None => answer,
+        })
     }
 
     /// The refusal of a call whose security context could not be looked up. A

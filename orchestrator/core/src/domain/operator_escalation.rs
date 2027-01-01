@@ -153,6 +153,18 @@ impl OperatorEscalation {
     }
 }
 
+/// What a key kept in the workspace `left` is told while it is escalated: it
+/// acts in its owner's own workspace, whatever workspace is stored for it, and
+/// how it works in `left` again (ADR-129 — Updates, Y2 and Y3).
+pub fn workspace_note(left: &str) -> String {
+    format!(
+        "This key holds an operator escalation, so it acts in its owner's personal workspace \
+         and not in '{left}', the workspace it is kept in. To work in '{left}' again, end the \
+         escalation (zaru.operator.release, or End now on Zaru Web's operator page) or wait \
+         until it expires."
+    )
+}
+
 /// One `admin_audit_log` row (ADR-129 D18; ADR-073 §11).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdminAuditEntry {

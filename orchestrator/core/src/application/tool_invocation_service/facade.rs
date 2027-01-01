@@ -1613,6 +1613,19 @@ impl ToolInvocationService {
             }
         }
 
+        // 6b. ADR-129 — Updates, Y3: what an escalated key kept in another
+        // workspace is told beside a refusal the move can cause. A read that
+        // reaches every tenant (D17) looked there too.
+        let workspace_note = session
+            .operator_escalation
+            .as_ref()
+            .and_then(|e| e.left_workspace.as_deref())
+            .filter(|_| {
+                !(Self::reads_every_tenant(&args, &tenant_scope)
+                    && Self::escalated_read_reaches_every_tenant(&tool_name, &args))
+            })
+            .map(crate::domain::operator_escalation::workspace_note);
+
         // 7. Delegate to unified dispatch core (iteration_number=0, empty audit history for SEAL path).
         let result = self
             .dispatch_tool_core(
@@ -1633,12 +1646,20 @@ impl ToolInvocationService {
             .await;
         self.settle_secret_hold(&tenant_id, secret_hold, &result)
             .await;
-        let result = result?;
+        let result = match &workspace_note {
+            Some(note) => result.map_err(|e| e.noting_workspace(note))?,
+            None => result?,
+        };
 
         // 5. Map ToolInvocationResult to Value for SEAL return type.
         match result {
             ToolInvocationResult::Direct(mut value) => {
                 if let Some(answer) = value.as_object_mut() {
+                    if let Some(note) =
+                        workspace_note.filter(|_| answer.get("error").is_some_and(Value::is_string))
+                    {
+                        answer.insert("escalation_note".to_string(), Value::String(note));
+                    }
                     // Zaru ADR-0069 D4: the binding the call used, by its
                     // context name.
                     if let Some((field, name)) = named {
