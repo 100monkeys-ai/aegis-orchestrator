@@ -339,21 +339,13 @@ pub(crate) async fn create_git_repo(
         note: body.note,
     };
 
-    let binding = svc
-        .create_binding(cmd)
+    // The clone goes on in a task of its own — the HTTP response returns
+    // immediately with the Pending binding. Errors are surfaced to the
+    // client by polling GET /v1/storage/git/:id.
+    let (binding, _clone) = svc
+        .create_and_clone(cmd)
         .await
         .map_err(git_repo_error_response)?;
-
-    // Spawn background clone — the HTTP response returns immediately
-    // with the Pending binding. Errors are surfaced to the client by
-    // polling GET /v1/storage/git/:id.
-    let svc_bg = svc.clone();
-    let binding_id = binding.id;
-    tokio::spawn(async move {
-        if let Err(e) = svc_bg.clone_repo(&binding_id).await {
-            tracing::warn!(%binding_id, error = %e, "background clone failed");
-        }
-    });
 
     Ok((StatusCode::CREATED, Json(redacted_binding(&binding))))
 }

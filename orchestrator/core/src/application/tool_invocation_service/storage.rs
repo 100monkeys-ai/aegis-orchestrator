@@ -661,19 +661,11 @@ impl ToolInvocationService {
                 .map(str::to_string),
         };
 
-        let binding = svc
-            .create_binding(cmd)
+        // The clone goes on in a task of its own.
+        let (binding, _clone) = svc
+            .create_and_clone(cmd)
             .await
             .map_err(IntoRefusal::into_refusal)?;
-
-        // Spawn background clone
-        let svc_bg = svc.clone();
-        let binding_id = binding.id;
-        tokio::spawn(async move {
-            if let Err(e) = svc_bg.clone_repo(&binding_id).await {
-                tracing::warn!(%binding_id, error = %e, "background clone failed");
-            }
-        });
 
         ok_direct(redacted_binding(&binding))
     }

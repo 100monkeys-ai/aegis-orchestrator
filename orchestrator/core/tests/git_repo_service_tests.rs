@@ -45,7 +45,9 @@ use aegis_orchestrator_core::domain::git_repo::{
 use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::repository::{RepositoryError, VolumeRepository};
 use aegis_orchestrator_core::domain::runtime::InstanceId;
-use aegis_orchestrator_core::domain::secrets::{SecretPath, SecretStore, SensitiveString};
+use aegis_orchestrator_core::domain::secrets::{
+    DomainDynamicSecret, SecretPath, SecretStore, SecretsError, SensitiveString,
+};
 use aegis_orchestrator_core::domain::shared_kernel::{TenantId, VolumeId};
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, Team, TeamId, TeamRepository, TeamSlug, TeamStatus,
@@ -62,9 +64,21 @@ use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, T
 // In-memory GitRepoBindingRepository
 // ===========================================================================
 
+/// What becomes of a binding that is saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Save {
+    #[default]
+    Kept,
+    /// It is not stored, and the save errs.
+    Refused,
+    /// It is stored, and the save errs all the same.
+    AnswerLost,
+}
+
 #[derive(Default)]
 struct InMemoryGitRepoBindingRepository {
     bindings: RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
+    saving: Mutex<Save>,
     /// Whether a look-up by a webhook's secret fails.
     lookup_fails: std::sync::atomic::AtomicBool,
     /// While set, a delete errs and the binding stays.
@@ -74,8 +88,16 @@ struct InMemoryGitRepoBindingRepository {
 #[async_trait]
 impl GitRepoBindingRepository for InMemoryGitRepoBindingRepository {
     async fn save(&self, binding: &GitRepoBinding) -> Result<(), RepositoryError> {
-        let mut map = self.bindings.write().unwrap();
-        map.insert(binding.id, binding.clone());
+        let saving = *self.saving.lock().unwrap();
+        if saving != Save::Refused {
+            let mut map = self.bindings.write().unwrap();
+            map.insert(binding.id, binding.clone());
+        }
+        if saving != Save::Kept {
+            return Err(RepositoryError::Database(
+                "the repository store is down".to_string(),
+            ));
+        }
         Ok(())
     }
     async fn find_by_id(
@@ -391,7 +413,7 @@ fn build_fixture() -> Fixture {
 /// reader, the secret store the service reads credentials from and the
 /// reader of a person's tier a webhook consults.
 fn build_fixture_with(
-    store: Arc<TestSecretStore>,
+    store: Arc<dyn SecretStore>,
     credentials: Option<Arc<Bindings>>,
     tokens: Option<Arc<dyn OAuthAccessTokens>>,
     tiers: Option<Arc<dyn PersonTiers>>,
@@ -402,7 +424,7 @@ fn build_fixture_with(
 /// [`build_fixture_with`], and the stores of teams and of their members the
 /// service reads before it uses a repository in a team's workspace.
 fn build_fixture_with_teams(
-    store: Arc<TestSecretStore>,
+    store: Arc<dyn SecretStore>,
     credentials: Option<Arc<Bindings>>,
     tokens: Option<Arc<dyn OAuthAccessTokens>>,
     tiers: Option<Arc<dyn PersonTiers>>,
@@ -548,6 +570,139 @@ async fn create_binding_rejects_over_tier_limit() {
         matches!(second, Err(GitRepoError::TierLimitExceeded { max: 1 })),
         "got {second:?}"
     );
+}
+
+/// A secret store that encrypts nothing while it is `sealed`.
+#[derive(Default)]
+struct SealableStore {
+    store: TestSecretStore,
+    sealed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SecretStore for SealableStore {
+    async fn read(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<HashMap<String, SensitiveString>, SecretsError> {
+        self.store.read(engine, path).await
+    }
+    async fn write(
+        &self,
+        engine: &str,
+        path: &str,
+        secret: HashMap<String, SensitiveString>,
+    ) -> Result<(), SecretsError> {
+        self.store.write(engine, path, secret).await
+    }
+    async fn generate_dynamic(
+        &self,
+        engine: &str,
+        role: &str,
+    ) -> Result<DomainDynamicSecret, SecretsError> {
+        self.store.generate_dynamic(engine, role).await
+    }
+    async fn renew_lease(
+        &self,
+        lease_id: &str,
+        increment: std::time::Duration,
+    ) -> Result<std::time::Duration, SecretsError> {
+        self.store.renew_lease(lease_id, increment).await
+    }
+    async fn revoke_lease(&self, lease_id: &str) -> Result<(), SecretsError> {
+        self.store.revoke_lease(lease_id).await
+    }
+    async fn transit_sign(&self, key: &str, data: &[u8]) -> Result<String, SecretsError> {
+        self.store.transit_sign(key, data).await
+    }
+    async fn transit_verify(
+        &self,
+        key: &str,
+        data: &[u8],
+        signature: &str,
+    ) -> Result<bool, SecretsError> {
+        self.store.transit_verify(key, data, signature).await
+    }
+    async fn transit_encrypt(&self, key: &str, plaintext: &[u8]) -> Result<String, SecretsError> {
+        if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SecretsError::TransitError("the vault is sealed".into()));
+        }
+        self.store.transit_encrypt(key, plaintext).await
+    }
+    async fn transit_decrypt(&self, key: &str, ciphertext: &str) -> Result<Vec<u8>, SecretsError> {
+        self.store.transit_decrypt(key, ciphertext).await
+    }
+}
+
+/// How many volumes `user-1` has, and how many bindings are stored.
+async fn volumes_and_bindings(fx: &Fixture) -> (usize, usize) {
+    let volumes = fx
+        .volume_repo
+        .find_by_owner(&TenantId::consumer(), "user-1")
+        .await
+        .unwrap();
+    (volumes.len(), fx.bindings.bindings.read().unwrap().len())
+}
+
+/// A binding that cannot be stored leaves neither the volume made for it nor,
+/// when only the store's answer was lost, itself: the same request sent again
+/// works.
+#[tokio::test]
+async fn a_binding_that_is_not_stored_leaves_no_volume() {
+    for saving in [Save::Refused, Save::AnswerLost] {
+        let fx = build_fixture();
+        let cmd = CreateGitRepoCommand::new(
+            TenantId::consumer(),
+            "user-1",
+            ZaruTier::Pro,
+            "https://git.example.invalid/o/r.git",
+            "hello",
+        );
+        *fx.bindings.saving.lock().unwrap() = saving;
+        let refused = fx.service.create_binding(cmd.clone()).await;
+        assert!(
+            matches!(refused, Err(GitRepoError::Repository(_))),
+            "{saving:?}: {refused:?}"
+        );
+        assert_eq!(volumes_and_bindings(&fx).await, (0, 0), "{saving:?}");
+
+        *fx.bindings.saving.lock().unwrap() = Save::Kept;
+        let again = fx.service.create_binding(cmd).await;
+        assert!(again.is_ok(), "{saving:?}, again: {again:?}");
+        assert_eq!(volumes_and_bindings(&fx).await, (1, 1), "{saving:?}, again");
+    }
+}
+
+/// A binding whose webhook secret cannot be encrypted leaves no volume: the
+/// same request sent again works.
+#[tokio::test]
+async fn a_binding_whose_webhook_secret_is_not_encrypted_leaves_no_volume() {
+    let store = Arc::new(SealableStore::default());
+    let fx = build_fixture_with(store.clone(), None, None, None);
+    let mut cmd = CreateGitRepoCommand::new(
+        TenantId::consumer(),
+        "user-1",
+        ZaruTier::Pro,
+        "https://git.example.invalid/o/r.git",
+        "hooked",
+    );
+    cmd.auto_refresh = true;
+    store
+        .sealed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = fx.service.create_binding(cmd.clone()).await;
+    assert!(
+        matches!(refused, Err(GitRepoError::SecretResolutionFailed(_))),
+        "{refused:?}"
+    );
+    assert_eq!(volumes_and_bindings(&fx).await, (0, 0));
+
+    store
+        .sealed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = fx.service.create_binding(cmd).await;
+    assert!(again.is_ok(), "again: {again:?}");
 }
 
 /// Free has no webhook refresh and no sparse checkout (ADR-081 SD6, DEC-81

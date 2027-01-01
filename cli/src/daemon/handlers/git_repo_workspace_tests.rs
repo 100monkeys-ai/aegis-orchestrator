@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use axum::extract::{Extension, State};
+use axum::Json;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -25,7 +27,7 @@ use aegis_orchestrator_core::application::volume_manager::VolumeService;
 use aegis_orchestrator_core::domain::events::StorageEvent;
 use aegis_orchestrator_core::domain::fsal::{AegisFSAL, EventPublisher};
 use aegis_orchestrator_core::domain::git_repo::{
-    GitRepoBinding, GitRepoBindingId, GitRepoBindingRepository,
+    GitRepoBinding, GitRepoBindingId, GitRepoBindingRepository, GitRepoStatus,
 };
 use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::repository::{RepositoryError, VolumeRepository};
@@ -43,8 +45,9 @@ use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::repositories::InMemoryVolumeRepository;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
+use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
-use super::{git_repos_router, GitReposState};
+use super::{create_git_repo, git_repos_router, GitReposState};
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, serve_with_teams, Memberships, Teams,
 };
@@ -54,10 +57,20 @@ const SECOND_MEMBER: &str = "6c1d0000-second-member";
 const OUTSIDER: &str = "7b3f0000-not-a-member";
 const SCOPES: &str = "volume:read volume:write";
 
+/// How a binding is saved: once `turn` is free, and not when `refused`.
+#[derive(Default)]
+struct Saving {
+    /// Told of each save as it is asked for.
+    asked: tokio::sync::Notify,
+    turn: tokio::sync::Mutex<()>,
+    refused: std::sync::atomic::AtomicBool,
+}
+
 /// The bindings, in memory, and the volumes that say whose each one is.
 struct Bindings(
     RwLock<HashMap<GitRepoBindingId, GitRepoBinding>>,
     Arc<InMemoryVolumeRepository>,
+    Saving,
 );
 
 impl Bindings {
@@ -75,6 +88,11 @@ impl Bindings {
 #[async_trait]
 impl GitRepoBindingRepository for Bindings {
     async fn save(&self, binding: &GitRepoBinding) -> Result<(), RepositoryError> {
+        self.2.asked.notify_one();
+        let _turn = self.2.turn.lock().await;
+        if self.2.refused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError::Database("not reachable".to_string()));
+        }
         self.0.write().unwrap().insert(binding.id, binding.clone());
         Ok(())
     }
@@ -271,7 +289,7 @@ async fn serve_repositories() -> Served {
         Arc::new(Unpublished),
     ));
     let clone_executor = Arc::new(GitCloneExecutor::new(secrets.clone(), fsal, None));
-    let bindings = Arc::new(Bindings(RwLock::default(), volumes));
+    let bindings = Arc::new(Bindings(RwLock::default(), volumes, Saving::default()));
     let team =
         Team::provision("Platform".into(), MEMBER.into(), TenantTier::Business).expect("a team");
     let teams: Arc<dyn TeamRepository> = Arc::new(Teams(vec![team.clone()]));
@@ -455,6 +473,78 @@ async fn a_repository_is_added_to_the_workspace_the_request_names() {
         if answer["git_ref"] != json!({ "DefaultBranch": {} }) {
             failures.push(format!(
                 "naming {named:?}: expected the default branch, got {answer}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A request whose caller goes away while its repository is being stored is
+/// carried to its end: the repository is stored and its clone begun, or, when
+/// it cannot be stored, the volume made for it is deleted.
+#[tokio::test]
+async fn a_request_that_is_cut_off_is_carried_to_its_end() {
+    let own = TenantId::for_consumer_user(MEMBER).unwrap();
+    let mut failures = Vec::new();
+    for refused in [false, true] {
+        let served = serve_repositories().await;
+        let saving = &served.bindings.2;
+        saving
+            .refused
+            .store(refused, std::sync::atomic::Ordering::SeqCst);
+        let turn = saving.turn.lock().await;
+        let state = GitReposState {
+            service: Some(served.service.clone()),
+        };
+        let body = serde_json::from_value(json!({
+            "repo_url": "https://git.example.invalid/o/r.git",
+            "label": "added",
+        }))
+        .expect("a request's body");
+        let request = tokio::spawn(async move {
+            create_git_repo(
+                State(state),
+                ScopeGuard(vec!["volume:write".to_string()]),
+                Some(Extension(consumer(MEMBER))),
+                None,
+                Json(body),
+            )
+            .await
+            .is_ok()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), saving.asked.notified())
+            .await
+            .expect("the repository is being stored");
+        // What a server does with a request whose client is gone.
+        request.abort();
+        assert!(request.await.is_err(), "the request is cut off");
+        drop(turn);
+
+        let mut left = (0, Vec::new());
+        let mut ended = false;
+        for _ in 0..100 {
+            let volumes = served.bindings.1.find_by_owner(&own, MEMBER).await.unwrap();
+            let stored: Vec<GitRepoStatus> = served
+                .bindings
+                .in_tenant(&own)
+                .into_iter()
+                .map(|b| b.status)
+                .collect();
+            ended = if refused {
+                volumes.is_empty() && stored.is_empty()
+            } else {
+                volumes.len() == 1 && stored.len() == 1 && stored[0] != GitRepoStatus::Pending
+            };
+            left = (volumes.len(), stored);
+            if ended {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if !ended {
+            failures.push(format!(
+                "refused: {refused}: {} volumes and the repositories {:?} are left",
+                left.0, left.1
             ));
         }
     }

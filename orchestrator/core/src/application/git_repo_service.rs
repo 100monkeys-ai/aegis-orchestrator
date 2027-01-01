@@ -12,6 +12,7 @@
 //! | Method | Status |
 //! |---|---|
 //! | [`GitRepoService::create_binding`] | A2 — implemented |
+//! | [`GitRepoService::create_and_clone`] | A2 — implemented (`create_binding`, and its clone begun) |
 //! | [`GitRepoService::clone_repo`] | A2/A3 — implemented (HostPath + EphemeralCli) |
 //! | [`GitRepoService::list_bindings`] | A2 — implemented |
 //! | [`GitRepoService::get_binding`] | A2 — implemented |
@@ -59,6 +60,7 @@ use crate::application::git_clone_executor::{
 use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
 use crate::application::person_tier::PersonTiers;
+use crate::application::stimulus_router::to_its_end;
 use crate::application::user_volume_service::{
     clone_volume_size_for_tier, UserVolumeError, UserVolumeService, CLONE_VOLUME_NAME_PREFIX,
 };
@@ -627,11 +629,7 @@ impl GitRepoService {
     /// HTTP client after 120 s was dropped mid-step, its binding left
     /// `Refreshing` and its step's container running).
     async fn refresh_in_own_task(&self, binding: GitRepoBinding) -> Result<(), GitRepoError> {
-        let Some(this) = self.this.upgrade() else {
-            return Err(GitRepoError::Internal(
-                "the git repository service was not shared".to_string(),
-            ));
-        };
+        let this = self.itself()?;
         tokio::spawn(async move {
             let mut binding = binding;
             this.do_refresh(&mut binding, false).await
@@ -647,6 +645,13 @@ impl GitRepoService {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             ..self
+        })
+    }
+
+    /// The handle [`Self::shared`] gave the service.
+    fn itself(&self) -> Result<Arc<Self>, GitRepoError> {
+        self.this.upgrade().ok_or_else(|| {
+            GitRepoError::Internal("the git repository service was not shared".to_string())
         })
     }
 
@@ -735,10 +740,12 @@ impl GitRepoService {
     // -----------------------------------------------------------------------
 
     /// Validate the command, enforce tier limits, provision a persistent
-    /// volume, and persist a new binding in [`GitRepoStatus::Pending`].
+    /// volume, and persist a new binding in [`GitRepoStatus::Pending`]. A
+    /// binding that is not stored leaves no volume that was made for it.
     ///
-    /// The caller is responsible for scheduling the background clone
-    /// task (e.g. via `tokio::spawn(service.clone_repo(id))`).
+    /// Nothing clones the binding yet, and a caller that stops waiting drops
+    /// this where it stands: a request goes through
+    /// [`Self::create_and_clone`].
     #[instrument(skip(self, cmd), fields(owner = %cmd.owner, repo_url = %cmd.repo_url.redacted()))]
     pub async fn create_binding(
         &self,
@@ -810,6 +817,64 @@ impl GitRepoService {
             })
             .await?;
 
+        let mut binding = match self.save_new_binding(&cmd, &volume, ssh_host_keys).await {
+            Ok(binding) => binding,
+            Err(e) => {
+                self.discard_volume_made_for(&volume, &cmd.owner).await;
+                return Err(e);
+            }
+        };
+        self.drain_and_publish(&mut binding);
+        info!(binding_id = %binding.id, volume_id = %volume.id, "git repo binding created");
+        Ok(binding)
+    }
+
+    /// [`Self::create_binding`], and begin the binding's clone in a task of
+    /// its own, which logs a clone that fails. Once asked for, both are
+    /// carried to their end, also when the caller stops waiting: a request
+    /// dropped between the two would leave a volume without a binding, or a
+    /// binding that nothing clones.
+    pub async fn create_and_clone(
+        self: &Arc<Self>,
+        cmd: CreateGitRepoCommand,
+    ) -> Result<(GitRepoBinding, CloneTask), GitRepoError> {
+        let service = self.clone();
+        to_its_end(async move {
+            let binding = service.create_binding(cmd).await?;
+            let binding_id = binding.id;
+            let clone = tokio::spawn(async move {
+                let cloned = service.clone_repo(&binding_id).await;
+                if let Err(error) = &cloned {
+                    warn!(%binding_id, %error, "background clone failed");
+                }
+                cloned
+            });
+            Ok((binding, clone))
+        })
+        .await
+    }
+
+    /// Delete the volume that was made for a binding that was then not
+    /// stored, so that it neither counts against `owner`'s quota nor holds its
+    /// name. A failure is logged: the caller is told why the binding was not
+    /// stored.
+    async fn discard_volume_made_for(&self, volume: &Volume, owner: &str) {
+        if let Err(error) = self.volume_service.delete_volume(&volume.id, owner).await {
+            error!(
+                volume_id = %volume.id,
+                %error,
+                "the volume of a repository that was not stored is left behind"
+            );
+        }
+    }
+
+    /// Build the binding `cmd` asks for on its `volume`, and store it.
+    async fn save_new_binding(
+        &self,
+        cmd: &CreateGitRepoCommand,
+        volume: &Volume,
+        ssh_host_keys: Vec<SshHostKey>,
+    ) -> Result<GitRepoBinding, GitRepoError> {
         // Generate a webhook secret whenever auto_refresh is requested.
         // The secret doubles as the `X-Aegis-Webhook-Secret` header value
         // routing the inbound event to its binding and as the HMAC key
@@ -871,9 +936,18 @@ impl GitRepoService {
         .with_shallow(cmd.shallow);
         binding.note = crate::domain::git_repo::checked_note(cmd.note.as_deref());
 
-        self.repo.save(&binding).await?;
-        self.drain_and_publish(&mut binding);
-        info!(binding_id = %binding.id, volume_id = %volume.id, "git repo binding created");
+        if let Err(e) = self.repo.save(&binding).await {
+            // A save whose answer was lost may have stored the binding, which
+            // would then be left without its volume.
+            if let Err(error) = self.repo.delete(&binding.id).await {
+                warn!(
+                    binding_id = %binding.id,
+                    %error,
+                    "a repository that was not stored could not be cleared"
+                );
+            }
+            return Err(e.into());
+        }
         Ok(binding)
     }
 
@@ -1310,8 +1384,9 @@ impl GitRepoService {
         cmd.credential_binding_id = Some(credential);
         cmd.git_ref = wanted_ref.unwrap_or_default();
         cmd.shallow = !by_url.full_history;
-        let binding = self.create_binding(cmd).await.map_err(refusal_of)?;
-        clones.push((binding.id, self.clone_in_own_task(binding.id)?));
+        let this = self.itself().map_err(refusal_of)?;
+        let (binding, clone) = this.create_and_clone(cmd).await.map_err(refusal_of)?;
+        clones.push((binding.id, clone));
         info!(binding_id = %binding.id, "a binding was made for a repository a run named by its URL");
         Ok(entry(binding.id))
     }
@@ -1321,11 +1396,7 @@ impl GitRepoService {
     /// fails leaves it `Failed` with the clone's own sentence (`clone_repo`
     /// records it).
     fn clone_in_own_task(&self, id: GitRepoBindingId) -> Result<CloneTask, RunRepositoryError> {
-        let Some(this) = self.this.upgrade() else {
-            return Err(refusal_of(GitRepoError::Internal(
-                "the git repository service was not shared".to_string(),
-            )));
-        };
+        let this = self.itself().map_err(refusal_of)?;
         Ok(tokio::spawn(async move { this.clone_repo(&id).await }))
     }
 
@@ -3425,7 +3496,7 @@ pub trait RunRepositories: Send + Sync {
 }
 
 /// A clone that runs in a task of its own.
-type CloneTask = tokio::task::JoinHandle<Result<(), GitRepoError>>;
+pub type CloneTask = tokio::task::JoinHandle<Result<(), GitRepoError>>;
 
 /// The clones begun for one run, each with its binding.
 type CloneTasks = Vec<(GitRepoBindingId, CloneTask)>;
