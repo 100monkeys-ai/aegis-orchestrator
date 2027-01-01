@@ -35,7 +35,8 @@ use crate::domain::git_repo::RunRepository;
 use crate::domain::iam::UserIdentity;
 use crate::domain::proposed_run::{carries_lane_code, is_proposed, HeldRun};
 use crate::domain::rate_limit::{
-    RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
+    RateLimitEnforcer, RateLimitExceeded, RateLimitPolicy, RateLimitPolicyResolver,
+    RateLimitResourceType, RateLimitScope,
 };
 use crate::domain::repository::{ArchivedTarget, WorkflowExecutionRepository, WorkflowRepository};
 use crate::domain::run_start::{RunStarts, StartPhase};
@@ -215,10 +216,8 @@ pub struct StandardStartWorkflowExecutionUseCase {
     execution_repository: Arc<dyn WorkflowExecutionRepository>,
     workflow_engine: Arc<tokio::sync::RwLock<Option<Arc<dyn WorkflowEnginePort>>>>,
     event_bus: Arc<EventBus>,
-    /// Optional rate limit enforcer for checking workflow execution quotas (ADR-072).
-    rate_limit_enforcer: Option<Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>>,
-    /// Optional rate limit policy resolver (ADR-072).
-    rate_limit_resolver: Option<Arc<dyn crate::domain::rate_limit::RateLimitPolicyResolver>>,
+    /// What each run is charged through (ADR-072); unset, no run is counted.
+    run_charges: Option<RunCharges>,
     /// Where a workflow run's repositories are prepared (AEGIS ADR-136 G3
     /// to G5). Set once at the composition root via `set_repositories()`;
     /// unset, a start that names repositories is refused.
@@ -445,8 +444,7 @@ impl StandardStartWorkflowExecutionUseCase {
             execution_repository,
             workflow_engine,
             event_bus,
-            rate_limit_enforcer: None,
-            rate_limit_resolver: None,
+            run_charges: None,
             run_repositories: std::sync::OnceLock::new(),
             run_profiles: std::sync::OnceLock::new(),
             run_trees: std::sync::OnceLock::new(),
@@ -1307,8 +1305,7 @@ impl StandardStartWorkflowExecutionUseCase {
         enforcer: Arc<dyn crate::domain::rate_limit::RateLimitEnforcer>,
         resolver: Arc<dyn crate::domain::rate_limit::RateLimitPolicyResolver>,
     ) -> Self {
-        self.rate_limit_enforcer = Some(enforcer);
-        self.rate_limit_resolver = Some(resolver);
+        self.run_charges = Some(RunCharges::new(enforcer, resolver));
         self
     }
 
@@ -1428,9 +1425,14 @@ impl StandardStartWorkflowExecutionUseCase {
         // Step 0: Rate limit check (ADR-072): the run is charged before it
         // starts, so starts at the same moment cannot pass the limit, and
         // the charge is given back when no run starts (zaru ITEM-1895).
-        let mut charge = self
-            .charge_start(tenant_id, &request.workflow_id, identity)
-            .await?;
+        let mut charge = match &self.run_charges {
+            Some(charges) => {
+                charges
+                    .charge(tenant_id, &request.workflow_id, identity)
+                    .await?
+            }
+            None => StartCharge::default(),
+        };
         let started = self
             .start_charged(
                 tenant_id,
@@ -1519,27 +1521,36 @@ impl Drop for StartCharge {
     }
 }
 
-impl StandardStartWorkflowExecutionUseCase {
+/// What a workflow run is charged through (ADR-072): one that a person, a
+/// schedule, a webhook or a tool call starts, and one that a run starts (AEGIS
+/// ADR-065), all by the same rule.
+#[derive(Clone)]
+pub struct RunCharges {
+    enforcer: Arc<dyn RateLimitEnforcer>,
+    resolver: Arc<dyn RateLimitPolicyResolver>,
+}
+
+impl RunCharges {
+    pub fn new(
+        enforcer: Arc<dyn RateLimitEnforcer>,
+        resolver: Arc<dyn RateLimitPolicyResolver>,
+    ) -> Self {
+        Self { enforcer, resolver }
+    }
+
     /// Charge one run to `tenant_id`, then to the person starting it, or
     /// refuse it with the limit that is used up (ADR-072 §9), or as unchecked
     /// when a policy does not resolve or the counter store fails
     /// (aegis-architecture ITEM-297). A refusal by the second gives the
     /// first back.
-    async fn charge_start(
+    pub(crate) async fn charge(
         &self,
         tenant_id: &TenantId,
         workflow_id: &str,
         identity: Option<&UserIdentity>,
     ) -> Result<StartCharge> {
-        let (Some(enforcer), Some(resolver)) =
-            (&self.rate_limit_enforcer, &self.rate_limit_resolver)
-        else {
-            return Ok(StartCharge::default());
-        };
-        let mut charge = StartCharge {
-            enforcer: Some(enforcer.clone()),
-            charges: Vec::new(),
-        };
+        let Self { enforcer, resolver } = self;
+        let mut charge = StartCharge::through(enforcer);
 
         // The tenant scope's identity: the resolver holds a tenant user to
         // the tier `tenant_id` is held to (its quotas' tier), so a Free
@@ -1561,9 +1572,9 @@ impl StandardStartWorkflowExecutionUseCase {
             &tenant_identity,
         )];
         // ADR-072: dual-scope — the user scope is charged to the person who
-        // starts the run; a service account (the Temporal worker starting a
-        // child workflow) is never charged, the tenant scope above charging
-        // the run at its tenant's tier (aegis-architecture W95).
+        // starts the run, or who started the run that starts it; a service
+        // account is never charged, the tenant scope above charging the run
+        // at its tenant's tier (aegis-architecture W95).
         if let Some(person) = identity.filter(|id| {
             !matches!(
                 id.identity_kind,
@@ -1632,7 +1643,9 @@ impl StandardStartWorkflowExecutionUseCase {
         }
         Ok(charge)
     }
+}
 
+impl StandardStartWorkflowExecutionUseCase {
     /// Start the run `charge` was made for, keeping the charge once the
     /// workflow engine has it. A start under `claim`'s key that was taken
     /// over starts nothing, so its charge is given back.

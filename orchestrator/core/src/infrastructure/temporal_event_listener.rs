@@ -60,6 +60,7 @@ use crate::application::complete_workflow_execution::{
     StandardCompleteWorkflowExecutionUseCase,
 };
 use crate::application::ended_runs::{EngineClose, EngineEnd};
+use crate::application::start_workflow_execution::RunCharges;
 use crate::application::subworkflow_runs::{SubworkflowRefused, SubworkflowRuns};
 use crate::domain::events::{ContainerRunEvent, ContainerRunFailureReason, WorkflowEvent};
 use crate::domain::execution::{ExecutionId, ExecutionStatus};
@@ -761,6 +762,9 @@ pub struct TemporalEventListener {
     /// Records the child run of a Subworkflow state (aa ITEM-448); unset,
     /// every child is refused.
     subworkflows: std::sync::OnceLock<SubworkflowRuns>,
+    /// What each child run is charged through (ADR-072); unset, as on a node
+    /// that limits no runs, none is counted.
+    run_charges: std::sync::OnceLock<RunCharges>,
 }
 
 impl TemporalEventListener {
@@ -774,7 +778,14 @@ impl TemporalEventListener {
             execution_tokens: std::sync::OnceLock::new(),
             network_presets: std::sync::OnceLock::new(),
             subworkflows: std::sync::OnceLock::new(),
+            run_charges: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Charge each child run through `charges`, as the run a person starts is.
+    /// Wired once at startup; a second call is ignored.
+    pub fn set_run_charges(&self, charges: RunCharges) {
+        let _ = self.run_charges.set(charges);
     }
 
     /// Read the workflows a Subworkflow state may start from `workflows`.
@@ -808,7 +819,12 @@ impl TemporalEventListener {
             );
         };
         subworkflows
-            .record(parent_execution_id, child_execution_id, child_workflow_id)
+            .record(
+                parent_execution_id,
+                child_execution_id,
+                child_workflow_id,
+                self.run_charges.get(),
+            )
             .await
     }
 

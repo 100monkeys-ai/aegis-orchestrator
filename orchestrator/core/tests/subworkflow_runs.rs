@@ -5,14 +5,20 @@
 //! reaches it, from the parent's own record, so the child's events are taken
 //! and the child acts for the same person within the same limits. Runs nest
 //! at most three deep, counted from the records, and a run that nothing else
-//! started has at most [`MAX_CHILD_RUNS`] below it (aa ITEM-537).
+//! started has at most [`MAX_CHILD_RUNS`] below it (aa ITEM-537). Each child
+//! counts against the limits on workflow runs as a run a person starts does.
 
 use aegis_orchestrator_core::application::execution_events::{
     Applied, ExecutionEventIntake, IntakeError,
 };
+use aegis_orchestrator_core::application::start_workflow_execution::RunCharges;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus, MAX_CHILD_RUNS};
-use aegis_orchestrator_core::domain::iam::IdentityKind;
+use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::rate_limit::{
+    RateLimitBucket, RateLimitDecision, RateLimitEnforcer, RateLimitError, RateLimitPolicy,
+    RateLimitPolicyResolver, RateLimitResourceType, RateLimitScope, RateLimitWindow,
+};
 use aegis_orchestrator_core::domain::repository::{
     WorkflowExecutionRepository, WorkflowRepository,
 };
@@ -31,9 +37,11 @@ use aegis_orchestrator_core::infrastructure::repositories::{
     InMemoryWorkflowRepository,
 };
 use aegis_orchestrator_core::infrastructure::{TemporalEventListener, TemporalEventPayload};
+use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const TENANT: &str = "tenant-acme";
 const PROFILE: &str = "2b7e4c1a-9d3f-4e5a-8b6c-7d8e9f0a1b2c";
@@ -92,6 +100,117 @@ fn workflow(owner: &str, name: &str) -> Workflow {
     workflow
 }
 
+/// A limit of `most` workflow runs an hour in each scope, and what each was
+/// charged. While `broken`, nothing can be counted.
+struct Hour {
+    most: u64,
+    charged: Mutex<HashMap<RateLimitScope, u64>>,
+    broken: AtomicBool,
+}
+
+impl Hour {
+    fn of(most: u64) -> Arc<Self> {
+        Arc::new(Self {
+            most,
+            charged: Mutex::default(),
+            broken: AtomicBool::new(false),
+        })
+    }
+
+    /// The runs charged to the workspace, and to the person who started the
+    /// first run.
+    fn counts(&self) -> (u64, u64) {
+        let charged = self.charged.lock().unwrap();
+        let of = |scope: RateLimitScope| charged.get(&scope).copied().unwrap_or(0);
+        (
+            of(RateLimitScope::Tenant {
+                tenant_id: tenant(TENANT),
+            }),
+            of(RateLimitScope::User {
+                tenant_id: tenant(TENANT),
+                user_id: "u-starter".to_string(),
+            }),
+        )
+    }
+}
+
+#[async_trait]
+impl RateLimitPolicyResolver for Hour {
+    async fn resolve_policy(
+        &self,
+        _: &UserIdentity,
+        _: &TenantId,
+        resource_type: &RateLimitResourceType,
+    ) -> Result<RateLimitPolicy, RateLimitError> {
+        assert_eq!(resource_type, &RateLimitResourceType::WorkflowExecution);
+        let window = RateLimitWindow {
+            limit: self.most,
+            window_seconds: RateLimitBucket::Hourly.window_seconds(),
+            burst: None,
+        };
+        Ok(RateLimitPolicy {
+            resource_type: resource_type.clone(),
+            windows: HashMap::from([(RateLimitBucket::Hourly, window)]),
+        })
+    }
+}
+
+#[async_trait]
+impl RateLimitEnforcer for Hour {
+    async fn check_and_increment(
+        &self,
+        scope: &RateLimitScope,
+        policy: &RateLimitPolicy,
+        cost: u64,
+    ) -> Result<RateLimitDecision, RateLimitError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(RateLimitError::StorageError("no answer".to_string()));
+        }
+        let mut charged = self.charged.lock().unwrap();
+        let count = charged.entry(scope.clone()).or_default();
+        let allowed = *count + cost <= self.most;
+        if allowed {
+            *count += cost;
+        }
+        Ok(RateLimitDecision {
+            allowed,
+            resource_type: policy.resource_type.clone(),
+            scope: scope.clone(),
+            exhausted_bucket: (!allowed).then_some(RateLimitBucket::Hourly),
+            retry_after_seconds: (!allowed).then_some(2_712),
+            remaining: HashMap::from([(RateLimitBucket::Hourly, self.most - *count)]),
+        })
+    }
+
+    async fn give_back(
+        &self,
+        scope: &RateLimitScope,
+        _: &RateLimitPolicy,
+        cost: u64,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), RateLimitError> {
+        *self.charged.lock().unwrap().get_mut(scope).unwrap() -= cost;
+        Ok(())
+    }
+
+    async fn remaining(
+        &self,
+        _: &RateLimitScope,
+        _: &RateLimitPolicy,
+    ) -> Result<HashMap<RateLimitBucket, u64>, RateLimitError> {
+        Ok(HashMap::new())
+    }
+
+    async fn record_report(
+        &self,
+        _: &RateLimitScope,
+        _: &[(&RateLimitPolicy, u64)],
+        _: &str,
+    ) -> Result<bool, RateLimitError> {
+        Ok(false)
+    }
+}
+
 struct Fixture {
     runs: Arc<InMemoryWorkflowExecutionRepository>,
     workflows: Arc<InMemoryWorkflowRepository>,
@@ -109,6 +228,19 @@ impl Fixture {
 
     /// As [`Self::with_input`], the run started by `workload` if one is given.
     async fn started(input: serde_json::Value, workload: Option<WorkloadInitiator>) -> Self {
+        Self::limited(input, workload, None).await
+    }
+
+    /// A run of a person, whose children are charged to `hour`.
+    async fn charged_to(hour: &Arc<Hour>) -> Self {
+        Self::limited(json!({}), None, Some(hour.clone())).await
+    }
+
+    async fn limited(
+        input: serde_json::Value,
+        workload: Option<WorkloadInitiator>,
+        hour: Option<Arc<Hour>>,
+    ) -> Self {
         let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
         let workflows = Arc::new(InMemoryWorkflowRepository::new());
         let child = workflow(TENANT, "child");
@@ -140,6 +272,9 @@ impl Fixture {
         let bus = Arc::new(EventBus::new(64));
         let listener = Arc::new(TemporalEventListener::new(bus.clone(), runs.clone()));
         listener.set_workflows(workflows.clone());
+        if let Some(hour) = hour {
+            listener.set_run_charges(RunCharges::new(hour.clone(), hour));
+        }
         let intake = ExecutionEventIntake::new(
             listener,
             runs.clone(),
@@ -934,6 +1069,113 @@ async fn a_child_that_has_ended_still_counts() {
             .await,
     );
     assert!(sentence.contains("at most 100"), "{sentence}");
+}
+
+/// A run that a run starts costs what a run a person starts costs: one for
+/// the workspace and one for the person, on every level, and once however
+/// often it is told of.
+#[tokio::test]
+async fn a_child_is_charged_as_a_run_of_its_own() {
+    let hour = Hour::of(10);
+    let f = Fixture::charged_to(&hour).await;
+    let (child, grandchild) = (ExecutionId::new(), ExecutionId::new());
+    f.starts(f.root, 1, child, &f.child).await.unwrap();
+    assert_eq!(hour.counts(), (1, 1));
+    f.starts(f.root, 1, child, &f.child).await.unwrap();
+    f.starts(f.root, 2, child, &f.child).await.unwrap();
+    assert_eq!(hour.counts(), (1, 1), "told of again, it costs nothing");
+    f.starts_in_mode(child, 1, grandchild, &f.child, "fire_and_forget")
+        .await
+        .unwrap();
+    assert_eq!(hour.counts(), (2, 2));
+
+    // A run that no person started is its workspace's alone.
+    let mut nobodys = f.run(f.root).await.unwrap();
+    nobodys.id = ExecutionId::new();
+    nobodys.initiating_user_sub = None;
+    nobodys.initiating_identity_kind = None;
+    f.runs
+        .save_for_tenant(&tenant(TENANT), &nobodys)
+        .await
+        .unwrap();
+    f.starts(nobodys.id, 1, ExecutionId::new(), &f.child)
+        .await
+        .unwrap();
+    assert_eq!(hour.counts(), (3, 2));
+}
+
+/// Where the limit is used up in the middle of a run, the next child is
+/// refused with the limit and when there is room again, and the run goes on.
+#[tokio::test]
+async fn a_child_over_the_limit_on_runs_is_refused_and_told_when_there_is_room() {
+    let hour = Hour::of(1);
+    let f = Fixture::charged_to(&hour).await;
+    f.starts(f.root, 1, ExecutionId::new(), &f.child)
+        .await
+        .unwrap();
+
+    let refused = ExecutionId::new();
+    let sentence = refusal(f.starts(f.root, 2, refused, &f.child).await);
+    for said in [
+        "workflow runs an hour (1) is reached",
+        "Try again in 46 minutes",
+        "counts as a run of its own",
+    ] {
+        assert!(sentence.contains(said), "{sentence}");
+    }
+    assert!(f.run(refused).await.is_none(), "nothing is recorded");
+    assert_eq!(hour.counts(), (1, 1), "a refused child costs nothing");
+
+    let exited = json!({ "state_name": "START" });
+    assert_eq!(
+        f.publish(f.root, 3, "WorkflowStateExited", exited).await,
+        Ok(Applied::First)
+    );
+    assert!(matches!(
+        f.run(f.root).await.unwrap().status,
+        ExecutionStatus::Running
+    ));
+}
+
+/// A child that another rule refuses is charged nothing.
+#[tokio::test]
+async fn a_child_refused_for_another_reason_costs_nothing() {
+    let most = u64::from(MAX_CHILD_RUNS);
+    let hour = Hour::of(most + 10);
+    let f = Fixture::charged_to(&hour).await;
+    refusal(
+        f.starts(f.root, 1, ExecutionId::new(), &workflow(TENANT, "never stored"))
+            .await,
+    );
+    assert_eq!(hour.counts(), (0, 0));
+    for sequence in 2..=i64::from(MAX_CHILD_RUNS) + 1 {
+        f.starts(f.root, sequence, ExecutionId::new(), &f.child)
+            .await
+            .unwrap();
+    }
+    let next = i64::from(MAX_CHILD_RUNS) + 2;
+    refusal(f.starts(f.root, next, ExecutionId::new(), &f.child).await);
+    assert_eq!(hour.counts(), (most, most));
+}
+
+/// A limit that cannot be counted lets nothing through and refuses nothing for
+/// good: the worker tells of the child again.
+#[tokio::test]
+async fn a_child_whose_limit_cannot_be_counted_is_asked_for_again() {
+    let hour = Hour::of(10);
+    let f = Fixture::charged_to(&hour).await;
+    let child = ExecutionId::new();
+    hour.broken.store(true, Ordering::SeqCst);
+    let answer = f.starts(f.root, 1, child, &f.child).await;
+    assert!(matches!(answer, Err(IntakeError::Store(_))), "{answer:?}");
+    assert!(f.run(child).await.is_none());
+
+    hour.broken.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.starts(f.root, 1, child, &f.child).await,
+        Ok(Applied::First)
+    );
+    assert_eq!(hour.counts(), (1, 1));
 }
 
 /// Without a store of workflows no child is recorded, and none starts.

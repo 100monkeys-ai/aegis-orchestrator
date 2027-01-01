@@ -2761,6 +2761,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         workflow_execution_repo.clone(),
     ));
     temporal_event_listener.set_workflows(workflow_repo.clone());
+    if let (Some(enforcer), Some(resolver)) = (&rate_limit_enforcer, &rate_limit_resolver) {
+        temporal_event_listener.set_run_charges(
+            aegis_orchestrator_core::application::start_workflow_execution::RunCharges::new(
+                enforcer.clone(),
+                resolver.clone(),
+            ),
+        );
+    }
 
     // AEGIS ADR-169 D5: a run's start event says what its presets stood for.
     if let Some(layer) = &config.spec.network_layer {
@@ -8204,6 +8212,15 @@ models:
     fn the_daemon_gives_the_listener_the_workflows() {
         let source = include_str!("server.rs");
         let wiring = concat!("temporal_event_listener", ".set_workflows(workflow_repo.clone());");
+        assert_eq!(source.matches(wiring).count(), 1);
+    }
+
+    /// aa ITEM-448: without the limits the listener counts no child run, so
+    /// the daemon gives them to it, read from its own source.
+    #[test]
+    fn the_daemon_gives_the_listener_the_limits_on_runs() {
+        let source = include_str!("server.rs");
+        let wiring = concat!("temporal_event_listener", ".set_run_charges(");
         assert_eq!(source.matches(wiring).count(), 1);
     }
 

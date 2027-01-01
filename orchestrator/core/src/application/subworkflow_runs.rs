@@ -8,13 +8,16 @@
 //! by is copied from the parent's record: the tenant, the person or the
 //! workload with the claims its token signed, the security context, and the
 //! profile, contexts and lane that bound it. The event only names the child's
-//! id and its workflow.
+//! id and its workflow. The child counts against the limits on workflow runs
+//! as a run that its person starts does (ADR-065, Update of 2027-01-01).
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 
+use crate::application::execution::rate_limited_person;
+use crate::application::start_workflow_execution::{RunCharges, StartCharge};
 use crate::domain::deploy_environment::RunOrigin;
 use crate::domain::execution::{
     ExecutionId, ExecutionStatus, ProfileChain, CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY,
@@ -22,7 +25,9 @@ use crate::domain::execution::{
     RUN_NETWORK_INPUT_KEY, STARTED_FROM_INPUT_KEY,
 };
 use crate::domain::execution_token::CARBON_PIPELINE_INPUT_KEY;
+use crate::domain::iam::UserIdentity;
 use crate::domain::proposed_run::{carries_lane_code, lane_named, HeldRun};
+use crate::domain::rate_limit::RateLimitExceeded;
 use crate::domain::repository::{
     ArchivedTarget, ChildSaved, WorkflowExecutionRepository, WorkflowRepository,
 };
@@ -69,12 +74,15 @@ impl SubworkflowRuns {
 
     /// Record `child`, the run of `workflow_id` that `parent` starts. Does
     /// nothing when it is recorded as that already; [`SubworkflowRefused`]
-    /// when the parent may not start it.
+    /// when the parent may not start it, or its limit on runs is used up.
+    /// The child is charged through `charges` once it may start, and costs
+    /// nothing when it is not recorded; without `charges` nothing is counted.
     pub async fn record(
         &self,
         parent: ExecutionId,
         child: ExecutionId,
         workflow_id: WorkflowId,
+        charges: Option<&RunCharges>,
     ) -> Result<()> {
         let tenant = self
             .owner(parent)
@@ -119,12 +127,27 @@ impl SubworkflowRuns {
 
         let parent_id = parent.id;
         let run = child_of(parent, child, &workflow)?;
+        let mut charge = match charges {
+            Some(charges) => charges
+                .charge(
+                    &tenant,
+                    &workflow_id.to_string(),
+                    person_of(&run, &tenant).as_ref(),
+                )
+                .await
+                .map_err(over_the_limit)?,
+            None => StartCharge::default(),
+        };
         let saved = self
             .executions
             .save_child_for_tenant(&tenant, first, &run, MAX_CHILD_RUNS)
             .await
-            .context("Failed to record the sub-workflow's run")?;
-        match saved {
+            .context("Failed to record the sub-workflow's run");
+        if matches!(saved, Ok(ChildSaved::Saved)) {
+            charge.keep();
+        }
+        charge.settle().await;
+        match saved? {
             ChildSaved::Saved => {
                 metrics::gauge!("aegis_workflow_executions_active").increment(1.0);
                 Ok(())
@@ -227,6 +250,27 @@ impl SubworkflowRuns {
             ));
         }
         Ok(workflow)
+    }
+}
+
+/// Whom `run` is charged to beside its workspace, as they are on its record;
+/// nobody when no person and no workload started it.
+fn person_of(run: &WorkflowExecution, tenant: &TenantId) -> Option<UserIdentity> {
+    let mut person = rate_limited_person(None, run.initiating_user_sub.as_deref(), tenant)?;
+    if let Some(kind) = &run.initiating_identity_kind {
+        person.identity_kind = kind.clone();
+    }
+    Some(person)
+}
+
+/// A limit that is used up refuses the child for good, and its state takes
+/// that. One that could not be counted does not: the worker asks again.
+fn over_the_limit(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<RateLimitExceeded>() {
+        Ok(limit) => refused(format!(
+            "{limit} A run that another run starts counts as a run of its own."
+        )),
+        Err(error) => error,
     }
 }
 
