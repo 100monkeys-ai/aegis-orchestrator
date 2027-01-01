@@ -84,10 +84,11 @@ impl StorageClass {
         }
     }
 
-    /// Calculate expiration timestamp from creation time
+    /// Calculate expiration timestamp from creation time; `None` for a TTL
+    /// that ends past the last date there is
     pub fn calculate_expiry(&self, created_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self {
-            Self::Ephemeral { ttl } => Some(created_at + *ttl),
+            Self::Ephemeral { ttl } => created_at.checked_add_signed(*ttl),
             Self::Persistent => None,
         }
     }
@@ -164,7 +165,9 @@ mod duration_serialization {
             return Err(NO_DURATION);
         }
 
-        Ok(Duration::hours(hours) + Duration::minutes(minutes))
+        let hours = Duration::try_hours(hours).ok_or(NO_DURATION)?;
+        let minutes = Duration::try_minutes(minutes).ok_or(NO_DURATION)?;
+        hours.checked_add(&minutes).ok_or(NO_DURATION)
     }
 }
 
@@ -851,6 +854,36 @@ mod tests {
         let created_at = Utc::now();
         let expires_at = storage.calculate_expiry(created_at).unwrap();
         assert_eq!(expires_at, created_at + Duration::hours(24));
+    }
+
+    /// The longest time to live a manifest can write ends past the last date
+    /// there is, so the volume has none at which it expires.
+    #[test]
+    fn a_ttl_past_the_last_date_gives_no_expiry() {
+        let storage = StorageClass::ephemeral_hours(i64::from(u32::MAX));
+        assert_eq!(storage.calculate_expiry(Utc::now()), None);
+    }
+
+    /// A time to live of more hours or minutes than can be counted with is
+    /// refused as a text that is no duration is.
+    #[test]
+    fn a_ttl_too_long_to_count_with_is_refused() {
+        for ttl in [
+            "PT9223372036854775807H",
+            "PT9223372036854775807M",
+            "PT1H9223372036854775807M",
+            "PT-9223372036854775808H",
+            "PT2562047788015H9223372036854M",
+        ] {
+            let class = serde_json::json!({ "type": "ephemeral", "ttl": ttl });
+            let why = serde_json::from_value::<StorageClass>(class)
+                .expect_err("too long")
+                .to_string();
+            assert!(
+                why.contains("a duration such as PT24H or PT1H30M belongs here"),
+                "{ttl}: {why}"
+            );
+        }
     }
 
     #[test]

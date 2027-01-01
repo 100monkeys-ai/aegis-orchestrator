@@ -99,21 +99,23 @@ impl Drop for ContainerGuard {
     }
 }
 
+use crate::domain::time_span;
 use async_trait::async_trait;
 
-/// Parse human-readable duration strings like "30s", "5m", "1h"
+/// Parse human-readable duration strings like "30s", "5m", "1h", at most
+/// [`time_span::LONGEST`]
 fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
 
     // Try parsing with duration_str crate if available, or implement basic parsing
     if let Ok(seconds) = s.trim_end_matches('s').parse::<u64>() {
-        return Ok(Duration::from_secs(seconds));
+        return Ok(Duration::from_secs(time_span::seconds_of(seconds, 1)));
     }
     if let Ok(minutes) = s.trim_end_matches('m').parse::<u64>() {
-        return Ok(Duration::from_secs(minutes * 60));
+        return Ok(Duration::from_secs(time_span::seconds_of(minutes, 60)));
     }
     if let Ok(hours) = s.trim_end_matches('h').parse::<u64>() {
-        return Ok(Duration::from_secs(hours * 3600));
+        return Ok(Duration::from_secs(time_span::seconds_of(hours, 3600)));
     }
 
     Err(format!("Invalid duration format: {s}"))
@@ -155,10 +157,11 @@ pub fn failed_execution_backoff(failed: u32) -> Duration {
 pub const TRY_START_ALLOWANCE: Duration = Duration::from_secs(30);
 
 /// The judges' time on one try's answer: the validators run in order after
-/// the try, each judge step bounded by its own `timeout_seconds`.
+/// the try, each judge step bounded by its own `timeout_seconds`. At most
+/// [`time_span::LONGEST`].
 pub fn judges_timeout(execution: &crate::domain::agent::ExecutionStrategy) -> Duration {
     use crate::domain::agent::ValidatorSpec;
-    Duration::from_secs(
+    time_span::held(Duration::from_secs(
         execution
             .validation
             .iter()
@@ -174,8 +177,8 @@ pub fn judges_timeout(execution: &crate::domain::agent::ExecutionStrategy) -> Du
                 | ValidatorSpec::JsonSchema { .. }
                 | ValidatorSpec::Regex { .. } => 0,
             })
-            .sum(),
-    )
+            .fold(0, u64::saturating_add),
+    ))
 }
 
 /// What one whole try of an agent needs: its clock, then its judges'.
@@ -1614,6 +1617,57 @@ mod tests {
         assert_eq!(iteration_timeout(&strategy), Duration::from_secs(120));
         strategy.iteration_timeout = Some("soon".to_string());
         assert_eq!(iteration_timeout(&strategy), Duration::from_secs(600));
+    }
+
+    /// The longest times a manifest can write, for a try and for each of its
+    /// judges, count as 100 years each: the checks of its bound answer with
+    /// numbers, and the manifest is refused as one that does not fit.
+    #[test]
+    fn the_longest_times_of_a_manifest_are_counted_with() {
+        const YEARS_100: u64 = 3_153_600_000;
+        for unit in ["s", "m", "h"] {
+            let strategy = crate::domain::agent::ExecutionStrategy {
+                iteration_timeout: Some(format!("{}{unit}", u64::MAX)),
+                ..Default::default()
+            };
+            assert_eq!(iteration_timeout(&strategy).as_secs(), YEARS_100, "{unit}");
+        }
+        let manifest: crate::domain::agent::AgentManifest = serde_yaml::from_str(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: patient
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+  task:
+    instruction: Answer the question.
+  execution:
+    mode: iterative
+    max_retries: 3
+    iteration_timeout: "18446744073709551615s"
+    validation:
+      - type: semantic
+        judge_agent: first-judge
+        criteria: The answer is right.
+        timeout_seconds: 18446744073709551615
+      - type: semantic
+        judge_agent: second-judge
+        criteria: The answer is short.
+        timeout_seconds: 18446744073709551615
+  security:
+    resources:
+      timeout: "900s"
+"#,
+        )
+        .expect("the manifest parses");
+        let execution = manifest.spec.execution.clone().expect("an execution");
+        assert_eq!(judges_timeout(&execution).as_secs(), YEARS_100);
+        assert!(later_try_refusal(&manifest).is_none());
+        let refusal = two_tries_refusal(&manifest, false).expect("refused");
+        assert_eq!(refusal.need, 4 * YEARS_100 + 45);
     }
 
     // Test runtime for exercising supervisor behavior.

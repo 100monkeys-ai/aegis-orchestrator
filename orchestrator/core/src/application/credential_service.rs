@@ -2307,7 +2307,7 @@ impl StandardCredentialManagementService {
         stored.insert("access_token".to_string(), refreshed.access_token.clone());
         match refreshed.expires_in {
             Some(expires_in) => {
-                let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
+                let expires_at = Utc::now() + crate::domain::time_span::delta(expires_in);
                 stored.insert(
                     "expires_at".to_string(),
                     SensitiveString::new(expires_at.to_rfc3339()),
@@ -5474,7 +5474,7 @@ impl CredentialManagementService for StandardCredentialManagementService {
             secret_data.insert("refresh_token".to_string(), refresh_token);
         }
         if let Some(expires_in) = token_response.expires_in {
-            let expires_at = Utc::now() + chrono::Duration::seconds(expires_in as i64);
+            let expires_at = Utc::now() + crate::domain::time_span::delta(expires_in);
             secret_data.insert(
                 "expires_at".to_string(),
                 SensitiveString::new(expires_at.to_rfc3339()),

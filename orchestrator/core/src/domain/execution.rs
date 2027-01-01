@@ -1706,7 +1706,7 @@ impl Execution {
             return false;
         }
         let allowed = bound.saturating_add(REAPER_MARGIN_SECONDS);
-        let allowed = chrono::Duration::seconds(i64::try_from(allowed).unwrap_or(i64::MAX));
+        let allowed = crate::domain::time_span::delta(allowed);
         match self.started_at.checked_add_signed(allowed) {
             Some(deadline) => now >= deadline,
             None => false,
@@ -2518,6 +2518,19 @@ mod tests {
         assert!(!exec.outlived_bound(now));
         assert_eq!(exec.fail_outlived_bound(now), None);
         assert_eq!(exec.status, ExecutionStatus::Running);
+    }
+
+    /// A bound longer than a time can be counted with is not over yet, and
+    /// asking does not stop the reaper's pass.
+    #[test]
+    fn an_execution_with_the_longest_bound_is_not_outlived() {
+        let now = Utc::now();
+        for bound in [i64::MAX as u64 / 1000, i64::MAX as u64, u64::MAX] {
+            let mut exec = running_with_bound(now, 100_000, Some(bound));
+            assert!(!exec.outlived_bound(now), "{bound}");
+            assert_eq!(exec.fail_outlived_bound(now), None, "{bound}");
+            assert_eq!(exec.status, ExecutionStatus::Running, "{bound}");
+        }
     }
 
     #[test]

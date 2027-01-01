@@ -440,12 +440,13 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     }
     let n: u64 = num.parse().with_context(|| format!("parse {num}"))?;
     let secs = match unit {
-        "" | "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+        "" | "s" => Some(n),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3600),
+        "d" => n.checked_mul(86_400),
         other => anyhow::bail!("unknown duration unit '{other}'; use s|m|h|d"),
-    };
+    }
+    .with_context(|| format!("the duration is too long: {s}"))?;
     Ok(Duration::from_secs(secs))
 }
 
@@ -565,6 +566,10 @@ mod tests {
         assert!(parse_duration("").is_err());
         assert!(parse_duration("nope").is_err());
         assert!(parse_duration("10y").is_err());
+        for unit in ["m", "h", "d"] {
+            let longest = format!("{}{unit}", u64::MAX);
+            assert!(parse_duration(&longest).is_err(), "{longest}");
+        }
     }
 
     #[test]

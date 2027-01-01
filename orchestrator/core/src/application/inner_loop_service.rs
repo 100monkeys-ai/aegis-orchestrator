@@ -1043,7 +1043,7 @@ impl InnerLoopService {
                     })?;
                 let now = chrono::Utc::now();
                 let iteration_bound_delta =
-                    chrono::Duration::seconds(iteration_bound.as_secs() as i64);
+                    crate::domain::time_span::delta(iteration_bound.as_secs());
                 let deadline = match exec_record {
                     Ok(ref e) => {
                         let started = e
@@ -1054,7 +1054,7 @@ impl InnerLoopService {
                             .unwrap_or(now);
                         let mut deadline = started + iteration_bound_delta;
                         if let Some(bound) = e.timeout_seconds {
-                            let ends = e.started_at + chrono::Duration::seconds(bound as i64);
+                            let ends = e.started_at + crate::domain::time_span::delta(bound);
                             // A later try's clock, derived from what was left
                             // of the bound at its start, as the supervisor
                             // derives it (CORRECTION hub-and-spoke-3-C9).
@@ -1066,7 +1066,7 @@ impl InnerLoopService {
                                     crate::domain::supervisor::later_try_clock(&strategy, left)
                                 {
                                     deadline = deadline.min(
-                                        started + chrono::Duration::seconds(clock.as_secs() as i64),
+                                        started + crate::domain::time_span::delta(clock.as_secs()),
                                     );
                                 }
                             }

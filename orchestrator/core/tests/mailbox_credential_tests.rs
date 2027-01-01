@@ -755,6 +755,16 @@ async fn access_token_for_returns_the_stored_token_without_a_refresh_when_expiry
     refresh.assert_async().await;
 }
 
+/// A provider may say that its token lasts longer than can be counted with:
+/// the connection is stored, and the token is used without a refresh.
+#[tokio::test]
+async fn a_token_that_lasts_the_longest_time_is_stored_and_used() {
+    let mut server = mockito::Server::new_async().await;
+    let (h, id) = connected_google_mailbox(&mut server, i64::MAX).await;
+    let token = h.service.access_token_for(&id).await.expect("token");
+    assert_eq!(token.expose(), "ya29.first-access-token");
+}
+
 #[tokio::test]
 async fn access_token_for_refreshes_when_expiry_is_inside_sixty_seconds() {
     let mut server = mockito::Server::new_async().await;

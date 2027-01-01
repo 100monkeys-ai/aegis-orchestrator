@@ -593,6 +593,28 @@ fn parse_timeout_seconds_bare_integer() {
     assert_eq!(limits.parse_timeout_seconds(), Some(120));
 }
 
+/// A timeout is at most 100 years of 365 days, whatever its unit.
+#[test]
+fn parse_timeout_seconds_is_at_most_a_hundred_years() {
+    for timeout in [
+        "18446744073709551615",
+        "18446744073709551615s",
+        "18446744073709551615m",
+        "18446744073709551615h",
+        "9223372036854775s",
+    ] {
+        let limits = ResourceLimits {
+            timeout: Some(timeout.to_string()),
+            ..ResourceLimits::default()
+        };
+        assert_eq!(
+            limits.parse_timeout_seconds(),
+            Some(3_153_600_000),
+            "{timeout}"
+        );
+    }
+}
+
 #[test]
 fn parse_timeout_seconds_none_when_unset() {
     let limits = ResourceLimits::default();

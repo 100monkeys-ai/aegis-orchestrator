@@ -141,7 +141,7 @@ impl OwnListingMemory {
             hold: None,
         });
         let wait = match refusal.retry_after_seconds {
-            Some(seconds) => Some(chrono::Duration::seconds(seconds as i64)),
+            Some(seconds) => Some(crate::domain::time_span::delta(seconds)),
             None if refusal.code == "RATE_LIMIT_EXCEEDED" => Some(RATE_LIMIT_HOLD),
             None => None,
         };
@@ -265,6 +265,24 @@ mod tests {
         };
         memory.refused(key(), &upstream, t0);
         assert!(matches!(memory.plan(&key(), t0), ListingPlan::Dial));
+    }
+
+    /// A server that asks for the longest wait there is is held, and the
+    /// memory goes on answering.
+    #[test]
+    fn the_longest_wait_a_server_can_ask_for_holds_it() {
+        for wait in [i64::MAX as u64, u64::MAX] {
+            let memory = OwnListingMemory::default();
+            let t0 = Utc::now();
+            assert!(memory.refused(key(), &limited(Some(wait)), t0).is_none());
+            assert!(
+                matches!(
+                    memory.plan(&key(), t0 + chrono::Duration::days(365)),
+                    ListingPlan::Held { .. }
+                ),
+                "{wait}"
+            );
+        }
     }
 
     #[test]

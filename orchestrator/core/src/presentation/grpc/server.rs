@@ -1376,7 +1376,7 @@ impl AegisRuntime for AegisRuntimeService {
                 None
             } else {
                 match humantime_serde::re::humantime::parse_duration(&res.timeout) {
-                    Ok(dur) => Some(dur),
+                    Ok(dur) => Some(crate::domain::time_span::held(dur)),
                     Err(e) => {
                         return Err(Status::invalid_argument(format!(
                             "Invalid timeout duration '{}': {e}",
@@ -1614,7 +1614,7 @@ impl AegisRuntime for AegisRuntimeService {
             None
         } else {
             match humantime_serde::re::humantime::parse_duration(req.timeout.trim()) {
-                Ok(timeout) => Some(timeout),
+                Ok(timeout) => Some(crate::domain::time_span::held(timeout)),
                 Err(e) => return refused(format!("timeout '{}': {e}", req.timeout)),
             }
         };

@@ -159,6 +159,7 @@ pub mod tenancy;
 pub mod tenant;
 pub mod tenant_schema;
 pub mod text_pattern;
+pub mod time_span;
 pub mod tool_approval;
 pub mod tool_requirement;
 pub mod unread_keys;
