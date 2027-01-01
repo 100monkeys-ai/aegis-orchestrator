@@ -15,6 +15,7 @@ pub(crate) mod filer_grpc;
 pub mod local_host_provider;
 pub mod opendal_provider;
 pub mod remote_storage_server;
+pub mod root_mark;
 pub mod seaweedfs;
 pub(crate) mod seaweedfs_chunks;
 pub(crate) mod seaweedfs_metadata_cache;

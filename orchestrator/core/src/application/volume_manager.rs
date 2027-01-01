@@ -1816,6 +1816,261 @@ mod tests {
         assert_eq!(volume.status, VolumeStatus::Deleted);
     }
 
+    /// The volume service over the node's default local storage, started as
+    /// a node starts it: with the ids of volumes' roots that `marks` keeps.
+    async fn started_local_host_service(
+        mount_point: &std::path::Path,
+        marks: &crate::infrastructure::storage::root_mark::TestStorageRootMarks,
+        repository: Arc<TestVolumeRepository>,
+    ) -> StandardVolumeService {
+        let storage = crate::infrastructure::storage::root_mark::default_local_storage(
+            mount_point.to_str().expect("a UTF-8 scratch path"),
+            "node-1",
+            marks,
+        )
+        .await
+        .expect("the node's local storage starts");
+        StandardVolumeService::new(
+            repository,
+            Arc::new(storage),
+            Arc::new(EventBus::with_default_capacity()),
+            "http://localhost:8888".to_string(),
+            "local_host",
+        )
+        .expect("Failed to create local_host test service")
+    }
+
+    async fn make_persistent_volume(
+        service: &StandardVolumeService,
+        name: &str,
+    ) -> Result<VolumeId> {
+        service
+            .create_volume(
+                name.to_string(),
+                TenantId::default(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("test-owner"),
+            )
+            .await
+    }
+
+    /// A volume made on the node's first start and then left in `Deleting`,
+    /// with its directory on the host.
+    async fn a_volume_left_in_deleting(
+        mount_point: &std::path::Path,
+        marks: &crate::infrastructure::storage::root_mark::TestStorageRootMarks,
+        repository: &Arc<TestVolumeRepository>,
+    ) -> (VolumeId, PathBuf) {
+        let first = started_local_host_service(mount_point, marks, repository.clone()).await;
+        let volume_id = make_persistent_volume(&first, "kept")
+            .await
+            .expect("a volume on the first start");
+        let directory = mount_point.join(format!(
+            "aegis/volumes/{}/{}",
+            TenantId::default(),
+            volume_id
+        ));
+        assert!(directory.is_dir(), "the volume's directory was not made");
+        let mut volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        volume.mark_deleting().unwrap();
+        repository.save(&volume).await.unwrap();
+        (volume_id, directory)
+    }
+
+    /// ADR-047, Update of 2026-12-31: a node that has started on its local
+    /// storage before makes the volumes' root no more. While the root is
+    /// away a new volume is refused, with the command that takes a root as
+    /// it is, and a delete stays to be finished; once the root is back the
+    /// delete is finished and the directory is gone.
+    #[tokio::test]
+    async fn without_its_root_the_local_storage_makes_no_volume_and_finishes_no_delete() {
+        let tempdir = TempDir::new().expect("Failed to create tempdir");
+        let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
+        let repository = Arc::new(TestVolumeRepository::new());
+        let (volume_id, directory) =
+            a_volume_left_in_deleting(tempdir.path(), &marks, &repository).await;
+        let status = || async {
+            repository
+                .find_by_id(volume_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        };
+
+        // The root goes away, and the node starts again.
+        let (root, away) = (tempdir.path().join("aegis"), tempdir.path().join("away"));
+        std::fs::rename(&root, &away).unwrap();
+        let service =
+            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        let refused = make_persistent_volume(&service, "beside")
+            .await
+            .expect_err("a volume was made without the root");
+        assert!(
+            format!("{refused:#}").contains("aegis node take-storage-root"),
+            "the refusal does not name the command: {refused:#}"
+        );
+        assert!(!root.exists(), "the root was made again");
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(status().await, VolumeStatus::Deleting);
+
+        // The root is back.
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 1);
+        assert_eq!(status().await, VolumeStatus::Deleted);
+        assert!(!directory.exists(), "the volume's directory is still there");
+    }
+
+    /// ADR-047, Update of 2026-12-31: under a root that holds another id, or
+    /// none, no delete is finished and no volume is made.
+    #[tokio::test]
+    async fn a_root_with_another_id_finishes_no_delete() {
+        let tempdir = TempDir::new().expect("Failed to create tempdir");
+        let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
+        let repository = Arc::new(TestVolumeRepository::new());
+        let (volume_id, _directory) =
+            a_volume_left_in_deleting(tempdir.path(), &marks, &repository).await;
+        let status = || async {
+            repository
+                .find_by_id(volume_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        };
+
+        // Another root stands in its place, with an id of its own.
+        let (root, away) = (tempdir.path().join("aegis"), tempdir.path().join("away"));
+        std::fs::rename(&root, &away).unwrap();
+        let other = root.join("volumes");
+        std::fs::create_dir_all(&other).unwrap();
+        let mark = other.join(".aegis-root-id");
+        std::fs::write(&mark, uuid::Uuid::new_v4().to_string()).unwrap();
+
+        let service =
+            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        make_persistent_volume(&service, "beside")
+            .await
+            .expect_err("a volume was made under a root with another id");
+
+        // A root with no id at all.
+        std::fs::remove_file(&mark).unwrap();
+        assert_eq!(service.cleanup_expired_volumes().await.unwrap(), 0);
+        assert_eq!(status().await, VolumeStatus::Deleting);
+        make_persistent_volume(&service, "beside")
+            .await
+            .expect_err("a volume was made under a root with no id");
+        let kept = away.join(format!("volumes/{}/{}", TenantId::default(), volume_id));
+        assert!(kept.is_dir(), "the volume's own directory was removed");
+    }
+
+    /// ADR-047, Update of 2026-12-31: a new installation starts on a mount
+    /// point that is not there yet, makes volumes, and keeps on record the
+    /// id its root holds; its next start makes and deletes volumes too.
+    #[tokio::test]
+    async fn a_new_installation_starts_on_its_local_storage_and_makes_volumes() {
+        use crate::infrastructure::storage::root_mark::StorageRootMarks;
+
+        let tempdir = TempDir::new().expect("Failed to create tempdir");
+        let mount_point = tempdir.path().join("not-made-yet");
+        let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
+        let repository = Arc::new(TestVolumeRepository::new());
+
+        let service = started_local_host_service(&mount_point, &marks, repository.clone()).await;
+        let volume_id = make_persistent_volume(&service, "first")
+            .await
+            .expect("a volume on a new installation");
+        let directory = mount_point.join(format!(
+            "aegis/volumes/{}/{}",
+            TenantId::default(),
+            volume_id
+        ));
+        assert!(directory.is_dir(), "the volume's directory was not made");
+
+        let on_the_root =
+            std::fs::read_to_string(mount_point.join("aegis/volumes/.aegis-root-id"))
+                .expect("the root holds its id");
+        let on_record = marks
+            .recorded("node-1", mount_point.to_str().unwrap())
+            .await
+            .unwrap()
+            .expect("the id is on record");
+        assert_eq!(on_the_root.trim(), on_record.to_string());
+
+        let again = started_local_host_service(&mount_point, &marks, repository.clone()).await;
+        make_persistent_volume(&again, "second")
+            .await
+            .expect("a volume on the second start");
+        again
+            .delete_volume(volume_id)
+            .await
+            .expect("Failed to delete volume");
+        let volume = repository.find_by_id(volume_id).await.unwrap().unwrap();
+        assert_eq!(volume.status, VolumeStatus::Deleted);
+        assert!(!directory.exists(), "the volume's directory is still there");
+    }
+
+    /// ADR-047, Update of 2026-12-31: the first start of a node with no id
+    /// on record takes the root that is there, volumes and all, and refuses
+    /// nothing.
+    #[tokio::test]
+    async fn the_first_start_takes_the_root_that_is_there() {
+        let tempdir = TempDir::new().expect("Failed to create tempdir");
+        let from_before = tempdir.path().join("aegis/volumes/some-tenant/some-volume");
+        std::fs::create_dir_all(&from_before).unwrap();
+        let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
+        let repository = Arc::new(TestVolumeRepository::new());
+
+        let service =
+            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        make_persistent_volume(&service, "first")
+            .await
+            .expect("a volume on the first start");
+        assert!(from_before.is_dir(), "a directory from before was removed");
+        assert!(tempdir
+            .path()
+            .join("aegis/volumes/.aegis-root-id")
+            .is_file());
+    }
+
+    /// ADR-047, Update of 2026-12-31: `aegis node take-storage-root` takes
+    /// the root as it is now, made if it is absent, and its id goes on
+    /// record; the node's next start makes volumes there. A root that holds
+    /// an id keeps it.
+    #[tokio::test]
+    async fn taking_the_root_as_it_is_now_lets_the_next_start_make_volumes() {
+        use crate::infrastructure::storage::root_mark::{take_root, StorageRootMarks};
+
+        let tempdir = TempDir::new().expect("Failed to create tempdir");
+        let mount_point = tempdir.path().to_str().unwrap();
+        let marks = crate::infrastructure::storage::root_mark::TestStorageRootMarks::default();
+        let repository = Arc::new(TestVolumeRepository::new());
+        a_volume_left_in_deleting(tempdir.path(), &marks, &repository).await;
+
+        // The root is replaced by nothing at all.
+        std::fs::rename(tempdir.path().join("aegis"), tempdir.path().join("away")).unwrap();
+        let service =
+            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        make_persistent_volume(&service, "beside")
+            .await
+            .expect_err("a volume was made without the root");
+
+        let before = marks.recorded("node-1", mount_point).await.unwrap();
+        let taken = take_root(tempdir.path()).expect("the root is taken as it is");
+        assert_ne!(Some(taken), before, "the new root took the old root's id");
+        marks.record("node-1", mount_point, taken).await.unwrap();
+        assert_eq!(take_root(tempdir.path()).unwrap(), taken);
+
+        let service =
+            started_local_host_service(tempdir.path(), &marks, repository.clone()).await;
+        make_persistent_volume(&service, "on the new root")
+            .await
+            .expect("a volume after the root was taken");
+    }
+
     #[tokio::test]
     async fn test_cleanup_expired_volumes() {
         let (service, _repository, _storage_provider) = create_test_service();

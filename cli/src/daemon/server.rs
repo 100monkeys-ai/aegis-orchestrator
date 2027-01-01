@@ -231,7 +231,7 @@ use crate::daemon::state::AppState;
 // DaemonWorkflowExecutionControl and DaemonAgentActivity are imported above.
 // ---------------------------------------------------------------------------
 
-fn default_local_host_mount_point() -> String {
+pub(crate) fn default_local_host_mount_point() -> String {
     if let Ok(path) = std::env::var("AEGIS_LOCAL_HOST_MOUNT_POINT") {
         return path;
     }
@@ -1726,11 +1726,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     .as_ref()
                     .map(|l| l.mount_point.clone())
                     .unwrap_or_else(default_local_host_mount_point);
-                aegis_orchestrator_core::infrastructure::storage::create_storage_provider(
-                    aegis_orchestrator_core::infrastructure::storage::StorageBackend::LocalHost {
-                        mount_point,
-                    },
-                )?
+                // The node's default storage knows its volumes' root by the
+                // id on record for this node and mount point (ADR-047, Update
+                // of 2026-12-31).
+                let marks = aegis_orchestrator_core::infrastructure::repositories::postgres_storage_root_mark::PgStorageRootMarks::new(
+                    db_pool
+                        .clone()
+                        .context("Database connection required for volume management")?,
+                );
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::storage::root_mark::default_local_storage(
+                        &mount_point,
+                        &config.spec.node.id,
+                        &marks,
+                    )
+                    .await?,
+                )
             }
             "opendal" => {
                 let opendal_config = storage_config.opendal.as_ref().cloned().unwrap_or_default();

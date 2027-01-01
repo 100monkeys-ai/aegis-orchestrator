@@ -82,6 +82,12 @@ pub enum NodeCommand {
         #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=168))]
         ttl_hours: u32,
     },
+    /// Takes the volumes' root of this node's local_host storage as it is
+    /// now, made if it is absent, and records its id for the node. Run on
+    /// the node after its disk was replaced or its volumes' directory was
+    /// cleared on purpose, then restart the node: until then the node makes
+    /// and removes nothing under a root whose id is not the one on record.
+    TakeStorageRoot,
 }
 
 pub async fn handle_command(
@@ -102,10 +108,80 @@ pub async fn handle_command(
             role,
             ttl_hours,
         } => issue_enrolment_token(&config, node_id, role, ttl_hours, output_format).await,
+        NodeCommand::TakeStorageRoot => take_storage_root(&config, output_format).await,
         NodeCommand::Leave => {
             anyhow::bail!("Node leave is unavailable in the single-node baseline protocol")
         }
     }
+}
+
+#[derive(Serialize)]
+struct NodeStorageRootOutput {
+    node_id: String,
+    mount_point: String,
+    root_id: String,
+}
+
+/// `aegis node take-storage-root` (ADR-047, Update of 2026-12-31).
+async fn take_storage_root(config: &NodeConfigManifest, output_format: OutputFormat) -> Result<()> {
+    use aegis_orchestrator_core::infrastructure::repositories::postgres_storage_root_mark::PgStorageRootMarks;
+    use aegis_orchestrator_core::infrastructure::storage::root_mark::{
+        take_root, volumes_root, StorageRootMarks,
+    };
+
+    let storage = config
+        .spec
+        .storage
+        .as_ref()
+        .context("Storage configuration (spec.storage) is missing in aegis-config.yaml")?;
+    if storage.backend != "local_host" {
+        anyhow::bail!(
+            "This node's storage backend is '{}': only the local_host backend has a volumes' \
+             root to take",
+            storage.backend
+        );
+    }
+    let mount_point = storage
+        .local_host
+        .as_ref()
+        .map(|l| l.mount_point.clone())
+        .unwrap_or_else(crate::daemon::server::default_local_host_mount_point);
+    let pool = crate::daemon::server::connect_postgres(config)
+        .await?
+        .context(
+            "This node has no database (spec.database): the id of its volumes' root is kept there",
+        )?;
+
+    let root = std::path::Path::new(&mount_point);
+    let root_id = take_root(root)
+        .with_context(|| format!("Failed to take the volumes' root under {mount_point}"))?;
+    PgStorageRootMarks::new(pool)
+        .record(&config.spec.node.id, &mount_point, root_id)
+        .await
+        .context("Failed to record the id of the volumes' root")?;
+
+    if output_format.is_structured() {
+        return render_serialized(
+            output_format,
+            &NodeStorageRootOutput {
+                node_id: config.spec.node.id.clone(),
+                mount_point,
+                root_id: root_id.to_string(),
+            },
+        );
+    }
+    println!(
+        "{} The volumes' root {} is taken as it is now, with the id {}, for node {}.",
+        "✓".green(),
+        volumes_root(root).display().to_string().cyan(),
+        root_id.to_string().cyan(),
+        config.spec.node.id.cyan()
+    );
+    println!(
+        "{} Restart the node: a running node holds the id it started with.",
+        "ℹ".blue()
+    );
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -602,6 +678,22 @@ mod tests {
         assert!(
             Cli::try_parse_from(["node", "enrol-token", "--node-id", "not-a-uuid"]).is_err(),
             "a node id that is no UUID was accepted"
+        );
+    }
+
+    // ADR-047, Update of 2026-12-31: the command that takes the volumes'
+    // root of the node's local storage as it is now.
+    #[test]
+    fn take_storage_root_takes_no_argument() {
+        assert!(matches!(
+            Cli::try_parse_from(["node", "take-storage-root"])
+                .expect("the command parses")
+                .command,
+            NodeCommand::TakeStorageRoot
+        ));
+        assert!(
+            Cli::try_parse_from(["node", "take-storage-root", "/some/path"]).is_err(),
+            "a path was accepted: the root is the configured one"
         );
     }
 

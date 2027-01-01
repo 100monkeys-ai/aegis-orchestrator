@@ -87,6 +87,7 @@ pub mod postgres_security_context;
 pub mod postgres_step_logs;
 pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
+pub mod postgres_storage_root_mark;
 pub mod postgres_team;
 pub mod postgres_team_bill_queue;
 pub mod postgres_team_plan_end;

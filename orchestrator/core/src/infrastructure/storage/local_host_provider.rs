@@ -139,6 +139,11 @@ fn path_of(handle: &FileHandle) -> Result<String, StorageError> {
 pub struct LocalHostStorageProvider {
     /// The root path on the local host to mount
     mount_point: PathBuf,
+    /// The id on record for the volumes' root under the mount point, held by
+    /// the node's default storage alone (ADR-047, Update of 2026-12-31).
+    /// With it, things are made and removed under that root only while the
+    /// root holds this id.
+    volumes_root_id: Option<uuid::Uuid>,
 }
 
 impl LocalHostStorageProvider {
@@ -153,7 +158,44 @@ impl LocalHostStorageProvider {
                 ))
             })?;
         }
-        Ok(Self { mount_point: path })
+        Ok(Self {
+            mount_point: path,
+            volumes_root_id: None,
+        })
+    }
+
+    /// The node's default storage over `mount_point`, whose volumes' root is
+    /// known by `root_id` (ADR-047, Update of 2026-12-31). It makes neither
+    /// the mount point nor the root: [`super::root_mark::take_root`] does.
+    pub fn with_volumes_root_id(mount_point: impl Into<PathBuf>, root_id: uuid::Uuid) -> Self {
+        Self {
+            mount_point: mount_point.into(),
+            volumes_root_id: Some(root_id),
+        }
+    }
+
+    /// Refuse a call that makes or removes what `names` lead to, or answers
+    /// it as not there, when it lies under the volumes' root and that root
+    /// does not hold the id on record. A provider with no id on record
+    /// refuses nothing here.
+    fn check_volumes_root(&self, names: &[OsString]) -> Result<(), StorageError> {
+        let Some(on_record) = self.volumes_root_id else {
+            return Ok(());
+        };
+        let under_the_root = names.len() >= VOLUMES_ROOT.len()
+            && names
+                .iter()
+                .zip(VOLUMES_ROOT)
+                .all(|(name, root)| name == root);
+        if !under_the_root {
+            return Ok(());
+        }
+        match super::root_mark::read_root_id(&self.mount_point) {
+            Ok(Some(found)) if found == on_record => Ok(()),
+            _ => Err(StorageError::IoError(super::root_mark::refusal(
+                &self.mount_point,
+            ))),
+        }
     }
 
     /// The host path of `path` under the mount point: refused when `path` is
@@ -238,6 +280,7 @@ impl LocalHostStorageProvider {
 impl StorageProvider for LocalHostStorageProvider {
     async fn create_directory(&self, path: &str) -> Result<(), StorageError> {
         let names = self.names(path)?;
+        self.check_volumes_root(&names)?;
         self.place(&names, true)
             .and_then(|place| std::fs::create_dir(&place.path))
             .map_err(|e| match e.kind() {
@@ -262,7 +305,9 @@ impl StorageProvider for LocalHostStorageProvider {
                 StorageError::IoError(format!("Delete dir failed: {e}"))
             })
         };
-        let place = self.place(&self.names(path)?, false).and_then(|place| {
+        let names = self.names(path)?;
+        self.check_volumes_root(&names)?;
+        let place = self.place(&names, false).and_then(|place| {
             place.path.symlink_metadata()?;
             Ok(place)
         });
@@ -295,6 +340,7 @@ impl StorageProvider for LocalHostStorageProvider {
                 "The storage root is not deleted".to_string(),
             ));
         }
+        self.check_volumes_root(&names)?;
         self.place(&names, false)
             .and_then(|place| std::fs::remove_dir(&place.path))
             .map_err(|e| match e.raw_os_error() {
@@ -356,6 +402,7 @@ impl StorageProvider for LocalHostStorageProvider {
                     .map_err(not_there)?;
             }
             OpenMode::Create => {
+                self.check_volumes_root(&names)?;
                 self.open(
                     &names,
                     File::options().write(true).create(true).truncate(true),
@@ -472,6 +519,7 @@ impl StorageProvider for LocalHostStorageProvider {
 
     async fn create_file(&self, path: &str, mode: u32) -> Result<FileHandle, StorageError> {
         let names = self.names(path)?;
+        self.check_volumes_root(&names)?;
         self.place(&names, true)
             .and_then(|place| {
                 let file = File::options()
@@ -501,6 +549,7 @@ impl StorageProvider for LocalHostStorageProvider {
         let Some((name, parents)) = names.split_last() else {
             return Err(StorageError::InvalidPath(path.to_string()));
         };
+        self.check_volumes_root(&names)?;
         let folder = self
             .folder(parents, true)
             .map_err(|e| failed(path, e, StorageError::IoError))?;
@@ -520,6 +569,7 @@ impl StorageProvider for LocalHostStorageProvider {
 
     async fn delete_file(&self, path: &str) -> Result<(), StorageError> {
         let names = self.names(path)?;
+        self.check_volumes_root(&names)?;
         self.place(&names, false)
             .and_then(|place| std::fs::remove_file(&place.path))
             .map_err(|e| failed(path, e, StorageError::IoError))
@@ -529,6 +579,8 @@ impl StorageProvider for LocalHostStorageProvider {
     /// one.
     async fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
         let (from_names, to_names) = (self.names(from)?, self.names(to)?);
+        self.check_volumes_root(&from_names)?;
+        self.check_volumes_root(&to_names)?;
         let _moves = MOVES.lock().unwrap_or_else(PoisonError::into_inner);
         let not_moved = |e| failed(from, e, StorageError::IoError);
         let source = self.place(&from_names, false).map_err(not_moved)?;
@@ -692,6 +744,148 @@ mod tests {
         assert!(
             matches!(answer, Err(StorageError::InvalidPath(_))),
             "the root: {answer:?}"
+        );
+    }
+
+    /// ADR-047, Update of 2026-12-31: the node's default storage makes and
+    /// removes nothing under its volumes' root while that root does not hold
+    /// the id on record, and it makes no root. Each such call is refused
+    /// with the command that takes a root as it is. Outside the volumes'
+    /// root it is not held to the id.
+    #[tokio::test]
+    async fn under_a_root_without_its_id_no_call_makes_or_removes() {
+        use crate::infrastructure::storage::root_mark::{take_root, TAKE_ROOT_COMMAND};
+
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let root_id = take_root(scratch.path()).expect("the root is taken");
+        let provider = LocalHostStorageProvider::with_volumes_root_id(scratch.path(), root_id);
+        let volume = "/aegis/volumes/tenant/volume";
+        let kept = format!("{volume}/kept.txt");
+        let moved = format!("{volume}/moved.txt");
+        provider.create_directory(volume).await.expect("create");
+        provider.create_file(&kept, 0o644).await.expect("a file");
+        provider.create_file(&moved, 0o644).await.expect("a file");
+
+        // Another root stands in its place, with the same names and an id of
+        // its own.
+        let (root, away) = (scratch.path().join("aegis"), scratch.path().join("away"));
+        std::fs::rename(&root, &away).unwrap();
+        let other = root.join("volumes/tenant/volume");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            root.join("volumes/.aegis-root-id"),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        std::fs::write(other.join("kept.txt"), b"other").unwrap();
+        std::fs::write(other.join("moved.txt"), b"other").unwrap();
+
+        let refused = [
+            provider
+                .create_directory(&format!("{volume}/dir"))
+                .await
+                .err(),
+            provider
+                .create_file(&format!("{volume}/new.txt"), 0o644)
+                .await
+                .err(),
+            provider
+                .write_new_file(
+                    &format!("{volume}/whole.txt"),
+                    0o644,
+                    bytes::Bytes::from_static(b"new"),
+                )
+                .await
+                .err(),
+            provider
+                .open_file(&format!("{volume}/opened.txt"), OpenMode::Create)
+                .await
+                .err(),
+            provider.delete_file(&kept).await.err(),
+            provider
+                .rename(&moved, &format!("{volume}/there.txt"))
+                .await
+                .err(),
+            provider.delete_directory(volume).await.err(),
+        ];
+        for (call, answer) in refused.iter().enumerate() {
+            assert!(
+                matches!(answer, Some(StorageError::IoError(said)) if said.contains(TAKE_ROOT_COMMAND)),
+                "call {call}: {answer:?}"
+            );
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&other)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["kept.txt", "moved.txt"]);
+
+        // No root at all: none is made, and a file beside the volumes' root
+        // is still written.
+        std::fs::remove_dir_all(&root).unwrap();
+        provider
+            .create_file(&format!("{volume}/new.txt"), 0o644)
+            .await
+            .expect_err("a file was made without the root");
+        provider
+            .write_new_file(
+                &format!("{volume}/whole.txt"),
+                0o644,
+                bytes::Bytes::from_static(b"new"),
+            )
+            .await
+            .expect_err("a file was written without the root");
+        assert!(!root.exists(), "the root was made again");
+        provider
+            .create_file("/beside.txt", 0o644)
+            .await
+            .expect("a file outside the volumes' root");
+
+        // The root is back: the same calls are answered.
+        std::fs::rename(&away, &root).unwrap();
+        provider.delete_file(&kept).await.expect("delete a file");
+        provider
+            .rename(&moved, &format!("{volume}/there.txt"))
+            .await
+            .expect("rename");
+        provider.delete_directory(volume).await.expect("delete");
+    }
+
+    /// ADR-047, Update of 2026-12-31: an empty directory under a root that
+    /// does not hold the id on record is not removed, and one that is not
+    /// there is not answered as missing; with the id both are answered.
+    #[tokio::test]
+    async fn an_empty_directory_is_removed_only_under_the_root_with_its_id() {
+        use crate::infrastructure::storage::root_mark::{take_root, TAKE_ROOT_COMMAND};
+
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let root_id = take_root(scratch.path()).expect("the root is taken");
+        let provider = LocalHostStorageProvider::with_volumes_root_id(scratch.path(), root_id);
+        let empty = "/aegis/volumes/tenant/volume/empty";
+        provider.create_directory(empty).await.expect("create");
+        let mark = scratch.path().join("aegis/volumes/.aegis-root-id");
+        let own = std::fs::read(&mark).expect("the root holds its id");
+
+        std::fs::write(&mark, uuid::Uuid::new_v4().to_string()).unwrap();
+        for path in [empty, "/aegis/volumes/tenant/volume/missing"] {
+            let answer = provider.delete_empty_directory(path).await;
+            assert!(
+                matches!(&answer, Err(StorageError::IoError(said)) if said.contains(TAKE_ROOT_COMMAND)),
+                "{path}: {answer:?}"
+            );
+        }
+        assert!(scratch.path().join(&empty[1..]).is_dir());
+
+        std::fs::write(&mark, own).unwrap();
+        provider
+            .delete_empty_directory(empty)
+            .await
+            .expect("delete");
+        let answer = provider.delete_empty_directory(empty).await;
+        assert!(
+            matches!(answer, Err(StorageError::NotFound(_))),
+            "once it is gone: {answer:?}"
         );
     }
 
