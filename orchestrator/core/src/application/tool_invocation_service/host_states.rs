@@ -1849,7 +1849,8 @@ impl ToolInvocationService {
     }
 
     /// The refusal of a step that was approved and may not run now, or `None`
-    /// when it may. A role is the person's now, not when the step was stored.
+    /// when it may. A run that has ended runs no step. A role is the person's
+    /// now, not when the step was stored.
     async fn refuse_approved_step(
         &self,
         request: &crate::domain::tool_approval::ToolApprovalRequest,
@@ -1857,6 +1858,9 @@ impl ToolInvocationService {
         args: &serde_json::Map<String, Value>,
         execution: &crate::domain::workflow::WorkflowExecution,
     ) -> Option<HostActionAnswer> {
+        if !goes_on(execution) {
+            return Some(HostActionAnswer::refused(HOST_STEP_RUN_ENDED));
+        }
         let (tenant, run) = (&request.tenant_id, request.execution_id);
         if !request.is_team_host_admin_step()
             && self
@@ -3140,6 +3144,12 @@ const STEP_RUN_NOT_FOUND: &str = "nothing was called: the run this approval is f
 
 /// Why an approved step of a run that has ended is not run.
 const STEP_RUN_ENDED: &str = "nothing was called: the run this step is part of has ended";
+
+/// Why an approved host action of a run that has ended is not run. It is also
+/// said of the hosts left of an apply that had begun, so it does not say that
+/// nothing was done.
+const HOST_STEP_RUN_ENDED: &str =
+    "the run this step is part of has ended, so nothing more of the step is run";
 
 /// Whether `run` has not ended.
 fn goes_on(run: &crate::domain::workflow::WorkflowExecution) -> bool {

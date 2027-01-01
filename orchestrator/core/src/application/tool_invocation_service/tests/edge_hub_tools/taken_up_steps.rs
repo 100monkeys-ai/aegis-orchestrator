@@ -60,6 +60,43 @@ async fn approved_on_a_node_now_gone(repo: &InMemoryToolApprovalRepository, id: 
         .expect("it was pending");
 }
 
+/// The apply of `motd` approved as `id` recorded the first of its two `hosts`
+/// as applied, on a node that is gone.
+async fn applied_on_the_first(
+    applies: &InMemoryHostApplyStore,
+    id: ToolApprovalId,
+    hosts: [NodeId; 2],
+) {
+    let gone = NodeId::new();
+    let mut row = HostApply::new(
+        approved_apply_id(id.0),
+        hosts[0].to_string(),
+        tenant(ALICE),
+        "motd".into(),
+        1,
+        gone,
+        ALICE.into(),
+    );
+    row.planned = hosts.iter().map(|host| host.to_string()).collect();
+    applies.open_once(&row).await.unwrap();
+    let until = chrono::Utc::now() + chrono::Duration::seconds(60);
+    let taken = applies.claim(row.apply_id, &row.host, gone, until).await;
+    assert!(taken.unwrap());
+    applies
+        .finish(row.apply_id, &row.host, true, None, None)
+        .await
+        .unwrap();
+}
+
+/// The record of ALICE's run `run` says it ended as `status`.
+async fn ended_as(w: &World, run: uuid::Uuid, status: ExecutionStatus) {
+    let a = tenant(ALICE);
+    let found = w.runs.find_by_id_for_tenant(&a, ExecutionId(run)).await;
+    let mut record = found.unwrap().unwrap();
+    record.status = status;
+    w.runs.save_for_tenant(&a, &record).await.unwrap();
+}
+
 /// One look of a member for calls no node holds: how many it settled.
 async fn look(gate: &Arc<ToolApprovalService>, service: &Arc<ToolInvocationService>) -> usize {
     let runner: Arc<dyn ApprovedCallRunner> = service.clone();
@@ -89,25 +126,7 @@ async fn a_run_whose_apply_lost_its_node_reads_every_host_and_the_rest_goes_on()
 
     // The node that ran it applied the first host, then was replaced.
     approved_on_a_node_now_gone(&repo, id).await;
-    let gone = NodeId::new();
-    let mut row = HostApply::new(
-        approved_apply_id(id.0),
-        first.to_string(),
-        a.clone(),
-        "motd".into(),
-        1,
-        gone,
-        ALICE.into(),
-    );
-    row.planned = vec![first.to_string(), second.to_string()];
-    applies.open_once(&row).await.unwrap();
-    let until = chrono::Utc::now() + chrono::Duration::seconds(60);
-    let taken = applies.claim(row.apply_id, &row.host, gone, until).await;
-    assert!(taken.unwrap());
-    applies
-        .finish(row.apply_id, &row.host, true, None, None)
-        .await
-        .unwrap();
+    applied_on_the_first(&applies, id, [first, second]).await;
     let service = Arc::new(w.service);
     let waiting = outcome(&service, run, id).await;
     assert!(waiting.result.get("approval_running").is_some());
@@ -121,6 +140,91 @@ async fn a_run_whose_apply_lost_its_node_reads_every_host_and_the_rest_goes_on()
     drop((guard_1, guard_2));
     assert!(seen_1.await.unwrap().is_empty(), "it had applied it");
     assert_eq!(seen_2.await.unwrap().len(), 1);
+}
+
+/// Once the run has ended, the rest of such an apply is not started: the host
+/// that was applied is told, and the other one with why it was not.
+#[tokio::test]
+async fn the_rest_of_an_apply_whose_run_has_ended_is_not_started() {
+    let repo = Arc::new(InMemoryToolApprovalRepository::new());
+    let (gate, applies) = (gate_on(&repo), Arc::new(InMemoryHostApplyStore::default()));
+    let w = world_splitting(None, Some(gate.clone()), Some(applies.clone()));
+    let a = tenant(ALICE);
+    let (first, second) = (enrolled(&w).await, enrolled(&w).await);
+    let (guard_1, seen_1) = hub(&w, first, in_place);
+    let (guard_2, seen_2) = hub(&w, second, in_place);
+    w.host_states.register(&a, MOTD, ALICE).await.unwrap();
+    let run = run_of(&w, ALICE).await;
+    let args = json!({ "name": "motd" }).to_string();
+    let step = w
+        .service
+        .run_host_action(&a, run, None, "host_state_apply", &args);
+    let id = pending_id(&step.await);
+    approved_on_a_node_now_gone(&repo, id).await;
+    applied_on_the_first(&applies, id, [first, second]).await;
+    ended_as(&w, run, ExecutionStatus::Cancelled).await;
+    let service = Arc::new(w.service);
+
+    assert_eq!(look(&gate, &service).await, 1);
+
+    let told = outcome(&service, run, id).await;
+    assert!(!told.ok, "{}", told.result);
+    let hosts = told.result["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 1, "{}", told.result);
+    let left = told.result["skipped"].to_string();
+    assert!(left.contains(&second.to_string()), "{}", told.result);
+    assert!(left.contains("has ended"), "{}", told.result);
+    drop((guard_1, guard_2));
+    assert!(seen_1.await.unwrap().is_empty(), "it had applied it");
+    assert!(seen_2.await.unwrap().is_empty(), "the run had ended");
+}
+
+/// A step is part of its run: once the run has ended, however it did, a yes
+/// to the card of any of its host actions sends nothing and says why.
+#[tokio::test]
+async fn a_yes_to_a_host_actions_card_after_its_run_has_ended_sends_nothing() {
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let gate = approvals();
+    let w = world_with(None, Some(gate.clone()));
+    let a = tenant(ALICE);
+    let host = enrolled(&w).await;
+    let (guard, seen) = hub(&w, host, in_place);
+    w.host_states.register(&a, MOTD, ALICE).await.unwrap();
+    let target = format!("{{\"Node\":\"{host}\"}}");
+    let release = json!({
+        "target": target,
+        "url": "https://releases.example/aegis-x86_64",
+        "sha256": SHA,
+    });
+    for (action, args) in [
+        ("edge_fleet_invoke", restart_on(&target)),
+        ("host_state_apply", json!({ "name": "motd" }).to_string()),
+        ("edge_daemon_release", release.to_string()),
+    ] {
+        for ended in [
+            ExecutionStatus::Cancelled,
+            ExecutionStatus::Failed,
+            ExecutionStatus::Completed,
+        ] {
+            let case = format!("{action}, {ended:?}");
+            let run = run_of(&w, ALICE).await;
+            let step = w.service.run_host_action(&a, run, None, action, &args);
+            let id = pending_id(&step.await);
+            ended_as(&w, run, ended).await;
+
+            let decided = gate
+                .decide(id, &a, ALICE, ToolApprovalDecision::Once, &w.service)
+                .await
+                .unwrap();
+
+            let answer = decided.result.unwrap_or_default();
+            assert_eq!(answer["ok"], false, "{case}: {answer}");
+            let sentence = answer["sentence"].as_str().unwrap_or_default();
+            assert!(sentence.contains("has ended"), "{case}: {answer}");
+        }
+    }
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty(), "nothing reached the host");
 }
 
 #[tokio::test]
