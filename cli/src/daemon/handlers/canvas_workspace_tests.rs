@@ -41,10 +41,21 @@ use crate::daemon::handlers::workspace_test_support::{
     call, own_workspace, serve_in_a_team, Directories, MEMBER,
 };
 
+/// How the store answers a save.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Save {
+    Kept,
+    /// Nothing is stored.
+    Refused,
+    /// The session is stored, and the caller is told that it is not.
+    AnswerLost,
+}
+
 /// The sessions, in memory, and the volumes that say whose each one is.
 struct Sessions {
     sessions: RwLock<HashMap<CanvasSessionId, CanvasSession>>,
     volumes: Arc<InMemoryVolumeRepository>,
+    save: RwLock<Save>,
 }
 
 impl Sessions {
@@ -60,10 +71,16 @@ impl Sessions {
 #[async_trait]
 impl CanvasSessionRepository for Sessions {
     async fn save(&self, session: &CanvasSession) -> Result<(), RepositoryError> {
-        self.sessions
-            .write()
-            .unwrap()
-            .insert(session.id, session.clone());
+        let save = *self.save.read().unwrap();
+        if save != Save::Refused {
+            self.sessions
+                .write()
+                .unwrap()
+                .insert(session.id, session.clone());
+        }
+        if save != Save::Kept {
+            return Err(RepositoryError::Database("the store is away".to_string()));
+        }
         Ok(())
     }
     async fn find_by_id(
@@ -189,6 +206,7 @@ async fn serve_canvas() -> Served {
     let sessions = Arc::new(Sessions {
         sessions: RwLock::default(),
         volumes: volumes.clone(),
+        save: RwLock::new(Save::Kept),
     });
     let bindings = Arc::new(Bindings::default());
     let directories = Arc::new(Directories {
@@ -566,6 +584,84 @@ async fn a_persistent_session_is_held_to_the_quota() {
     );
     assert_eq!(counted(&served).await, 10);
     assert_eq!(served.sessions.sessions.read().unwrap().len(), 10);
+}
+
+/// The volumes `MEMBER` has in their own workspace, without the deleted ones.
+async fn volumes_of_member(served: &Served) -> Vec<VolumeId> {
+    let volumes = &served.directories.volumes;
+    volumes
+        .find_by_owner(&own_workspace(), MEMBER)
+        .await
+        .unwrap()
+        .iter()
+        .map(|volume| volume.id)
+        .collect()
+}
+
+/// A session that cannot be saved leaves neither itself nor the volume made
+/// for it, and the same request sent again opens one.
+#[tokio::test]
+async fn a_session_that_cannot_be_saved_leaves_no_volume_behind() {
+    let mut failures = Vec::new();
+    for mode in [
+        json!("Ephemeral"),
+        json!({ "Persistent": { "volume_label": "project" } }),
+    ] {
+        for save in [Save::Refused, Save::AnswerLost] {
+            let served = serve_canvas().await;
+            *served.sessions.save.write().unwrap() = save;
+            let (status, answer) = open(&served, mode.clone()).await;
+            if status != 500 {
+                failures.push(format!("{mode}, {save:?}: {status} {answer}"));
+            }
+            let volumes = volumes_of_member(&served).await.len();
+            let sessions = served.sessions.sessions.read().unwrap().len();
+            if (volumes, sessions) != (0, 0) {
+                failures.push(format!(
+                    "{mode}, {save:?}: {volumes} volumes and {sessions} sessions are left"
+                ));
+            }
+
+            *served.sessions.save.write().unwrap() = Save::Kept;
+            let (status, answer) = open(&served, mode.clone()).await;
+            if status != 201 {
+                failures.push(format!("{mode}, {save:?}, again: {status} {answer}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A session that is refused once its volume is made leaves no volume either.
+#[tokio::test]
+async fn a_session_on_a_volume_without_a_name_leaves_no_volume_behind() {
+    let served = serve_canvas().await;
+    let unnamed = json!({ "Persistent": { "volume_label": " " } });
+    let (status, answer) = open(&served, unnamed).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(volumes_of_member(&served).await, Vec::new());
+}
+
+/// The volume of a repository was there before the session, and stays when
+/// the session cannot be saved.
+#[tokio::test]
+async fn a_repositorys_volume_stays_when_its_session_cannot_be_saved() {
+    for save in [Save::Refused, Save::AnswerLost] {
+        let served = serve_canvas().await;
+        let repository = served.repository_in(&own_workspace()).await;
+        let before = volumes_of_member(&served).await;
+        assert_eq!(before.len(), 1);
+        let linked = json!({ "GitLinked": { "binding_id": repository.0 } });
+
+        *served.sessions.save.write().unwrap() = save;
+        let (status, answer) = open(&served, linked.clone()).await;
+        assert_eq!(status, 500, "{save:?}: {answer}");
+        assert_eq!(volumes_of_member(&served).await, before, "{save:?}");
+
+        *served.sessions.save.write().unwrap() = Save::Kept;
+        let (status, answer) = open(&served, linked).await;
+        assert_eq!(status, 201, "{save:?}, again: {answer}");
+    }
 }
 
 /// A person who is no member of the team is refused 403 on every route that

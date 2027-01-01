@@ -135,7 +135,8 @@ pub struct UpdateCanvasSessionCommand {
 pub trait CanvasService: Send + Sync {
     /// Create a new canvas session. Provisions the backing workspace volume
     /// according to the requested [`WorkspaceMode`] and enforces
-    /// [`CanvasTierLimits`].
+    /// [`CanvasTierLimits`]. A session that is not saved leaves no volume
+    /// that was made for it.
     async fn create_session(
         &self,
         cmd: CreateCanvasSessionCommand,
@@ -311,6 +312,79 @@ impl StandardCanvasService {
         }
     }
 
+    /// Build the session `cmd` asks for on its workspace volume, and save it.
+    async fn save_new_session(
+        &self,
+        cmd: CreateCanvasSessionCommand,
+        workspace_volume_id: VolumeId,
+    ) -> Result<CanvasSession, CanvasError> {
+        // The GitLinked workspace mode carries its binding_id inside the
+        // enum payload; the aggregate's cross-field invariant requires the
+        // constructor's `git_binding_id` argument to match. For non-git
+        // modes it must be None.
+        let git_binding_id = match &cmd.workspace_mode {
+            WorkspaceMode::GitLinked { binding_id } => Some(*binding_id),
+            _ => None,
+        };
+
+        let session = CanvasSession::new(
+            cmd.tenant_id,
+            cmd.conversation_id,
+            workspace_volume_id,
+            cmd.workspace_mode,
+            git_binding_id,
+            cmd.name,
+        )
+        .map_err(CanvasError::InvalidCommand)?
+        .opened_by(&cmd.owner);
+
+        if let Err(e) = self.session_repo.save(&session).await {
+            // A save whose answer was lost may have stored the session, which
+            // would then be listed without its volume.
+            if let Err(left) = self.session_repo.delete(&session.id).await {
+                tracing::warn!(
+                    session_id = %session.id,
+                    error = %left,
+                    "a canvas session that was not saved could not be cleared"
+                );
+            }
+            return Err(e.into());
+        }
+        Ok(session)
+    }
+
+    /// Delete the volume that was made for a session that was then not
+    /// opened, so that it neither counts against `owner`'s quota nor holds its
+    /// name. A git-linked session's volume is its repository's and stays. A
+    /// failure is logged: the caller is told why the session was not opened.
+    async fn discard_volume_made_for(
+        &self,
+        workspace_mode: &WorkspaceMode,
+        volume_id: VolumeId,
+        owner: &str,
+    ) {
+        let discarded = match workspace_mode {
+            WorkspaceMode::GitLinked { .. } => return,
+            WorkspaceMode::Ephemeral => self
+                .volume_service
+                .delete_volume_or_owe(volume_id)
+                .await
+                .map_err(|e| format!("{e:#}")),
+            WorkspaceMode::Persistent { .. } => self
+                .user_volumes
+                .delete_volume(&volume_id, owner)
+                .await
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = discarded {
+            tracing::error!(
+                volume_id = %volume_id,
+                error = %e,
+                "the volume of a canvas session that was not opened is left behind"
+            );
+        }
+    }
+
     /// `owner`'s session `id` in `tenant_id`. Any other is answered as absent,
     /// so that nobody learns of another person's (ADR-106 §Security).
     async fn owned_session(
@@ -353,27 +427,16 @@ impl CanvasService for StandardCanvasService {
             .provision_workspace_volume(&cmd.tenant_id, &cmd.owner, &cmd.tier, &cmd.workspace_mode)
             .await?;
 
-        // The GitLinked workspace mode carries its binding_id inside the
-        // enum payload; the aggregate's cross-field invariant requires the
-        // constructor's `git_binding_id` argument to match. For non-git
-        // modes it must be None.
-        let git_binding_id = match &cmd.workspace_mode {
-            WorkspaceMode::GitLinked { binding_id } => Some(*binding_id),
-            _ => None,
+        let owner = cmd.owner.clone();
+        let workspace_mode = cmd.workspace_mode.clone();
+        let mut session = match self.save_new_session(cmd, workspace_volume_id).await {
+            Ok(session) => session,
+            Err(e) => {
+                self.discard_volume_made_for(&workspace_mode, workspace_volume_id, &owner)
+                    .await;
+                return Err(e);
+            }
         };
-
-        let mut session = CanvasSession::new(
-            cmd.tenant_id.clone(),
-            cmd.conversation_id,
-            workspace_volume_id,
-            cmd.workspace_mode,
-            git_binding_id,
-            cmd.name,
-        )
-        .map_err(CanvasError::InvalidCommand)?
-        .opened_by(&cmd.owner);
-
-        self.session_repo.save(&session).await?;
 
         let events = session.take_events();
         self.publish_events(events);
