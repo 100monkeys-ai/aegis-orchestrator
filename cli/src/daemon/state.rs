@@ -190,6 +190,9 @@ pub(crate) struct AppState {
     pub(crate) membership_repo:
         Option<Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>>,
     pub(crate) config: NodeConfigManifest,
+    /// The configuration file this node started with, without its secrets,
+    /// and the way to the other members' (ADR-073 section 5b).
+    pub(crate) local_configs: Arc<aegis_orchestrator_core::application::cluster::LocalConfigs>,
     pub(crate) start_time: std::time::Instant,
     /// Whether the database answers, as `/health/ready` reports it.
     pub(crate) database_readiness: Arc<crate::daemon::handlers::health::DatabaseReadiness>,

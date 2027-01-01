@@ -1221,7 +1221,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     crate::daemon::schema_check::use_own_process();
     // Load configuration
     info!("Loading configuration...");
-    let mut config = NodeConfigManifest::load_or_default(config_path.clone())
+    let (mut config, config_file) = NodeConfigManifest::load_with_local_config(config_path.clone())
         .context("Failed to load configuration")?;
 
     // Prefer the discovered config path so Docker deployments that set
@@ -5499,6 +5499,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .map(|(name, _)| *name),
         ),
     );
+    let local_configs = {
+        use aegis_orchestrator_core::application::cluster::LocalConfigs;
+        let me = NodeId::from_string(&config.spec.node.id).ok();
+        Arc::new(LocalConfigs::new(me, config_file))
+    };
     let app_state = AppState {
         run_steps,
         step_files: Some(step_files.clone()),
@@ -5640,6 +5645,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         effective_tier_service,
         person_tiers: person_tiers.clone(),
         config: config.clone(),
+        local_configs,
         start_time: std::time::Instant::now(),
         database_readiness: database_readiness.clone(),
         builtin_workflows: builtin_workflows.clone(),
@@ -8217,7 +8223,7 @@ models:
             .find("crate::daemon::schema_check::use_own_process();")
             .expect("start_daemon gives the checks away");
         let loads = body
-            .find("NodeConfigManifest::load_or_default(")
+            .find("NodeConfigManifest::load_with_local_config(")
             .expect("start_daemon loads its configuration");
         assert!(given < loads);
     }

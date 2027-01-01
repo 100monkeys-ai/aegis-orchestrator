@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 
 use crate::domain::cluster::{EffectiveConfigValidator, MergedConfig};
+use crate::domain::local_config::LocalConfig;
 use crate::domain::secrets::{SensitiveString, SensitiveUrl};
 
 /// Top-level Kubernetes-style node configuration manifest
@@ -3956,10 +3957,17 @@ where
 impl NodeConfigManifest {
     /// Load configuration from YAML file
     pub fn from_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Ok(Self::read_yaml_file(path)?.0)
+    }
+
+    /// The configuration of the file at `path`, and of the same reading what
+    /// of the file may leave the node.
+    fn read_yaml_file(path: impl AsRef<Path>) -> anyhow::Result<(Self, LocalConfig)> {
         let content = std::fs::read_to_string(path)?;
         let config: Self = serde_yaml::from_str(&content)?;
         config.warn_of_settings_without_effect(&content);
-        Ok(config)
+        let local = LocalConfig::of_file(&content, chrono::Utc::now());
+        Ok((config, local))
     }
 
     /// Load an edge's configuration file. A security context that cannot be
@@ -4284,13 +4292,21 @@ impl NodeConfigManifest {
 
     /// Load configuration with discovery, fallback to default
     pub fn load_or_default(cli_path: Option<PathBuf>) -> anyhow::Result<Self> {
+        Ok(Self::load_with_local_config(cli_path)?.0)
+    }
+
+    /// [`Self::load_or_default`], with what of the file may leave the node
+    /// (AEGIS ADR-073 section 5b); `None` where no file was found.
+    pub fn load_with_local_config(
+        cli_path: Option<PathBuf>,
+    ) -> anyhow::Result<(Self, Option<LocalConfig>)> {
         // 1. Explicit CLI path (Fail if missing/invalid)
         if let Some(path) = cli_path {
             tracing::info!("Loading configuration from explicit path: {:?}", path);
-            let mut config = Self::from_yaml_file(&path)
+            let (mut config, local) = Self::read_yaml_file(&path)
                 .map_err(|e| anyhow::anyhow!("Failed to search/load config at {path:?}: {e}"))?;
             config.apply_env_overrides();
-            return Ok(config);
+            return Ok((config, Some(local)));
         }
 
         // 2. Discovery (Env -> Cwd -> Home -> System)
@@ -4299,16 +4315,16 @@ impl NodeConfigManifest {
                 "Loading configuration from discovered path: {:?}",
                 config_path
             );
-            let mut config = Self::from_yaml_file(config_path)?;
+            let (mut config, local) = Self::read_yaml_file(config_path)?;
             config.apply_env_overrides();
-            Ok(config)
+            Ok((config, Some(local)))
         } else {
             tracing::warn!(
                 "No configuration file found in standard locations. Using empty defaults."
             );
             let mut config = Self::default();
             config.apply_env_overrides();
-            Ok(config)
+            Ok((config, None))
         }
     }
 

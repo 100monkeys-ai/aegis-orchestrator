@@ -97,15 +97,15 @@ pub(crate) struct RunsParams {
     limit: Option<usize>,
 }
 
-fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
+pub(super) fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
     (status, Json(json!({ "error": error, "message": message }))).into_response()
 }
 
-fn bad_request(message: String) -> Response {
+pub(super) fn bad_request(message: String) -> Response {
     refusal(StatusCode::BAD_REQUEST, "bad_request", &message)
 }
 
-fn no_database() -> Response {
+pub(super) fn no_database() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error": "This node keeps no node registry: it has no database"})),
@@ -113,7 +113,7 @@ fn no_database() -> Response {
         .into_response()
 }
 
-fn registry_failed(error: anyhow::Error) -> Response {
+pub(super) fn registry_failed(error: anyhow::Error) -> Response {
     tracing::error!(error = %error, "Reading the node registry failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -122,13 +122,13 @@ fn registry_failed(error: anyhow::Error) -> Response {
         .into_response()
 }
 
-fn no_store(body: Value) -> Response {
+pub(super) fn no_store(body: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 /// The operator role a request reads as, or its refusal.
 #[allow(clippy::result_large_err)]
-fn operator_role(identity: Option<&UserIdentity>) -> Result<&AegisRole, Response> {
+pub(super) fn operator_role(identity: Option<&UserIdentity>) -> Result<&AegisRole, Response> {
     let Some(identity) = identity else {
         return Err((
             StatusCode::UNAUTHORIZED,

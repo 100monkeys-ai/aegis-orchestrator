@@ -436,6 +436,10 @@ pub(crate) fn create_router(
         },
     ));
 
+    // The configuration file a node started with, for operators to read
+    // (AEGIS ADR-073, clause 7).
+    let router = router.merge(crate::daemon::handlers::admin_node_file::routes(&app_state));
+
     // The security contexts, for operators to read (AEGIS ADR-073, clause
     // 13), from the store this node evaluates calls against.
     let router = router.merge(
@@ -1069,6 +1073,18 @@ mod tests {
         assert!(
             src.contains("admin_nodes::admin_nodes_router("),
             "the node registry is not routed"
+        );
+    }
+
+    /// AEGIS ADR-073, clause 7: the read of a node's configuration file is
+    /// mounted on the daemon.
+    #[test]
+    fn operators_read_a_nodes_configuration_file() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("admin_node_file::routes("),
+            "a node's configuration file is not routed"
         );
     }
 
