@@ -2095,6 +2095,39 @@ mod tests {
         );
     }
 
+    /// aegis-architecture ITEM-725: the runtime sends the SEAL gateway each
+    /// run's session over HTTP, at `AEGIS_SEAL_GATEWAY_URL`. Without one it
+    /// calls its own localhost, which inside its container is not the gateway.
+    #[test]
+    fn the_runtime_is_given_the_seal_gateways_http_address() {
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../templates/stack/docker-compose.yml"))
+                .expect("the compose template parses");
+        let setting = |service: &str, name: &str| -> Option<String> {
+            compose["services"][service]["environment"]
+                .as_sequence()
+                .expect("the service has an environment")
+                .iter()
+                .filter_map(|entry| entry.as_str()?.split_once('='))
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        };
+
+        let gateway = "aegis-seal-gateway";
+        let bind = setting(gateway, "SEAL_GATEWAY_BIND").expect("the gateway's HTTP address");
+        let (_, port) = bind.rsplit_once(':').expect("an address and a port");
+        assert_eq!(
+            setting("aegis-runtime", "AEGIS_SEAL_GATEWAY_URL"),
+            Some(format!("${{AEGIS_SEAL_GATEWAY_URL:-http://{gateway}:{port}}}")),
+            "the gateway's own port, at its service's name, unless .env says otherwise"
+        );
+        assert_eq!(
+            compose["services"]["aegis-runtime"]["networks"],
+            compose["services"][gateway]["networks"],
+            "the service's name resolves only on a network both are on"
+        );
+    }
+
     /// The stack `aegis init` renders runs the platform listener (AEGIS
     /// ADR-171) with its CA key in the runtime's data volume, which the
     /// compose template mounts there and keeps across restarts.

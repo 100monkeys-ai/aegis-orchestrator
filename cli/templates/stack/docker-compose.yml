@@ -181,6 +181,9 @@ services:
       - OPENAI_COMPATIBLE_API_KEY=${OPENAI_COMPATIBLE_API_KEY:-}
       # SEAL tooling gateway's gRPC address (referenced by spec.seal_gateway.url)
       - SEAL_GATEWAY_URL=${SEAL_GATEWAY_URL:-http://aegis-seal-gateway:50055}
+      # The same gateway's HTTP API, where the runtime sends each run's session
+      # (read by the runtime itself; aegis-config.yaml does not name it)
+      - AEGIS_SEAL_GATEWAY_URL=${AEGIS_SEAL_GATEWAY_URL:-http://aegis-seal-gateway:8089}
       # OpenBao Secret ID for AppRole authentication (referenced by spec.openbao.approle)
       - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-test-secret-id}
       # OTLP External Logging (ADR-057)
