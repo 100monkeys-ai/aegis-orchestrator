@@ -11,6 +11,7 @@ use super::*;
 use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::events::ExecutionEvent;
 use aegis_orchestrator_core::domain::git_repo::TreeReset;
+use aegis_orchestrator_core::domain::network_policy::PresetExpansion;
 use aegis_orchestrator_core::domain::runtime::StepUse;
 use aegis_orchestrator_core::domain::secrets::RedactedUrl;
 use aegis_orchestrator_core::domain::workflow::{
@@ -228,7 +229,7 @@ fn events_read_without_the_logs_scope_leave_the_output_out_and_say_so() {
 }
 
 /// The fields of an event that every reader of the run is told.
-const TOLD: [&str; 23] = [
+const TOLD: [&str; 24] = [
     "event_type",
     "execution_id",
     "temporal_sequence_number",
@@ -246,6 +247,7 @@ const TOLD: [&str; 23] = [
     "tenant_id",
     "skipped_states",
     "missing_events",
+    "network_presets",
     "holder_execution_id",
     "max_visits",
     "actual_visits",
@@ -298,6 +300,10 @@ fn every_field_of_an_event_is_told_or_is_output() {
                 last: 4,
             },
         ],
+        network_presets: vec![PresetExpansion {
+            preset: "npm".to_string(),
+            hosts: vec!["registry.npmjs.org".to_string()],
+        }],
         group: Some("deploy".to_string()),
         holder_execution_id: told(),
         max_visits: Some(1),
