@@ -378,7 +378,7 @@ pub const STEP_CONTAINER_PREFIX: &str = "aegis-step-";
 /// ended as an engine error instead of `TimeoutExpired`).
 const WAIT_MARGIN: Duration = Duration::from_secs(60);
 
-type FuseClient =
+pub(crate) type FuseClient =
     crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient<
         tonic::transport::Channel,
     >;
@@ -456,7 +456,7 @@ impl Drop for StepGuard {
 /// Whether the host's FUSE daemon itself refused a mount, so that there is
 /// none. The other answers also come from a connection that broke, and then
 /// the daemon may have mounted the volume all the same.
-fn mount_was_refused(answer: &tonic::Status) -> bool {
+pub(crate) fn mount_was_refused(answer: &tonic::Status) -> bool {
     !matches!(
         answer.code(),
         tonic::Code::Unavailable

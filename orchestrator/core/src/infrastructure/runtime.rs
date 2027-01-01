@@ -40,6 +40,7 @@ use crate::domain::runtime::{
     AgentNetworks, AgentPlacement, AgentRuntime, ContainerEngineKind, InstanceId, InstanceStatus,
     ResourceLimits, RuntimeConfig, RuntimeError, TaskInput, TaskOutput,
 };
+use crate::infrastructure::container_step_runner::{mount_was_refused, FuseClient};
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::{
     CredentialResolver, DockerImageManager, StandardDockerImageManager,
@@ -1269,12 +1270,56 @@ impl Drop for UnusedPlacement {
     }
 }
 
+/// The volumes the host's FUSE daemon was asked to mount for an agent, until
+/// its container is there to hold them. The mounts live in that daemon, so
+/// what is still here when the start fails or is abandoned is unmounted.
+struct UnheldMounts {
+    fuse: Option<FuseClient>,
+    /// Each `(execution, volume)`.
+    pairs: Vec<(String, String)>,
+}
+
+impl UnheldMounts {
+    /// Unmount each. One is forgotten once it was tried, so a second call
+    /// does only what the first did not get to.
+    async fn unmount(&mut self) {
+        let Some(fuse) = &mut self.fuse else {
+            return;
+        };
+        while let Some(pair) = self.pairs.last() {
+            ContainerRuntime::unmount_grpc_fuse_pairs(fuse, std::slice::from_ref(pair)).await;
+            self.pairs.pop();
+        }
+    }
+}
+
+impl Drop for UnheldMounts {
+    fn drop(&mut self) {
+        let pairs = std::mem::take(&mut self.pairs);
+        let Some(mut fuse) = self.fuse.take().filter(|_| !pairs.is_empty()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(volumes = ?pairs, "an agent's volumes could not be unmounted: no runtime");
+            return;
+        };
+        // Not another `UnheldMounts`: a runtime that shuts down drops this
+        // task, and that drop must not start one more.
+        runtime.spawn(async move {
+            ContainerRuntime::unmount_grpc_fuse_pairs(&mut fuse, &pairs).await;
+        });
+    }
+}
+
 impl ContainerRuntime {
-    /// Create and start the agent's container at `placement`.
+    /// Create and start the agent's container at `placement`. What it mounts
+    /// through the host's FUSE daemon is in `unheld` until the container is
+    /// there; the caller unmounts what is left in it when this fails.
     async fn spawn_at(
         &self,
         config: RuntimeConfig,
         placement: &AgentPlacement,
+        unheld: &mut UnheldMounts,
     ) -> Result<InstanceId, RuntimeError> {
         let image = config.image.clone();
 
@@ -1390,10 +1435,6 @@ impl ContainerRuntime {
         // store them in the per-container map once we know the container ID.
         let mut pending_fuse_handles: Vec<crate::infrastructure::fuse::daemon::FuseMountHandle> =
             Vec::new();
-        // gRPC FUSE mount tracking: (execution_id, volume_id) pairs collected
-        // during the gRPC mount path, stored per-container after creation so
-        // terminate() can call unmount on the remote daemon.
-        let mut pending_grpc_fuse_pairs_outer: Vec<(String, String)> = Vec::new();
         if !config.volumes.is_empty() {
             // The identity each FUSE mount reports as its owner, on the host,
             // through the daemon (`fuse::daemon::MountOwner`).
@@ -1403,10 +1444,6 @@ impl ContainerRuntime {
                 // Delegate mount requests to the host-side FUSE daemon over gRPC.
                 let mut grpc_mounts: Vec<Mount> = Vec::new();
                 let mut client = _fuse_mount_client.clone();
-
-                // Track (execution_id, volume_id) pairs so terminate() can call
-                // unmount on the remote FUSE daemon after the container exits.
-                let mut pending_grpc_fuse_pairs: Vec<(String, String)> = Vec::new();
 
                 // Pre-spawn FUSE daemon health probe (belt-and-suspenders).
                 // Fails fast with FuseDaemonUnhealthy before the first Mount
@@ -1516,15 +1553,27 @@ impl ContainerRuntime {
                         "issuing FUSE Mount RPC"
                     );
                     let mount_started = std::time::Instant::now();
+                    // Held before it is asked for: the daemon may finish a
+                    // mount whose answer never came.
+                    unheld.pairs.push((exec_id_str.clone(), vid.clone()));
+                    let mut refused = false;
                     let mount_call = client.mount(grpc_req);
-                    match run_fuse_mount_with_timeout(
+                    let mounted = run_fuse_mount_with_timeout(
                         &exec_id_str,
                         &vid,
                         FUSE_MOUNT_TIMEOUT_SECS,
-                        async move { mount_call.await.map(|resp| resp.into_inner()) },
+                        async {
+                            mount_call
+                                .await
+                                .map(|resp| resp.into_inner())
+                                .inspect_err(|status| refused = mount_was_refused(status))
+                        },
                     )
-                    .await
-                    {
+                    .await;
+                    if refused {
+                        unheld.pairs.pop();
+                    }
+                    match mounted {
                         Ok(resp) => {
                             let elapsed_ms = mount_started.elapsed().as_millis() as u64;
                             info!(
@@ -1543,10 +1592,6 @@ impl ContainerRuntime {
                                 read_only = is_read_only,
                                 "Configured gRPC FUSE mount for agent container"
                             );
-                            pending_grpc_fuse_pairs.push((
-                                config.execution_id.0.to_string(),
-                                volume_mount.volume_id.0.to_string(),
-                            ));
                             grpc_mounts.push(Mount {
                                 target: Some(container_path),
                                 source: Some(mountpoint),
@@ -1555,22 +1600,12 @@ impl ContainerRuntime {
                                 ..Default::default()
                             });
                         }
-                        Err(RuntimeError::FuseMountTimeout {
-                            execution_id,
-                            volume_id,
-                            timeout_secs,
-                        }) => {
+                        Err(timeout @ RuntimeError::FuseMountTimeout { .. }) => {
                             // Surface as a fast typed failure so the iteration
                             // error path classifies it correctly. A wedged
                             // FUSE daemon must NOT silently degrade the run
                             // by quietly omitting the volume.
-                            Self::unmount_grpc_fuse_pairs(&mut client, &pending_grpc_fuse_pairs)
-                                .await;
-                            return Err(RuntimeError::FuseMountTimeout {
-                                execution_id,
-                                volume_id,
-                                timeout_secs,
-                            });
+                            return Err(timeout);
                         }
                         Err(e) => {
                             // A declared volume that did not mount fails the
@@ -1588,8 +1623,6 @@ impl ContainerRuntime {
                                 error = %error,
                                 "gRPC FUSE mount failed; the agent is not started"
                             );
-                            Self::unmount_grpc_fuse_pairs(&mut client, &pending_grpc_fuse_pairs)
-                                .await;
                             return Err(RuntimeError::VolumeMountFailed {
                                 execution_id: exec_id_str,
                                 volume_id: vid,
@@ -1602,17 +1635,6 @@ impl ContainerRuntime {
 
                 if !grpc_mounts.is_empty() {
                     host_config.mounts = Some(grpc_mounts);
-                }
-
-                // Temporarily stash the pairs; they'll be stored keyed by container
-                // ID after create_container succeeds (same pattern as pending_fuse_handles).
-                pending_fuse_handles = Vec::new(); // no local handles for gRPC path
-
-                // Stash the gRPC pairs so we can store them keyed by container ID
-                // after create_container succeeds.
-                #[allow(unused_assignments)]
-                {
-                    pending_grpc_fuse_pairs_outer = pending_grpc_fuse_pairs;
                 }
             } else if let Some(ref fuse_daemon) = self.fuse_daemon {
                 // ── FUSE + bind mount path (ADR-107) ─────────────────────────────
@@ -1865,11 +1887,11 @@ impl ContainerRuntime {
         // Store gRPC FUSE mount pairs keyed by container ID (ADR-107).
         // terminate() iterates these and calls client.unmount() on the remote
         // FUSE daemon for each (execution_id, volume_id) pair.
-        if !pending_grpc_fuse_pairs_outer.is_empty() {
+        if !unheld.pairs.is_empty() {
             self.grpc_fuse_mounts
                 .write()
                 .await
-                .insert(id.clone(), pending_grpc_fuse_pairs_outer);
+                .insert(id.clone(), std::mem::take(&mut unheld.pairs));
         }
 
         // A volume whose FUSE mount the engine does not see would be an empty
@@ -1995,7 +2017,11 @@ impl AgentRuntime for ContainerRuntime {
             networks: networks.clone(),
             placement: Some(placement.clone()),
         };
-        match self.spawn_at(config, &placement).await {
+        let mut unheld = UnheldMounts {
+            fuse: self.fuse_mount_client.clone(),
+            pairs: Vec::new(),
+        };
+        match self.spawn_at(config, &placement, &mut unheld).await {
             Ok(id) => {
                 self.placements
                     .write()
@@ -2005,6 +2031,7 @@ impl AgentRuntime for ContainerRuntime {
                 Ok(id)
             }
             Err(error) => {
+                unheld.unmount().await;
                 unused.give_back().await;
                 Err(error)
             }
@@ -3492,9 +3519,11 @@ mod tests {
     }
 
     /// A FUSE daemon stand-in: healthy, mounts every volume but `failing`,
-    /// which fails as production's did, and records each unmount.
+    /// which fails as production's did, with the code `answer`, and records
+    /// each unmount.
     struct FakeFuseDaemon {
         failing: String,
+        answer: tonic::Code,
         unmounts: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
 
@@ -3512,10 +3541,13 @@ mod tests {
             let req = request.into_inner();
             let mountpoint = format!("/tmp/aegis-fuse-mounts/{}", req.volume_id);
             if req.volume_id == self.failing {
-                return Err(tonic::Status::internal(format!(
-                    "FUSE mount failed: Failed to mount FUSE filesystem at {mountpoint}: \
-                     fusermount3: failed to access mountpoint {mountpoint}: No such file or directory"
-                )));
+                return Err(tonic::Status::new(
+                    self.answer,
+                    format!(
+                        "FUSE mount failed: Failed to mount FUSE filesystem at {mountpoint}: \
+                         fusermount3: failed to access mountpoint {mountpoint}: No such file or directory"
+                    ),
+                ));
             }
             Ok(tonic::Response::new(
                 crate::infrastructure::aegis_runtime_proto::FuseMountResponse { mountpoint },
@@ -3580,6 +3612,7 @@ mod tests {
         let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let fuse = FakeFuseDaemon {
             failing: failing.0.to_string(),
+            answer: tonic::Code::Internal,
             unmounts: unmounts.clone(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3658,6 +3691,217 @@ mod tests {
             1,
             "an agent that did not start gives its address back"
         );
+    }
+
+    /// An engine that makes no container: it refuses each create, or never
+    /// answers one when `silent`. It records each request.
+    async fn engine_creating_nothing(
+        socket: std::path::PathBuf,
+        silent: bool,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use axum::http::{Method, StatusCode, Uri};
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                let path = uri.path().to_string();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                if path.ends_with("/version") {
+                    (StatusCode::OK, "{}")
+                } else if method == Method::GET && path.contains("/images/") {
+                    let image = r#"{"Id":"sha256:0","Config":{"User":""}}"#;
+                    (StatusCode::OK, image)
+                } else if path.ends_with("/containers/create") {
+                    if silent {
+                        std::future::pending::<()>().await;
+                    }
+                    let refusal = r#"{"message":"refused by the stand-in"}"#;
+                    (StatusCode::INTERNAL_SERVER_ERROR, refusal)
+                } else {
+                    let missing = r#"{"message":"not in the stand-in"}"#;
+                    (StatusCode::NOT_FOUND, missing)
+                }
+            }
+        });
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        requests
+    }
+
+    /// A runtime on the engine at `dir`'s `engine.sock`, its volumes mounted
+    /// by `fuse`.
+    async fn runtime_mounting_by(dir: &std::path::Path, fuse: FakeFuseDaemon) -> ContainerRuntime {
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_client::FuseMountServiceClient;
+        use crate::infrastructure::aegis_runtime_proto::fuse_mount_service_server::FuseMountServiceServer;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fuse_addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FuseMountServiceServer::new(fuse))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let fuse_client = FuseMountServiceClient::connect(format!("http://{fuse_addr}"))
+            .await
+            .unwrap();
+        let bootstrap = dir.join("bootstrap.py");
+        std::fs::write(&bootstrap, "print('never run')\n").unwrap();
+        ContainerRuntime::new(super::ContainerRuntimeConfig {
+            bootstrap_script: bootstrap.display().to_string(),
+            socket_path: Some(dir.join("engine.sock").display().to_string()),
+            nfs_server_host: None,
+            nfs_port: 2049,
+            nfs_mountport: 2049,
+            event_bus: std::sync::Arc::new(crate::infrastructure::event_bus::EventBus::new(16)),
+            credential_resolver: std::sync::Arc::new(
+                crate::infrastructure::image_manager::NodeConfigCredentialResolver::new(Vec::new()),
+            ),
+            fuse_daemon: None,
+            fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+            fuse_mount_client: Some(fuse_client),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// An agent whose container the engine refuses to make leaves nothing
+    /// mounted: each volume the host's FUSE daemon mounted for it is
+    /// unmounted once.
+    #[tokio::test]
+    async fn an_agent_whose_container_is_refused_unmounts_its_volumes() {
+        use crate::domain::volume::VolumeId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let asked = engine_creating_nothing(dir.path().join("engine.sock"), false).await;
+        let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = runtime_mounting_by(
+            dir.path(),
+            FakeFuseDaemon {
+                failing: String::new(),
+                answer: tonic::Code::Internal,
+                unmounts: unmounts.clone(),
+            },
+        )
+        .await;
+        let networks = std::sync::Arc::new(OneRunNetwork::default());
+        runtime.set_agent_networks(networks.clone());
+        let volumes = [VolumeId::new(), VolumeId::new()];
+        let mut config = sample_runtime_config();
+        let execution_id = config.execution_id.0.to_string();
+        config.volumes = volumes.map(workspace_mount).to_vec();
+
+        let refused = crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
+            .await
+            .expect_err("the engine made no container");
+
+        assert!(
+            refused.to_string().contains("refused by the stand-in"),
+            "{refused}"
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|r| r.ends_with("/containers/create")),
+            "{asked:?}"
+        );
+        let mut unmounted = unmounts.lock().unwrap().clone();
+        unmounted.sort();
+        let mut mounted = volumes.map(|id| (execution_id.clone(), id.0.to_string()));
+        mounted.sort();
+        assert_eq!(unmounted, mounted);
+        assert_eq!(networks.released(), 1);
+    }
+
+    /// So does an agent whose start is abandoned while the engine makes its
+    /// container.
+    #[tokio::test]
+    async fn an_agent_whose_start_is_abandoned_unmounts_its_volumes() {
+        use crate::domain::volume::VolumeId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let asked = engine_creating_nothing(dir.path().join("engine.sock"), true).await;
+        let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = runtime_mounting_by(
+            dir.path(),
+            FakeFuseDaemon {
+                failing: String::new(),
+                answer: tonic::Code::Internal,
+                unmounts: unmounts.clone(),
+            },
+        )
+        .await;
+        runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
+        let volume = VolumeId::new();
+        let mut config = sample_runtime_config();
+        let execution_id = config.execution_id.0.to_string();
+        config.volumes = vec![workspace_mount(volume)];
+        let create_asked = || {
+            let asked = asked.lock().unwrap();
+            asked.iter().any(|r| r.ends_with("/containers/create"))
+        };
+
+        let mut starting = crate::domain::runtime::AgentRuntime::spawn(&runtime, config);
+        for _ in 0..200 {
+            if create_asked() {
+                break;
+            }
+            tokio::select! {
+                ended = &mut starting => panic!("the start ended on its own: {ended:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(create_asked());
+        drop(starting);
+
+        for _ in 0..200 {
+            if !unmounts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            *unmounts.lock().unwrap(),
+            [(execution_id, volume.0.to_string())]
+        );
+    }
+
+    /// A mount whose answer was lost may have been made all the same, so it
+    /// is unmounted with the ones before it.
+    #[tokio::test]
+    async fn a_mount_whose_answer_was_lost_is_unmounted() {
+        use crate::domain::volume::VolumeId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _asked = engine_creating_nothing(dir.path().join("engine.sock"), false).await;
+        let unmounts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let volumes = [VolumeId::new(), VolumeId::new()];
+        let runtime = runtime_mounting_by(
+            dir.path(),
+            FakeFuseDaemon {
+                failing: volumes[1].0.to_string(),
+                answer: tonic::Code::Unavailable,
+                unmounts: unmounts.clone(),
+            },
+        )
+        .await;
+        runtime.set_agent_networks(std::sync::Arc::new(OneRunNetwork::default()));
+        let mut config = sample_runtime_config();
+        let execution_id = config.execution_id.0.to_string();
+        config.volumes = volumes.map(workspace_mount).to_vec();
+
+        let failed = crate::domain::runtime::AgentRuntime::spawn(&runtime, config)
+            .await
+            .expect_err("a volume did not mount");
+
+        assert!(
+            matches!(failed, super::RuntimeError::VolumeMountFailed { .. }),
+            "{failed:?}"
+        );
+        let mut unmounted = unmounts.lock().unwrap().clone();
+        unmounted.sort();
+        let mut asked_for = volumes.map(|id| (execution_id.clone(), id.0.to_string()));
+        asked_for.sort();
+        assert_eq!(unmounted, asked_for);
     }
 
     /// Places every agent at one address of one run network.
@@ -3863,6 +4107,7 @@ mod tests {
                 tonic::transport::Server::builder()
                     .add_service(FuseMountServiceServer::new(FakeFuseDaemon {
                         failing: String::new(),
+                        answer: tonic::Code::Internal,
                         unmounts: unmounts.clone(),
                     }))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
