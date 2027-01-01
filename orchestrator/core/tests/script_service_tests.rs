@@ -12,6 +12,7 @@
 //! | Create with duplicate name | `create_duplicate_name_rejects` |
 //! | Update bumps version + writes history | `update_bumps_version_and_writes_history` |
 //! | Update rejects duplicate name | `update_duplicate_name_rejects` |
+//! | A name is each person's own in a team | `a_name_is_unique_for_each_person_in_a_team` |
 //! | Delete soft-deletes; list excludes | `delete_soft_deletes_and_excludes_from_list` |
 //! | Non-owner `get` returns NotFound | `get_wrong_owner_returns_not_found` |
 //! | Version-history survives delete | `version_history_survives_soft_delete` |
@@ -100,12 +101,18 @@ impl ScriptRepository for InMemoryScriptRepository {
     async fn find_by_name(
         &self,
         tenant_id: &TenantId,
+        created_by: &str,
         name: &str,
     ) -> Result<Option<Script>, RepositoryError> {
         let current = self.current.read().unwrap();
         Ok(current
             .values()
-            .find(|s| &s.tenant_id == tenant_id && s.name == name && s.deleted_at.is_none())
+            .find(|s| {
+                &s.tenant_id == tenant_id
+                    && s.created_by == created_by
+                    && s.name == name
+                    && s.deleted_at.is_none()
+            })
             .cloned())
     }
 
@@ -386,6 +393,42 @@ async fn update_duplicate_name_rejects() {
         )
         .await;
     assert!(matches!(res, Err(ScriptServiceError::DuplicateName)));
+}
+
+#[tokio::test]
+async fn a_name_is_unique_for_each_person_in_a_team() {
+    let fx = build_fixture();
+    let team = TenantId::from_string("t-team").unwrap();
+    let create = |owner: &str, name: &str| {
+        fx.service
+            .create(cmd(team.clone(), owner, ZaruTier::Pro, name, "x"))
+    };
+    let rename = |name: &str| UpdateScriptCommand {
+        name: name.to_string(),
+        description: String::new(),
+        code: "y".to_string(),
+        tags: vec![],
+    };
+    create("alice", "report").await.unwrap();
+    create("alice", "summary").await.unwrap();
+
+    let bobs = create("bob", "report")
+        .await
+        .expect("a name only a colleague uses is free");
+    for owner in ["alice", "bob"] {
+        let second = create(owner, "report").await;
+        assert!(
+            matches!(second, Err(ScriptServiceError::DuplicateName)),
+            "{owner}'s second script of the name: {second:?}"
+        );
+    }
+
+    let renamed = fx
+        .service
+        .update(&bobs.id, &team, "bob", rename("summary"))
+        .await
+        .expect("a rename to a name only a colleague uses");
+    assert_eq!(renamed.name, "summary");
 }
 
 #[tokio::test]

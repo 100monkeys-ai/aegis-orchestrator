@@ -68,8 +68,9 @@ pub enum ScriptServiceError {
     #[error("script not found")]
     NotFound,
 
-    /// A script with the same name already exists for this tenant. Maps
-    /// to HTTP `409 Conflict`.
+    /// The caller already has an active script of this name in the tenant.
+    /// Another person's is never named or counted. Maps to HTTP
+    /// `409 Conflict`.
     #[error("a script with this name already exists")]
     DuplicateName,
 
@@ -130,12 +131,13 @@ impl ScriptService {
             return Err(ScriptServiceError::Domain(ScriptError::CodeTooLarge));
         }
 
-        // Reject on duplicate active name within the tenant. The DB
-        // partial-unique index is the authoritative gate, but this
-        // service-level check produces a clean error before the write.
+        // Reject on a duplicate among the owner's active names in the
+        // tenant. The DB partial-unique index is the authoritative gate,
+        // but this service-level check produces a clean error before the
+        // write.
         if self
             .repo
-            .find_by_name(&cmd.tenant_id, &cmd.name)
+            .find_by_name(&cmd.tenant_id, &cmd.created_by, &cmd.name)
             .await?
             .is_some()
         {
@@ -151,7 +153,7 @@ impl ScriptService {
             cmd.tags,
         )?;
 
-        self.repo.save(&script).await?;
+        self.save_named(&script).await?;
         self.drain_and_publish(&mut script);
         info!(script_id = %script.id, "script created");
         Ok(script)
@@ -263,9 +265,13 @@ impl ScriptService {
         let mut script = self.get(id, tenant_id, created_by).await?;
 
         // If the name is actually changing, verify no OTHER active
-        // script in this tenant already claims it.
+        // script of the owner in this tenant already claims it.
         if script.name != cmd.name {
-            if let Some(other) = self.repo.find_by_name(tenant_id, &cmd.name).await? {
+            if let Some(other) = self
+                .repo
+                .find_by_name(tenant_id, created_by, &cmd.name)
+                .await?
+            {
                 if other.id != script.id {
                     return Err(ScriptServiceError::DuplicateName);
                 }
@@ -273,7 +279,7 @@ impl ScriptService {
         }
 
         script.update(cmd.name, cmd.description, cmd.code, cmd.tags)?;
-        self.repo.save(&script).await?;
+        self.save_named(&script).await?;
         self.drain_and_publish(&mut script);
         info!(script_id = %script.id, version = script.version, "script updated");
         Ok(script)
@@ -309,6 +315,16 @@ impl ScriptService {
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    /// Save an active script. Its name can be taken between the look for it
+    /// and this write, by another save of the same person; that is the same
+    /// refusal as a name found taken.
+    async fn save_named(&self, script: &Script) -> Result<(), ScriptServiceError> {
+        self.repo.save(script).await.map_err(|e| match e {
+            RepositoryError::AlreadyExists(_) => ScriptServiceError::DuplicateName,
+            other => ScriptServiceError::Repository(other),
+        })
+    }
 
     fn drain_and_publish(&self, script: &mut Script) {
         for event in script.take_events() {

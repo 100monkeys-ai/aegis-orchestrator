@@ -2192,6 +2192,10 @@ pub enum RepositoryError {
     #[error("Entity not found: {0}")]
     NotFound(String),
 
+    /// The write would be a second of something the database keeps unique.
+    #[error("Already exists: {0}")]
+    AlreadyExists(String),
+
     #[error("Database error: {0}")]
     Database(String),
 

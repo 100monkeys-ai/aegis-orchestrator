@@ -4,6 +4,8 @@
 //!
 //! Production [`ScriptRepository`] implementation backed by the `scripts`
 //! and `script_versions` tables introduced in migration `021_scripts.sql`.
+//! An active script's name is unique for each person in a tenant
+//! (`216_script_names_per_person.sql`).
 //!
 //! ## Schema Summary
 //!
@@ -27,6 +29,9 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 use uuid::Uuid;
+
+/// The unique index on a person's active script names in a tenant.
+const OWNER_NAME_INDEX: &str = "scripts_owner_name_active";
 
 pub struct PostgresScriptRepository {
     pool: PgPool,
@@ -204,8 +209,11 @@ impl ScriptRepository for PostgresScriptRepository {
         .bind(script.deleted_at)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            RepositoryError::Database(format!("failed to save script {}: {e}", script.id))
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db) if db.constraint() == Some(OWNER_NAME_INDEX) => {
+                RepositoryError::AlreadyExists(format!("a script named {}", script.name))
+            }
+            _ => RepositoryError::Database(format!("failed to save script {}: {e}", script.id)),
         })?;
         // Only the saving tenant's own row is updated (ADR-056;
         // aegis-architecture ITEM-476); the
@@ -324,6 +332,7 @@ impl ScriptRepository for PostgresScriptRepository {
     async fn find_by_name(
         &self,
         tenant_id: &TenantId,
+        created_by: &str,
         name: &str,
     ) -> Result<Option<Script>, RepositoryError> {
         let row = sqlx::query(
@@ -331,10 +340,11 @@ impl ScriptRepository for PostgresScriptRepository {
             SELECT id, tenant_id, created_by, name, description, code, tags, visibility,
                    version, created_at, updated_at, deleted_at
             FROM scripts
-            WHERE tenant_id = $1 AND name = $2 AND deleted_at IS NULL
+            WHERE tenant_id = $1 AND created_by = $2 AND name = $3 AND deleted_at IS NULL
             "#,
         )
         .bind(tenant_id.as_str())
+        .bind(created_by)
         .bind(name)
         .fetch_optional(&self.pool)
         .await

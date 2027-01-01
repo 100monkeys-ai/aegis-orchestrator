@@ -85,10 +85,13 @@ impl ScriptRepository for Scripts {
     async fn find_by_name(
         &self,
         tenant_id: &TenantId,
+        created_by: &str,
         name: &str,
     ) -> Result<Option<Script>, RepositoryError> {
         Ok(self
-            .active(|s| &s.tenant_id == tenant_id && s.name == name)
+            .active(|s| {
+                &s.tenant_id == tenant_id && s.created_by == created_by && s.name == name
+            })
             .pop())
     }
 
@@ -409,6 +412,27 @@ async fn another_member_reaches_only_their_own_scripts() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(served.scripts.names_in(&team), ["kept"]);
+}
+
+/// A script's name is its maker's: another member of the same team makes one
+/// of the same name, and a member's own second of it is refused.
+#[tokio::test]
+async fn two_members_of_a_team_each_make_a_script_of_the_same_name() {
+    let served = serve_scripts().await;
+    let team = served.team.tenant_id.clone();
+    for (person, expected) in [("member", 201), ("second", 201), ("member", 409)] {
+        let (status, answer) = call(
+            &served.base,
+            person,
+            Some(&team),
+            Method::POST,
+            "/v1/scripts",
+            Some(body("report")),
+        )
+        .await;
+        assert_eq!(status, expected, "{person}: {answer}");
+    }
+    assert_eq!(served.scripts.names_in(&team), ["report", "report"]);
 }
 
 /// A person who is no member of the team is refused 403 on every route that

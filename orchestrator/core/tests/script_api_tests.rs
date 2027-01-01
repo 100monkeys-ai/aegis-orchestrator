@@ -95,12 +95,18 @@ impl ScriptRepository for InMemoryScriptRepository {
     async fn find_by_name(
         &self,
         tenant_id: &TenantId,
+        created_by: &str,
         name: &str,
     ) -> Result<Option<Script>, RepositoryError> {
         let current = self.current.read().unwrap();
         Ok(current
             .values()
-            .find(|s| &s.tenant_id == tenant_id && s.name == name && s.deleted_at.is_none())
+            .find(|s| {
+                &s.tenant_id == tenant_id
+                    && s.created_by == created_by
+                    && s.name == name
+                    && s.deleted_at.is_none()
+            })
             .cloned())
     }
 

@@ -412,6 +412,9 @@ pub trait ScriptRepository: Send + Sync {
     /// Upsert a [`Script`] by primary key. Also records a row in the
     /// `script_versions` history table when the write corresponds to a
     /// new version of an existing script.
+    ///
+    /// [`RepositoryError::AlreadyExists`] when its maker already has another
+    /// active script of its name in the tenant; nothing is saved then.
     async fn save(&self, script: &Script) -> Result<(), RepositoryError>;
 
     /// Load a script by its aggregate id, scoped to `tenant_id`. Returns
@@ -430,11 +433,13 @@ pub trait ScriptRepository: Send + Sync {
         created_by: &str,
     ) -> Result<Vec<Script>, RepositoryError>;
 
-    /// Lookup an active script by unique `(tenant_id, name)`. Returns
-    /// `None` for soft-deleted or missing rows.
+    /// Lookup an active script by unique `(tenant_id, created_by, name)`:
+    /// a name is each person's own in a workspace. Returns `None` for
+    /// soft-deleted or missing rows, and for another person's script.
     async fn find_by_name(
         &self,
         tenant_id: &TenantId,
+        created_by: &str,
         name: &str,
     ) -> Result<Option<Script>, RepositoryError>;
 
