@@ -98,6 +98,9 @@ pub struct NodeClusterServiceHandler {
     /// and takes `Fence`. None on nodes that have not joined a cluster; the
     /// RPCs then return FailedPrecondition.
     membership: Option<Arc<NodeMembership>>,
+    /// Whether this node's own secret store answers, which `Probe` tells
+    /// (ADR-152 D9.2); None where it runs none.
+    secret_store: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The owner's side of a forwarded cancel (ADR-152 D5.4): present on a
     /// node that runs executions.
     canceller: Option<Arc<dyn crate::application::cluster::OwnedExecutionCanceller>>,
@@ -155,6 +158,7 @@ impl NodeClusterServiceHandler {
             enrollment_issues: None,
             grpc_auth: None,
             membership: None,
+            secret_store: None,
             canceller: None,
             event_bus: None,
             forward_leases: None,
@@ -324,6 +328,13 @@ impl NodeClusterServiceHandler {
         self
     }
 
+    /// ADR-152 D9.2: tell probing peers whether this node's own secret
+    /// store answers.
+    pub fn with_secret_store(mut self, answers: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.secret_store = Some(answers);
+        self
+    }
+
     fn membership(&self) -> Result<&Arc<NodeMembership>, Status> {
         self.membership
             .as_ref()
@@ -383,6 +394,10 @@ impl NodeClusterService for NodeClusterServiceHandler {
                     seconds: t.timestamp(),
                     nanos: t.timestamp_subsec_nanos() as i32,
                 }),
+            secret_store_answers: self
+                .secret_store
+                .as_ref()
+                .is_some_and(|answers| answers.load(std::sync::atomic::Ordering::Relaxed)),
         }))
     }
 

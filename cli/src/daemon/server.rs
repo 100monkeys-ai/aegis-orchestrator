@@ -5517,6 +5517,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         })
     };
     run_host.clone().spawn();
+    // ADR-152 D9.2: each member runs its own secret store, and compares it
+    // with its peers'.
+    let own_secret_store = match config.spec.secrets.as_ref().and_then(|s| s.backend.as_ref()) {
+        Some(backend) if joined_cluster.is_some() => Some(
+            aegis_orchestrator_core::infrastructure::secret_store_watch::SecretStoreWatch::new(
+                backend,
+            )?
+            .spawn(),
+        ),
+        _ => None,
+    };
     // None is missing on a node that deploys no built-ins.
     let builtin_workflows = Arc::new(
         crate::daemon::builtin_workflows::BuiltinWorkflows::expecting(
@@ -6229,6 +6240,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     // ADR-152 D5.5: a peer at capacity starts executions here,
                     // vouching for the caller; it must hold a live lease.
                     .with_forward_acceptance(joined.leases.clone());
+                if let Some(answers) = own_secret_store.as_ref() {
+                    handler = handler.with_secret_store(answers.clone());
+                }
             }
 
             // ADR-117: the relay-coordinator (and Hybrid / Controller-without-relay
@@ -6636,15 +6650,17 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         },
                     )?;
                 }
-                let prober = Arc::new(
-                    aegis_orchestrator_core::application::cluster::PeerProber::new(
-                        joined.membership.clone(),
-                        joined.leases.clone(),
-                        transport.clone(),
-                        std::time::Duration::from_millis(m.probe_interval_ms.max(100)),
-                        m.probe_failures_to_suspect,
-                    ),
+                let mut prober = aegis_orchestrator_core::application::cluster::PeerProber::new(
+                    joined.membership.clone(),
+                    joined.leases.clone(),
+                    transport.clone(),
+                    std::time::Duration::from_millis(m.probe_interval_ms.max(100)),
+                    m.probe_failures_to_suspect,
                 );
+                if let Some(answers) = own_secret_store.as_ref() {
+                    prober = prober.with_secret_store(answers.clone());
+                }
+                let prober = Arc::new(prober);
                 prober.clone().spawn();
                 // ADR-152 D9.2: /health/ready fails for this node's own fault.
                 database_readiness.compare_with(prober.clone());

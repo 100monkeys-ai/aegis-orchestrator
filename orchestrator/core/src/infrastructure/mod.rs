@@ -72,6 +72,7 @@ pub mod repositories;
 pub mod runtime;
 pub mod seal;
 pub mod seal_gateway_proto;
+pub mod secret_store_watch;
 pub mod secret_submission;
 pub mod secrets_manager;
 pub mod security_context;

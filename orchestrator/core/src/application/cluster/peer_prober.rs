@@ -18,6 +18,7 @@
 //! module's.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ pub const DEFAULT_PROBE_FAILURES_TO_SUSPECT: u32 = 5;
 /// The peer list is re-read from `cluster_nodes` every this many rounds,
 /// so the database is not on the probe's per-second path.
 const ROUNDS_PER_PEER_REFRESH: u32 = 10;
+/// How long this node's own secret store may be lost, while a peer's
+/// answers, before the node is unfit: longer than the store's restart.
+const SECRET_STORE_LOST_AFTER: Duration = Duration::from_secs(30);
 
 /// What a peer answered.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +49,13 @@ pub struct ProbeAnswer {
     pub incarnation: NodeIncarnation,
     pub state: MemberState,
     pub last_renewed_at: Option<DateTime<Utc>>,
+    /// The peer's own secret store answers it and is unlocked. False also
+    /// from a peer that runs none or does not say.
+    pub secret_store_answers: bool,
 }
+
+/// An unbroken run of rounds: its first and its last.
+type Run = Mutex<Option<(Instant, Instant)>>;
 
 /// What a peer answered a fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +97,13 @@ pub struct PeerProber {
     interval: Duration,
     failures_to_suspect: u32,
     view: Mutex<HashMap<NodeId, PeerView>>,
-    /// The first and the last of the unbroken run of rounds in which this
-    /// node's lease had run out while a peer that answered held its own.
-    cut_off: Mutex<Option<(Instant, Instant)>>,
+    /// The rounds in which this node's lease had run out while a peer that
+    /// answered held its own.
+    cut_off: Run,
+    /// Whether this node's own secret store answers; None where it runs none.
+    secret_store: Option<Arc<AtomicBool>>,
+    /// The rounds in which that store was lost while a peer's answered.
+    store_lost: Run,
 }
 
 impl PeerProber {
@@ -108,7 +122,16 @@ impl PeerProber {
             failures_to_suspect: failures_to_suspect.max(1),
             view: Mutex::new(HashMap::new()),
             cut_off: Mutex::new(None),
+            secret_store: None,
+            store_lost: Mutex::new(None),
         }
+    }
+
+    /// Judge this node also by its own secret store, whose last answer
+    /// `answers` holds.
+    pub fn with_secret_store(mut self, answers: Arc<AtomicBool>) -> Self {
+        self.secret_store = Some(answers);
+        self
     }
 
     /// Re-read the peers from `cluster_nodes`: new peers join the view with
@@ -176,23 +199,25 @@ impl PeerProber {
                 }
             }
         }
+        let a_peer_says = |what: fn(&ProbeAnswer) -> bool| {
+            view.values().any(|peer| {
+                peer.consecutive_failures == 0 && peer.last_answer.as_ref().is_some_and(what)
+            })
+        };
         // A peer that is not fenced has renewed within its lease, so the
         // database answers it.
-        let a_peer_renews = view.values().any(|peer| {
-            peer.consecutive_failures == 0
-                && peer
-                    .last_answer
-                    .as_ref()
-                    .is_some_and(|answer| answer.state != MemberState::Fenced)
-        });
+        let a_peer_renews = a_peer_says(|answer| answer.state != MemberState::Fenced);
+        let a_peer_has_secrets = a_peer_says(|answer| answer.secret_store_answers);
         drop(view);
-        self.note_cut_off(a_peer_renews && self.membership.state() == MemberState::Fenced);
-    }
-
-    fn note_cut_off(&self, cut_off: bool) {
-        let mut run = self.cut_off.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        *run = cut_off.then(|| (run.map_or(now, |(first, _)| first), now));
+        note(
+            &self.cut_off,
+            a_peer_renews && self.membership.state() == MemberState::Fenced,
+        );
+        let store_lost = self
+            .secret_store
+            .as_ref()
+            .is_some_and(|answers| !answers.load(Ordering::Relaxed));
+        note(&self.store_lost, a_peer_has_secrets && store_lost);
     }
 
     /// Why this node, and not every node, should get no requests, or `None`
@@ -201,11 +226,15 @@ impl PeerProber {
     /// - `fenced`: a peer fenced it or a newer process replaced it;
     /// - `draining`: it is stopping;
     /// - `database_unreachable_from_this_node`: its lease has run out, and
-    ///   for a whole lease more its rounds found a peer that still renews.
+    ///   for a whole lease more its rounds found a peer that still renews;
+    /// - `secret_store_unusable_on_this_node`: its own secret store has been
+    ///   locked or silent for [`SECRET_STORE_LOST_AFTER`], and all that time
+    ///   its rounds found a peer whose own answers.
     ///
     /// When the database is away for everybody, every node's lease runs out
     /// and no peer renews, so no node is unfit and the balancer keeps them
-    /// all. The second lease covers the seconds by which one node loses or
+    /// all; the same holds for secret stores locked on every node. The
+    /// second lease covers the seconds by which one node loses or
     /// regains the database before another. A node that hears no peer cannot
     /// tell the two apart and does not judge itself.
     pub fn unfit(&self) -> Option<&'static str> {
@@ -213,14 +242,14 @@ impl PeerProber {
             return Some("fenced");
         }
         match self.membership.state() {
-            MemberState::Draining => Some("draining"),
-            MemberState::Active => None,
-            MemberState::Fenced => {
-                let run = *self.cut_off.lock().unwrap_or_else(|p| p.into_inner());
-                run.filter(|(first, last)| *last - *first >= self.membership.timing().ttl)
-                    .map(|_| "database_unreachable_from_this_node")
+            MemberState::Draining => return Some("draining"),
+            MemberState::Fenced if lasted(&self.cut_off, self.membership.timing().ttl) => {
+                return Some("database_unreachable_from_this_node")
             }
+            MemberState::Active | MemberState::Fenced => {}
         }
+        lasted(&self.store_lost, SECRET_STORE_LOST_AFTER)
+            .then_some("secret_store_unusable_on_this_node")
     }
 
     /// The peers this node would judge dead: their lease has run out by the
@@ -280,13 +309,25 @@ impl PeerProber {
     }
 }
 
+/// This round belongs to the run, or ends it.
+fn note(run: &Run, holds: bool) {
+    let mut run = run.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    *run = holds.then(|| (run.map_or(now, |(first, _)| first), now));
+}
+
+fn lasted(run: &Run, at_least: Duration) -> bool {
+    run.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some_and(|(first, last)| last - first >= at_least)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::application::cluster::membership::tests::{join_request, FakeLeases};
     use crate::application::cluster::membership::LeaseTiming;
     use crate::domain::cluster_membership::{LeaseSuperseded, NodeJoin};
-    use std::sync::atomic::Ordering;
 
     /// Peers with leases as the test sets them.
     struct Leases(Mutex<Vec<NodeLease>>);
@@ -313,6 +354,7 @@ mod tests {
         down: Mutex<Vec<String>>,
         ids: HashMap<String, NodeId>,
         state: Mutex<MemberState>,
+        secret_store_answers: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -326,6 +368,7 @@ mod tests {
                 incarnation: NodeIncarnation(1),
                 state: *self.state.lock().unwrap(),
                 last_renewed_at: None,
+                secret_store_answers: self.secret_store_answers.load(Ordering::SeqCst),
             })
         }
         async fn fence(&self, _: &str, t: NodeProcess, _: &str) -> anyhow::Result<FenceAnswer> {
@@ -369,6 +412,7 @@ mod tests {
             down: Mutex::new(vec![]),
             ids: HashMap::from([("b:50056".to_string(), b), ("c:50056".to_string(), c)]),
             state: Mutex::new(MemberState::Active),
+            secret_store_answers: AtomicBool::new(true),
         });
         let prober = PeerProber::new(
             me,
@@ -506,6 +550,51 @@ mod tests {
         *wire.state.lock().unwrap() = MemberState::Fenced;
         live(&prober, 1).await;
         assert_eq!(prober.unfit(), None);
+    }
+
+    /// This node's own secret store is locked or silent and a peer's is not:
+    /// the fault is its own, and it is over with the store's first answer
+    /// (ADR-152 D9.2, aegis-architecture ITEM-362).
+    #[tokio::test(start_paused = true)]
+    async fn a_node_whose_secret_store_alone_is_lost_is_unfit_until_it_answers() {
+        let (prober, ..) = setup().await;
+        let own = Arc::new(AtomicBool::new(true));
+        let prober = prober.with_secret_store(own.clone());
+        live(&prober, 60).await;
+        assert_eq!(prober.unfit(), None, "a healthy node");
+
+        own.store(false, Ordering::SeqCst);
+        live(&prober, 30).await;
+        assert_eq!(prober.unfit(), None, "a restart takes that long");
+        live(&prober, 1).await;
+        assert_eq!(prober.unfit(), Some("secret_store_unusable_on_this_node"));
+
+        own.store(true, Ordering::SeqCst);
+        live(&prober, 1).await;
+        assert_eq!(prober.unfit(), None, "it answers");
+    }
+
+    /// Every node's store is locked, or no peer is heard, or this node has
+    /// no store at all: none of them is this node's own fault.
+    #[tokio::test(start_paused = true)]
+    async fn a_secret_store_lost_on_every_node_makes_none_unfit() {
+        let (prober, _, wire, ..) = setup().await;
+        live(&prober, 120).await;
+        assert_eq!(prober.unfit(), None, "it runs without a store");
+
+        let prober = prober.with_secret_store(Arc::new(AtomicBool::new(false)));
+        wire.secret_store_answers.store(false, Ordering::SeqCst);
+        live(&prober, 120).await;
+        assert_eq!(prober.unfit(), None, "locked everywhere");
+
+        wire.secret_store_answers.store(true, Ordering::SeqCst);
+        live(&prober, 1).await;
+        wire.down
+            .lock()
+            .unwrap()
+            .extend(["b:50056".to_string(), "c:50056".to_string()]);
+        live(&prober, 120).await;
+        assert_eq!(prober.unfit(), None, "no peer is heard");
     }
 
     /// Fenced by a peer or replaced by a newer process: this one holds

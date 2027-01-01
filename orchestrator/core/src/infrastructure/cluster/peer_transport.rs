@@ -178,6 +178,7 @@ impl PeerTransport for GrpcPeerTransport {
             last_renewed_at: answer
                 .last_renewed_at
                 .and_then(|t| DateTime::from_timestamp(t.seconds, t.nanos.max(0) as u32)),
+            secret_store_answers: answer.secret_store_answers,
         })
     }
 
