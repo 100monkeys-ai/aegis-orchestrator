@@ -286,8 +286,12 @@ pub enum ChatResponse {
     /// The model produced a final text answer — the conversation is complete.
     FinalText(GenerationResponse),
     /// The model requested one or more tool calls — the caller must execute
-    /// them and append results before calling `generate_chat` again.
-    ToolCalls(Vec<ChatToolCall>),
+    /// them and append results before calling `generate_chat` again. `usage`
+    /// is what the provider says this reply used, as a final text's is.
+    ToolCalls {
+        calls: Vec<ChatToolCall>,
+        usage: TokenUsage,
+    },
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

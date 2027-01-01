@@ -270,7 +270,7 @@ fn ask() -> Vec<ChatMessage> {
 
 fn returned_names(adapter: &str, response: ChatResponse) -> Vec<String> {
     match response {
-        ChatResponse::ToolCalls(calls) => calls.into_iter().map(|c| c.name).collect(),
+        ChatResponse::ToolCalls { calls, .. } => calls.into_iter().map(|c| c.name).collect(),
         ChatResponse::FinalText(r) => {
             panic!(
                 "{adapter}: the stand-in's tool calls must come back as tool calls, got text {:?}",

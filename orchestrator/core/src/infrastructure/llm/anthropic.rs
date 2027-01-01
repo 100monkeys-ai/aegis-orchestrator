@@ -161,7 +161,7 @@ impl LLMProvider for AnthropicAdapter {
         }];
         match self.generate_chat(&messages, &[], options).await? {
             ChatResponse::FinalText(r) => Ok(r),
-            ChatResponse::ToolCalls(_) => Err(LLMError::Provider(
+            ChatResponse::ToolCalls { .. } => Err(LLMError::Provider(
                 "Unexpected tool_use blocks from single-turn generate()".into(),
             )),
         }
@@ -346,8 +346,17 @@ impl LLMProvider for AnthropicAdapter {
             })
             .collect();
 
+        let usage = crate::domain::llm::TokenUsage {
+            prompt_tokens: ar.usage.input_tokens,
+            completion_tokens: ar.usage.output_tokens,
+            total_tokens: ar.usage.input_tokens + ar.usage.output_tokens,
+        };
+
         if !tool_calls.is_empty() {
-            return Ok(ChatResponse::ToolCalls(tool_calls));
+            return Ok(ChatResponse::ToolCalls {
+                calls: tool_calls,
+                usage,
+            });
         }
 
         let text = ar
@@ -360,11 +369,7 @@ impl LLMProvider for AnthropicAdapter {
 
         Ok(ChatResponse::FinalText(GenerationResponse {
             text,
-            usage: crate::domain::llm::TokenUsage {
-                prompt_tokens: ar.usage.input_tokens,
-                completion_tokens: ar.usage.output_tokens,
-                total_tokens: ar.usage.input_tokens + ar.usage.output_tokens,
-            },
+            usage,
             provider: "anthropic".to_string(),
             model: self.model.clone(),
             finish_reason: Self::map_stop_reason(ar.stop_reason.as_deref()),

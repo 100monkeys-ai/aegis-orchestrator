@@ -2769,12 +2769,14 @@ impl InnerLoopService {
                     "LLM provider responded"
                 );
             }
-            Ok(crate::domain::llm::ChatResponse::ToolCalls(calls)) => {
+            Ok(crate::domain::llm::ChatResponse::ToolCalls { calls, usage }) => {
                 tracing::info!(
                     outcome = "ok",
                     response_kind = "tool_calls",
                     elapsed_ms = llm_elapsed_ms,
                     tool_call_count = calls.len(),
+                    tokens_in = usage.prompt_tokens,
+                    tokens_out = usage.completion_tokens,
                     "LLM provider responded"
                 );
             }
@@ -2790,79 +2792,15 @@ impl InnerLoopService {
 
         match llm_result {
             Ok(crate::domain::llm::ChatResponse::FinalText(r)) => {
-                // Post-call rate limit: LlmToken (ADR-072)
-                // BYOK users are exempt — they consume their own provider quota.
                 if !is_byok {
-                    if let (Some(enforcer), Some(resolver)) =
-                        (&self.rate_limit_enforcer, &self.rate_limit_resolver)
-                    {
-                        use crate::domain::rate_limit::{RateLimitResourceType, RateLimitScope};
-
-                        // Use real identity for per-user token accounting when available (ADR-072 Step 2).
-                        let fallback_identity;
-                        let effective_identity = match user_identity {
-                            Some(id) => id,
-                            None => {
-                                fallback_identity = crate::domain::iam::UserIdentity {
-                                    sub: "inner-loop".to_string(),
-                                    realm_slug: "aegis-system".to_string(),
-                                    email: None,
-                                    email_verified: false,
-                                    name: None,
-                                    identity_kind: crate::domain::iam::IdentityKind::TenantUser {
-                                        tenant_slug: "aegis-system".to_string(),
-                                    },
-                                };
-                                &fallback_identity
-                            }
-                        };
-                        let scope = if user_identity.is_some() {
-                            RateLimitScope::User {
-                                tenant_id: tenant_id.clone(),
-                                user_id: effective_identity.sub.clone(),
-                            }
-                        } else {
-                            RateLimitScope::Tenant {
-                                tenant_id: tenant_id.clone(),
-                            }
-                        };
-                        let resource_type = RateLimitResourceType::LlmToken;
-                        let token_cost = u64::from(r.usage.total_tokens);
-
-                        if token_cost > 0 {
-                            match resolver
-                                .resolve_policy(effective_identity, tenant_id, &resource_type)
-                                .await
-                            {
-                                Ok(policy) => {
-                                    if let Err(e) = enforcer
-                                        .check_and_increment(&scope, &policy, token_cost)
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            error = %e,
-                                            tokens = token_cost,
-                                            "Rate limit enforcement error for LlmToken"
-                                        );
-                                    }
-                                    // Note: we do not reject the already-completed response for
-                                    // token overage — the tokens have already been consumed.
-                                    // The next LlmCall check will catch the overage.
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Rate limit policy resolution failed for LlmToken"
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    self.count_tokens(user_identity, tenant_id, &r.usage).await;
                 }
-
                 Ok(LlmOutput::FinalText(r.text))
             }
-            Ok(crate::domain::llm::ChatResponse::ToolCalls(calls)) => {
+            Ok(crate::domain::llm::ChatResponse::ToolCalls { calls, usage }) => {
+                if !is_byok {
+                    self.count_tokens(user_identity, tenant_id, &usage).await;
+                }
                 let tool_calls = calls
                     .into_iter()
                     .map(|c| ToolCall {
@@ -2877,6 +2815,95 @@ impl InnerLoopService {
             // gateway handler can downcast and map to a precise HTTP status
             // and emit a structured `LlmCallFailed` execution event.
             Err(e) => Err(anyhow::Error::new(e)),
+        }
+    }
+
+    /// Count the tokens one reply of the platform's model used as `LlmToken`
+    /// (ADR-072): for the person where one is known, else for the tenant.
+    ///
+    /// They are spent by now, so the reply stands whatever the limit says,
+    /// and no later call is refused for them: a call is checked against
+    /// `LlmCall` alone. A check that finds no room stores nothing, so such
+    /// tokens are recorded past the limit, and the count people read stays
+    /// what was used.
+    async fn count_tokens(
+        &self,
+        user_identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        usage: &crate::domain::llm::TokenUsage,
+    ) {
+        use crate::domain::rate_limit::{RateLimitResourceType, RateLimitScope};
+        let (Some(enforcer), Some(resolver)) =
+            (&self.rate_limit_enforcer, &self.rate_limit_resolver)
+        else {
+            return;
+        };
+        let tokens = u64::from(usage.total_tokens);
+        if tokens == 0 {
+            return;
+        }
+
+        let fallback_identity;
+        let (identity, scope) = match user_identity {
+            Some(id) => (
+                id,
+                RateLimitScope::User {
+                    tenant_id: tenant_id.clone(),
+                    user_id: id.sub.clone(),
+                },
+            ),
+            None => {
+                fallback_identity = UserIdentity {
+                    sub: "inner-loop".to_string(),
+                    realm_slug: "aegis-system".to_string(),
+                    email: None,
+                    email_verified: false,
+                    name: None,
+                    identity_kind: crate::domain::iam::IdentityKind::TenantUser {
+                        tenant_slug: "aegis-system".to_string(),
+                    },
+                };
+                (
+                    &fallback_identity,
+                    RateLimitScope::Tenant {
+                        tenant_id: tenant_id.clone(),
+                    },
+                )
+            }
+        };
+
+        let policy = match resolver
+            .resolve_policy(identity, tenant_id, &RateLimitResourceType::LlmToken)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    tokens,
+                    "Rate limit policy resolution failed for LlmToken: the tokens are not counted"
+                );
+                return;
+            }
+        };
+        let counted = match enforcer.check_and_increment(&scope, &policy, tokens).await {
+            Ok(decision) if decision.allowed => Ok(()),
+            Ok(_) => enforcer
+                .record_report(
+                    &scope,
+                    &[(&policy, tokens)],
+                    &uuid::Uuid::new_v4().to_string(),
+                )
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = counted {
+            tracing::warn!(
+                error = %e,
+                tokens,
+                "Rate limit enforcement error for LlmToken: the tokens are not counted"
+            );
         }
     }
 }
@@ -3475,7 +3502,10 @@ mod tests {
             _options: &GenerationOptions,
         ) -> Result<crate::domain::llm::ChatResponse, crate::domain::llm::LLMError> {
             tokio::time::sleep(self.delay).await;
-            Ok(crate::domain::llm::ChatResponse::ToolCalls(Vec::new()))
+            Ok(crate::domain::llm::ChatResponse::ToolCalls {
+                calls: Vec::new(),
+                usage: Default::default(),
+            })
         }
 
         async fn health_check(&self) -> Result<(), crate::domain::llm::LLMError> {

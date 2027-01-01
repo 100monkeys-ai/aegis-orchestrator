@@ -484,7 +484,7 @@ impl LLMProvider for OpenAIAdapter {
         }];
         match self.generate_chat(&messages, &[], options).await? {
             ChatResponse::FinalText(r) => Ok(r),
-            ChatResponse::ToolCalls(_) => Err(LLMError::Provider(
+            ChatResponse::ToolCalls { .. } => Err(LLMError::Provider(
                 "Unexpected tool calls from single-turn generate()".into(),
             )),
         }
@@ -681,6 +681,7 @@ impl LLMProvider for OpenAIAdapter {
             .choices
             .first()
             .ok_or_else(|| LLMError::Provider("No response choices from model".into()))?;
+        let usage = Self::build_token_usage(&oai_response.usage);
 
         // If the model requested tool calls natively, return them
         if let Some(tool_calls) = &choice.message.tool_calls {
@@ -694,7 +695,7 @@ impl LLMProvider for OpenAIAdapter {
                             .unwrap_or(serde_json::Value::Object(Default::default())),
                     })
                     .collect();
-                return Ok(ChatResponse::ToolCalls(calls));
+                return Ok(ChatResponse::ToolCalls { calls, usage });
             }
         }
 
@@ -730,7 +731,7 @@ impl LLMProvider for OpenAIAdapter {
                         }
                     }
                     if !calls.is_empty() {
-                        return Ok(ChatResponse::ToolCalls(calls));
+                        return Ok(ChatResponse::ToolCalls { calls, usage });
                     }
                 }
             }
@@ -739,16 +740,16 @@ impl LLMProvider for OpenAIAdapter {
         // Gemma's own tool-call syntax, written as the message's text.
         let calls = gemma_native_tool_calls(&text, &sent_names);
         if !calls.is_empty() {
-            return Ok(ChatResponse::ToolCalls(calls));
+            return Ok(ChatResponse::ToolCalls { calls, usage });
         }
         // DeepSeek's markup for tool calls, written as the message's text.
         if let Some(calls) = dsml_tool_calls(&text, &sent_names) {
-            return Ok(ChatResponse::ToolCalls(calls));
+            return Ok(ChatResponse::ToolCalls { calls, usage });
         }
 
         Ok(ChatResponse::FinalText(GenerationResponse {
             text: after_prefill(prefill.as_deref(), text),
-            usage: Self::build_token_usage(&oai_response.usage),
+            usage,
             provider: "openai".to_string(),
             model: self.model.clone(),
             finish_reason: Self::map_finish_reason(&choice.finish_reason),
@@ -1225,7 +1226,10 @@ mod tests {
             .await;
 
         let calls = match response {
-            Ok(ChatResponse::ToolCalls(calls)) => calls,
+            Ok(ChatResponse::ToolCalls { calls, usage }) => {
+                assert_eq!(usage.total_tokens, 2, "the reply keeps its usage");
+                calls
+            }
             other => panic!("expected a tool call, got {other:?}"),
         };
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -1265,7 +1269,7 @@ mod tests {
             .await;
 
         let calls = match response {
-            Ok(ChatResponse::ToolCalls(calls)) => calls,
+            Ok(ChatResponse::ToolCalls { calls, .. }) => calls,
             other => panic!("expected tool calls, got {other:?}"),
         };
         let read: Vec<(&str, &str)> = calls
@@ -1345,7 +1349,10 @@ mod tests {
     #[tokio::test]
     async fn deepseeks_markup_in_the_text_is_read_as_a_tool_call() {
         let calls = match read_answer(DSML_CALL).await {
-            ChatResponse::ToolCalls(calls) => calls,
+            ChatResponse::ToolCalls { calls, usage } => {
+                assert_eq!(usage.total_tokens, 2, "the reply keeps its usage");
+                calls
+            }
             other => panic!("expected a tool call, got {other:?}"),
         };
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -1374,7 +1381,7 @@ mod tests {
             "</｜DSML｜ calls>\n",
         );
         let calls = match read_answer(text).await {
-            ChatResponse::ToolCalls(calls) => calls,
+            ChatResponse::ToolCalls { calls, .. } => calls,
             other => panic!("expected tool calls, got {other:?}"),
         };
         let read: Vec<_> = calls

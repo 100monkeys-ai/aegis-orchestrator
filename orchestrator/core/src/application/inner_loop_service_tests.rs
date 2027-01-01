@@ -628,11 +628,14 @@ impl LLMProvider for ScriptedModel {
 
 fn run_command(args: serde_json::Value) -> Turn {
     Box::new(move |_| {
-        Ok(ChatResponse::ToolCalls(vec![ChatToolCall {
-            id: format!("call-{}", uuid::Uuid::new_v4()),
-            name: "cmd.run".to_string(),
-            arguments: args.clone(),
-        }]))
+        Ok(ChatResponse::ToolCalls {
+            calls: vec![ChatToolCall {
+                id: format!("call-{}", uuid::Uuid::new_v4()),
+                name: "cmd.run".to_string(),
+                arguments: args.clone(),
+            }],
+            usage: TokenUsage::default(),
+        })
     })
 }
 
@@ -640,11 +643,14 @@ fn run_command(args: serde_json::Value) -> Turn {
 fn call_tool(tool: &str, args: serde_json::Value) -> Turn {
     let tool = tool.to_string();
     Box::new(move |_| {
-        Ok(ChatResponse::ToolCalls(vec![ChatToolCall {
-            id: format!("call-{}", uuid::Uuid::new_v4()),
-            name: tool.clone(),
-            arguments: args.clone(),
-        }]))
+        Ok(ChatResponse::ToolCalls {
+            calls: vec![ChatToolCall {
+                id: format!("call-{}", uuid::Uuid::new_v4()),
+                name: tool.clone(),
+                arguments: args.clone(),
+            }],
+            usage: TokenUsage::default(),
+        })
     })
 }
 
@@ -2706,8 +2712,8 @@ fn calls_in_one_turn(calls: Vec<(&str, serde_json::Value)>) -> Turn {
         .map(|(tool, args)| (tool.to_string(), args))
         .collect();
     Box::new(move |_| {
-        Ok(ChatResponse::ToolCalls(
-            calls
+        Ok(ChatResponse::ToolCalls {
+            calls: calls
                 .iter()
                 .map(|(tool, args)| ChatToolCall {
                     id: format!("call-{}", uuid::Uuid::new_v4()),
@@ -2715,7 +2721,8 @@ fn calls_in_one_turn(calls: Vec<(&str, serde_json::Value)>) -> Turn {
                     arguments: args.clone(),
                 })
                 .collect(),
-        ))
+            usage: TokenUsage::default(),
+        })
     })
 }
 
@@ -3550,6 +3557,277 @@ async fn an_upstream_ended_try_is_on_the_task_log() {
             && sentence.ends_with(" s of retries; this try ended there and is not counted."),
         "the try's failure names it ended upstream and not counted, got {sentence:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Every reply's tokens are charged (ADR-072, aegis-architecture ITEM-732)
+// ---------------------------------------------------------------------------
+
+/// A provider's wire format, for a stand-in that answers in it.
+#[derive(Debug, Clone, Copy)]
+enum Wire {
+    OpenAi,
+    /// The tool call written into the message's text, as small models do.
+    OpenAiText,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+impl Wire {
+    /// The provider's `n`-th answer, counted from 1: a tool call, and from
+    /// the third on the final text. It used 100 tokens in and 10 out, `n`
+    /// times each.
+    fn answer(self, n: u32) -> Value {
+        let (tokens_in, tokens_out) = (100 * n, 10 * n);
+        let arguments = grep_args(&format!("pattern {n}"));
+        let calls_a_tool = n < 3;
+        match self {
+            Wire::OpenAi | Wire::OpenAiText => {
+                let call = json!({
+                    "function": {"name": "fs.grep", "arguments": arguments.to_string()},
+                    "id": format!("call_{n}"),
+                    "type": "function"
+                });
+                let message = match (self, calls_a_tool) {
+                    (_, false) => json!({"role": "assistant", "content": "done"}),
+                    (Wire::OpenAiText, true) => json!({
+                        "role": "assistant",
+                        "content": format!(
+                            "[{{\"function\":{},\"id\":\"call_{n}\"}}]",
+                            call["function"]
+                        )
+                    }),
+                    (_, true) => {
+                        json!({"role": "assistant", "content": null, "tool_calls": [call]})
+                    }
+                };
+                json!({
+                    "choices": [{"message": message, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": tokens_in,
+                        "completion_tokens": tokens_out,
+                        "total_tokens": tokens_in + tokens_out
+                    }
+                })
+            }
+            Wire::Anthropic => {
+                let block = if calls_a_tool {
+                    json!({
+                        "type": "tool_use", "id": format!("toolu_{n}"),
+                        "name": "fs.grep", "input": arguments
+                    })
+                } else {
+                    json!({"type": "text", "text": "done"})
+                };
+                json!({
+                    "content": [block],
+                    "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+                    "stop_reason": "end_turn"
+                })
+            }
+            Wire::Gemini => {
+                let part = if calls_a_tool {
+                    json!({"functionCall": {"name": "fs.grep", "args": arguments}})
+                } else {
+                    json!({"text": "done"})
+                };
+                json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [part]},
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": tokens_in,
+                        "candidatesTokenCount": tokens_out,
+                        "totalTokenCount": tokens_in + tokens_out
+                    }
+                })
+            }
+            Wire::Ollama => {
+                let message = if calls_a_tool {
+                    json!({
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"function": {"name": "fs.grep", "arguments": arguments}}]
+                    })
+                } else {
+                    json!({"role": "assistant", "content": "done"})
+                };
+                json!({
+                    "message": message, "done": true,
+                    "prompt_eval_count": tokens_in, "eval_count": tokens_out
+                })
+            }
+        }
+    }
+
+    /// The daemon's adapter for this provider, asking a stand-in on the
+    /// loopback interface that gives [`Self::answer`] to each request.
+    async fn adapter(self) -> Arc<dyn LLMProvider> {
+        use crate::infrastructure::llm::{anthropic, gemini, ollama, openai};
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let app = axum::Router::new().fallback(move || {
+            let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            async move { axum::Json(self.answer(n)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("the stand-in") });
+        let (key, model) = ("test-key".to_string(), "test-model".to_string());
+        match self {
+            Wire::OpenAi | Wire::OpenAiText => Arc::new(openai::OpenAIAdapter::new(
+                endpoint,
+                key,
+                model,
+                reqwest::header::HeaderMap::new(),
+            )),
+            Wire::Anthropic => Arc::new(anthropic::AnthropicAdapter::new(endpoint, key, model)),
+            Wire::Gemini => Arc::new(gemini::GeminiAdapter::new(endpoint, key, model)),
+            Wire::Ollama => Arc::new(ollama::OllamaAdapter::new(endpoint, model)),
+        }
+    }
+}
+
+/// Keeps the model tokens that are counted. With `used_up`, the token limit
+/// has no room, so a check counts nothing, as the stored windows do.
+#[derive(Default)]
+struct CountedTokens {
+    used_up: bool,
+    counted: StdMutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl crate::domain::rate_limit::RateLimitEnforcer for CountedTokens {
+    async fn check_and_increment(
+        &self,
+        scope: &crate::domain::rate_limit::RateLimitScope,
+        policy: &crate::domain::rate_limit::RateLimitPolicy,
+        cost: u64,
+    ) -> Result<
+        crate::domain::rate_limit::RateLimitDecision,
+        crate::domain::rate_limit::RateLimitError,
+    > {
+        use crate::domain::rate_limit::{RateLimitDecision, RateLimitResourceType};
+        let tokens = policy.resource_type == RateLimitResourceType::LlmToken;
+        let allowed = !(tokens && self.used_up);
+        if tokens && allowed {
+            self.counted.lock().unwrap().push(cost);
+        }
+        Ok(RateLimitDecision {
+            allowed,
+            resource_type: policy.resource_type.clone(),
+            scope: scope.clone(),
+            exhausted_bucket: None,
+            retry_after_seconds: None,
+            remaining: HashMap::new(),
+        })
+    }
+
+    async fn give_back(
+        &self,
+        _: &crate::domain::rate_limit::RateLimitScope,
+        _: &crate::domain::rate_limit::RateLimitPolicy,
+        _: u64,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::domain::rate_limit::RateLimitError> {
+        Ok(())
+    }
+
+    async fn remaining(
+        &self,
+        _: &crate::domain::rate_limit::RateLimitScope,
+        _: &crate::domain::rate_limit::RateLimitPolicy,
+    ) -> Result<
+        HashMap<crate::domain::rate_limit::RateLimitBucket, u64>,
+        crate::domain::rate_limit::RateLimitError,
+    > {
+        Ok(HashMap::new())
+    }
+
+    async fn record_report(
+        &self,
+        _: &crate::domain::rate_limit::RateLimitScope,
+        charges: &[(&crate::domain::rate_limit::RateLimitPolicy, u64)],
+        _: &str,
+    ) -> Result<bool, crate::domain::rate_limit::RateLimitError> {
+        let mut counted = self.counted.lock().unwrap();
+        counted.extend(charges.iter().map(|(_, cost)| *cost));
+        Ok(true)
+    }
+}
+
+/// The tokens counted for a try of two tool calls and a final text, its model
+/// answering over `wire`; on the person's own key with `own_key`.
+async fn tokens_counted(wire: Wire, own_key: bool, used_up: bool) -> Vec<u64> {
+    let mut w = world(agent("60s", 30), Vec::new())
+        .await
+        .with_an_empty_workspace()
+        .with_the_first_try_started();
+    let counted = Arc::new(CountedTokens {
+        used_up,
+        ..Default::default()
+    });
+    let mut registry = ProviderRegistry::new_for_test(wire.adapter().await, None, 1, 0);
+    if own_key {
+        registry = registry.with_a_persons_key(ALIAS);
+    }
+    w.inner_loop = Arc::new(
+        InnerLoopService::new(
+            w.inner_loop.tool_invocation_service.clone(),
+            w.records.clone(),
+            Arc::new(registry),
+        )
+        .with_context_source(alias_table())
+        .with_rate_limiting(
+            counted.clone(),
+            Arc::new(crate::domain::rate_limit::test_support::TenAMinute),
+        ),
+    );
+    let outcome = w.generate().await;
+    assert!(
+        matches!(&outcome, Ok(OrchestratorMessage::Final { content, .. }) if content == "done"),
+        "{wire:?}: the try ended {outcome:?}"
+    );
+    let tokens = counted.counted.lock().unwrap().clone();
+    tokens
+}
+
+/// A reply that calls tools used tokens as a final text does: each provider's
+/// usage is kept, and each reply of the try is charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_that_calls_tools_is_charged_its_tokens_on_every_provider() {
+    let mut complaints = Vec::new();
+    for wire in [
+        Wire::OpenAi,
+        Wire::OpenAiText,
+        Wire::Anthropic,
+        Wire::Gemini,
+        Wire::Ollama,
+    ] {
+        let tokens = tokens_counted(wire, false, false).await;
+        if tokens != [110, 220, 330] {
+            complaints.push(format!("{wire:?} was charged {tokens:?}"));
+        }
+    }
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}
+
+/// Tokens are counted once they are spent: a used-up token limit drops none
+/// of them from the count, and it ends no try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_spent_past_the_limit_are_counted_too() {
+    assert_eq!(
+        tokens_counted(Wire::OpenAi, false, true).await,
+        [110, 220, 330]
+    );
+}
+
+/// A call on a person's own key uses none of the platform's tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_on_a_persons_own_key_is_charged_no_tokens() {
+    assert!(tokens_counted(Wire::OpenAi, true, false).await.is_empty());
 }
 
 // ---------------------------------------------------------------------------

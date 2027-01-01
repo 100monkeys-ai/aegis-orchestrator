@@ -3208,13 +3208,14 @@ impl crate::domain::llm::LLMProvider for ScriptedModel {
                 },
             ));
         }
-        Ok(crate::domain::llm::ChatResponse::ToolCalls(vec![
-            crate::domain::llm::ChatToolCall {
+        Ok(crate::domain::llm::ChatResponse::ToolCalls {
+            calls: vec![crate::domain::llm::ChatToolCall {
                 id: "call-1".to_string(),
                 name: self.call.clone(),
                 arguments: json!({"query": "q"}),
-            },
-        ]))
+            }],
+            usage: Default::default(),
+        })
     }
     async fn health_check(&self) -> Result<(), crate::domain::llm::LLMError> {
         Ok(())

@@ -191,7 +191,7 @@ impl LLMProvider for GeminiAdapter {
         }];
         match self.generate_chat(&messages, &[], options).await? {
             ChatResponse::FinalText(r) => Ok(r),
-            ChatResponse::ToolCalls(_) => Err(LLMError::Provider(
+            ChatResponse::ToolCalls { .. } => Err(LLMError::Provider(
                 "Unexpected tool calls from single-turn generate()".into(),
             )),
         }
@@ -439,8 +439,21 @@ impl LLMProvider for GeminiAdapter {
             })
             .collect();
 
+        let usage = gr
+            .usage_metadata
+            .as_ref()
+            .map(|usage| crate::domain::llm::TokenUsage {
+                prompt_tokens: usage.prompt_token_count,
+                completion_tokens: usage.candidates_token_count,
+                total_tokens: usage.total_token_count,
+            })
+            .unwrap_or_default();
+
         if !tool_calls.is_empty() {
-            return Ok(ChatResponse::ToolCalls(tool_calls));
+            return Ok(ChatResponse::ToolCalls {
+                calls: tool_calls,
+                usage,
+            });
         }
 
         // Find the first candidate that yields non-empty text after filtering thought parts.
@@ -474,19 +487,9 @@ impl LLMProvider for GeminiAdapter {
             ));
         }
 
-        let usage = gr.usage_metadata.unwrap_or(GeminiUsageMetadata {
-            prompt_token_count: 0,
-            candidates_token_count: 0,
-            total_token_count: 0,
-        });
-
         Ok(ChatResponse::FinalText(GenerationResponse {
             text,
-            usage: crate::domain::llm::TokenUsage {
-                prompt_tokens: usage.prompt_token_count,
-                completion_tokens: usage.candidates_token_count,
-                total_tokens: usage.total_token_count,
-            },
+            usage,
             provider: "gemini".to_string(),
             model: self.model.clone(),
             finish_reason: Self::map_finish_reason(finish_reason),

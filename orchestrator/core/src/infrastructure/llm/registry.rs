@@ -2081,6 +2081,14 @@ impl ProviderRegistry {
         self
     }
 
+    /// This registry with `alias` on a person's own key.
+    #[cfg(test)]
+    pub(crate) fn with_a_persons_key(mut self, alias: &str) -> Self {
+        self.raw_api_keys
+            .insert(alias.to_string(), Some(SensitiveString::new("own-key")));
+        self
+    }
+
     /// Test-only constructor that wires concrete primary + optional fallback
     /// adapters without going through `from_config`. Used to inject mock
     /// providers in retry-policy regression tests.
@@ -2805,18 +2813,21 @@ mod tests {
 
     #[tokio::test]
     async fn tool_calls_without_text_are_not_an_empty_generation() {
-        let calls = ChatResponse::ToolCalls(vec![crate::domain::llm::ChatToolCall {
-            id: "1".to_string(),
-            name: "fs.read".to_string(),
-            arguments: serde_json::json!({}),
-        }]);
+        let calls = ChatResponse::ToolCalls {
+            calls: vec![crate::domain::llm::ChatToolCall {
+                id: "1".to_string(),
+                name: "fs.read".to_string(),
+                arguments: serde_json::json!({}),
+            }],
+            usage: TokenUsage::default(),
+        };
         let primary = MockProvider::with_responses(vec![Ok(calls)]);
         let registry = make_registry(primary.clone() as Arc<dyn LLMProvider>, None, 30);
         let res = registry
             .generate_chat("default", &[], &[], &GenerationOptions::default())
             .await;
         assert_eq!(primary.call_count(), 1);
-        assert!(matches!(res, Ok(ChatResponse::ToolCalls(_))));
+        assert!(matches!(res, Ok(ChatResponse::ToolCalls { .. })));
     }
 
     /// Workers AI's answer when it ends a generation at its time limit, as the

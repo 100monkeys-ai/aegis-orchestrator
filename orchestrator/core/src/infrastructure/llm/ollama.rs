@@ -102,7 +102,7 @@ impl LLMProvider for OllamaAdapter {
         }];
         match self.generate_chat(&messages, &[], options).await? {
             ChatResponse::FinalText(r) => Ok(r),
-            ChatResponse::ToolCalls(_) => Err(LLMError::Provider(
+            ChatResponse::ToolCalls { .. } => Err(LLMError::Provider(
                 "Unexpected tool_calls from single-turn generate()".into(),
             )),
         }
@@ -199,8 +199,14 @@ impl LLMProvider for OllamaAdapter {
             .await
             .map_err(|e| LLMError::Provider(format!("Failed to parse response: {e}")))?;
 
+        let usage = crate::domain::llm::TokenUsage {
+            prompt_tokens: cr.prompt_eval_count.unwrap_or(0),
+            completion_tokens: cr.eval_count.unwrap_or(0),
+            total_tokens: cr.prompt_eval_count.unwrap_or(0) + cr.eval_count.unwrap_or(0),
+        };
+
         if !cr.message.tool_calls.is_empty() {
-            let tool_calls = cr
+            let calls = cr
                 .message
                 .tool_calls
                 .into_iter()
@@ -211,16 +217,12 @@ impl LLMProvider for OllamaAdapter {
                     arguments: tc.function.arguments,
                 })
                 .collect();
-            return Ok(ChatResponse::ToolCalls(tool_calls));
+            return Ok(ChatResponse::ToolCalls { calls, usage });
         }
 
         Ok(ChatResponse::FinalText(GenerationResponse {
             text: cr.message.content,
-            usage: crate::domain::llm::TokenUsage {
-                prompt_tokens: cr.prompt_eval_count.unwrap_or(0),
-                completion_tokens: cr.eval_count.unwrap_or(0),
-                total_tokens: cr.prompt_eval_count.unwrap_or(0) + cr.eval_count.unwrap_or(0),
-            },
+            usage,
             provider: "ollama".to_string(),
             model: self.model.clone(),
             finish_reason: if cr.done {
