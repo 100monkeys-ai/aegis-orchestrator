@@ -113,6 +113,25 @@ pub trait VolumeService: Send + Sync {
         ownership: VolumeOwnership,
     ) -> Result<VolumeId>;
 
+    /// [`Self::create_volume`], answered with the volume it stored.
+    ///
+    /// A service that stores the volume itself answers it without reading it
+    /// back: a read that failed would report as not made a volume that is
+    /// there, counts against its person's quota and holds its name.
+    async fn create_volume_and_answer_it(
+        &self,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) -> Result<Volume> {
+        let id = self
+            .create_volume(name, tenant_id, storage_class, size_limit_mb, ownership)
+            .await?;
+        self.get_volume(id).await
+    }
+
     /// The volume `id`, made as [`Self::create_volume`] makes one when there
     /// is none. Callers that ask for one id at once, on one node or several,
     /// have one volume.
@@ -328,7 +347,7 @@ impl StandardVolumeService {
     }
 
     /// Make the volume `volume_id`: its directory, then its row. Made twice,
-    /// it is one directory and one row.
+    /// it is one directory and one row. Answers the volume as it was stored.
     async fn make_volume(
         &self,
         volume_id: VolumeId,
@@ -337,7 +356,7 @@ impl StandardVolumeService {
         storage_class: StorageClass,
         size_limit_mb: u64,
         ownership: VolumeOwnership,
-    ) -> Result<VolumeId> {
+    ) -> Result<Volume> {
         info!(
             "Creating volume '{}' for tenant {} (storage_class: {:?}, size_limit: {}MB)",
             name, tenant_id, storage_class, size_limit_mb
@@ -441,7 +460,7 @@ impl StandardVolumeService {
             name, volume_id, remote_path
         );
 
-        Ok(volume_id)
+        Ok(volume)
     }
 }
 
@@ -455,6 +474,19 @@ impl VolumeService for StandardVolumeService {
         size_limit_mb: u64,
         ownership: VolumeOwnership,
     ) -> Result<VolumeId> {
+        self.create_volume_and_answer_it(name, tenant_id, storage_class, size_limit_mb, ownership)
+            .await
+            .map(|volume| volume.id)
+    }
+
+    async fn create_volume_and_answer_it(
+        &self,
+        name: String,
+        tenant_id: TenantId,
+        storage_class: StorageClass,
+        size_limit_mb: u64,
+        ownership: VolumeOwnership,
+    ) -> Result<Volume> {
         self.make_volume(
             VolumeId::new(),
             name,
@@ -1183,6 +1215,8 @@ mod tests {
         volumes: Arc<Mutex<HashMap<VolumeId, Volume>>>,
         /// While set, the expired volumes cannot be read.
         refuse_find_expired: std::sync::atomic::AtomicBool,
+        /// While set, no volume can be read by its id.
+        refuse_find_by_id: std::sync::atomic::AtomicBool,
     }
 
     impl TestVolumeRepository {
@@ -1190,6 +1224,7 @@ mod tests {
             Self {
                 volumes: Arc::new(Mutex::new(HashMap::new())),
                 refuse_find_expired: std::sync::atomic::AtomicBool::new(false),
+                refuse_find_by_id: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1209,6 +1244,12 @@ mod tests {
         }
 
         async fn find_by_id(&self, id: VolumeId) -> Result<Option<Volume>, RepositoryError> {
+            if self
+                .refuse_find_by_id
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RepositoryError::Database("not readable".to_string()));
+            }
             let volumes = self.volumes.lock().await;
             Ok(volumes.get(&id).cloned())
         }
@@ -1448,6 +1489,48 @@ mod tests {
         let directories = storage_provider.directories.lock().await;
         let remote_path = format!("/aegis/volumes/{tenant_id}/{volume_id}");
         assert!(directories.contains_key(&remote_path));
+    }
+
+    /// A person's volume that was made is answered, though the store cannot be
+    /// read right after: refused, it would stay without its person knowing of
+    /// it, count against their quota and hold its name.
+    #[tokio::test]
+    async fn a_persons_volume_is_answered_without_reading_it_back() {
+        use crate::application::user_volume_service::UserVolumeService;
+        use crate::domain::volume::StorageTierLimits;
+        use std::sync::atomic::Ordering;
+
+        let (service, repository, _storage_provider) = create_test_service();
+        let people = UserVolumeService::new(
+            repository.clone(),
+            Arc::new(service),
+            Arc::new(EventBus::with_default_capacity()),
+            StorageTierLimits::default(),
+        );
+
+        repository.refuse_find_by_id.store(true, Ordering::SeqCst);
+        let made = people
+            .create_volume(CreateUserVolumeCommand {
+                tenant_id: TenantId::consumer(),
+                owner_user_id: "person".to_string(),
+                label: "project".to_string(),
+                size_limit_bytes: 1024 * 1024,
+                zaru_tier: ZaruTier::Free,
+            })
+            .await
+            .expect("the volume was made");
+
+        repository.refuse_find_by_id.store(false, Ordering::SeqCst);
+        let stored = repository
+            .find_by_id(made.id)
+            .await
+            .expect("Repository error")
+            .expect("the volume answered is the one stored");
+        assert_eq!(made.name, "project");
+        assert_eq!(made.name, stored.name);
+        assert_eq!(made.status, stored.status);
+        assert_eq!(made.size_limit_bytes, stored.size_limit_bytes);
+        assert_eq!(made.ownership, stored.ownership);
     }
 
     #[tokio::test]

@@ -56,6 +56,10 @@ struct Sessions {
     sessions: RwLock<HashMap<CanvasSessionId, CanvasSession>>,
     volumes: Arc<InMemoryVolumeRepository>,
     save: RwLock<Save>,
+    /// Told of each save as it is asked for.
+    asked: tokio::sync::Notify,
+    /// A save waits while somebody else has it.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Sessions {
@@ -71,6 +75,8 @@ impl Sessions {
 #[async_trait]
 impl CanvasSessionRepository for Sessions {
     async fn save(&self, session: &CanvasSession) -> Result<(), RepositoryError> {
+        self.asked.notify_one();
+        let _turn = self.turn.lock().await;
         let save = *self.save.read().unwrap();
         if save != Save::Refused {
             self.sessions
@@ -207,6 +213,8 @@ async fn serve_canvas() -> Served {
         sessions: RwLock::default(),
         volumes: volumes.clone(),
         save: RwLock::new(Save::Kept),
+        asked: tokio::sync::Notify::new(),
+        turn: tokio::sync::Mutex::new(()),
     });
     let bindings = Arc::new(Bindings::default());
     let directories = Arc::new(Directories {
@@ -626,6 +634,58 @@ async fn a_session_that_cannot_be_saved_leaves_no_volume_behind() {
             let (status, answer) = open(&served, mode.clone()).await;
             if status != 201 {
                 failures.push(format!("{mode}, {save:?}, again: {status} {answer}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A request whose caller goes away while its session is being saved leaves no
+/// volume without a session: the session is saved all the same, or, when it
+/// cannot be, its volume is deleted.
+#[tokio::test]
+async fn a_request_that_is_cut_off_leaves_no_volume_without_a_session() {
+    let mut failures = Vec::new();
+    for mode in [
+        WorkspaceMode::Ephemeral,
+        WorkspaceMode::Persistent {
+            volume_label: "project".to_string(),
+        },
+    ] {
+        for (save, expected) in [(Save::Kept, (1, 1)), (Save::Refused, (0, 0))] {
+            let served = serve_canvas().await;
+            *served.sessions.save.write().unwrap() = save;
+            let turn = served.sessions.turn.lock().await;
+            let service = served.service.clone();
+            let cmd = CreateCanvasSessionCommand {
+                tenant_id: own_workspace(),
+                owner: MEMBER.to_string(),
+                tier: ZaruTier::Pro,
+                conversation_id: ConversationId::new(),
+                workspace_mode: mode.clone(),
+                name: None,
+            };
+            let request = tokio::spawn(async move { service.create_session(cmd).await });
+            served.sessions.asked.notified().await;
+            // What a server does with a request whose client is gone.
+            request.abort();
+            assert!(request.await.is_err(), "the request is cut off");
+            drop(turn);
+
+            let mut left = (0, 0);
+            for _ in 0..100 {
+                let volumes = volumes_of_member(&served).await.len();
+                left = (volumes, served.sessions.sessions.read().unwrap().len());
+                if left == expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if left != expected {
+                failures.push(format!(
+                    "{mode:?}, {save:?}: {} volumes and {} sessions are left",
+                    left.0, left.1
+                ));
             }
         }
     }

@@ -272,9 +272,9 @@ impl UserVolumeService {
 
         // Delegate creation to VolumeService (size_limit_mb is bytes / 1024 / 1024)
         let size_limit_mb = cmd.size_limit_bytes.div_ceil(1024 * 1024);
-        let volume_id = self
+        let volume = self
             .volume_service
-            .create_volume(
+            .create_volume_and_answer_it(
                 cmd.label.clone(),
                 cmd.tenant_id.clone(),
                 StorageClass::persistent(),
@@ -284,15 +284,9 @@ impl UserVolumeService {
             .await
             .map_err(|e| UserVolumeError::VolumeService(e.to_string()))?;
 
-        let volume = self
-            .volume_service
-            .get_volume(volume_id)
-            .await
-            .map_err(|e| UserVolumeError::VolumeService(e.to_string()))?;
-
         self.event_bus
             .publish_volume_event(VolumeEvent::UserVolumeCreated {
-                volume_id,
+                volume_id: volume.id,
                 owner_user_id: cmd.owner_user_id.clone(),
                 tenant_id: cmd.tenant_id.clone(),
                 label: cmd.label.clone(),

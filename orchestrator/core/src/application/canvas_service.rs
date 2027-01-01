@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::application::stimulus_router::to_its_end;
 use crate::application::user_volume_service::{UserVolumeError, UserVolumeService};
 use crate::application::volume_manager::{CreateUserVolumeCommand, VolumeService};
 use crate::domain::canvas::{
@@ -136,7 +137,8 @@ pub trait CanvasService: Send + Sync {
     /// Create a new canvas session. Provisions the backing workspace volume
     /// according to the requested [`WorkspaceMode`] and enforces
     /// [`CanvasTierLimits`]. A session that is not saved leaves no volume
-    /// that was made for it.
+    /// that was made for it. Once asked for, it is opened or refused to the
+    /// end, also when the caller stops waiting.
     async fn create_session(
         &self,
         cmd: CreateCanvasSessionCommand,
@@ -199,6 +201,7 @@ pub trait CanvasService: Send + Sync {
 /// ephemeral workspace provisioning, the [`UserVolumeService`] used for
 /// persistent workspace provisioning, the [`GitRepoBindingRepository`] used to validate git-linked bindings, and
 /// the [`EventBus`] used to publish domain events.
+#[derive(Clone)]
 pub struct StandardCanvasService {
     session_repo: Arc<dyn CanvasSessionRepository>,
     volume_service: Arc<dyn VolumeService>,
@@ -312,6 +315,42 @@ impl StandardCanvasService {
         }
     }
 
+    /// Make the workspace volume of the session `cmd` asks for, and save the
+    /// session on it; when that fails, the volume goes again.
+    async fn open_session(
+        &self,
+        cmd: CreateCanvasSessionCommand,
+    ) -> Result<CanvasSession, CanvasError> {
+        // Tier gating (ADR-106 §Sub-Decision 5). The aggregate constructor
+        // handles structural invariants; the tier check gates *allowed
+        // combinations*.
+        let limits = CanvasTierLimits::for_tier(cmd.tier.clone());
+        if !limits.is_allowed(&cmd.workspace_mode) {
+            return Err(CanvasError::NotAllowedByTier);
+        }
+
+        // Workspace volume provisioning.
+        let workspace_volume_id = self
+            .provision_workspace_volume(&cmd.tenant_id, &cmd.owner, &cmd.tier, &cmd.workspace_mode)
+            .await?;
+
+        let owner = cmd.owner.clone();
+        let workspace_mode = cmd.workspace_mode.clone();
+        let mut session = match self.save_new_session(cmd, workspace_volume_id).await {
+            Ok(session) => session,
+            Err(e) => {
+                self.discard_volume_made_for(&workspace_mode, workspace_volume_id, &owner)
+                    .await;
+                return Err(e);
+            }
+        };
+
+        let events = session.take_events();
+        self.publish_events(events);
+
+        Ok(session)
+    }
+
     /// Build the session `cmd` asks for on its workspace volume, and save it.
     async fn save_new_session(
         &self,
@@ -414,34 +453,13 @@ impl CanvasService for StandardCanvasService {
         &self,
         cmd: CreateCanvasSessionCommand,
     ) -> Result<CanvasSession, CanvasError> {
-        // Tier gating (ADR-106 §Sub-Decision 5). The aggregate constructor
-        // handles structural invariants; the tier check gates *allowed
-        // combinations*.
-        let limits = CanvasTierLimits::for_tier(cmd.tier.clone());
-        if !limits.is_allowed(&cmd.workspace_mode) {
-            return Err(CanvasError::NotAllowedByTier);
-        }
-
-        // Workspace volume provisioning.
-        let workspace_volume_id = self
-            .provision_workspace_volume(&cmd.tenant_id, &cmd.owner, &cmd.tier, &cmd.workspace_mode)
-            .await?;
-
-        let owner = cmd.owner.clone();
-        let workspace_mode = cmd.workspace_mode.clone();
-        let mut session = match self.save_new_session(cmd, workspace_volume_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                self.discard_volume_made_for(&workspace_mode, workspace_volume_id, &owner)
-                    .await;
-                return Err(e);
-            }
-        };
-
-        let events = session.take_events();
-        self.publish_events(events);
-
-        Ok(session)
+        // A request whose client goes away is dropped where it stands, which
+        // between the volume and the session would leave the volume alone. Only
+        // the end of this process still can. A persistent volume left that way
+        // is not cleared later: its person sees it in their list and may have
+        // put files on it since, so it can no longer be told from their own.
+        let service = self.clone();
+        to_its_end(async move { service.open_session(cmd).await }).await
     }
 
     async fn list_sessions(
