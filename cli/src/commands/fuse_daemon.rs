@@ -35,7 +35,8 @@ use aegis_orchestrator_core::infrastructure::aegis_runtime_proto::{
     FuseUnmountResponse,
 };
 use aegis_orchestrator_core::infrastructure::fuse::daemon::{
-    default_mountpoint, DegradedMountRegistry, FuseFsalDaemon, FuseMountHandle, FuseVolumeContext,
+    default_mountpoint, DegradedMountRegistry, FuseDaemonError, FuseFsalDaemon, FuseMountHandle,
+    FuseVolumeContext,
 };
 use aegis_orchestrator_core::infrastructure::fuse::grpc_backend::GrpcFsalBackend;
 use aegis_orchestrator_core::infrastructure::unix_socket;
@@ -71,10 +72,107 @@ pub enum FuseDaemonCommand {
 }
 
 /// Active mount handles keyed by `"{execution_id}/{volume_id}"`.
-type MountHandleMap = Arc<RwLock<HashMap<String, FuseMountHandle>>>;
+type MountHandleMap<H = FuseMountHandle> = Arc<RwLock<HashMap<String, H>>>;
+
+/// A mount this daemon serves, as the service keeps it: [`FuseMountHandle`],
+/// or a test's stand-in for one.
+///
+/// With [`Mounter`] it is the seam between the service's calls and the work
+/// that holds a thread until the kernel has answered: the making of a mount
+/// and its taking down.
+trait Mounted: Send + Sync + 'static {
+    /// The host path the mount is on.
+    fn mountpoint(&self) -> &str;
+
+    /// When the mount was made.
+    fn created_at(&self) -> std::time::Instant;
+
+    /// Takes the mount down. Holds its thread until the kernel has flushed
+    /// and released it.
+    fn take_down(self);
+}
+
+impl Mounted for FuseMountHandle {
+    fn mountpoint(&self) -> &str {
+        FuseMountHandle::mountpoint(self)
+    }
+
+    fn created_at(&self) -> std::time::Instant {
+        FuseMountHandle::created_at(self)
+    }
+
+    fn take_down(self) {
+        // Flush the kernel page cache before dropping the FUSE mount handle.
+        if let Ok(fd) = std::fs::File::open(self.mountpoint()) {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: fd is a valid open file descriptor.
+            if unsafe { libc::syncfs(fd.as_raw_fd()) } != 0 {
+                let err = std::io::Error::last_os_error();
+                warn!(
+                    mountpoint = %self.mountpoint(),
+                    error = %err,
+                    "syncfs before FUSE unmount failed"
+                );
+            }
+        }
+        // Dropping the FuseMountHandle triggers the actual unmount.
+        drop(self);
+    }
+}
+
+/// What makes a mount: [`FuseFsalDaemon`], or a test's stand-in for it.
+trait Mounter: Send + Sync + 'static {
+    type Mount: Mounted;
+
+    /// Mounts a volume on `mountpoint`. Holds its thread until the kernel
+    /// has the mount.
+    fn mount(
+        &self,
+        mountpoint: &Path,
+        context: FuseVolumeContext,
+    ) -> Result<Self::Mount, FuseDaemonError>;
+}
+
+impl Mounter for FuseFsalDaemon {
+    type Mount = FuseMountHandle;
+
+    fn mount(
+        &self,
+        mountpoint: &Path,
+        context: FuseVolumeContext,
+    ) -> Result<FuseMountHandle, FuseDaemonError> {
+        FuseFsalDaemon::mount(self, mountpoint, context)
+    }
+}
+
+/// Takes each of `mounts` down and removes its directory, on the runtime's
+/// blocking threads.
+///
+/// Taking a mount down waits for the kernel: it flushes what the mount still
+/// holds, through this daemon's own calls to the orchestrator, and then
+/// releases it. On a worker of the runtime that wait held the worker, and
+/// with it a share of what answers every other mount's reads: the one channel
+/// to the orchestrator. Several at once, as when a run with several steps
+/// ends, left that channel few workers or none (ITEM-566).
+///
+/// Each mount comes with its record in [`MountsInProgress`], which ends when
+/// its directory is removed, so the orphan reaper leaves it alone meanwhile.
+async fn take_down_all<H: Mounted>(mounts: Vec<(H, MountInProgress)>) -> Result<(), Status> {
+    tokio::task::spawn_blocking(move || {
+        for (mount, in_progress) in mounts {
+            let mountpoint = mount.mountpoint().to_string();
+            mount.take_down();
+            let _ = std::fs::remove_dir(&mountpoint);
+            drop(in_progress);
+        }
+    })
+    .await
+    .map_err(|e| Status::internal(format!("FUSE unmount did not end: {e}")))
+}
 
 /// The mountpoints whose mount has begun and whose handle is not yet in the
-/// [`MountHandleMap`], with how many mounts of each are under way.
+/// [`MountHandleMap`], or whose handle has left it and whose mount is not yet
+/// taken down, with how many of each are under way.
 ///
 /// A mount creates its directory before it has a handle
 /// (`FuseFsalDaemon::mount` creates it, then mounts on it), so the orphan
@@ -86,6 +184,10 @@ type MountHandleMap = Arc<RwLock<HashMap<String, FuseMountHandle>>>;
 /// mountpoint here before the directory exists and clears it only once the
 /// handle is registered; the reaper reads this record and the handle map
 /// together, so no mount is ever seen in neither.
+///
+/// A mount that is taken down is recorded the same way, from the moment its
+/// handle leaves the map, under the map's write lock, until its directory is
+/// removed: the reaper would otherwise unmount it lazily under its flush.
 #[derive(Clone, Default)]
 struct MountsInProgress(Arc<std::sync::Mutex<HashMap<String, usize>>>);
 
@@ -171,15 +273,27 @@ fn reap_orphaned_mount_dirs(
 
 /// FuseMountService gRPC implementation — receives mount/unmount commands
 /// from the orchestrator and creates/destroys FUSE mounts on the host.
-struct FuseMountServiceImpl {
-    daemon: Arc<FuseFsalDaemon>,
+struct FuseMountServiceImpl<M: Mounter = FuseFsalDaemon> {
+    daemon: Arc<M>,
     mount_prefix: String,
-    handles: MountHandleMap,
-    /// Mounts begun and not yet in `handles`, read by the orphan reaper.
+    handles: MountHandleMap<M::Mount>,
+    /// Mounts begun and not yet in `handles`, and mounts that left `handles`
+    /// and are not yet taken down, read by the orphan reaper.
     mounts_in_progress: MountsInProgress,
     /// Daemon-wide degraded-mount registry, shared with the in-process
     /// `FuseFsalDaemon` instance. Read by the `Health` RPC.
     degraded_registry: DegradedMountRegistry,
+}
+
+impl<M: Mounter> FuseMountServiceImpl<M> {
+    /// A mount whose handle has just left the handle map, with its record as
+    /// in progress. The caller still holds the map's write lock, so the
+    /// orphan reaper, which reads under the read lock, sees the mount in the
+    /// map or in the record.
+    fn leaving(&self, mount: M::Mount) -> (M::Mount, MountInProgress) {
+        let in_progress = self.mounts_in_progress.begin(mount.mountpoint());
+        (mount, in_progress)
+    }
 }
 
 fn mount_key(execution_id: &str, volume_id: &str) -> String {
@@ -226,7 +340,7 @@ fn confine_mountpoint(
 }
 
 #[tonic::async_trait]
-impl FuseMountService for FuseMountServiceImpl {
+impl<M: Mounter> FuseMountService for FuseMountServiceImpl<M> {
     async fn mount(
         &self,
         request: Request<FuseMountRequest>,
@@ -273,17 +387,32 @@ impl FuseMountService for FuseMountServiceImpl {
         // sees this directory without one or the other.
         let in_progress = self.mounts_in_progress.begin(&mountpoint);
 
-        let handle = self
-            .daemon
-            .mount(Path::new(&mountpoint), context)
-            .map_err(|e| Status::internal(format!("FUSE mount failed: {e}")))?;
+        // The mount waits for the kernel, so it is made on the runtime's
+        // blocking threads: on a worker it held a share of what answers every
+        // other mount's reads (`take_down_all`). Its record goes with it, so
+        // that it ends with the mount when this call's caller has gone away.
+        let daemon = self.daemon.clone();
+        let path = PathBuf::from(&mountpoint);
+        let (mounted, in_progress) = tokio::task::spawn_blocking(move || {
+            let mounted = daemon.mount(&path, context);
+            (mounted, in_progress)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("FUSE mount did not end: {e}")))?;
+        let handle = mounted.map_err(|e| Status::internal(format!("FUSE mount failed: {e}")))?;
 
         let key = mount_key(&req.execution_id, &req.volume_id);
         let actual_mountpoint = handle.mountpoint().to_string();
         let mut handles = self.handles.write().await;
-        handles.insert(key, handle);
+        let replaced = handles.insert(key, handle);
         drop(in_progress);
         drop(handles);
+        if let Some(replaced) = replaced {
+            // An earlier mount under the same key ends as its handle is
+            // dropped, which waits for the kernel as well. Its directory is
+            // the new mount's and stays.
+            let _ = tokio::task::spawn_blocking(move || drop(replaced)).await;
+        }
 
         info!(
             mountpoint = %actual_mountpoint,
@@ -308,26 +437,21 @@ impl FuseMountService for FuseMountServiceImpl {
             // of execution_id. Used by DestroyWorkspaceVolume to ensure no stale
             // FUSE mountpoints survive after volume destruction.
             let suffix = format!("/{}", req.volume_id);
-            let mut handles = self.handles.write().await;
-            let keys_to_remove: Vec<String> = handles
-                .keys()
-                .filter(|k| k.ends_with(&suffix))
-                .cloned()
-                .collect();
-            let count = keys_to_remove.len();
-            // Collect mountpoints before dropping handles
-            let mountpoints: Vec<String> = keys_to_remove
-                .iter()
-                .filter_map(|k| handles.get(k).map(|h| h.mountpoint().to_string()))
-                .collect();
-            for key in &keys_to_remove {
-                // Dropping the FuseMountHandle triggers the actual unmount.
-                handles.remove(key);
-            }
-            // Clean up empty mount directories
-            for mp in &mountpoints {
-                let _ = std::fs::remove_dir(mp);
-            }
+            let taken: Vec<(M::Mount, MountInProgress)> = {
+                let mut handles = self.handles.write().await;
+                let keys_to_remove: Vec<String> = handles
+                    .keys()
+                    .filter(|k| k.ends_with(&suffix))
+                    .cloned()
+                    .collect();
+                keys_to_remove
+                    .iter()
+                    .filter_map(|key| handles.remove(key))
+                    .map(|mount| self.leaving(mount))
+                    .collect()
+            };
+            let count = taken.len();
+            take_down_all(taken).await?;
             if count > 0 {
                 info!(
                     volume_id = %req.volume_id,
@@ -347,39 +471,19 @@ impl FuseMountService for FuseMountServiceImpl {
 
         let key = mount_key(&req.execution_id, &req.volume_id);
 
-        let mut handles = self.handles.write().await;
-        let mountpoint = handles.get(&key).map(|h| h.mountpoint().to_string());
-        let removed = handles.remove(&key);
-        drop(handles);
+        let removed = {
+            let mut handles = self.handles.write().await;
+            handles.remove(&key).map(|mount| self.leaving(mount))
+        };
         let unmounted = removed.is_some();
 
-        if unmounted {
+        if let Some(leaving) = removed {
             info!(
                 volume_id = %req.volume_id,
                 execution_id = %req.execution_id,
                 "FUSE mount removed via gRPC"
             );
-            // Flush the kernel page cache before dropping the FUSE mount handle.
-            if let Some(ref handle) = removed {
-                if let Ok(fd) = std::fs::File::open(handle.mountpoint()) {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: fd is a valid open file descriptor.
-                    if unsafe { libc::syncfs(fd.as_raw_fd()) } != 0 {
-                        let err = std::io::Error::last_os_error();
-                        warn!(
-                            mountpoint = %handle.mountpoint(),
-                            error = %err,
-                            "syncfs before FUSE unmount failed"
-                        );
-                    }
-                }
-            }
-            // Dropping the FuseMountHandle triggers the actual unmount.
-            // Clean up the empty mount directory.
-            drop(removed);
-            if let Some(mp) = mountpoint {
-                let _ = std::fs::remove_dir(&mp);
-            }
+            take_down_all(vec![leaving]).await?;
         } else {
             warn!(
                 volume_id = %req.volume_id,
@@ -644,8 +748,11 @@ pub async fn handle_command(command: FuseDaemonCommand, _output: OutputFormat) -
 mod tests {
     use super::{
         confine_mountpoint, default_mountpoint, mount_key, reap_orphaned_mount_dirs,
-        shutdown_lazy_unmount, MountHandleMap, MountsInProgress,
+        shutdown_lazy_unmount, FuseDaemonError, FuseMountRequest, FuseMountService,
+        FuseMountServiceImpl, FuseUnmountRequest, FuseVolumeContext, MountHandleMap, Mounted,
+        Mounter, MountsInProgress, Request,
     };
+    use aegis_orchestrator_core::infrastructure::fuse::daemon::new_degraded_mount_registry;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -884,5 +991,325 @@ mod tests {
             0,
             "handle map must remain empty after shutdown"
         );
+    }
+
+    /// The kernel, as far as a mount's making and its taking down wait for
+    /// it: a test holds it, and every call that reaches it then holds its
+    /// thread until the test releases it.
+    #[derive(Clone, Default)]
+    struct Kernel {
+        held: Arc<std::sync::Mutex<Held>>,
+        changed: Arc<std::sync::Condvar>,
+    }
+
+    #[derive(Default)]
+    struct Held {
+        holding: bool,
+        waiting: usize,
+    }
+
+    impl Kernel {
+        fn hold(&self) {
+            self.held.lock().unwrap().holding = true;
+        }
+
+        fn release(&self) {
+            self.held.lock().unwrap().holding = false;
+            self.changed.notify_all();
+        }
+
+        /// What a call that needs the kernel does: it holds its thread while
+        /// the kernel is held.
+        fn answer(&self) {
+            let mut held = self.held.lock().unwrap();
+            held.waiting += 1;
+            self.changed.notify_all();
+            while held.holding {
+                held = self.changed.wait(held).unwrap();
+            }
+            held.waiting -= 1;
+        }
+
+        /// Whether a call reached the kernel and is held there, within
+        /// `within`. Releases the kernel when none did, so that nothing stays
+        /// held when the test fails on it.
+        fn holds_a_call(&self, within: std::time::Duration) -> bool {
+            let held = self.held.lock().unwrap();
+            let (held, waited) = self
+                .changed
+                .wait_timeout_while(held, within, |held| held.waiting == 0)
+                .unwrap();
+            let reached = !waited.timed_out();
+            drop(held);
+            if !reached {
+                self.release();
+            }
+            reached
+        }
+    }
+
+    /// Stands in for [`super::FuseFsalDaemon`]: it makes the mount's
+    /// directory, as the daemon does, and waits for the test's kernel where
+    /// the daemon waits for the host's.
+    struct StandInMounter {
+        kernel: Kernel,
+    }
+
+    struct StandInMount {
+        mountpoint: String,
+        created_at: std::time::Instant,
+        kernel: Kernel,
+    }
+
+    impl Mounter for StandInMounter {
+        type Mount = StandInMount;
+
+        fn mount(
+            &self,
+            mountpoint: &std::path::Path,
+            _context: FuseVolumeContext,
+        ) -> Result<StandInMount, FuseDaemonError> {
+            std::fs::create_dir_all(mountpoint)?;
+            self.kernel.answer();
+            Ok(StandInMount {
+                mountpoint: mountpoint.display().to_string(),
+                created_at: std::time::Instant::now(),
+                kernel: self.kernel.clone(),
+            })
+        }
+    }
+
+    impl Mounted for StandInMount {
+        fn mountpoint(&self) -> &str {
+            &self.mountpoint
+        }
+
+        fn created_at(&self) -> std::time::Instant {
+            self.created_at
+        }
+
+        fn take_down(self) {
+            self.kernel.answer();
+        }
+    }
+
+    type StandInService = Arc<FuseMountServiceImpl<StandInMounter>>;
+
+    fn service_over(prefix: &std::path::Path, kernel: &Kernel) -> StandInService {
+        Arc::new(FuseMountServiceImpl {
+            daemon: Arc::new(StandInMounter {
+                kernel: kernel.clone(),
+            }),
+            mount_prefix: prefix.to_string_lossy().to_string(),
+            handles: Arc::new(RwLock::new(HashMap::new())),
+            mounts_in_progress: MountsInProgress::default(),
+            degraded_registry: new_degraded_mount_registry(),
+        })
+    }
+
+    const VOLUME: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const OTHER_VOLUME: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    const ONE_STEP: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER_STEP: &str = "22222222-2222-2222-2222-222222222222";
+
+    /// How long a call may take to reach the kernel.
+    const REACHES_THE_KERNEL: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How long a read may take while the kernel is held.
+    const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn mount_request(execution_id: &str, volume_id: &str) -> Request<FuseMountRequest> {
+        Request::new(FuseMountRequest {
+            volume_id: volume_id.to_string(),
+            execution_id: execution_id.to_string(),
+            mount_point: String::new(),
+            read_paths: vec!["/".to_string()],
+            write_paths: Vec::new(),
+            container_uid: 0,
+            container_gid: 0,
+            workflow_execution_id: String::new(),
+        })
+    }
+
+    fn unmount_request(execution_id: &str, volume_id: &str) -> Request<FuseUnmountRequest> {
+        Request::new(FuseUnmountRequest {
+            volume_id: volume_id.to_string(),
+            execution_id: execution_id.to_string(),
+        })
+    }
+
+    /// The daemon's runtime with one worker, so that one call that holds its
+    /// worker leaves none.
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// Whether a read on a mount is answered within [`ANSWERED_WITHIN`], as
+    /// far as the runtime decides it. A mount's read is served on a thread of
+    /// its own, which waits on the runtime for the call to the orchestrator;
+    /// a task of the runtime carries that call. Here the thread is a plain
+    /// one and the task answers at once, so the read waits for nothing but a
+    /// worker to run the task.
+    fn a_read_is_answered(runtime: &tokio::runtime::Runtime) -> bool {
+        let handle = runtime.handle().clone();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = handle.block_on(async { tokio::spawn(async { b"file".to_vec() }).await });
+            let _ = answer.send(read);
+        });
+        matches!(answered.recv_timeout(ANSWERED_WITHIN), Ok(Ok(bytes)) if bytes == b"file")
+    }
+
+    fn mounted_keys(runtime: &tokio::runtime::Runtime, service: &StandInService) -> Vec<String> {
+        let mut keys: Vec<String> =
+            runtime.block_on(async { service.handles.read().await.keys().cloned().collect() });
+        keys.sort();
+        keys
+    }
+
+    /// ITEM-566: taking a mount down waits for the kernel, and that wait was
+    /// on a worker of the runtime. One worker here, so one such wait left
+    /// none: the read of another mount, which a task of the runtime carries
+    /// to the orchestrator, was not answered until the unmount had ended.
+    #[test]
+    fn a_read_on_another_mount_is_answered_while_an_unmount_waits_for_the_kernel() {
+        let prefix = mount_prefix();
+        let kernel = Kernel::default();
+        let runtime = one_worker();
+        let service = service_over(prefix.path(), &kernel);
+        for step in [ONE_STEP, OTHER_STEP] {
+            runtime
+                .block_on(service.mount(mount_request(step, VOLUME)))
+                .expect("a mount");
+        }
+
+        kernel.hold();
+        let ending = service.clone();
+        let unmount =
+            runtime.spawn(async move { ending.unmount(unmount_request(ONE_STEP, VOLUME)).await });
+        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        let answered = a_read_is_answered(&runtime);
+        kernel.release();
+        let unmounted = runtime
+            .block_on(unmount)
+            .expect("the unmount's task")
+            .expect("the unmount")
+            .into_inner()
+            .unmounted;
+
+        assert!(answered, "a read on the other mount waited for the unmount");
+        assert!(unmounted);
+        assert_eq!(mounted_keys(&runtime, &service), vec![mount_key(OTHER_STEP, VOLUME)]);
+    }
+
+    /// The same for the call that takes down every mount of a volume, which
+    /// kept the handle map locked as well while it waited.
+    #[test]
+    fn a_read_on_another_mount_is_answered_while_a_volumes_mounts_are_taken_down() {
+        let prefix = mount_prefix();
+        let kernel = Kernel::default();
+        let runtime = one_worker();
+        let service = service_over(prefix.path(), &kernel);
+        for (step, volume) in [
+            (ONE_STEP, VOLUME),
+            (OTHER_STEP, VOLUME),
+            (OTHER_STEP, OTHER_VOLUME),
+        ] {
+            runtime
+                .block_on(service.mount(mount_request(step, volume)))
+                .expect("a mount");
+        }
+
+        kernel.hold();
+        let ending = service.clone();
+        let unmount =
+            runtime.spawn(async move { ending.unmount(unmount_request("", VOLUME)).await });
+        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        let answered = a_read_is_answered(&runtime);
+        kernel.release();
+        let unmounted = runtime
+            .block_on(unmount)
+            .expect("the unmount's task")
+            .expect("the unmount")
+            .into_inner()
+            .unmounted;
+
+        assert!(answered, "a read on the other mount waited for the unmount");
+        assert!(unmounted);
+        assert_eq!(mounted_keys(&runtime, &service), vec![mount_key(OTHER_STEP, OTHER_VOLUME)]);
+    }
+
+    /// The same for the making of a mount: the kernel mount was made on a
+    /// worker of the runtime.
+    #[test]
+    fn a_read_on_another_mount_is_answered_while_a_mount_waits_for_the_kernel() {
+        let prefix = mount_prefix();
+        let kernel = Kernel::default();
+        let runtime = one_worker();
+        let service = service_over(prefix.path(), &kernel);
+        runtime
+            .block_on(service.mount(mount_request(OTHER_STEP, VOLUME)))
+            .expect("a mount");
+
+        kernel.hold();
+        let starting = service.clone();
+        let mount =
+            runtime.spawn(async move { starting.mount(mount_request(ONE_STEP, VOLUME)).await });
+        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the mount never reached the kernel");
+        let answered = a_read_is_answered(&runtime);
+        kernel.release();
+        let mountpoint = runtime
+            .block_on(mount)
+            .expect("the mount's task")
+            .expect("the mount")
+            .into_inner()
+            .mountpoint;
+
+        assert!(answered, "a read on the other mount waited for the mount");
+        assert_eq!(
+            mountpoint,
+            default_mountpoint(&prefix.path().to_string_lossy(), ONE_STEP, VOLUME)
+        );
+        assert_eq!(
+            mounted_keys(&runtime, &service),
+            vec![mount_key(ONE_STEP, VOLUME), mount_key(OTHER_STEP, VOLUME)]
+        );
+    }
+
+    /// A mount that is being taken down is in the handle map no longer, and
+    /// its directory is still there: the orphan reaper took it for an orphan
+    /// and unmounted it lazily under the flush.
+    #[test]
+    fn the_reaper_keeps_the_directory_of_a_mount_being_taken_down() {
+        let prefix = mount_prefix();
+        let kernel = Kernel::default();
+        let runtime = one_worker();
+        let service = service_over(prefix.path(), &kernel);
+        let mountpoint = runtime
+            .block_on(service.mount(mount_request(ONE_STEP, VOLUME)))
+            .expect("a mount")
+            .into_inner()
+            .mountpoint;
+        let mountpoint = std::path::PathBuf::from(mountpoint);
+        assert!(mountpoint.is_dir(), "the stand-in makes the directory");
+
+        kernel.hold();
+        let ending = service.clone();
+        let unmount =
+            runtime.spawn(async move { ending.unmount(unmount_request(ONE_STEP, VOLUME)).await });
+        assert!(kernel.holds_a_call(REACHES_THE_KERNEL), "the unmount never reached the kernel");
+        let reaped =
+            reap_orphaned_mount_dirs(prefix.path(), &HashSet::new(), &service.mounts_in_progress);
+        kernel.release();
+        runtime
+            .block_on(unmount)
+            .expect("the unmount's task")
+            .expect("the unmount");
+
+        assert!(reaped.is_empty(), "reaped a mount being taken down: {reaped:?}");
+        assert!(!mountpoint.exists(), "the unmount removes the directory");
     }
 }
