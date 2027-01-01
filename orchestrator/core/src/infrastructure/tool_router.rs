@@ -476,6 +476,12 @@ impl ToolRouter {
         Ok(all_tools)
     }
 
+    /// The input schema of the builtin tool `tool_name`; `None` for a tool
+    /// that is no builtin.
+    pub(crate) fn builtin_input_schema(tool_name: &str) -> Option<Value> {
+        BuiltinToolDefinition::lookup(tool_name).map(|d| Self::schema_for_builtin(d.name))
+    }
+
     /// Returns the canonical JSON Schema for a builtin tool by name.
     /// Falls back to a bare `{"type": "object"}` for unknown tools.
     fn schema_for_builtin(tool_name: &str) -> Value {

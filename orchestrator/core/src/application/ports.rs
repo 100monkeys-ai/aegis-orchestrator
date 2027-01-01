@@ -144,6 +144,7 @@ pub struct TrajectoryStepCommand {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreTrajectoryPatternCommand {
+    /// The kind of task, as [`crate::domain::task_signature`] gives it.
     pub task_signature: String,
     pub steps: Vec<TrajectoryStepCommand>,
     pub success_score: f64,

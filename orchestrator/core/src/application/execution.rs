@@ -2802,6 +2802,7 @@ mod tests {
     #[tokio::test]
     async fn a_trajectory_is_stored_as_its_executions_tenants() {
         let mut exec = make_parent_execution(AgentId::new());
+        exec.input.intent = Some("write a file".to_string());
         exec.tenant_id = CoreTenantId::new("other-tenant".to_string()).unwrap();
         exec.start_iteration("try".to_string()).unwrap();
         exec.store_iteration_trajectory(
@@ -2828,6 +2829,57 @@ mod tests {
         assert_eq!(command.tenant_id, "other-tenant");
     }
 
+    /// What the trajectory of a run started with `intent` is stored under, or
+    /// `None` when it is not stored.
+    async fn stored_signature(intent: Option<&str>) -> Option<String> {
+        let mut exec = make_parent_execution(AgentId::new());
+        exec.input.intent = intent.map(str::to_string);
+        exec.start_iteration("try".to_string()).unwrap();
+        let step = crate::domain::execution::TrajectoryStep {
+            tool_name: "fs.write".to_string(),
+            arguments_json: "{}".to_string(),
+            status: "succeeded".to_string(),
+            result_json: None,
+            error: None,
+        };
+        exec.store_iteration_trajectory(1, vec![step]).unwrap();
+        let (sender, mut stored) = tokio::sync::mpsc::unbounded_channel();
+        let cortex: Option<Arc<dyn CortexPatternPort>> =
+            Some(Arc::new(RecordingCortexPort(sender)));
+
+        StandardExecutionService::store_trajectory_in_cortex(&cortex, &exec);
+        // The channel closes once nothing is left that could store.
+        drop(cortex);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), stored.recv())
+            .await
+            .expect("the channel neither answered nor closed within 5 s")
+            .map(|command| command.task_signature)
+    }
+
+    /// A trajectory is filed under the known words of its task, in one order,
+    /// so tasks of the same kind meet whatever else each of them says.
+    #[tokio::test]
+    async fn a_trajectory_is_stored_under_the_known_words_of_its_task() {
+        let long = "Fix the failing tests for Quillon Ltd in /srv/quillon/file.py, \
+                    then mail ada@quillon.example about order 48213";
+        let stored = stored_signature(Some(long)).await;
+        assert_eq!(stored.as_deref(), Some("fail fix mail order test"));
+
+        let short = stored_signature(Some("order: mail, test, fix what FAILED")).await;
+        assert_eq!(short, stored);
+    }
+
+    /// The tool steps of every run are kept: a task with no known word is
+    /// filed under `other`.
+    #[tokio::test]
+    async fn a_trajectory_whose_task_has_no_known_word_is_stored_as_other() {
+        for intent in [None, Some(""), Some("Quillon 48213 /srv/file")] {
+            let stored = stored_signature(intent).await;
+            assert_eq!(stored.as_deref(), Some("other"), "{intent:?}");
+        }
+    }
+
     /// Refuses every trajectory, as Cortex does one that is too large.
     struct RefusingCortexPort;
 
@@ -2847,6 +2899,7 @@ mod tests {
     #[test]
     fn a_trajectory_that_is_not_stored_is_logged_with_the_reason() {
         let mut exec = make_parent_execution(AgentId::new());
+        exec.input.intent = Some("write a file".to_string());
         exec.start_iteration("try".to_string()).unwrap();
         let step = crate::domain::execution::TrajectoryStep {
             tool_name: "fs.write".to_string(),
@@ -17011,7 +17064,8 @@ impl StandardExecutionService {
                             .map(|g| g.score)
                             .unwrap_or(1.0);
 
-                        let task_signature = exec.input.intent.clone().unwrap_or_default();
+                        let task = exec.input.intent.as_deref().unwrap_or_default();
+                        let task_signature = crate::domain::task_signature::task_signature(task);
                         let steps = trajectory
                             .into_iter()
                             .enumerate()

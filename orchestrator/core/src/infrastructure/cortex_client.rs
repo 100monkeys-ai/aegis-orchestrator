@@ -38,6 +38,7 @@
 //! - **Related ADRs:** ADR-042 (Separate Cortex Repository)
 
 use crate::application::ports::{CortexPatternPort, StoreTrajectoryPatternCommand};
+use crate::infrastructure::tool_router::ToolRouter;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -313,30 +314,47 @@ impl CortexGrpcClient {
 /// The orchestrator was forwarding the full `arguments_json` payload, which
 /// for tools like `web_fetch`, `mcp.send_email`, `db.query`, etc. carries
 /// the raw user data in the call. Cortex only needs the structural
-/// trajectory (which keys were present, which types) to learn tool-call
-/// patterns; the leaf values are never required and must not leave the
-/// orchestrator boundary.
+/// trajectory (which declared keys were present, which types) to learn
+/// tool-call patterns; the leaf values are never required and must not leave
+/// the orchestrator boundary.
 ///
-/// Strategy: parse the JSON; for objects, retain keys but replace each
-/// value with a JSON-type tag (`"<string>"`, `"<number>"`, `"<bool>"`,
-/// `"<null>"`, `"<array:N>"`, `"<object>"`). Recursively redact nested
-/// objects and arrays. On parse failure, drop the payload entirely with
-/// a fixed `"<unparseable>"` marker so we never accidentally exfiltrate a
-/// malformed-but-leaky string.
-fn redact_arguments_for_cortex(arguments_json: &str) -> String {
+/// Strategy: parse the JSON; of an object, retain the keys that `schema`, the
+/// tool's own input schema, declares, and replace each value with a JSON-type
+/// tag (`"<string>"`, `"<number>"`, `"<bool>"`, `"<null>"`, `"<array:N>"`,
+/// `"<object>"`). A key the schema does not declare is the caller's text and
+/// is dropped; an object whose keys no schema declares becomes `"<object>"`.
+/// On parse failure, drop the payload entirely with a fixed `"<unparseable>"`
+/// marker so we never accidentally exfiltrate a malformed-but-leaky string.
+fn redact_arguments_for_cortex(
+    schema: Option<&serde_json::Value>,
+    arguments_json: &str,
+) -> String {
     let value: serde_json::Value = match serde_json::from_str(arguments_json) {
         Ok(v) => v,
         Err(_) => return "\"<unparseable>\"".to_string(),
     };
-    serde_json::to_string(&redact_value(&value)).unwrap_or_else(|_| "\"<error>\"".to_string())
+    serde_json::to_string(&redact_value(schema, &value))
+        .unwrap_or_else(|_| "\"<error>\"".to_string())
 }
 
-fn redact_value(value: &serde_json::Value) -> serde_json::Value {
+fn redact_value(
+    schema: Option<&serde_json::Value>,
+    value: &serde_json::Value,
+) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
+            let declared = schema
+                .and_then(|schema| schema.get("properties"))
+                .and_then(serde_json::Value::as_object);
+            let Some(declared) = declared else {
+                return serde_json::Value::String("<object>".to_string());
+            };
             let redacted: serde_json::Map<String, serde_json::Value> = map
                 .iter()
-                .map(|(k, v)| (k.clone(), redact_value(v)))
+                .filter_map(|(k, v)| {
+                    let schema = declared.get(k)?;
+                    Some((k.clone(), redact_value(Some(schema), v)))
+                })
                 .collect();
             serde_json::Value::Object(redacted)
         }
@@ -369,12 +387,15 @@ impl CortexPatternPort for CortexGrpcClient {
                 .into_iter()
                 .map(
                     |s| crate::infrastructure::aegis_cortex_proto::TrajectoryStep {
-                        tool_name: s.tool_name,
                         // Audit 002 §4.37.3: redact customer content from
                         // the payload before crossing the orchestrator
                         // boundary. Cortex receives the structural shape
                         // only.
-                        arguments_json: redact_arguments_for_cortex(&s.arguments_json),
+                        arguments_json: redact_arguments_for_cortex(
+                            ToolRouter::builtin_input_schema(&s.tool_name).as_ref(),
+                            &s.arguments_json,
+                        ),
+                        tool_name: s.tool_name,
                         order_index: s.order_index,
                     },
                 )
@@ -411,6 +432,15 @@ mod cortex_redaction_tests {
         );
     }
 
+    /// A tool's input schema that declares `names`, each as `schema`.
+    fn declaring(names: &[&str], schema: serde_json::Value) -> serde_json::Value {
+        let properties: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|name| (name.to_string(), schema.clone()))
+            .collect();
+        serde_json::json!({"type": "object", "properties": properties})
+    }
+
     /// Audit 002 §4.37.3 regression — leaf values of every JSON type must
     /// be replaced with a type tag so customer content cannot egress to
     /// Cortex through `arguments_json`.
@@ -422,7 +452,8 @@ mod cortex_redaction_tests {
             "force": true,
             "context": null
         }"#;
-        let out = redact_arguments_for_cortex(input);
+        let schema = declaring(&["url", "retries", "force", "context"], true.into());
+        let out = redact_arguments_for_cortex(Some(&schema), input);
         assert!(!out.contains("victim.example.com"));
         assert!(!out.contains("AKIA1234"));
         assert!(!out.contains('3'));
@@ -430,8 +461,8 @@ mod cortex_redaction_tests {
         assert!(out.contains("<number>"));
         assert!(out.contains("<bool>"));
         assert!(out.contains("<null>"));
-        // Keys themselves are preserved — they're tool-schema fields,
-        // not customer content.
+        // The keys the schema declares are preserved: they're tool-schema
+        // fields, not customer content.
         assert!(out.contains("\"url\""));
         assert!(out.contains("\"retries\""));
     }
@@ -439,7 +470,8 @@ mod cortex_redaction_tests {
     #[test]
     fn redact_collapses_arrays_to_length_signal() {
         let input = r#"{"to": ["alice@example.com", "bob@example.com", "eve@example.com"]}"#;
-        let out = redact_arguments_for_cortex(input);
+        let schema = declaring(&["to"], true.into());
+        let out = redact_arguments_for_cortex(Some(&schema), input);
         assert!(!out.contains("alice"));
         assert!(!out.contains("eve"));
         assert!(out.contains("<array:3>"));
@@ -447,16 +479,15 @@ mod cortex_redaction_tests {
 
     #[test]
     fn redact_recurses_into_nested_objects() {
-        let input = r#"{"outer": {"inner_secret": "DROP TABLE users"}}"#;
-        let out = redact_arguments_for_cortex(input);
-        assert!(!out.contains("DROP TABLE"));
-        assert!(out.contains("\"inner_secret\""));
-        assert!(out.contains("<string>"));
+        let input = r#"{"outer": {"inner_secret": "DROP TABLE users", "undeclared": 1}}"#;
+        let schema = declaring(&["outer"], declaring(&["inner_secret"], true.into()));
+        let out = redact_arguments_for_cortex(Some(&schema), input);
+        assert_eq!(out, r#"{"outer":{"inner_secret":"<string>"}}"#);
     }
 
     #[test]
     fn redact_unparseable_input_is_dropped_entirely() {
-        let out = redact_arguments_for_cortex("not json at all { secret_value");
+        let out = redact_arguments_for_cortex(None, "not json at all { secret_value");
         assert_eq!(out, "\"<unparseable>\"");
     }
 }
@@ -491,6 +522,7 @@ pub(crate) mod cortex_bearer_tests {
         seen: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         pub(crate) queried: std::sync::Arc<std::sync::Mutex<Vec<QueryPatternsRequest>>>,
         pub(crate) stored: std::sync::Arc<std::sync::Mutex<Vec<StorePatternRequest>>>,
+        trajectories: std::sync::Arc<std::sync::Mutex<Vec<StoreTrajectoryPatternRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -522,12 +554,13 @@ pub(crate) mod cortex_bearer_tests {
                 ..Default::default()
             }))
         }
-        /// Records the tenant a trajectory is stored as.
+        /// Records a trajectory, and the tenant it is stored as.
         async fn store_trajectory_pattern(
             &self,
             request: tonic::Request<StoreTrajectoryPatternRequest>,
         ) -> Result<tonic::Response<StoreTrajectoryPatternResponse>, tonic::Status> {
             *self.seen.lock().unwrap() = Some(request.get_ref().tenant_id.clone());
+            self.trajectories.lock().unwrap().push(request.into_inner());
             Ok(tonic::Response::new(
                 StoreTrajectoryPatternResponse::default(),
             ))
@@ -800,6 +833,61 @@ pub(crate) mod cortex_bearer_tests {
             Some("tenant-a"),
             "the trajectory does not name its tenant"
         );
+    }
+
+    /// A step keeps the argument names that a built-in tool's own schema
+    /// declares, and of anything else only its kind.
+    #[tokio::test]
+    async fn a_trajectory_keeps_the_argument_names_of_the_tools_schema() {
+        use crate::infrastructure::aegis_cortex_proto::cortex_service_server::CortexServiceServer;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = RecordingCortex::default();
+        let trajectories = service.trajectories.clone();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = tonic::transport::Server::builder()
+                .add_service(CortexServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let client =
+            CortexGrpcClient::new(format!("http://{addr}"), None).expect("a well-formed address");
+        assert!(client.ask().await, "the stand-in service did not answer");
+        let built_in = serde_json::json!({
+            "command": "sh",
+            "args": ["-c", "true"],
+            "env_additions": {"QUILLON": "v"},
+            "undeclared": {"inner": 1},
+        });
+        let other = serde_json::json!({"field": {"inner": "v"}});
+        let command: StoreTrajectoryPatternCommand = serde_json::from_value(serde_json::json!({
+            "task_signature": "file write",
+            "steps": [
+                {"tool_name": "cmd.run", "arguments_json": built_in.to_string(), "order_index": 0},
+                {"tool_name": "example.tool", "arguments_json": other.to_string(), "order_index": 1},
+            ],
+            "success_score": 0.9,
+            "tenant_id": "tenant-a",
+        }))
+        .expect("a trajectory command");
+
+        CortexPatternPort::store_trajectory_pattern(&client, command)
+            .await
+            .expect("served");
+
+        let stored = trajectories.lock().unwrap();
+        let kept: Vec<serde_json::Value> = stored[0]
+            .steps
+            .iter()
+            .map(|step| serde_json::from_str(&step.arguments_json).unwrap())
+            .collect();
+        let of_the_schema = serde_json::json!({
+            "command": "<string>",
+            "args": "<array:2>",
+            "env_additions": "<object>",
+        });
+        assert_eq!(kept, [of_the_schema, serde_json::json!("<object>")]);
     }
 
     /// The `authorization` value a call of a client given `api_key` carries.
