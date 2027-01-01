@@ -149,6 +149,7 @@ pub mod storage;
 pub mod supervisor;
 pub mod task_signature;
 pub mod team;
+pub mod team_ownership;
 pub mod team_plan_grant;
 pub mod template_shape;
 pub mod tenancy;

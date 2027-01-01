@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use aegis_orchestrator_core::application::billing_service::{BillingService, BillingServiceError};
+use aegis_orchestrator_core::application::billing_service::{
+    teams_their_owner_pays_for, BillingService, BillingServiceError,
+};
 use aegis_orchestrator_core::domain::billing::{SubscriptionStatus, TenantSubscription};
 use aegis_orchestrator_core::domain::node_config::{resolve_env_value, BillingConfig};
 use aegis_orchestrator_core::domain::team::TeamId;
@@ -30,7 +32,7 @@ use uuid::Uuid;
 use crate::daemon::handlers::billing_time_limit::STRIPE_TIME_LIMIT;
 
 use crate::daemon::handlers::billing::{
-    find_seat_price_id, plan_lines_from_typed, seat_update_for_members, seat_update_to_lower,
+    find_seat_price_id, plan_lines_from_typed, seat_update_for_teams, seat_update_to_lower,
     PlanLine, SeatUpdate,
 };
 
@@ -159,6 +161,17 @@ async fn set_seat_line(
     members: u32,
     owed: Uuid,
 ) -> Result<(), BillingServiceError> {
+    set_seats_of_teams(stripe_client, stripe_sub_id, &[members], owed).await
+}
+
+/// As [`set_seat_line`], for a subscription that pays for several teams:
+/// `teams` holds the members of each.
+async fn set_seats_of_teams(
+    stripe_client: &stripe::Client,
+    stripe_sub_id: &str,
+    teams: &[u32],
+    owed: Uuid,
+) -> Result<(), BillingServiceError> {
     let parsed_sub_id: stripe_billing::SubscriptionId = stripe_sub_id
         .parse()
         .expect("SubscriptionId parse is infallible");
@@ -168,7 +181,7 @@ async fn set_seat_line(
         Some((tier, interval)) => find_seat_price_id(stripe_client, tier, interval).await,
         None => None,
     };
-    let update = seat_update_for_members(&lines, members, seat_price.as_deref())
+    let update = seat_update_for_teams(&lines, teams, seat_price.as_deref())
         .map_err(|reason| BillingServiceError::Stripe(reason.to_string()))?;
     let adds_a_line = matches!(update, SeatUpdate::Add { .. });
     let items = update.into_items();
@@ -177,7 +190,8 @@ async fn set_seat_line(
     }
     let request = UpdateSubscription::new(parsed_sub_id).items(items);
     let sent = if adds_a_line {
-        let key = IdempotencyKey::new(format!("seat-bill-{owed}-{members}"))
+        let members: Vec<String> = teams.iter().map(u32::to_string).collect();
+        let key = IdempotencyKey::new(format!("seat-bill-{owed}-{}", members.join("+")))
             .map_err(|e| BillingServiceError::Stripe(e.to_string()))?;
         request
             .customize()
@@ -293,7 +307,7 @@ impl BillingService for StripeBillingService {
             .upsert_subscription(&sub)
             .await
             .map_err(|e| BillingServiceError::Repository(e.to_string()))?;
-        info!(tenant_id = %tenant_id, "A deleted team's subscription is cancelled");
+        info!(tenant_id = %tenant_id, "The subscription of a deleted or handed-over team is cancelled");
         Ok(())
     }
 
@@ -306,7 +320,24 @@ impl BillingService for StripeBillingService {
             return Ok(());
         };
         lower_seat_line(&self.stripe_client()?, &stripe_sub_id, needed).await?;
-        info!(tenant_id = %owner, needed, "An owner's seats follow a deleted team");
+        info!(tenant_id = %owner, needed, "An owner's seats follow a team they no longer have");
+        Ok(())
+    }
+
+    async fn bill_owner_seats(
+        &self,
+        owner: &TenantId,
+        teams: &[(TenantId, u32)],
+        owed: Uuid,
+    ) -> Result<(), BillingServiceError> {
+        let Some((_, stripe_sub_id)) = self.running(owner).await? else {
+            return Ok(());
+        };
+        let theirs = teams_their_owner_pays_for(self.subscription_repo.as_ref(), teams)
+            .await
+            .map_err(|e| BillingServiceError::Repository(e.to_string()))?;
+        set_seats_of_teams(&self.stripe_client()?, &stripe_sub_id, &theirs, owed).await?;
+        info!(tenant_id = %owner, teams = theirs.len(), "An owner's seats follow a team handed to them");
         Ok(())
     }
 }

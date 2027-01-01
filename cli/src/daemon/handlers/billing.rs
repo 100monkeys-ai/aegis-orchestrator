@@ -880,9 +880,21 @@ fn seat_update_for(
 /// changed: its quantity would charge the whole plan again for each member.
 /// A plan that includes no seats sells none. `seat_price` is the plan's own
 /// seat price, needed when there is no seat line yet.
+#[cfg(test)]
 pub(crate) fn seat_update_for_members(
     lines: &[(String, PlanLine)],
     members: u32,
+    seat_price: Option<&str>,
+) -> Result<SeatUpdate, &'static str> {
+    seat_update_for_teams(lines, &[members], seat_price)
+}
+
+/// As one team's members do, for a subscription that pays for several teams,
+/// `teams` holding the members of each: every team has the plan's included
+/// seats, and what each has beyond them is billed together.
+pub(crate) fn seat_update_for_teams(
+    lines: &[(String, PlanLine)],
+    teams: &[u32],
     seat_price: Option<&str>,
 ) -> Result<SeatUpdate, &'static str> {
     let tier = lines
@@ -894,7 +906,10 @@ pub(crate) fn seat_update_for_members(
     if included == 0 {
         return Ok(SeatUpdate::Nothing);
     }
-    let extra = u64::from(members.saturating_sub(included));
+    let extra: u64 = teams
+        .iter()
+        .map(|members| u64::from(members.saturating_sub(included)))
+        .sum();
     let seat_line = lines
         .iter()
         .find(|(_, line)| line.kind.as_deref() == Some("seat"));

@@ -319,7 +319,7 @@ impl PgMembershipRepository {
 #[async_trait]
 impl MembershipRepository for PgMembershipRepository {
     async fn save(&self, membership: &Membership) -> Result<(), RepositoryError> {
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO team_memberships (
                 team_id, user_id, role, status, joined_at, revoked_at
@@ -329,6 +329,7 @@ impl MembershipRepository for PgMembershipRepository {
                 role = EXCLUDED.role,
                 status = EXCLUDED.status,
                 revoked_at = EXCLUDED.revoked_at
+            WHERE team_memberships.role <> 'owner' OR EXCLUDED.role = 'owner'
             "#,
         )
         .bind(membership.team_id.0)
@@ -340,6 +341,13 @@ impl MembershipRepository for PgMembershipRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        // They became the Owner after the change was decided.
+        if saved.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "the member {} is the owner of team {} now; nothing was saved",
+                membership.user_id, membership.team_id
+            )));
+        }
         Ok(())
     }
 
@@ -438,15 +446,23 @@ impl MembershipRepository for PgMembershipRepository {
         super::postgres_team_bill_queue::lock_members(&mut tx, team_id)
             .await
             .map_err(db)?;
-        sqlx::query(
+        let ended = sqlx::query(
             "UPDATE team_memberships SET status = 'revoked', revoked_at = NOW() \
-             WHERE team_id = $1 AND user_id = $2",
+             WHERE team_id = $1 AND user_id = $2 AND role <> 'owner'",
         )
         .bind(team_id.0)
         .bind(user_id)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        if ended.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound(format!(
+                "team {team_id} has no member {user_id} whose membership can end"
+            )));
+        }
+        super::postgres_team_ownership::end_for_member(&mut tx, team_id, user_id)
+            .await
+            .map_err(db)?;
         // What the person confirmed here ends with their membership, and
         // coming back does not bring it back (aegis-architecture ITEM-522).
         super::postgres_provider_read_confirmation::end_for_member(&mut tx, team_id.0, user_id)

@@ -171,6 +171,14 @@ impl BillingService for NoBilling {
     ) -> Result<(), BillingServiceError> {
         Ok(())
     }
+    async fn bill_owner_seats(
+        &self,
+        _owner: &TenantId,
+        _teams: &[(TenantId, u32)],
+        _owed: uuid::Uuid,
+    ) -> Result<(), BillingServiceError> {
+        Ok(())
+    }
     async fn cancel_team_subscription(
         &self,
         _tenant_id: &TenantId,

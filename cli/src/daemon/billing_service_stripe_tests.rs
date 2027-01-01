@@ -161,6 +161,35 @@ async fn an_owners_seats_are_lowered_with_a_credit_and_never_raised() {
     }
 }
 
+/// After a handover the seat line is set to what all the owner's teams use
+/// beyond the seats each includes, up or down, and asked again it is the same.
+#[tokio::test]
+async fn an_owners_seats_are_set_to_what_their_teams_use_together() {
+    let owed = Uuid::new_v4();
+    let set = [("items[0][id]", "si_seat"), ("items[0][quantity]", "5")];
+    let added = Call {
+        key: Some(format!("seat-bill-{owed}-7+8+2")),
+        ..line_added(owed, 0, "5")
+    };
+    for (held, expected) in [
+        (None, added),
+        (Some(1), Call::of(CHANGE, &set)),
+        (Some(9), Call::of(CHANGE, &set)),
+    ] {
+        let stripe = StripeStandIn::start().await;
+        stripe
+            .answers(READ, Answer::ok(business(held)))
+            .answers("GET /v1/prices", Answer::ok(prices()))
+            .answers(CHANGE, Answer::ok(business(Some(5))));
+
+        set_seats_of_teams(&stripe.client, "sub_1", &[7, 8, 2], owed)
+            .await
+            .expect("billed");
+
+        assert_eq!(stripe.done(), [expected], "{held:?} held");
+    }
+}
+
 /// A canceled subscription takes no change: there is nothing left to lower.
 #[tokio::test]
 async fn the_seats_of_an_ended_subscription_are_left_alone() {

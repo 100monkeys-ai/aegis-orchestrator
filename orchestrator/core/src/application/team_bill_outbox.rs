@@ -18,7 +18,8 @@
 //!
 //! A team that is gone is billed nothing more: its own subscription is
 //! cancelled, and its owner's seats are lowered to what their other teams
-//! use.
+//! use. A team that was handed over ends the same way for who owned it, and
+//! its seats are then set on the new owner's subscription (clause 11).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,7 @@ use uuid::Uuid;
 
 use crate::application::billing_service::BillingService;
 use crate::application::vault_delete_outbox::{backoff, CLAIM_LEASE};
-use crate::domain::team::{MembershipRepository, TeamId, TeamRepository};
+use crate::domain::team::{MembershipRepository, Team, TeamId, TeamRepository};
 use crate::domain::tenant::TenantId;
 
 /// The most teams one drain bills. With [`BILL_TIMEOUT`] it ends well within
@@ -47,6 +48,9 @@ pub struct PendingTeamBill {
     pub id: Uuid,
     pub tenant_id: TenantId,
     pub owner_user_id: String,
+    /// Who owned the team before it was handed over, and is still to be
+    /// settled; empty when it was not.
+    pub former_owners: Vec<String>,
     /// Attempts made before this one.
     pub attempts: i32,
 }
@@ -145,6 +149,9 @@ impl TeamBillDrain {
         let Some(team) = self.teams.find_by_tenant_id(&owed.tenant_id).await? else {
             return self.end(owed).await;
         };
+        if !owed.former_owners.is_empty() {
+            return self.hand_over(owed, &team).await;
+        }
         let members = self.memberships.count_active(&team.id).await?;
         self.billing
             .bill_seats(&team.tenant_id, members, owed.id)
@@ -152,19 +159,53 @@ impl TeamBillDrain {
         Ok(())
     }
 
-    /// End every charge for a deleted team. Seats at Stripe do not say which
-    /// team they were bought for, so the owner keeps as many as their other
-    /// teams use beyond the seats each includes.
+    /// End every charge for a deleted team, for its owner and for whoever
+    /// owned it before and was not settled yet.
     async fn end(&self, owed: &PendingTeamBill) -> anyhow::Result<()> {
         self.billing
             .cancel_team_subscription(&owed.tenant_id)
             .await?;
+        for former in &owed.former_owners {
+            if *former != owed.owner_user_id {
+                self.lower_seats_of(former).await?;
+            }
+        }
+        self.lower_seats_of(&owed.owner_user_id).await
+    }
+
+    /// A team that was handed over: what was paid for it ends as it does when
+    /// a team is deleted, and its seats go on the new owner's subscription.
+    async fn hand_over(&self, owed: &PendingTeamBill, team: &Team) -> anyhow::Result<()> {
+        self.billing
+            .cancel_team_subscription(&team.tenant_id)
+            .await?;
+        for former in &owed.former_owners {
+            if *former != team.owner_user_id {
+                self.lower_seats_of(former).await?;
+            }
+        }
+        let mut teams = Vec::new();
+        for theirs in self.teams.find_by_owner(&team.owner_user_id).await? {
+            let members = self.memberships.count_active(&theirs.id).await?;
+            teams.push((theirs.tenant_id, members));
+        }
+        let owner = TenantId::for_consumer_user(&team.owner_user_id)?;
+        self.billing
+            .bill_owner_seats(&owner, &teams, owed.id)
+            .await?;
+        Ok(())
+    }
+
+    /// Seats at Stripe do not say which team they were bought for, so a
+    /// person keeps as many as their teams use now beyond the seats each
+    /// includes.
+    async fn lower_seats_of(&self, user_id: &str) -> anyhow::Result<()> {
         let mut needed = 0u32;
-        for team in self.teams.find_by_owner(&owed.owner_user_id).await? {
+        for team in self.teams.find_by_owner(user_id).await? {
             let members = self.memberships.count_active(&team.id).await?;
             needed = needed.saturating_add(members.saturating_sub(team.tier.included_seats()));
         }
-        let owner = TenantId::for_consumer_user(&owed.owner_user_id)?;
+        let owner = TenantId::for_consumer_user(user_id)?;
         self.billing.lower_owner_seats(&owner, needed).await?;
         Ok(())
     }

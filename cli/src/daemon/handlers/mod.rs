@@ -65,6 +65,7 @@ pub(crate) mod swarms;
 #[cfg(test)]
 mod swarms_tests;
 pub(crate) mod team_invitation_mail;
+pub(crate) mod team_ownership;
 pub(crate) mod team_plan_ends;
 pub(crate) mod team_plans;
 #[cfg(test)]

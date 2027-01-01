@@ -610,7 +610,12 @@ async fn only_an_active_owner_or_admin_removes_one() {
         assert_eq!(answer, Removal::NotManager, "{nobody}");
     }
 
-    members.revoke(&left.team.id, MANAGER).await.unwrap();
+    // No act of the product ends the Owner's membership.
+    sqlx::query("UPDATE team_memberships SET status = 'revoked' WHERE user_id = $1")
+        .bind(MANAGER)
+        .execute(&left.db.pool)
+        .await
+        .unwrap();
     assert_eq!(left.remove().await, Removal::NotManager);
     assert!(left.is_there().await);
     assert_eq!(left.volume().await, VolumeStatus::Available);

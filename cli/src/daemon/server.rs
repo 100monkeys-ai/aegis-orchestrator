@@ -5728,6 +5728,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     info!("Building router...");
     // Build HTTP router
     crate::daemon::handlers::team_plan_ends::run_every_day(&app_state);
+    crate::daemon::handlers::team_ownership::lapse_now_and_then(&app_state);
     if let Some(notices) = crate::daemon::handlers::approval_notices::notices(&app_state) {
         duty_runner.register(
             aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::TOOL_APPROVAL_NOTICES,

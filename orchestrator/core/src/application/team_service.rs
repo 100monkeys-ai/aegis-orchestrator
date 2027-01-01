@@ -88,7 +88,8 @@ pub enum TeamServiceError {
     #[error("invitation is not pending")]
     InvitationNotPending,
     /// Owner role cannot be modified through [`TeamService::update_role`] —
-    /// it requires a distinct owner-transfer flow (out of scope for Phase 1).
+    /// it moves only by a handover of the team
+    /// ([`team_ownership`](super::team_ownership)).
     #[error("owner role cannot be reassigned through role change")]
     OwnerRoleImmutable,
     /// Invalid command payload (e.g. empty display_name).
@@ -1369,6 +1370,14 @@ mod tests {
             &self,
             _: &crate::domain::tenant::TenantId,
             _: u32,
+        ) -> Result<(), BillingServiceError> {
+            Ok(())
+        }
+        async fn bill_owner_seats(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &[(crate::domain::tenant::TenantId, u32)],
+            _: uuid::Uuid,
         ) -> Result<(), BillingServiceError> {
             Ok(())
         }

@@ -175,6 +175,14 @@ impl BillingService for Stripe {
         self.lowered.lock().unwrap().push((owner, needed));
         Ok(())
     }
+    async fn bill_owner_seats(
+        &self,
+        _owner: &TenantId,
+        _teams: &[(TenantId, u32)],
+        _owed: Uuid,
+    ) -> Result<(), BillingServiceError> {
+        panic!("no team is handed over here")
+    }
 }
 
 /// What the invitees were mailed: each invitation's token, kept here. Nothing

@@ -49,13 +49,25 @@ pub const ENQUEUE_END_SQL: &str = "INSERT INTO pending_team_bills (tenant_id, ow
      ON CONFLICT (tenant_id) DO UPDATE SET id = gen_random_uuid(), enqueued_at = now(), \
      attempts = 0, next_attempt_at = now(), last_error = NULL";
 
+/// The bills of a team that was just handed over: its row names the new
+/// owner, and `$2`, who owned it, is added to those still to be settled.
+/// Otherwise as [`ENQUEUE_SQL`], and always owed: whether anybody has a
+/// subscription to change is asked when it is sent.
+pub const ENQUEUE_HANDOVER_SQL: &str =
+    "INSERT INTO pending_team_bills AS p (tenant_id, owner_user_id, former_owners) \
+     SELECT t.tenant_id, t.owner_user_id, ARRAY[$2::TEXT] FROM teams t WHERE t.id = $1 \
+     ON CONFLICT (tenant_id) DO UPDATE SET id = gen_random_uuid(), enqueued_at = now(), \
+     attempts = 0, next_attempt_at = now(), last_error = NULL, \
+     owner_user_id = EXCLUDED.owner_user_id, \
+     former_owners = array_append(array_remove(p.former_owners, $2::TEXT), $2::TEXT)";
+
 pub const CLAIM_SQL: &str = "UPDATE pending_team_bills p \
      SET claimed_by = $1, claimed_until = $2 + make_interval(secs => $4), attempts = p.attempts + 1 \
      FROM (SELECT tenant_id FROM pending_team_bills \
            WHERE next_attempt_at <= $2 AND (claimed_until IS NULL OR claimed_until < $2) \
            ORDER BY next_attempt_at, enqueued_at LIMIT $3 FOR UPDATE SKIP LOCKED) due \
      WHERE p.tenant_id = due.tenant_id \
-     RETURNING p.id, p.tenant_id, p.owner_user_id, p.attempts - 1 AS attempts";
+     RETURNING p.id, p.tenant_id, p.owner_user_id, p.former_owners, p.attempts - 1 AS attempts";
 
 pub const COMPLETE_SQL: &str = "DELETE FROM pending_team_bills WHERE id = $1";
 
@@ -101,6 +113,21 @@ pub async fn owe_end(
     Ok(())
 }
 
+/// Owe both bills of a handover, in the transaction that stored it: the team
+/// has its new owner by now, and `former_owner` is who it left.
+pub async fn owe_handover(
+    conn: &mut PgConnection,
+    team: &TeamId,
+    former_owner: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(ENQUEUE_HANDOVER_SQL)
+        .bind(team.0)
+        .bind(former_owner)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub struct PgTeamBillQueue {
     pool: PgPool,
 }
@@ -133,6 +160,7 @@ impl TeamBillQueue for PgTeamBillQueue {
                     id: r.get("id"),
                     tenant_id: TenantId::from_string(r.get("tenant_id"))?,
                     owner_user_id: r.get("owner_user_id"),
+                    former_owners: r.get("former_owners"),
                     attempts: r.get("attempts"),
                 })
             })

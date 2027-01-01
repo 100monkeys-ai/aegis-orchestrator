@@ -687,6 +687,9 @@ impl DomainEvent {
                 TeamEvent::MembershipRoleChanged { changed_at, .. } => *changed_at,
                 TeamEvent::SeatCountChanged { changed_at, .. } => *changed_at,
                 TeamEvent::StatusChanged { changed_at, .. } => *changed_at,
+                TeamEvent::OwnershipOffered { offered_at, .. } => *offered_at,
+                TeamEvent::OwnershipOfferClosed { closed_at, .. } => *closed_at,
+                TeamEvent::OwnershipTransferred { transferred_at, .. } => *transferred_at,
                 TeamEvent::TenantContextSwitched { switched_at, .. } => *switched_at,
             },
             DomainEvent::Drift(event) => match event {
@@ -957,6 +960,9 @@ impl DomainEvent {
                 TeamEvent::MembershipRoleChanged { .. } => "team_membership_role_changed",
                 TeamEvent::SeatCountChanged { .. } => "team_seat_count_changed",
                 TeamEvent::StatusChanged { .. } => "team_status_changed",
+                TeamEvent::OwnershipOffered { .. } => "team_ownership_offered",
+                TeamEvent::OwnershipOfferClosed { .. } => "team_ownership_offer_closed",
+                TeamEvent::OwnershipTransferred { .. } => "team_ownership_transferred",
                 TeamEvent::TenantContextSwitched { .. } => "tenant_context_switched",
             },
             DomainEvent::Drift(event) => match event {

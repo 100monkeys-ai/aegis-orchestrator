@@ -132,6 +132,7 @@ pub mod storage_event_persister;
 pub mod storage_router;
 pub mod subworkflow_runs;
 pub mod team_bill_outbox;
+pub mod team_ownership;
 pub mod team_plan_end;
 pub mod team_service;
 pub mod temporal_mapper;

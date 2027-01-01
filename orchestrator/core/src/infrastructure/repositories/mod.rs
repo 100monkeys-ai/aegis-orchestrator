@@ -90,6 +90,7 @@ pub mod postgres_storage_event;
 pub mod postgres_storage_root_mark;
 pub mod postgres_team;
 pub mod postgres_team_bill_queue;
+pub mod postgres_team_ownership;
 pub mod postgres_team_plan_end;
 pub mod postgres_team_plan_grant;
 pub mod postgres_tenant;

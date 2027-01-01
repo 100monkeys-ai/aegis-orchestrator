@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::domain::repository::RepositoryError;
 use crate::domain::secrets::SensitiveString;
+use crate::domain::team_ownership::OfferStatus;
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
 use sha2::{Digest, Sha256};
@@ -339,6 +340,34 @@ pub enum TeamEvent {
         previous: TeamStatus,
         current: TeamStatus,
         changed_at: DateTime<Utc>,
+    },
+    /// The Owner offered the team to a member (ADR-111, Update
+    /// `ownership-transfer-2026-12-31`).
+    OwnershipOffered {
+        offer_id: Uuid,
+        team_id: TeamId,
+        from_user_id: String,
+        to_user_id: String,
+        offered_at: DateTime<Utc>,
+    },
+    /// An offer ended and the team stayed as it was.
+    OwnershipOfferClosed {
+        offer_id: Uuid,
+        team_id: TeamId,
+        to_user_id: String,
+        outcome: OfferStatus,
+        /// Who ended it; `None` when it lapsed.
+        closed_by: Option<String>,
+        closed_at: DateTime<Utc>,
+    },
+    /// The receiver accepted: they are the Owner now, and who offered is an
+    /// Admin.
+    OwnershipTransferred {
+        offer_id: Uuid,
+        team_id: TeamId,
+        from_user_id: String,
+        to_user_id: String,
+        transferred_at: DateTime<Utc>,
     },
     TenantContextSwitched {
         caller_user_id: String,
@@ -748,6 +777,8 @@ pub trait TeamRepository: Send + Sync {
 /// [`is_active_member`](MembershipRepository::is_active_member).
 #[async_trait]
 pub trait MembershipRepository: Send + Sync {
+    /// Store `membership`. The Owner's role is not taken by it: that is an
+    /// error, for it moves only by a handover of the team.
     async fn save(&self, membership: &Membership) -> Result<(), RepositoryError>;
     async fn find_by_team(&self, team_id: &TeamId) -> Result<Vec<Membership>, RepositoryError>;
     async fn find_by_user(&self, user_id: &str) -> Result<Vec<Membership>, RepositoryError>;
@@ -787,7 +818,8 @@ pub trait MembershipRepository: Send + Sync {
 
     /// Transition a membership to [`MembershipStatus::Revoked`]. The seat
     /// count it leaves and the bill it owes at Stripe are stored with it, or
-    /// nothing is (DEC-111 clause 4).
+    /// nothing is (DEC-111 clause 4). An offer of the team to them ends. The
+    /// Owner's membership is not ended by it: that is an error.
     async fn revoke(&self, team_id: &TeamId, user_id: &str) -> Result<(), RepositoryError>;
 }
 

@@ -26,9 +26,12 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::domain::billing::SubscriptionStatus;
+use crate::domain::repository::RepositoryError;
 use crate::domain::team::TeamId;
 use crate::domain::tenancy::TenantTier;
 use crate::domain::tenant::TenantId;
+use crate::infrastructure::repositories::BillingRepository;
 
 // ============================================================================
 // Errors
@@ -110,4 +113,39 @@ pub trait BillingService: Send + Sync {
         owner: &TenantId,
         needed: u32,
     ) -> Result<(), BillingServiceError>;
+
+    /// Set the extra seats on the subscription of `owner`, a person's own
+    /// tenant, to what all their `teams`, each with its active members, use
+    /// beyond the seats each includes. Asked after a team was handed to them
+    /// (DEC-111 clause 11). A team with a running subscription of its own is
+    /// billed there and not here. `owed` names the bill, as in
+    /// [`bill_seats`](Self::bill_seats).
+    async fn bill_owner_seats(
+        &self,
+        owner: &TenantId,
+        teams: &[(TenantId, u32)],
+        owed: Uuid,
+    ) -> Result<(), BillingServiceError>;
+}
+
+/// The members of each of an owner's `teams` that the owner's own
+/// subscription pays the seats of: every team without a running Stripe
+/// subscription of its own.
+pub async fn teams_their_owner_pays_for(
+    billing: &dyn BillingRepository,
+    teams: &[(TenantId, u32)],
+) -> Result<Vec<u32>, RepositoryError> {
+    let mut theirs = Vec::with_capacity(teams.len());
+    for (tenant_id, members) in teams {
+        let pays_itself = billing
+            .get_subscription(tenant_id)
+            .await?
+            .is_some_and(|sub| {
+                sub.stripe_subscription_id.is_some() && sub.status != SubscriptionStatus::Canceled
+            });
+        if !pays_itself {
+            theirs.push(*members);
+        }
+    }
+    Ok(theirs)
 }

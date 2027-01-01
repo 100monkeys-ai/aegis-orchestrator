@@ -474,6 +474,10 @@ pub(crate) fn create_router(
     // when, for operators.
     let router = router.merge(crate::daemon::handlers::team_plan_ends::routes(&app_state));
 
+    // AEGIS ADR-111, Update `ownership-transfer-2026-12-31`: a team is handed
+    // to another member.
+    let router = router.merge(crate::daemon::handlers::team_ownership::routes(&app_state));
+
     // BC-7 Git webhook (ADR-081 Wave A3) — HMAC-authenticated, exempt from
     // Keycloak JWT via EXEMPT_PATH_PREFIXES ("/v1/webhooks"). Mounted as its
     // own sub-router over the narrow `GitWebhookReceiver` port so its
