@@ -22,7 +22,8 @@
 //!   * On `Drain`: stop accepting new InvokeTool commands.
 //!   * On `Shutdown`: drain then exit.
 //!
-//! Reconnect uses the configured `stream_reconnect_backoff_secs` schedule.
+//! Reconnect uses the configured `stream_reconnect_backoff_secs` schedule,
+//! with a random part on top ([`ReconnectDelays`]).
 
 use aegis_orchestrator_core::domain::node_config::ClosedContext;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
@@ -215,14 +216,55 @@ fn load_credentials_from_disk(state_dir: &Path) -> Result<EdgeCredentials> {
     })
 }
 
+/// How long a stream stays open before its end, whatever ended it, starts the
+/// reconnect delays afresh.
+const STEADY_STREAM: Duration = Duration::from_secs(60);
+
+/// The random part of a reconnect delay is drawn from a quarter of the delay,
+/// and from no less than this.
+const RECONNECT_SPREAD_MIN: Duration = Duration::from_secs(2);
+
+/// How long the daemon waits before each connect: the configured schedule,
+/// staying at its last value, plus a random part. Without the random part all
+/// daemons that lose one relay together would come back in the same second.
+struct ReconnectDelays {
+    schedule: Vec<Duration>,
+    /// The place in `schedule` of the next delay.
+    step: usize,
+}
+
+impl ReconnectDelays {
+    fn new(schedule: &[Duration]) -> Self {
+        Self {
+            schedule: schedule.to_vec(),
+            step: 0,
+        }
+    }
+
+    /// The wait after a stream that was open for `held`, zero if none opened.
+    /// Only a stream that stayed open starts the schedule afresh: a relay that
+    /// takes a stream and drops it at once is not asked again every second.
+    /// `draw`, from 0 up to 1, picks the random part.
+    fn after(&mut self, held: Duration, draw: f64) -> Duration {
+        if held >= STEADY_STREAM {
+            self.step = 0;
+        }
+        let delay = self
+            .schedule
+            .get(self.step.min(self.schedule.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(Duration::from_secs(60));
+        self.step = self.step.saturating_add(1);
+        delay + (delay / 4).max(RECONNECT_SPREAD_MIN).mul_f64(draw)
+    }
+}
+
 pub async fn run_edge_daemon(cfg: EdgeLifecycleConfig) -> Result<()> {
-    let mut attempt: usize = 0;
+    let mut delays = ReconnectDelays::new(&cfg.reconnect_backoff);
     let admitted = admitted_commands(&cfg.state_dir);
     loop {
-        match connect_once(&cfg, &admitted).await {
-            Ok(()) => {
-                attempt = 0;
-            }
+        let held = match connect_once(&cfg, &admitted).await {
+            Ok(held) => held,
             Err(e) => {
                 // Use anyhow's flat-chain `{:#}` formatter so the full error
                 // chain (including the underlying `tonic::Status` code +
@@ -234,19 +276,16 @@ pub async fn run_edge_daemon(cfg: EdgeLifecycleConfig) -> Result<()> {
                     error = format!("{e:#}"),
                     "edge stream disconnected; will reconnect"
                 );
+                Duration::ZERO
             }
-        }
-        let delay = cfg
-            .reconnect_backoff
-            .get(attempt.min(cfg.reconnect_backoff.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(Duration::from_secs(60));
-        attempt = attempt.saturating_add(1);
-        sleep(delay).await;
+        };
+        sleep(delays.after(held, rand::random::<f64>())).await;
     }
 }
 
-async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Result<()> {
+/// Connect and serve one stream until it ends, by an error or without one.
+/// Answers how long it was open; an error means that none opened.
+async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Result<Duration> {
     // 0. Re-load credentials from `state_dir` on every connect so that a
     //    rotation that landed while the daemon was running (via
     //    `aegis edge token refresh` / `keys rotate`) takes effect on the
@@ -306,6 +345,7 @@ async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Resu
         .await
         .context("ConnectEdge RPC failed")?
         .into_inner();
+    let opened = tokio::time::Instant::now();
 
     // 5. Heartbeat ticker.
     let drain = Arc::new(AtomicBool::new(false));
@@ -350,7 +390,7 @@ async fn connect_once(cfg: &EdgeLifecycleConfig, admitted: &ReplayGuard) -> Resu
     serve_commands(&session, &tx, &node_id_str, &stream_id, &drain, inbound).await;
 
     heartbeat_handle.abort();
-    Ok(())
+    Ok(opened.elapsed())
 }
 
 /// The commands a stream has taken and not yet answered, each with the
@@ -3409,6 +3449,55 @@ mod tests {
             "SaaS edge daemon MUST dial relay.myzaru.com over TLS — \
              plaintext h2c hits Caddy on :80 and the bidi stream never opens"
         );
+    }
+
+    /// The default `stream_reconnect_backoff_secs`.
+    fn default_delays() -> ReconnectDelays {
+        ReconnectDelays::new(&[1, 2, 5, 15, 60].map(Duration::from_secs))
+    }
+
+    /// ITEM-365: after a few cuts the daemon waited the longest delay for the
+    /// rest of its life, however well it had run in between.
+    #[test]
+    fn a_stream_that_stayed_open_starts_the_delays_afresh() {
+        let mut delays = default_delays();
+        let refused: Vec<u64> = (0..6)
+            .map(|_| delays.after(Duration::ZERO, 0.0).as_secs())
+            .collect();
+        assert_eq!(refused, [1, 2, 5, 15, 60, 60]);
+        assert_eq!(delays.after(STEADY_STREAM, 0.0).as_secs(), 1);
+        assert_eq!(delays.after(Duration::ZERO, 0.0).as_secs(), 2);
+    }
+
+    /// ITEM-365: a relay that takes each stream and drops it at once is not
+    /// asked again every second.
+    #[test]
+    fn a_stream_that_soon_ends_does_not_start_the_delays_afresh() {
+        let mut delays = default_delays();
+        let short = STEADY_STREAM - Duration::from_secs(1);
+        let waited: Vec<u64> = (0..5)
+            .map(|_| delays.after(short, 0.0).as_secs())
+            .collect();
+        assert_eq!(waited, [1, 2, 5, 15, 60]);
+    }
+
+    /// ITEM-365: daemons that lose one relay together do not all come back in
+    /// the same second. None comes back before the configured delay.
+    #[test]
+    fn daemons_cut_together_come_back_spread() {
+        for step in 0..5 {
+            let waited = |draw: f64| {
+                let mut delays = default_delays();
+                for _ in 0..step {
+                    delays.after(Duration::ZERO, 0.0);
+                }
+                delays.after(Duration::ZERO, draw)
+            };
+            let (first, last) = (waited(0.0), waited(0.999));
+            assert_eq!(first.as_secs(), [1, 2, 5, 15, 60][step]);
+            assert!(last - first > Duration::from_secs(1), "{first:?} {last:?}");
+            assert!(last <= Duration::from_secs(75), "{last:?}");
+        }
     }
 
     /// Regression: prior reconnect-loop log used `error = %e` (Display only),
