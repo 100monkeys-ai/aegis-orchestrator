@@ -1869,7 +1869,7 @@ mod token_upkeep_tests {
         (dead, first)
     }
 
-    /// Production, nuclear-vm-1, 2026-11-30 and 2026-12-01: every renewal
+    /// Production, 2026-11-30 and 2026-12-01: every renewal
     /// on the 30-minute tick succeeded until the token reached its maximum
     /// lifetime one second after a renewal; the next renewal, 30 minutes
     /// later, was refused 403 and only then did the loop log in again

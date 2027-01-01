@@ -136,7 +136,7 @@ impl Db {
                 node_id,
                 role: "hybrid".to_string(),
                 public_key: vec![9; 32],
-                grpc_address: format!("10.121.0.{}:50056", (node_id.0.as_u128() % 200) + 20),
+                grpc_address: format!("10.201.0.{}:50056", (node_id.0.as_u128() % 200) + 20),
                 vrack_address: None,
                 lease_ttl: Duration::from_secs(60),
                 max_executions: None,

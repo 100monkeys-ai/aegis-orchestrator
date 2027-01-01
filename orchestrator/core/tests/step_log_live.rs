@@ -143,7 +143,7 @@ fn input(run: Uuid, max_attempts: u32) -> RunContainerStepInput {
 fn server() -> Server {
     Server {
         id: "node-2-id".to_string(),
-        name: "aegis-node-2".to_string(),
+        name: "fleet-node-2".to_string(),
     }
 }
 
@@ -206,7 +206,7 @@ async fn a_reader_has_the_first_line_before_the_step_ends_and_goes_on_from_there
     let first = read(logs.as_ref(), run, running.log, 0).await;
     assert_eq!(printed(&first), "first line\n");
     assert!(
-        first.pieces[0].text.contains("aegis-node-2"),
+        first.pieces[0].text.contains("fleet-node-2"),
         "AEGIS's own line names the server: {first:?}"
     );
     assert!(!first.ended);

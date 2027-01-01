@@ -111,7 +111,7 @@ fn new_try(run: &WorkflowExecution, tenant: &TenantId, state: &str) -> NewTry {
         taken_over: false,
         server: Server {
             id: "id-2".into(),
-            name: "aegis-node-2".into(),
+            name: "fleet-node-2".into(),
         },
         image: "node:24".into(),
         cpu_millis: Some(4000),
@@ -167,7 +167,7 @@ async fn a_running_step_says_what_it_does_and_the_next_one_waits() {
     assert_eq!(install["state"], "running");
     assert_eq!(install["doing"], "pulling_image");
     let attempt = &install["visits"][0]["attempts"][0];
-    assert_eq!(attempt["server"]["name"], "aegis-node-2");
+    assert_eq!(attempt["server"]["name"], "fleet-node-2");
     assert_eq!(attempt["log"], tries[0].log.to_string());
     assert_eq!(attempt["exit_code"], Value::Null);
     let test = step(&view, "TEST");
@@ -317,7 +317,7 @@ async fn a_reader_who_waits_is_answered_when_there_is_more() {
         (&first["next"], &first["ended"]),
         (&json!(4), &json!(false))
     );
-    assert_eq!(first["attempt"]["server"]["name"], "aegis-node-2");
+    assert_eq!(first["attempt"]["server"]["name"], "fleet-node-2");
 
     let (reader, run, log) = (f.reader.clone(), f.run.id, f.log);
     let waiting = tokio::spawn(async move {

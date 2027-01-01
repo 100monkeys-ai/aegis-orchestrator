@@ -1644,8 +1644,8 @@ metadata:
 spec:
   target: All
   secrets:
-    pki_role_id: "nuclear-vm-1/seal-gateway/pki-approle#role_id"
-    pki_secret_id: "nuclear-vm-1/seal-gateway/pki-approle#secret_id"
+    pki_role_id: "fleet-node-1/seal-gateway/pki-approle#role_id"
+    pki_secret_id: "fleet-node-1/seal-gateway/pki-approle#secret_id"
   resources:
     - id: tls
       kind: certificate

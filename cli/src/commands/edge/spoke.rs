@@ -201,11 +201,11 @@ mod tests {
             "spoke",
             "register",
             "--name",
-            "aegis-node-1",
+            "fleet-node-1",
             "--hub",
             "8b37f62b-2139-491a-8275-cddfc66d9559",
             "--address",
-            "10.121.0.11",
+            "10.201.0.11",
             "--user",
             "root",
             "--host-key",
@@ -219,8 +219,8 @@ mod tests {
         ])
         .unwrap();
         let args = register_arguments(&cli.command).unwrap();
-        assert_eq!(args["name"], "aegis-node-1");
-        assert_eq!(args["address"], "10.121.0.11");
+        assert_eq!(args["name"], "fleet-node-1");
+        assert_eq!(args["address"], "10.201.0.11");
         assert_eq!(args["user"], "root");
         assert_eq!(args["ssh_key"], "hubs/ring#private_key");
         assert_eq!(args["daemon"], "ea3fcadf-af4f-4ef2-8e8f-3a8abb6f73e9");
@@ -296,12 +296,12 @@ mod tests {
     #[test]
     fn a_listing_shows_each_spoke_on_one_line() {
         let lines = spoke_lines(&json!({ "spokes": [
-            { "id": "s1", "name": "aegis-node-1", "user": "root", "address": "10.121.0.11",
+            { "id": "s1", "name": "fleet-node-1", "user": "root", "address": "10.201.0.11",
               "hub": "8b37f62b", "daemon": "ea3fcadf" },
         ]}));
         assert_eq!(
             lines,
-            vec!["aegis-node-1  root@10.121.0.11  hub 8b37f62b  daemon ea3fcadf  id s1"]
+            vec!["fleet-node-1  root@10.201.0.11  hub 8b37f62b  daemon ea3fcadf  id s1"]
         );
     }
 }

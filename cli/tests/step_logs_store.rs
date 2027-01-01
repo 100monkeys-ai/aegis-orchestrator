@@ -90,7 +90,7 @@ fn new_try(run: Uuid, call: &str, taken_over: bool) -> NewTry {
         taken_over,
         server: Server {
             id: "id-2".into(),
-            name: "aegis-node-2".into(),
+            name: "fleet-node-2".into(),
         },
         image: "node:24".into(),
         cpu_millis: Some(4000),

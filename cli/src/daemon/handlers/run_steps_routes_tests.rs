@@ -90,7 +90,7 @@ impl Served {
                 taken_over: false,
                 server: Server {
                     id: "id-2".into(),
-                    name: "aegis-node-2".into(),
+                    name: "fleet-node-2".into(),
                 },
                 image: "node:24".into(),
                 cpu_millis: None,
@@ -160,7 +160,7 @@ async fn the_steps_route_answers_each_step_with_the_log_to_follow() {
     assert_eq!(answer["steps"][0]["name"], "INSTALL");
     let attempt = &answer["steps"][0]["visits"][0]["attempts"][0];
     assert_eq!(attempt["log"], served.log.to_string());
-    assert_eq!(attempt["server"]["name"], "aegis-node-2");
+    assert_eq!(attempt["server"]["name"], "fleet-node-2");
     assert!(!answer.to_string().contains("not for the page"));
 }
 

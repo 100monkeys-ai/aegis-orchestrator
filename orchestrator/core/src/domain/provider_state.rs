@@ -1743,7 +1743,7 @@ spec:
     - { id: a, kind: dns_record, zone: example.com, type: CNAME, name: api.other.com, content: x }
     - { id: a, kind: dns_record, zone: example.com, type: SPF, name: example.com, content: x }
     - { id: c, kind: dns_record, zone: example.com, type: A, name: example.com }
-    - { id: d, kind: dns_record, zone: example.com, type: A, name: d.example.com, content: 1.2.3.4, ttl: 5 }
+    - { id: d, kind: dns_record, zone: example.com, type: A, name: d.example.com, content: 192.0.2.4, ttl: 5 }
     - { id: e, kind: waf_rule }
 "#;
         let p = parse(bad).unwrap_err();
@@ -1774,7 +1774,7 @@ spec:
       kind: lb_pool
       name: aegis-vm
       monitor: ready
-      origins: [ { name: nuclear-vm-1, address: 34.67.243.141, enabled: true } ]
+      origins: [ { name: vm-1.example.com, address: 192.0.2.10, enabled: true } ]
     - id: api
       kind: load_balancer
       zone: myzaru.com

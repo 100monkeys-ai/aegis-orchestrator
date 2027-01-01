@@ -380,7 +380,7 @@ mod tests {
         SpokeRegistration {
             name: "appliance-1".into(),
             hub: NodeId::new().to_string(),
-            address: "10.121.0.9".into(),
+            address: "10.201.0.9".into(),
             port: None,
             user: "aegis".into(),
             host_key: HOST_KEY.into(),

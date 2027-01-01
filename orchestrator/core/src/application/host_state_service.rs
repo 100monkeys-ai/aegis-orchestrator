@@ -3061,7 +3061,7 @@ mod tests {
         let spoke = SpokeRegistration {
             name: name.into(),
             hub: hub.to_string(),
-            address: "10.121.0.9".into(),
+            address: "10.201.0.9".into(),
             port: Some(2222),
             user: "aegis".into(),
             host_key: HOST_KEY.into(),
@@ -3238,7 +3238,7 @@ mod tests {
         let (tool, context, args) = hub_side.await.unwrap();
         assert_eq!(tool, "ssh.host.apply");
         assert_eq!(context, "host-admin");
-        assert_eq!(args["spoke"]["address"], "10.121.0.9");
+        assert_eq!(args["spoke"]["address"], "10.201.0.9");
         assert_eq!(args["spoke"]["port"], 2222.0);
         assert_eq!(args["spoke"]["user"], "aegis");
         assert_eq!(args["spoke"]["host_key"], HOST_KEY);

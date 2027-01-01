@@ -699,7 +699,7 @@ mod tests {
         assert!(active.is_dir(), "an active mount's directory is kept");
     }
 
-    /// Regression (production, nuclear-vm-1, 2026-10-02): a mount whose
+    /// Regression (production, 2026-10-02): a mount whose
     /// server has exited answers `stat` with ENOTCONN, so the reaper's
     /// `is_dir()` passed it by on every pass; it is unmounted and removed.
     #[test]

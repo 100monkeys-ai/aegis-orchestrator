@@ -150,7 +150,7 @@ fn registration(name: &str, hub: NodeId) -> SpokeRegistration {
     SpokeRegistration {
         name: name.into(),
         hub: hub.to_string(),
-        address: "10.121.0.9".into(),
+        address: "10.201.0.9".into(),
         port: Some(2222),
         user: "aegis".into(),
         host_key: HOST_KEY.into(),
@@ -255,7 +255,7 @@ async fn a_registered_spoke_reads_back_with_its_pinned_host_key() {
     assert_eq!(read.host_key, registered.host_key);
     assert_eq!(read.hub, hub);
     assert_eq!(read.name, "appliance-1");
-    assert_eq!(read.address, "10.121.0.9");
+    assert_eq!(read.address, "10.201.0.9");
     assert_eq!(read.port, 2222);
     assert_eq!(read.user, "aegis");
     assert_eq!(read.ssh_key, "ssh/appliance-1#private_key");

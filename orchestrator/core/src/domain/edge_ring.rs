@@ -3,9 +3,9 @@
 //! # Hub rings: hubs that heal their own ring (ADR-157 Update R1 to R6)
 //!
 //! A tenant may declare an ordered **hub ring** over its edges. Every member
-//! is a hub (it declares `ssh-hub`) and a spoke: the platform's ring is
-//! nuclear-vm-1 → aegis-node-1 → aegis-node-2 → aegis-node-3 → nuclear-vm-1,
-//! each member reached by the member before it.
+//! is a hub (it declares `ssh-hub`) and a spoke. A ring of four is
+//! hub-1 → hub-2 → hub-3 → hub-4 → hub-1, each member reached by the member
+//! before it.
 //!
 //! - **R2, trust ahead.** A ring is declared only when every member is
 //!   already a spoke of every other member's hub: one spoke entry per
@@ -564,7 +564,7 @@ mod tests {
         TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap()
     }
 
-    /// The platform's ring: nuclear-vm-1, aegis-node-1, -2, -3.
+    /// A ring of four members.
     fn platform() -> (HubRing, [NodeId; 4]) {
         let ids = [NodeId::new(), NodeId::new(), NodeId::new(), NodeId::new()];
         let ring = HubRingDeclaration {
@@ -755,7 +755,7 @@ mod tests {
         let mut s = SpokeRegistration {
             name: format!("ring-{member}-via-{hub}"),
             hub: hub.to_string(),
-            address: "10.121.0.9".into(),
+            address: "10.201.0.9".into(),
             port: None,
             user: "root".into(),
             host_key: host_key.into(),

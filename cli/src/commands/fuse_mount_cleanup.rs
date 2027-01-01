@@ -510,7 +510,7 @@ pub(crate) mod tests {
         tempfile::tempdir().expect("temporary mount prefix")
     }
 
-    /// Regression (production, nuclear-vm-1, 2026-10-02): two mounts whose
+    /// Regression (production, 2026-10-02): two mounts whose
     /// daemon had exited stood under the prefix across three restarts of the
     /// daemon. `stat` of such a mount point fails with ENOTCONN, so the
     /// start-up cleanup, which acted only on an entry `stat` called a

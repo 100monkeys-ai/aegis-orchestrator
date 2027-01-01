@@ -608,7 +608,7 @@ fn registration(name: &str, hub: NodeId) -> Value {
     json!({
         "name": name,
         "hub": hub.to_string(),
-        "address": "10.121.0.9",
+        "address": "10.201.0.9",
         "port": 2222,
         "user": "aegis",
         "host_key": HOST_KEY,
@@ -2161,7 +2161,7 @@ async fn a_registration_says_where_its_key_goes_and_asks_each_time() {
     let summary = held["summary"].as_str().unwrap_or_default();
     assert!(
         summary.contains(&format!(
-            "Sends to the hub \"office-hub\" ({}), each time it reaches the server 10.121.0.9, \
+            "Sends to the hub \"office-hub\" ({}), each time it reaches the server 10.201.0.9, \
              port 2222, as aegis, the private key ssh/appliance-1#private_key.",
             hub_a.node_id
         )),
@@ -2245,7 +2245,7 @@ async fn a_registration_that_cannot_be_stored_asks_no_one() {
     w.edges.upsert(&own).await.unwrap();
     let run = alices_execution(&mut w).await;
     let mut no_address = registration("appliance-1", own.node_id);
-    no_address["address"] = json!("10.121.0.9\nto no hub at all");
+    no_address["address"] = json!("10.201.0.9\nto no hub at all");
     let mut no_daemon = registration("appliance-1", own.node_id);
     no_daemon["daemon"] = json!(bobs.node_id.to_string());
     for (args, reason) in [

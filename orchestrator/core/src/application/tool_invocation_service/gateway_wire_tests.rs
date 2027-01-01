@@ -8794,7 +8794,7 @@ async fn an_admitted_own_server_is_listed_and_an_unadmitted_one_is_not() {
 }
 
 /// Zaru `tools-vanish-until-reselect` (conversation 1083b539, 2026-11-30
-/// 21:19:03Z; nuclear-vm-1 at 21:18:53Z: "the acting user's credential for a
+/// 21:19:03Z; core's log at 21:18:53Z: "the acting user's credential for a
 /// remote tool server could not be resolved; its tools are not listed
 /// server=github error=... status code 403"): a chosen binding of a server
 /// the platform registers whose credential cannot be read is answered in

@@ -95,7 +95,7 @@ mod tests {
     fn peer(headroom: i64) -> PlacementCandidate {
         PlacementCandidate {
             node_id: NodeId::new(),
-            grpc_address: "10.121.0.11:50056".into(),
+            grpc_address: "10.201.0.11:50056".into(),
             headroom,
         }
     }

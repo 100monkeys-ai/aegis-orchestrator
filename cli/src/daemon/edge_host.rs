@@ -1609,25 +1609,25 @@ mod tests {
 
     #[test]
     fn interfaces_are_read_from_ip_addr() {
-        let out = "1: lo    inet 127.0.0.1/8 scope host lo\n2: ens3    inet 135.148.170.197/32 metric 100 scope global dynamic ens3\n5: wg0    inet 10.121.0.2/24 scope global wg0\n";
+        let out = "1: lo    inet 127.0.0.1/8 scope host lo\n2: ens3    inet 198.51.100.197/32 metric 100 scope global dynamic ens3\n5: wg0    inet 10.201.0.2/24 scope global wg0\n";
         let i = interfaces_from(out);
-        assert_eq!(i["wg0"], "10.121.0.2");
-        assert_eq!(i["ens3"], "135.148.170.197");
+        assert_eq!(i["wg0"], "10.201.0.2");
+        assert_eq!(i["ens3"], "198.51.100.197");
     }
 
     #[test]
     fn facts_render_with_defaults_and_refuse_when_missing() {
-        let facts = json!({ "hostname": "aegis-node-1", "interfaces": { "wg0": "10.121.0.2" } });
+        let facts = json!({ "hostname": "fleet-node-1", "interfaces": { "wg0": "10.201.0.2" } });
         let state =
             json!([{ "content": "ip=((facts.interfaces.wg0|127.0.0.1)) on ((facts.hostname))" }]);
         assert_eq!(
             render_facts(&state, &facts).unwrap()[0]["content"],
-            "ip=10.121.0.2 on aegis-node-1"
+            "ip=10.201.0.2 on fleet-node-1"
         );
-        let standalone = json!({ "hostname": "nuclear-vm-1", "interfaces": {} });
+        let standalone = json!({ "hostname": "standalone-1", "interfaces": {} });
         assert_eq!(
             render_facts(&state, &standalone).unwrap()[0]["content"],
-            "ip=127.0.0.1 on nuclear-vm-1"
+            "ip=127.0.0.1 on standalone-1"
         );
         let err = render_facts(&json!(["((facts.interfaces.wg9))"]), &facts).unwrap_err();
         assert!(err.contains("facts.interfaces.wg9"), "{err}");

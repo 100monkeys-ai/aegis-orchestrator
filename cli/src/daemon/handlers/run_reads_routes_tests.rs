@@ -412,7 +412,7 @@ impl Served {
             taken_over: false,
             server: Server {
                 id: "id-2".into(),
-                name: "aegis-node-2".into(),
+                name: "fleet-node-2".into(),
             },
             image: image.into(),
             cpu_millis: None,
