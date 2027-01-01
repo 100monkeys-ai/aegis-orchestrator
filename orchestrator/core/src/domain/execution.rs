@@ -909,6 +909,13 @@ pub const NODE_DRAINED_FAILURE_REASON: &str =
 pub const OWNER_LOST_FAILURE_REASON: &str =
     "owner_lost: The cluster node running this execution died; another node ended it as failed, and it was not resumed";
 
+/// Why an execution that was cancelled was stopped, when the workflow run it
+/// is part of is on record as failed: no agent goes on after its run has
+/// failed. It is the execution's error and the reason of its
+/// `ExecutionCancelled` event.
+pub const WORKFLOW_RUN_FAILED_CANCEL_REASON: &str =
+    "Stopped: the workflow run this execution is part of had already failed";
+
 /// How long past an execution's own bound the container reaper waits before
 /// it ends an execution still running (ADR-040, Update of 2026-10-04). The
 /// supervisor records its own ending only after it has terminated the

@@ -4110,8 +4110,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 }),
                 temporal_event_listener.clone(),
             ));
-            // The agents of a run whose cancel nobody heard, at the duty's
-            // start and in each pass.
+            // The agents of a run whose cancel nobody heard, and of one that
+            // has failed, at the duty's start and in each pass.
             let left_agents = Arc::new(
                 aegis_orchestrator_core::application::cancelled_run_agents::LeftRunAgents::new(
                     Arc::new(

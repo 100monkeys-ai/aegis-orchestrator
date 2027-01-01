@@ -856,9 +856,30 @@ async fn holds_this_end(
     }
 }
 
-/// End a run as cancelled, and tell it, unless it has already ended.
+/// Why `execution` is stopped, when the workflow run it is part of is on
+/// record as failed.
+async fn failed_workflow_run_reason(
+    workflow_runs: Option<&dyn crate::domain::repository::WorkflowExecutionRepository>,
+    tenant_id: &TenantId,
+    execution: &Execution,
+) -> Option<String> {
+    let run = ExecutionId(execution.input.workflow_execution_id?);
+    match workflow_runs?.find_by_id_for_tenant(tenant_id, run).await {
+        Ok(run) => run
+            .filter(|run| run.status == ExecutionStatus::Failed)
+            .map(|_| crate::domain::execution::WORKFLOW_RUN_FAILED_CANCEL_REASON.to_string()),
+        Err(e) => {
+            tracing::warn!(execution_id = %execution.id, workflow_execution_id = %run, error = %e, "The workflow run of a cancelled execution could not be read; its record does not say whether the run had failed");
+            None
+        }
+    }
+}
+
+/// End a run as cancelled, and tell it, unless it has already ended. `reason`
+/// is told where its workflow run gives no other.
 async fn end_cancelled(
     repository: &dyn ExecutionRepository,
+    workflow_runs: Option<&dyn crate::domain::repository::WorkflowExecutionRepository>,
     event_bus: &EventBus,
     tenant_id: &TenantId,
     execution_id: ExecutionId,
@@ -868,13 +889,14 @@ async fn end_cancelled(
     else {
         return;
     };
+    execution.error = failed_workflow_run_reason(workflow_runs, tenant_id, &execution).await;
     execution.status = ExecutionStatus::Cancelled;
     execution.ended_at = Some(Utc::now());
     if end_once(repository, tenant_id, &execution).await {
         event_bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
             execution_id,
             agent_id: execution.agent_id,
-            reason: Some(reason.to_string()),
+            reason: Some(execution.error.unwrap_or_else(|| reason.to_string())),
             cancelled_at: Utc::now(),
         });
     }
@@ -1734,6 +1756,12 @@ impl StandardExecutionService {
         // above all: whoever writes the end first tells it.
         let mut execution = self.get_execution_for_tenant(tenant_id, id).await?;
         if !execution.is_completed() {
+            execution.error = failed_workflow_run_reason(
+                self.workflow_executions.as_deref(),
+                tenant_id,
+                &execution,
+            )
+            .await;
             execution.status = ExecutionStatus::Cancelled;
             execution.ended_at = Some(Utc::now());
             if self
@@ -1745,7 +1773,7 @@ impl StandardExecutionService {
                     .publish_execution_event(ExecutionEvent::ExecutionCancelled {
                         execution_id: id,
                         agent_id: execution.agent_id,
-                        reason: None,
+                        reason: execution.error,
                         cancelled_at: Utc::now(),
                     });
             }
@@ -15630,6 +15658,7 @@ impl StandardExecutionService {
         // 5. Run Supervisor Loop
         let supervisor = self.supervisor.clone();
         let repository = self.repository.clone();
+        let workflow_runs = self.workflow_executions.clone();
         let event_bus = self.event_bus.clone();
         let exec_input = runtime_input;
         let tenant_id_for_task = tenant_id.clone();
@@ -15748,6 +15777,7 @@ impl StandardExecutionService {
                             let Some(handled) = handled else {
                                 end_cancelled(
                                     repository.as_ref(),
+                                    workflow_runs.as_deref(),
                                     &event_bus,
                                     &tenant_id_for_task,
                                     execution_id,
@@ -15887,6 +15917,7 @@ impl StandardExecutionService {
                     // externally.
                     end_cancelled(
                         repository.as_ref(),
+                        workflow_runs.as_deref(),
                         &event_bus,
                         &tenant_id_for_task,
                         execution_id,
@@ -16684,6 +16715,7 @@ impl ExecutionService for StandardExecutionService {
         // 6. Run Supervisor loop in background task.
         let supervisor = self.supervisor.clone();
         let repository = self.repository.clone();
+        let workflow_runs = self.workflow_executions.clone();
         let event_bus = self.event_bus.clone();
         let monitor = Arc::new(ExecutionMonitor {
             execution_id: child_execution_id,
@@ -16799,6 +16831,7 @@ impl ExecutionService for StandardExecutionService {
                 Err(RuntimeError::Cancelled) => {
                     end_cancelled(
                         repository.as_ref(),
+                        workflow_runs.as_deref(),
                         &event_bus,
                         &tenant_id_for_task,
                         child_execution_id,

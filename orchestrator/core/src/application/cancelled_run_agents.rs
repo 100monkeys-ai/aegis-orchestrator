@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! # A cancelled workflow run's agents
+//! # The agents of a workflow run that was cancelled or has failed
 //!
 //! A workflow run ends as cancelled at once, while an agent one of its states
 //! started may still be at work: above all the agent of a state's output
@@ -15,6 +15,13 @@
 //! An end can go unheard: events are delivered at most once, and a node can
 //! stop between writing an end and telling it. [`LeftRunAgents`] therefore
 //! finds the cancelled runs with an unfinished agent by their records.
+//!
+//! It finds the failed ones too, a run past its time limit among them. No
+//! agent is meant to outlive its failed run: a run fails once all its branches
+//! have ended, and what may go on after it, a `fire_and_forget` child workflow
+//! or an agent that an agent started by a tool, does not name it as its run.
+//! One is left when the workflow engine ended the run, or when an agent of a
+//! `ParallelAgents` state failed while the others were at work.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +38,7 @@ use crate::domain::execution::ExecutionId;
 use crate::domain::repository::{ExecutionRepository, WorkflowExecutionRepository};
 use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError};
 
-/// Cancels the agents of a workflow run that was cancelled.
+/// Cancels the agents of a workflow run that was cancelled or has failed.
 #[async_trait]
 pub trait RunAgentsCanceller: Send + Sync {
     /// Cancel every unfinished agent execution of the workflow run `run`.
@@ -49,14 +56,16 @@ const AT_ONCE: usize = 8;
 /// itself.
 const CANCELLED_WITHIN: Duration = Duration::from_secs(30);
 
-/// The cancelled workflow runs that have an unfinished agent on record.
+/// The cancelled and failed workflow runs that have an unfinished agent on
+/// record.
 #[async_trait]
 pub trait RunsWithAgentsLeft: Send + Sync {
     /// The first `limit` of them in the order of their ids, after `after`.
     async fn left(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Uuid>>;
 }
 
-/// Cancels the agents of the runs whose cancel nobody heard.
+/// Cancels the agents of the runs whose cancel nobody heard, and of those
+/// that have failed.
 pub struct LeftRunAgents {
     runs: Arc<dyn RunsWithAgentsLeft>,
     agents: Arc<dyn RunAgentsCanceller>,
@@ -81,7 +90,7 @@ impl LeftRunAgents {
         let runs = match self.runs.left(after, RUNS_PER_PASS).await {
             Ok(runs) => runs,
             Err(e) => {
-                tracing::warn!(error = %e, "the cancelled workflow runs with an unfinished agent could not be read");
+                tracing::warn!(error = %e, "the ended workflow runs with an unfinished agent could not be read");
                 return;
             }
         };
@@ -93,10 +102,10 @@ impl LeftRunAgents {
                 match tokio::time::timeout(CANCELLED_WITHIN, cancelled).await {
                     Ok(0) => {}
                     Ok(cancelled) => {
-                        tracing::info!(workflow_execution_id = %run, cancelled, "a workflow run was cancelled unheard; its agents are cancelled");
+                        tracing::info!(workflow_execution_id = %run, cancelled, "a workflow run had ended with agents at work; they are cancelled");
                     }
                     Err(_) => {
-                        tracing::warn!(workflow_execution_id = %run, "the agents of a cancelled workflow run are not all cancelled yet");
+                        tracing::warn!(workflow_execution_id = %run, "the agents of an ended workflow run are not all cancelled yet");
                     }
                 }
             })
@@ -206,14 +215,15 @@ impl RunAgentsCanceller for CancelledRunAgents {
 }
 
 impl Agents {
-    /// An agent started meanwhile reads the run's end itself, which is on
-    /// record before it is told, and does not go to work.
+    /// An agent started meanwhile in a cancelled run reads the run's end
+    /// itself, which is on record before it is told, and does not go to work.
+    /// One started in a failed run is found by the next pass.
     async fn cancel_all_of(&self, run: ExecutionId) -> usize {
         let tenant_id = match self.runs.find_tenant_id_by_execution(run).await {
             Ok(Some(tenant_id)) => tenant_id,
             Ok(None) => return 0,
             Err(e) => {
-                tracing::warn!(workflow_execution_id = %run, error = %e, "The tenant of a cancelled workflow run could not be read; its agents may go on");
+                tracing::warn!(workflow_execution_id = %run, error = %e, "The tenant of an ended workflow run could not be read; its agents may go on");
                 return 0;
             }
         };
@@ -224,7 +234,7 @@ impl Agents {
         {
             Ok(steps) => steps,
             Err(e) => {
-                tracing::warn!(workflow_execution_id = %run, error = %e, "The agents of a cancelled workflow run could not be read and may go on");
+                tracing::warn!(workflow_execution_id = %run, error = %e, "The agents of an ended workflow run could not be read and may go on");
                 return 0;
             }
         };
@@ -234,7 +244,7 @@ impl Agents {
                 Ok(step) if step.is_completed() => continue,
                 Ok(step) => step.id,
                 Err((id, e)) => {
-                    tracing::warn!(workflow_execution_id = %run, execution_id = %id, error = %e, "An agent of a cancelled workflow run could not be read and may go on");
+                    tracing::warn!(workflow_execution_id = %run, execution_id = %id, error = %e, "An agent of an ended workflow run could not be read and may go on");
                     continue;
                 }
             };
@@ -245,7 +255,7 @@ impl Agents {
             {
                 Ok(()) => cancelled += 1,
                 Err(e) => {
-                    tracing::warn!(workflow_execution_id = %run, execution_id = %id, error = %e, "An agent of a cancelled workflow run was not cancelled in full");
+                    tracing::warn!(workflow_execution_id = %run, execution_id = %id, error = %e, "An agent of an ended workflow run was not cancelled in full");
                 }
             }
         }

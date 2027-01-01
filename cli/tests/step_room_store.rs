@@ -714,20 +714,28 @@ async fn a_running_run_that_holds_no_room_is_named_once_it_stands_still() {
     db.drop().await;
 }
 
-/// Of the cancelled workflow runs, those with an unfinished agent are named,
-/// each once and in pages: not one whose agents have all ended, not one that
-/// goes on, and none for another workspace's agent (ITEM-695).
+/// Of the workflow runs that were cancelled, failed or timed out, those with
+/// an unfinished agent are named, each once and in pages: not one whose agents
+/// have all ended, not one that completed or goes on, and none for another
+/// workspace's agent (ITEM-695).
 #[tokio::test]
-async fn cancelled_runs_with_an_unfinished_agent_are_named_in_pages() {
+async fn ended_runs_with_an_unfinished_agent_are_named_in_pages() {
     use aegis_orchestrator_core::application::cancelled_run_agents::RunsWithAgentsLeft;
     use aegis_orchestrator_core::infrastructure::cluster::ended_runs_repo::PgRunsWithAgentsLeft;
 
     let Some(db) = Db::new().await else { return };
     let mut left = vec![db.run().await, db.run().await, db.run().await];
-    let (done, going) = (db.run().await, db.run().await);
-    for run in left.iter().chain([&done]) {
-        sqlx::query("UPDATE workflow_executions SET status = 'cancelled' WHERE id = $1")
+    let (done, going, completed) = (db.run().await, db.run().await, db.run().await);
+    for (run, status) in [
+        (left[0], "cancelled"),
+        (left[1], "failed"),
+        (left[2], "timed_out"),
+        (done, "failed"),
+        (completed, "completed"),
+    ] {
+        sqlx::query("UPDATE workflow_executions SET status = $2 WHERE id = $1")
             .bind(run)
+            .bind(status)
             .execute(&db.pool)
             .await
             .unwrap();
@@ -742,6 +750,7 @@ async fn cancelled_runs_with_an_unfinished_agent_are_named_in_pages() {
         (TENANT, of(done), "completed"),
         (OTHER, of(done), "running"),
         (TENANT, of(going), "running"),
+        (TENANT, of(completed), "running"),
         (TENANT, "{}".to_string(), "running"),
         (
             TENANT,

@@ -1084,7 +1084,7 @@ async fn an_agent_left_by_a_cancelled_workflow_run_is_tried_again() {
     assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
 }
 
-/// Cancelled workflow runs with an unfinished agent, in the order of their
+/// Ended workflow runs with an unfinished agent, in the order of their
 /// ids. `None` is a store that does not answer.
 struct Left(Mutex<Option<Vec<uuid::Uuid>>>);
 
@@ -1124,6 +1124,83 @@ async fn an_agent_of_a_run_whose_cancel_nobody_heard_is_cancelled() {
     left.pass().await;
 
     assert_eq!(node.status(agent).await, ExecutionStatus::Cancelled);
+}
+
+/// An agent still at work when its workflow run has failed is found by the
+/// records and cancelled. Its record and the end told on the bus say why; one
+/// of a cancelled run says nothing more than that (ITEM-695).
+#[tokio::test]
+async fn an_agent_left_by_a_failed_workflow_run_is_cancelled_and_says_why() {
+    let node = node(&[], &[]).await;
+    let failed = node.workflow_run(ExecutionStatus::Failed).await;
+    let cancelled = node.workflow_run(ExecutionStatus::Cancelled).await;
+    let of_failed = node
+        .on_record_in(Some(failed), ExecutionStatus::Running)
+        .await;
+    let of_cancelled = node
+        .on_record_in(Some(cancelled), ExecutionStatus::Running)
+        .await;
+    let mut runs = vec![failed.0, cancelled.0];
+    runs.sort();
+    let agents = CancelledRunAgents::new(
+        node.service.clone(),
+        node.records.clone(),
+        node.workflow_runs.clone(),
+    );
+    let left = LeftRunAgents::new(Arc::new(Left(Mutex::new(Some(runs)))), Arc::new(agents));
+    let mut receiver = node.bus.subscribe();
+
+    left.pass().await;
+
+    let why = crate::domain::execution::WORKFLOW_RUN_FAILED_CANCEL_REASON;
+    for (agent, error) in [(of_failed, Some(why)), (of_cancelled, None)] {
+        let record = node.records.find_by_id_unscoped(agent).await.unwrap();
+        let record = record.expect("on record");
+        assert_eq!(record.status, ExecutionStatus::Cancelled);
+        assert_eq!(record.error.as_deref(), error);
+    }
+    let mut told = HashMap::new();
+    while let Ok(Ok(event)) = timeout(QUIET, receiver.recv()).await {
+        if let DomainEvent::Execution(ExecutionEvent::ExecutionCancelled {
+            execution_id,
+            reason,
+            ..
+        }) = event
+        {
+            told.insert(execution_id, reason);
+        }
+    }
+    let expected = HashMap::from([(of_failed, Some(why.to_string())), (of_cancelled, None)]);
+    assert_eq!(told, expected);
+}
+
+/// The same when the agent's supervisor, told to stop, writes the end before
+/// the cancel does.
+#[tokio::test]
+async fn an_end_written_by_the_supervisor_says_that_the_workflow_run_had_failed() {
+    let node = node(&[], &[]).await;
+    let failed = node.workflow_run(ExecutionStatus::Failed).await;
+    let agent = node
+        .on_record_in(Some(failed), ExecutionStatus::Running)
+        .await;
+
+    end_cancelled(
+        &*node.records,
+        Some(&*node.workflow_runs),
+        &node.bus,
+        &node.tenant,
+        agent,
+        "Cancelled",
+    )
+    .await;
+
+    let record = node.records.find_by_id_unscoped(agent).await.unwrap();
+    let record = record.expect("on record");
+    assert_eq!(record.status, ExecutionStatus::Cancelled);
+    assert_eq!(
+        record.error.as_deref(),
+        Some(crate::domain::execution::WORKFLOW_RUN_FAILED_CANCEL_REASON)
+    );
 }
 
 /// Notes the runs whose agents it is asked to cancel, and cancels none.
