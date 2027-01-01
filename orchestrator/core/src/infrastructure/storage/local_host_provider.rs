@@ -124,6 +124,48 @@ pub(crate) fn holds_link(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The bytes of everything in `top`, at any depth. A link counts as the entry
+/// it is, as `stat` reports it, and is not followed. What goes while `top` is
+/// read is not counted; anything else that cannot be read is an error.
+fn bytes_in(top: &Folder) -> io::Result<u64> {
+    let mut total: u64 = 0;
+    // Each folder by its names from `top`, opened when its turn comes: no more
+    // than two are open at a time, however many there are.
+    let mut pending: Vec<Vec<OsString>> = vec![Vec::new()];
+    while let Some(names) = pending.pop() {
+        let entries = match entries_below(top, &names) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !names.is_empty() => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                metadata => metadata?,
+            };
+            if metadata.is_dir() {
+                let mut below = names.clone();
+                below.push(entry.file_name());
+                pending.push(below);
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The entries of the directory `names` lead to from `top`, none of them
+/// through a link.
+fn entries_below(top: &Folder, names: &[OsString]) -> io::Result<std::fs::ReadDir> {
+    let mut below: Option<Folder> = None;
+    for name in names {
+        let at = below.as_ref().unwrap_or(top).at(name);
+        below = Some(Folder::open(&at, false)?);
+    }
+    std::fs::read_dir(below.as_ref().unwrap_or(top).at("."))
+}
+
 /// Whether `names` lead to a `.git` or into one, in any case of the letters,
 /// since a host may not tell them apart.
 fn in_a_repository(names: &[OsString]) -> bool {
@@ -358,9 +400,30 @@ impl StorageProvider for LocalHostStorageProvider {
         Ok(())
     }
 
-    async fn get_usage(&self, _path: &str) -> Result<u64, StorageError> {
-        // Usage tracking is handled by AegisFSAL.
-        Ok(0)
+    /// The sizes of everything in the directory, read from the host. One that
+    /// is not there holds nothing, as long as the storage root is the one it
+    /// would lie under: a file's first write makes its directories.
+    async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+        let names = self.names(path)?;
+        let folder = match self.folder(&names, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.check_volumes_root(&names)
+                    .map_err(|e| StorageError::UsageUnreadable(e.to_string()))?;
+                if !self.mount_point.is_dir() {
+                    return Err(StorageError::UsageUnreadable(format!(
+                        "the storage root {} is not there",
+                        self.mount_point.display()
+                    )));
+                }
+                return Ok(0);
+            }
+            folder => folder.map_err(|e| failed(path, e, StorageError::UsageUnreadable))?,
+        };
+        // A large directory takes a while to read.
+        tokio::task::spawn_blocking(move || bytes_in(&folder))
+            .await
+            .map_err(|e| StorageError::UsageUnreadable(e.to_string()))?
+            .map_err(|e| StorageError::UsageUnreadable(e.to_string()))
     }
 
     async fn health_check(&self) -> Result<(), StorageError> {
@@ -657,6 +720,84 @@ mod tests {
 
         provider.truncate("/f", 5).await.expect("truncate to 5");
         assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"012\0\0");
+    }
+
+    /// ITEM-733: a directory's usage is the bytes of every file in it, at any
+    /// depth, and of nothing beside it. One that is not there holds nothing.
+    #[tokio::test]
+    async fn usage_is_the_bytes_of_every_file_in_the_directory() {
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let provider = LocalHostStorageProvider::new(scratch.path()).expect("provider");
+        let tenant = scratch.path().join("aegis/volumes/t");
+        std::fs::create_dir_all(tenant.join("v/a/b")).expect("fixture");
+        std::fs::create_dir_all(tenant.join("v/empty")).expect("fixture");
+        std::fs::create_dir_all(tenant.join("v2")).expect("fixture");
+        std::fs::write(tenant.join("v/top.bin"), [7u8; 300]).expect("fixture");
+        std::fs::write(tenant.join("v/a/.hidden"), [7u8; 40]).expect("fixture");
+        std::fs::write(tenant.join("v/a/b/deep"), [7u8; 5]).expect("fixture");
+        std::fs::write(tenant.join("v2/other"), [7u8; 1000]).expect("fixture");
+
+        for path in ["/aegis/volumes/t/v", "/aegis/volumes/t/v/"] {
+            assert_eq!(provider.get_usage(path).await, Ok(345), "{path}");
+        }
+        assert_eq!(provider.get_usage("/aegis/volumes/t/v/empty").await, Ok(0));
+        assert_eq!(provider.get_usage("/aegis/volumes/t/none").await, Ok(0));
+    }
+
+    /// ITEM-733: a link counts as the entry it is, never as what it leads to,
+    /// and a directory behind one is not measured.
+    #[tokio::test]
+    async fn usage_does_not_follow_a_link() {
+        let (scratch, provider) = a_volume_with_links();
+        let beside = scratch.path().join("beside");
+        std::fs::write(beside.join("large"), vec![7u8; 100_000]).expect("fixture");
+        let volume = scratch.path().join("root/aegis/volumes/t/v");
+        std::fs::write(volume.join("own"), b"own").expect("fixture");
+        let links: u64 = ["folder", "file", "gone"]
+            .iter()
+            .map(|name| volume.join(name).symlink_metadata().unwrap().len())
+            .sum();
+
+        let usage = provider.get_usage("/aegis/volumes/t/v").await;
+        assert_eq!(usage, Ok(3 + links));
+        let behind = provider.get_usage("/aegis/volumes/t/v/folder").await;
+        assert!(
+            matches!(behind, Err(StorageError::InvalidPath(_))),
+            "{behind:?}"
+        );
+    }
+
+    /// ITEM-733: while the storage root is away, or another stands in its
+    /// place, a directory that is not found is not measured as empty.
+    #[tokio::test]
+    async fn usage_without_the_storage_root_is_an_error() {
+        use crate::infrastructure::storage::root_mark::take_root;
+
+        let scratch = tempfile::tempdir().expect("scratch");
+        let root = scratch.path().join("root");
+        let provider = LocalHostStorageProvider::new(&root).expect("provider");
+        std::fs::remove_dir(&root).expect("the root goes");
+        let usage = provider.get_usage("/aegis/volumes/t/v").await;
+        assert!(
+            matches!(usage, Err(StorageError::UsageUnreadable(_))),
+            "no root: {usage:?}"
+        );
+
+        let marked = scratch.path().join("marked");
+        std::fs::create_dir(&marked).expect("fixture");
+        let root_id = take_root(&marked).expect("the root is taken");
+        let provider = LocalHostStorageProvider::with_volumes_root_id(&marked, root_id);
+        assert_eq!(provider.get_usage("/aegis/volumes/t/v").await, Ok(0));
+        std::fs::write(
+            marked.join("aegis/volumes/.aegis-root-id"),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .expect("another root");
+        let usage = provider.get_usage("/aegis/volumes/t/v").await;
+        assert!(
+            matches!(usage, Err(StorageError::UsageUnreadable(_))),
+            "another root: {usage:?}"
+        );
     }
 
     /// `delete_directory` answers `NotFound` for a directory that is not

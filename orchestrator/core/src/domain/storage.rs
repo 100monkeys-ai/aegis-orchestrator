@@ -216,7 +216,8 @@ pub trait StorageProvider: Send + Sync {
     ///
     /// # Returns
     /// * `Ok(u64)` - Current usage in bytes
-    /// * `Err(StorageError)` if query failed
+    /// * `Err(StorageError)` if it could not be measured, which is never
+    ///   answered as 0 ([`StorageError::UsageUnreadable`])
     async fn get_usage(&self, path: &str) -> Result<u64, StorageError>;
 
     /// Check health of storage backend

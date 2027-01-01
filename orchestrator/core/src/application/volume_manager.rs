@@ -242,7 +242,11 @@ pub trait VolumeService: Send + Sync {
 
     /// Return the current used-bytes count for `volume_id`.
     ///
-    /// Used by the NFS FSAL layer to enforce `VolumeQuotaExceeded` limits.
+    /// # Errors
+    ///
+    /// Returns an error, never 0, when the volume cannot be measured: the
+    /// storage cannot be read, or the volume's files are not in the node's
+    /// storage (a host path that a manifest named, another node's volume).
     async fn get_volume_usage(&self, volume_id: VolumeId) -> Result<u64>;
 
     /// Delete expired ephemeral volumes (`StorageClass::Ephemeral`), and finish
@@ -671,21 +675,32 @@ impl VolumeService for StandardVolumeService {
         // Load volume aggregate
         let volume = self.get_volume(volume_id).await?;
 
-        // Query backend for actual usage
-        let remote_path = match &volume.backend {
+        // Where the volume's files lie in the node's storage, as
+        // `remove_files` finds them. One whose files lie elsewhere is not
+        // measured here, which is an error and never 0.
+        let files = match &volume.backend {
             VolumeBackend::SeaweedFS { remote_path, .. } => remote_path.clone(),
-            VolumeBackend::HostPath { path } => path.to_string_lossy().to_string(),
-            VolumeBackend::OpenDal { .. } | VolumeBackend::Seal { .. } => String::new(), // Not accurately supported purely via `get_usage` directly
+            VolumeBackend::HostPath { path } => {
+                let own = volume.node_files_root();
+                if path.as_path() != std::path::Path::new(&own) {
+                    anyhow::bail!(
+                        "Volume {volume_id} names a host path of its own, which is not measured"
+                    );
+                }
+                own
+            }
+            VolumeBackend::OpenDal { .. } => volume.opendal_files_root(),
+            VolumeBackend::Seal { node_id, .. } => {
+                anyhow::bail!("Volume {volume_id} is on node {node_id}, which does not measure it")
+            }
         };
 
-        let usage_bytes = if remote_path.is_empty() {
-            0
-        } else {
-            self.storage_provider
-                .get_usage(&remote_path)
-                .await
-                .context("Failed to get volume usage from storage backend")?
-        };
+        // Query backend for actual usage
+        let usage_bytes = self
+            .storage_provider
+            .get_usage(&files)
+            .await
+            .context("Failed to get volume usage from storage backend")?;
 
         // Check if quota exceeded
         if usage_bytes > volume.size_limit_bytes {
@@ -2688,6 +2703,128 @@ mod tests {
         let deleted = repository.find_by_id(volume.id).await.unwrap().unwrap();
         assert_eq!(deleted.status, VolumeStatus::Deleted);
         assert!(!storage.directories.lock().await.contains_key(&files));
+    }
+
+    /// ITEM-733: on host-folder storage a person's volume is listed with the
+    /// bytes it holds. One of a host path that a manifest named, and one on
+    /// another node, are not measured by this node's storage: they are listed
+    /// as not read, never as 0.
+    #[tokio::test]
+    async fn a_persons_volumes_are_listed_with_what_they_hold_or_as_not_read() {
+        use crate::application::user_volume_service::UserVolumeService;
+        use crate::domain::volume::StorageTierLimits;
+
+        let (service, repository, tempdir) = create_local_host_test_service();
+        let tenant_id = TenantId::default();
+        let held = service
+            .create_volume(
+                "held".to_string(),
+                tenant_id.clone(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("alice"),
+            )
+            .await
+            .expect("Failed to create volume");
+        let folder = tempdir
+            .path()
+            .join(format!("aegis/volumes/{tenant_id}/{held}/notes"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), [7u8; 345]).unwrap();
+
+        let mut not_read = Vec::new();
+        for (name, backend) in [
+            (
+                "named",
+                VolumeBackend::HostPath {
+                    path: PathBuf::from("/srv/named"),
+                },
+            ),
+            (
+                "elsewhere",
+                VolumeBackend::Seal {
+                    node_id: "node-2".to_string(),
+                    remote_volume_id: VolumeId::new(),
+                },
+            ),
+        ] {
+            let mut volume = Volume::new(
+                name.to_string(),
+                tenant_id.clone(),
+                StorageClass::persistent(),
+                backend,
+                1024 * 1024,
+                VolumeOwnership::persistent("alice"),
+            )
+            .unwrap();
+            volume.mark_available().unwrap();
+            repository.save(&volume).await.unwrap();
+            not_read.push(volume.id);
+        }
+
+        assert_eq!(service.get_volume_usage(held).await.unwrap(), 345);
+        for id in &not_read {
+            let usage = service.get_volume_usage(*id).await;
+            assert!(usage.is_err(), "{usage:?}");
+        }
+
+        let people = UserVolumeService::new(
+            repository.clone(),
+            Arc::new(service),
+            Arc::new(EventBus::with_default_capacity()),
+            StorageTierLimits::default(),
+        );
+        let listed = people
+            .list_volumes_with_usage(&tenant_id, "alice")
+            .await
+            .expect("the person's volumes");
+        assert_eq!(listed.len(), 3);
+        for entry in listed {
+            let is_read = entry.volume.id == held;
+            assert_eq!(
+                entry.used_bytes,
+                is_read.then_some(345),
+                "{}",
+                entry.volume.name
+            );
+            assert_eq!(entry.usage_incomplete(), !is_read, "{}", entry.volume.name);
+        }
+    }
+
+    /// ITEM-733: on the `opendal` storage mode a volume's used bytes are
+    /// those under the directory the file gateway writes its files to.
+    #[tokio::test]
+    async fn a_volumes_used_bytes_on_the_opendal_mode_are_what_it_holds() {
+        use crate::infrastructure::storage::{create_storage_provider, StorageBackend};
+
+        let storage = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+        let (service, _repository) = create_opendal_test_service(storage.clone());
+        let tenant_id = TenantId::default();
+        let volume_id = service
+            .create_volume(
+                "notes".to_string(),
+                tenant_id.clone(),
+                StorageClass::persistent(),
+                100,
+                VolumeOwnership::persistent("alice"),
+            )
+            .await
+            .expect("Failed to create volume");
+        assert_eq!(service.get_volume_usage(volume_id).await.unwrap(), 0);
+
+        storage
+            .write_new_file(
+                &format!("/aegis/opendal/volumes/{tenant_id}/{volume_id}/notes/a.txt"),
+                0o644,
+                bytes::Bytes::from_static(b"hello"),
+            )
+            .await
+            .expect("the file is written");
+        assert_eq!(service.get_volume_usage(volume_id).await.unwrap(), 5);
     }
 
     /// A volume of a host path that a manifest named: its delete ends the

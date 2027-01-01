@@ -572,7 +572,7 @@ impl VolumeUsageLedger {
         match provider.stat(file_path).await {
             Ok(attrs) if attrs.file_type == FileType::Directory => None,
             Ok(attrs) => Some(self.keep_size(usage_path, file_path, attrs.size)),
-            Err(StorageError::FileNotFound(_)) => Some(0),
+            Err(StorageError::FileNotFound(_) | StorageError::NotFound(_)) => Some(0),
             Err(error) => {
                 warn!(usage_path, file_path, %error, "a file's size could not be read; the volume's usage count is read again");
                 self.forget(usage_path);

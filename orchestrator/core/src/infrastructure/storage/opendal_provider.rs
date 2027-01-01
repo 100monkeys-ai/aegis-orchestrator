@@ -16,6 +16,7 @@ use crate::domain::storage::{
     OpenMode, StorageError, StorageProvider, EXECUTABLE_FILE_MODE, REGULAR_FILE_MODE,
 };
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use opendal::Operator;
 
 /// The user metadata key an object keeps its mode under, one of git's two in
@@ -196,9 +197,41 @@ impl StorageProvider for OpenDalStorageProvider {
         Ok(())
     }
 
-    async fn get_usage(&self, _path: &str) -> Result<u64, StorageError> {
-        // Proper usage would require recursive STAT or native API usage
-        Ok(0)
+    /// The sizes of every file listed under the directory. A service whose
+    /// listing gives no size is asked for each file's. As OpenDAL lists a
+    /// directory that is not there as empty, it holds nothing.
+    async fn get_usage(&self, path: &str) -> Result<u64, StorageError> {
+        check_object_path(path)?;
+        // Without the slash, `v` would also list what is under `v2`.
+        let mut dir = opendal::raw::normalize_path(path);
+        if !dir.ends_with('/') {
+            dir.push('/');
+        }
+        let unreadable = |e: opendal::Error| StorageError::UsageUnreadable(e.to_string());
+
+        let mut listed = self
+            .operator
+            .lister_with(&dir)
+            .recursive(true)
+            .await
+            .map_err(unreadable)?;
+        let mut total: u64 = 0;
+        while let Some(entry) = listed.try_next().await.map_err(unreadable)? {
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            let mut size = entry.metadata().content_length();
+            if size == 0 {
+                size = match self.operator.stat(entry.path()).await {
+                    Ok(metadata) => metadata.content_length(),
+                    // It went since it was listed.
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => 0,
+                    Err(e) => return Err(unreadable(e)),
+                };
+            }
+            total = total.saturating_add(size);
+        }
+        Ok(total)
     }
 
     async fn health_check(&self) -> Result<(), StorageError> {
@@ -621,6 +654,46 @@ mod tests {
                     "{service}: {path:?}: {answer:?}"
                 );
             }
+        }
+    }
+
+    /// ITEM-733: a directory's usage is the bytes of every file under it, and
+    /// of nothing whose path only begins like it. One that is not there holds
+    /// nothing. Asked of the `fs` service, whose listing gives the sizes, and
+    /// of `memory`, whose listing does not.
+    #[tokio::test]
+    async fn usage_is_the_bytes_of_every_file_under_the_directory() {
+        let (_tmp, on_disk) = scratch();
+        let in_memory = create_storage_provider(StorageBackend::OpenDal {
+            provider: "memory".to_string(),
+            options: HashMap::new(),
+        })
+        .expect("the memory scheme is registered");
+
+        for (service, provider) in [("fs", &on_disk), ("memory", &in_memory)] {
+            for (path, size) in [
+                ("/t/v/top.bin", 300),
+                ("/t/v/a/b/deep", 45),
+                ("/t/v/a/nothing", 0),
+                ("/t/v2/other", 1000),
+            ] {
+                provider
+                    .write_new_file(path, 0o644, bytes::Bytes::from(vec![7u8; size]))
+                    .await
+                    .expect("fixture");
+            }
+
+            for path in ["/t/v", "/t/v/"] {
+                let usage = provider.get_usage(path).await;
+                assert_eq!(usage, Ok(345), "{service}: {path}");
+            }
+            let usage = provider.get_usage("/t/none").await;
+            assert_eq!(usage, Ok(0), "{service}: a directory that is not there");
+            let usage = provider.get_usage("/t/v ").await;
+            assert!(
+                matches!(usage, Err(StorageError::InvalidPath(_))),
+                "{service}: {usage:?}"
+            );
         }
     }
 

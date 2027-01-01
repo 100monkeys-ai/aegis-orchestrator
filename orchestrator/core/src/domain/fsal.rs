@@ -3528,6 +3528,9 @@ mod tests {
         /// What every listing is refused with, and how many were asked for.
         listing_refused: parking_lot::Mutex<Option<fn() -> StorageError>>,
         listings: std::sync::atomic::AtomicUsize,
+        /// A file that is not there is answered as `NotFound`, as OpenDAL
+        /// does, and not as `FileNotFound`.
+        missing_as_not_found: std::sync::atomic::AtomicBool,
     }
 
     impl CountedFiles {
@@ -3627,6 +3630,12 @@ mod tests {
             let (file_type, size) = match self.files.lock().get(path) {
                 Some(bytes) => (FileType::File, bytes.len() as u64),
                 None if is_folder => (FileType::Directory, 4096),
+                None if self
+                    .missing_as_not_found
+                    .load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    return Err(StorageError::NotFound(path.to_string()));
+                }
                 None => return Err(StorageError::FileNotFound(path.to_string())),
             };
             Ok(FileAttributes {
@@ -3884,6 +3893,26 @@ mod tests {
             1,
             "the volume's usage was read more than once"
         );
+    }
+
+    /// ITEM-733: a storage that answers a new file's `stat` with `NotFound`
+    /// does not lose the volume's count, which each new file would otherwise
+    /// have read again in full.
+    #[tokio::test]
+    async fn new_files_keep_the_count_whichever_way_a_missing_file_is_answered() {
+        let counted = Counted::new(10_000_000, VolumeUsageLedger::default()).await;
+        counted
+            .storage
+            .missing_as_not_found
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for i in 0..5u64 {
+            let path = format!("/objects/{i}");
+            counted.create(&path).await;
+            counted.write(&path, 0, &[7u8; 100]).await.unwrap();
+        }
+
+        assert_eq!(counted.counted().await, 500);
+        assert_eq!(counted.storage.readings(), 1);
     }
 
     /// aegis-architecture ITEM-10 (e): a container step's policy is its
