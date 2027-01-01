@@ -19,6 +19,8 @@
 //! | `DELETE /v1/credentials/{id}` | ConsumerUser \| TenantUser \| Operator | `CredentialDelete` |
 //! | `PATCH /v1/credentials/{id}` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
 //! | `GET /v1/credentials/{id}/tools` (own MCP server) | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
+//! | `GET /v1/credentials/{id}/named-by` | its owner, in the team's workspace it is in | `CredentialRead` |
+//! | `POST /v1/credentials/{id}/move-to-own` | its owner, in the team's workspace it is in | `CredentialRotate` |
 //! | `POST /v1/credentials/{id}/value` | ConsumerUser \| TenantUser | `CredentialRead` |
 //! | `POST /v1/credentials/{id}/rotate` | ConsumerUser \| TenantUser \| Operator | `CredentialRotate` |
 //! | `POST /v1/credentials/{id}/introspect` | ConsumerUser \| TenantUser \| Operator | `CredentialRead` |
@@ -199,7 +201,9 @@ fn credential_actor(
 /// 403 `scope_not_held` for one to be shared, or shared
 /// already, with a team the person does not manage (ADR-158 R14); 409
 /// `changed_meanwhile` for a change of a binding that was changed or deleted
-/// since it was read, and for an App's key that was written without its App.
+/// since it was read, and for an App's key that was written without its App;
+/// 422 `not_movable` and 409 `named_by_more`, with what names the binding as
+/// `named_by`, for a move to the person's own workspace (Zaru ADR-0085 S9).
 fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
     if let Some(refusal) =
         e.downcast_ref::<aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal>()
@@ -245,6 +249,14 @@ fn reach_refusal(e: &anyhow::Error) -> Option<Response> {
             StatusCode::CONFLICT,
             json!({"error": "changed_meanwhile", "message": message}),
         ),
+        CredentialError::NotMovable => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "not_movable", "message": message}),
+        ),
+        CredentialError::NamedByMore(named) => (
+            StatusCode::CONFLICT,
+            json!({"error": "named_by_more", "message": message, "named_by": named}),
+        ),
         CredentialError::AppConnectionOnly => (
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({"error": "app_connection_only", "message": message}),
@@ -278,6 +290,11 @@ pub(crate) fn credentials_by_id_router(state: CredentialsByIdState) -> Router {
                 .patch(update_own_mcp_server_handler),
         )
         .route("/v1/credentials/{id}/tools", get(own_mcp_tools_handler))
+        .route("/v1/credentials/{id}/named-by", get(named_by_handler))
+        .route(
+            "/v1/credentials/{id}/move-to-own",
+            post(move_to_own_handler),
+        )
         .route(
             "/v1/credentials/{id}/rotate",
             post(rotate_credential_handler),
@@ -2265,6 +2282,122 @@ pub(crate) async fn read_credential_value_handler(
     }
 }
 
+/// The body of `POST /v1/credentials/{id}/move-to-own`: the ids of what the
+/// person was told names the connection.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveToOwnRequest {
+    named_by: Vec<uuid::Uuid>,
+}
+
+/// The answer of a refused or failed move, or look at what names a binding.
+fn move_refusal(e: &anyhow::Error) -> Response {
+    if let Some(answer) = reach_refusal(e) {
+        return answer;
+    }
+    if e.to_string().starts_with("Credential binding not found") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Credential binding not found"})),
+        )
+            .into_response();
+    }
+    tracing::warn!(error = %e, "a connection could not be moved to its person's own workspace");
+    own_mcp_refusal_answer(&aegis_orchestrator_core::domain::own_mcp::OwnMcpRefusal::Unavailable)
+}
+
+/// `GET /v1/credentials/{id}/named-by` — what names a connection that the
+/// caller keeps for themselves in a team's workspace, and stops working when
+/// they move it: 200 with `named_by`, its `profiles`, `repositories` and
+/// `schedules` each `{id, name}`.
+pub(crate) async fn named_by_handler(
+    State(state): State<CredentialsByIdState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (actor, _sub) = match credential_actor(request.extensions(), ApiScope::CredentialRead) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding_id = match parse_binding_id(&id) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(svc) = state.credential_service.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Credential service not configured"})),
+        )
+            .into_response();
+    };
+    match svc.named_by(&actor, &binding_id).await {
+        Ok(named) => (StatusCode::OK, Json(json!({"named_by": named}))).into_response(),
+        Err(e) => move_refusal(&e),
+    }
+}
+
+/// `POST /v1/credentials/{id}/move-to-own` — move a connection that the
+/// caller keeps for themselves in a team's workspace to their own (Zaru
+/// ADR-0085 S9): 200 with the binding as it is stored now. A refusal changes
+/// nothing; 409 `named_by_more` when the body leaves out something that names
+/// it.
+pub(crate) async fn move_to_own_handler(
+    State(state): State<CredentialsByIdState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (actor, sub) = match credential_actor(request.extensions(), ApiScope::CredentialRotate) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding_id = match parse_binding_id(&id) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let body = match axum::body::to_bytes(request.into_body(), 1024 * 64).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Invalid request body"})),
+            )
+                .into_response();
+        }
+    };
+    let payload: MoveToOwnRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => return body_refused(&e, "the field named_by, a list of ids"),
+    };
+    let Some(svc) = state.credential_service.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Credential service not configured"})),
+        )
+            .into_response();
+    };
+    // Carried through when the caller hangs up, so that no move stands
+    // without its audit row.
+    let audit = state.audit.clone();
+    let moving = async move {
+        let moved = svc
+            .move_to_own_workspace(&actor, &binding_id, &payload.named_by)
+            .await?;
+        let row = VaultAuditRow::binding(
+            sub,
+            VaultAction::BindingStored,
+            moved.binding.id,
+            &lifecycle_state(actor_caller(&actor), Some(&moved.binding)),
+        )
+        .moved_from(moved.moved_from.as_str());
+        append_after_act(audit.as_ref(), row).await;
+        anyhow::Ok(moved.binding)
+    };
+    match to_its_end(moving).await {
+        Ok(binding) => (StatusCode::OK, Json(json!({"credential": binding}))).into_response(),
+        Err(e) => move_refusal(&e),
+    }
+}
+
 /// `POST /v1/credentials/{id}/introspect` — ground the binding's token at
 /// the remote server its provider names again and rewrite its `reach`
 /// (AEGIS ADR-132 (7a) S2, "and on demand"): 200 with the binding; 422 or
@@ -3004,11 +3137,19 @@ mod tests {
         pub(super) unreadable: std::sync::atomic::AtomicBool,
         /// The paths in the vault whose delete is owed.
         pub(super) owed: RwLock<Vec<String>>,
+        /// What names any binding.
+        pub(super) named: RwLock<aegis_orchestrator_core::domain::credential::NamedBy>,
         rows: RwLock<HashMap<CredentialBindingId, UserCredentialBinding>>,
     }
 
     #[async_trait::async_trait]
     impl CredentialBindingRepository for InMemoryBindings {
+        async fn named_by(
+            &self,
+            _: &UserCredentialBinding,
+        ) -> anyhow::Result<aegis_orchestrator_core::domain::credential::NamedBy> {
+            Ok(self.named.read().await.clone())
+        }
         async fn prepare_secret(
             &self,
             at: &aegis_orchestrator_core::domain::secrets::SecretPath,
@@ -6284,6 +6425,79 @@ mod own_mcp_route_tests {
                 "{body}"
             );
         }
+    }
+
+    /// aegis-architecture ITEM-596: who keeps a connection for themselves in
+    /// a team is told what names it, moves it to their own workspace, and the
+    /// row names both workspaces.
+    #[tokio::test]
+    async fn a_connection_is_moved_to_its_owners_workspace_once_they_know_what_names_it() {
+        use aegis_orchestrator_core::domain::credential::{Named, NamedBy};
+        let vault = vault().await;
+        let ws = workspace(&vault);
+        let id = added(&vault, "member-token", Some(&ws), "acme").await;
+        let profile = uuid::Uuid::new_v4();
+        *vault.bindings.named.write().await = NamedBy {
+            profiles: vec![Named {
+                id: profile,
+                name: "Research".into(),
+            }],
+            ..Default::default()
+        };
+        let named = json!({
+            "profiles": [{"id": profile, "name": "Research"}],
+            "repositories": [],
+            "schedules": [],
+        });
+        let path = format!("/v1/credentials/{id}/named-by");
+        let (status, answer) =
+            call(&vault, Method::GET, &path, None, "member-token", Some(&ws)).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["named_by"], named);
+        // The team's administrator learns nothing of it.
+        let (status, _) = call(&vault, Method::GET, &path, None, "admin-token", Some(&ws)).await;
+        assert_eq!(status, 404);
+
+        let path = format!("/v1/credentials/{id}/move-to-own");
+        let rows = vault.audit.rows().await.len();
+        let (status, answer) = call(
+            &vault,
+            Method::POST,
+            &path,
+            Some(json!({"named_by": []})),
+            "member-token",
+            Some(&ws),
+        )
+        .await;
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["error"], "named_by_more");
+        assert_eq!(answer["named_by"], named);
+        assert_eq!(vault.audit.rows().await.len(), rows);
+
+        let told = Some(json!({"named_by": [profile]}));
+        let (status, _) = call(
+            &vault,
+            Method::POST,
+            &path,
+            told.clone(),
+            "admin-token",
+            Some(&ws),
+        )
+        .await;
+        assert_eq!(status, 404, "an administrator moved a member's connection");
+        let (status, answer) =
+            call(&vault, Method::POST, &path, told, "member-token", Some(&ws)).await;
+        assert_eq!(status, 200, "{answer}");
+        let own = TenantId::for_consumer_user(MEMBER).unwrap();
+        assert_eq!(answer["credential"]["tenant_id"], own.as_str());
+        assert_eq!(row(&vault, &id).await.tenant_id, own);
+        let rows = vault.audit.rows().await;
+        let state = &rows.last().expect("an audit row").after_state;
+        assert_eq!(state["tenant_id"], own.as_str());
+        assert_eq!(
+            state["moved_from_tenant_id"],
+            vault.team.tenant_id.as_str()
+        );
     }
 
     /// The answer says where the server is, so that a client need not infer

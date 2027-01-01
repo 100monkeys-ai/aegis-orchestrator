@@ -24,8 +24,8 @@ use aegis_orchestrator_core::application::vault_delete_outbox::{
 use aegis_orchestrator_core::domain::app_connection::AppSettings;
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialMetadata, CredentialProvider,
-    CredentialScope, CredentialStatus, CredentialType, GrantTarget, MoveAnswer, MoveRight,
-    UserCredentialBinding,
+    CredentialScope, CredentialStatus, CredentialType, GrantTarget, MoveAnswer, MoveRight, Named,
+    NamedBy, UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::own_mcp::{
     duplicate_name_refusal, OwnMcpRefusal, OwnServerName,
@@ -878,6 +878,126 @@ async fn a_value_that_no_row_names_is_owed_a_delete() {
         .await
         .unwrap());
     assert_eq!(db.owed().await, owed);
+    db.remove().await;
+}
+
+/// What names a connection in its workspace: its owner's profiles and
+/// schedules that can still run, and the workspace's repositories.
+#[tokio::test]
+async fn what_names_a_connection_is_found_in_its_workspace() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let named = a_teams_server(&repo).await;
+    let other = a_teams_server(&repo).await;
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut profiles = Vec::new();
+    for (name, sub, tenant, binding, deleted) in [
+        ("Research", "sub-1", TEAM_TENANT, &named, false),
+        ("Gone", "sub-1", TEAM_TENANT, &named, true),
+        ("Other key", "sub-1", TEAM_TENANT, &other, false),
+        ("Somebody's", "sub-2", TEAM_TENANT, &named, false),
+        ("Elsewhere", "sub-1", PERSON, &named, false),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO profiles (id, tenant_id, user_sub, name, deleted_at) \
+             VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END)",
+        )
+        .bind(id)
+        .bind(tenant)
+        .bind(sub)
+        .bind(name)
+        .bind(deleted)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO profile_bindings (profile_id, binding_id, position) VALUES ($1, $2, 0)",
+        )
+        .bind(id)
+        .bind(binding.id.0)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        profiles.push(id);
+    }
+
+    let mut schedules = Vec::new();
+    for (name, state, binding) in [
+        ("Every morning", "paused", &named),
+        ("Done", "completed", &named),
+        ("Other", "active", &other),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO schedules (id, tenant_id, owner_sub, owner_realm, owner_kind, name, \
+             target_kind, target, contexts, run_at, state, temporal_schedule_id, created_at, \
+             updated_at) VALUES ($1, $2, 'sub-1', 'zaru-consumer', 'consumer_user', $3, 'agent', \
+             'a', $4, now(), $5, 't', now(), now())",
+        )
+        .bind(id)
+        .bind(TEAM_TENANT)
+        .bind(name)
+        .bind(serde_json::json!({ "acme": binding.id.0, "github": null }))
+        .bind(state)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        schedules.push(id);
+    }
+
+    let volume = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO volumes (id, name, tenant_id, storage_class, backend, size_limit_bytes, \
+         status, ownership) VALUES ($1, 'clone', $2, '{}', '{}', 1000, '\"Available\"', '{}')",
+    )
+    .bind(volume)
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut repositories = Vec::new();
+    for (label, binding) in [("site", &named), ("docs", &other)] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO git_repo_bindings (id, tenant_id, credential_binding_id, repo_url, \
+             git_ref_type, git_ref_value, volume_id, label) \
+             VALUES ($1, $2, $3, 'https://git.example.test/r', 'branch', 'main', $4, $5)",
+        )
+        .bind(id)
+        .bind(TEAM_TENANT)
+        .bind(binding.id.0)
+        .bind(volume)
+        .bind(label)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        repositories.push(id);
+    }
+
+    let found = repo.named_by(&named).await.unwrap();
+    let thing = |id: Uuid, name: &str| Named {
+        id,
+        name: name.to_string(),
+    };
+    assert_eq!(
+        found,
+        NamedBy {
+            profiles: vec![thing(profiles[0], "Research")],
+            repositories: vec![thing(repositories[0], "site")],
+            schedules: vec![thing(schedules[0], "Every morning")],
+        }
+    );
     db.remove().await;
 }
 

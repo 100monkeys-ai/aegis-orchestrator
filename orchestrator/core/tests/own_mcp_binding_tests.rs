@@ -5,13 +5,14 @@
 //! another person does not receive the binding or its secret.
 
 use aegis_orchestrator_core::application::credential_service::{
-    CredentialActor, CredentialManagementService, OAuthProviderRegistry,
+    CredentialActor, CredentialError, CredentialManagementService, OAuthProviderRegistry,
     StandardCredentialManagementService, StoreOwnMcpServer, ToolCredentialSource,
     UpdateOwnMcpServer,
 };
 use aegis_orchestrator_core::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialProvider,
-    CredentialScope, MoveAnswer, MoveRight, OAuthPendingState, UserCredentialBinding,
+    CredentialScope, MoveAnswer, MoveRight, Named, NamedBy, OAuthPendingState,
+    UserCredentialBinding,
 };
 use aegis_orchestrator_core::domain::own_mcp::{
     duplicate_name_refusal, own_family, short_id, short_id_clash_refusal, CredentialTemplate,
@@ -57,6 +58,8 @@ struct Moves {
     before_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What happens elsewhere just after the next change was stored.
     after_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What names any binding.
+    named: Mutex<NamedBy>,
 }
 
 impl Moves {
@@ -236,6 +239,9 @@ impl CredentialBindingRepository for Bindings {
         owed.retain(|path| path != moved.secret_path.path());
         owed.push(from.secret_path.path().to_string());
         Ok(MoveAnswer::Moved)
+    }
+    async fn named_by(&self, _: &UserCredentialBinding) -> anyhow::Result<NamedBy> {
+        Ok(self.1.named.lock().unwrap().clone())
     }
     async fn any_team_suspended(&self, teams: &[uuid::Uuid]) -> anyhow::Result<bool> {
         Ok(self.1.suspends(teams))
@@ -2536,4 +2542,184 @@ async fn a_stored_server_past_the_size_is_named_kept_and_mended_by_an_edit() {
             .sentence(),
         format!("The server 'Notes' ({acme}) was not called: The template's headers and query parameters are, with the address, longer than 32768 bytes, the most that is sent; take out the ones the server does not need, or use a shorter secret. Change it on the server's page in the Vault.")
     );
+}
+
+// A connection that is a person's alone and lies in a team's workspace is
+// moved to their own by their own act (Zaru ADR-0085 S9).
+
+/// Alice's own server, kept for herself alone in the team's workspace.
+async fn hers_in_the_team(vault: &Vault, team: TeamId) -> UserCredentialBinding {
+    vault
+        .service
+        .store_own_mcp_server(personal_in(&team_tenant(team), "acme"))
+        .await
+        .expect("a member keeps a server for herself in the team")
+}
+
+fn credential_error(e: &anyhow::Error) -> &CredentialError {
+    e.downcast_ref()
+        .unwrap_or_else(|| panic!("not a refusal of the vault: {e}"))
+}
+
+#[tokio::test]
+async fn a_person_moves_what_is_theirs_alone_from_a_team_to_their_own_workspace() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = hers_in_the_team(&vault, team).await;
+    let value = stored_value(&vault, stored.id).await;
+
+    let moved = vault
+        .service
+        .move_to_own_workspace(&person_in(ALICE, team_tenant(team)), &stored.id, &[])
+        .await
+        .expect("its owner moves it");
+
+    assert_eq!(moved.moved_from, team_tenant(team));
+    assert_eq!(moved.binding.id, stored.id);
+    assert_eq!(moved.binding.tenant_id, tenant_of(ALICE));
+    assert_eq!(moved.binding.scope, CredentialScope::Personal);
+    assert_eq!(moved.binding.provider, stored.provider);
+    assert_eq!(
+        listed(&vault, &tenant_of(ALICE), ALICE).await,
+        vec![stored.id]
+    );
+    assert!(listed(&vault, &team_tenant(team), ALICE).await.is_empty());
+    assert_eq!(stored_value(&vault, stored.id).await, value);
+    assert_eq!(
+        *vault.bindings.1.owed.lock().unwrap(),
+        vec![stored.secret_path.path().to_string()],
+        "the old secret alone is owed a delete"
+    );
+}
+
+/// Nobody else moves it, whatever they administer, and an operator does not
+/// either: each is answered as for an id that does not exist.
+#[tokio::test]
+async fn nobody_but_its_owner_moves_a_connection_out_of_the_team() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = hers_in_the_team(&vault, team).await;
+    for actor in [
+        person_in(CAROL, team_tenant(team)),
+        person_in(BOB, team_tenant(team)),
+        CredentialActor::Operator { may_write: true },
+    ] {
+        let refused = vault
+            .service
+            .move_to_own_workspace(&actor, &stored.id, &[])
+            .await
+            .expect_err("somebody else moved it");
+        assert!(
+            refused.to_string().contains("not found"),
+            "{actor:?}: {refused}"
+        );
+        assert!(vault.service.named_by(&actor, &stored.id).await.is_err());
+    }
+    assert_eq!(
+        listed(&vault, &team_tenant(team), ALICE).await,
+        vec![stored.id]
+    );
+}
+
+/// What a team shares, and what is in the person's own workspace already, is
+/// not moved by this.
+#[tokio::test]
+async fn only_what_is_the_persons_alone_in_a_team_is_moved() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let shared = stored_for_the_team(&vault, team).await;
+    let own = vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("stored");
+    for (id, tenant) in [(shared.id, team_tenant(team)), (own.id, tenant_of(ALICE))] {
+        let refused = vault
+            .service
+            .move_to_own_workspace(&person_in(ALICE, tenant.clone()), &id, &[])
+            .await
+            .expect_err("it was moved");
+        assert!(
+            matches!(credential_error(&refused), CredentialError::NotMovable),
+            "{refused}"
+        );
+        let kept = vault.bindings.find_by_id(&id).await.unwrap().expect("kept");
+        assert_eq!(kept.tenant_id, tenant);
+    }
+    assert!(vault.bindings.1.owed.lock().unwrap().is_empty());
+}
+
+/// The person is told first what names it: a move that was not told of all
+/// of it is refused with the list, and nothing is written.
+#[tokio::test]
+async fn a_move_is_refused_while_something_untold_names_the_connection() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = hers_in_the_team(&vault, team).await;
+    let person = person_in(ALICE, team_tenant(team));
+    let thing = |name: &str| Named {
+        id: uuid::Uuid::new_v4(),
+        name: name.to_string(),
+    };
+    let named = NamedBy {
+        profiles: vec![thing("Research")],
+        repositories: vec![thing("site")],
+        schedules: vec![thing("Every morning")],
+    };
+    *vault.bindings.1.named.lock().unwrap() = named.clone();
+    let all = vec![
+        named.profiles[0].id,
+        named.repositories[0].id,
+        named.schedules[0].id,
+    ];
+
+    assert_eq!(
+        vault.service.named_by(&person, &stored.id).await.unwrap(),
+        named
+    );
+    for told in [&all[..0], &all[..2]] {
+        let refused = vault
+            .service
+            .move_to_own_workspace(&person, &stored.id, told)
+            .await
+            .expect_err("moved without a word of what names it");
+        assert!(
+            matches!(credential_error(&refused), CredentialError::NamedByMore(more) if *more == named),
+            "{refused}"
+        );
+    }
+    assert!(vault.bindings.1.owed.lock().unwrap().is_empty());
+
+    vault
+        .service
+        .move_to_own_workspace(&person, &stored.id, &all)
+        .await
+        .expect("told of all of it");
+}
+
+#[tokio::test]
+async fn a_server_whose_name_is_taken_in_the_own_workspace_is_not_moved() {
+    let team = TeamId::new();
+    let vault = team_vault(team);
+    let stored = hers_in_the_team(&vault, team).await;
+    vault
+        .service
+        .store_own_mcp_server(personal(ALICE, "acme", Some("sekret")))
+        .await
+        .expect("the same name in another workspace");
+
+    let refused = vault
+        .service
+        .move_to_own_workspace(&person_in(ALICE, team_tenant(team)), &stored.id, &[])
+        .await
+        .expect_err("two servers of one name");
+
+    assert_eq!(
+        refused
+            .downcast_ref::<OwnMcpRefusal>()
+            .expect("the refusal is one a person reads")
+            .sentence(),
+        duplicate_name_refusal("acme", "Notes")
+    );
+    assert!(vault.bindings.1.owed.lock().unwrap().is_empty());
 }

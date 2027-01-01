@@ -29,8 +29,8 @@ use crate::domain::agent::AgentId;
 use crate::domain::credential::{
     BindingReach, CalendarSettings, CredentialBindingId, CredentialBindingRepository,
     CredentialGrantId, CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus,
-    CredentialType, GrantTarget, MailboxSettings, MoveAnswer, MoveRight, OAuthPendingState,
-    ReachKind, UserCredentialBinding,
+    CredentialType, GrantTarget, MailboxSettings, MoveAnswer, MoveRight, NamedBy,
+    OAuthPendingState, ReachKind, UserCredentialBinding,
 };
 use crate::domain::events::CredentialEvent;
 use crate::domain::execution_token::ExecutionToken;
@@ -456,6 +456,15 @@ pub enum CredentialError {
     /// change of it. The row keeps what it holds.
     #[error("{}", crate::domain::own_mcp::CHANGED_MEANWHILE)]
     ChangedMeanwhile,
+    /// A move to the person's own workspace of something else than a
+    /// connection that is theirs alone and lies in a team's (Zaru ADR-0085
+    /// S9). Nothing was changed.
+    #[error("Only a connection that you keep for yourself in a team's workspace can be moved to your own.")]
+    NotMovable,
+    /// A move of a connection that more names than its person was told of.
+    /// Nothing was changed.
+    #[error("More uses this connection than you were shown. Look at what stops working before you move it.")]
+    NamedByMore(NamedBy),
     /// A connection's new App key was written, and the App and the
     /// installation it is for could not be stored with it.
     #[error("The new key is in the vault, but the App and the installation it is for could not be stored with it. Look at the connection, then replace its key again.")]
@@ -796,6 +805,15 @@ pub enum CredentialActor {
     Operator { may_write: bool },
 }
 
+/// The answer of [`CredentialManagementService::move_to_own_workspace`].
+#[derive(Debug)]
+pub struct MovedToOwn {
+    /// The binding as it is stored now.
+    pub binding: UserCredentialBinding,
+    /// The team's tenant it was in.
+    pub moved_from: TenantId,
+}
+
 /// The answer of [`CredentialManagementService::owner_key_value`] (AEGIS
 /// ADR-150 V3).
 pub enum OwnerKeyValue {
@@ -1030,6 +1048,29 @@ pub trait CredentialManagementService: Send + Sync {
         binding_id: &CredentialBindingId,
         label: &str,
     ) -> anyhow::Result<UserCredentialBinding>;
+
+    /// What names the connection `binding_id`, which `actor` keeps for
+    /// themselves alone in a team's workspace, and would stop working if
+    /// they moved it out. Refused as [`Self::move_to_own_workspace`] is.
+    async fn named_by(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<NamedBy>;
+
+    /// Move the connection `binding_id`, of any type, which `actor` keeps for
+    /// themselves alone in a team's workspace, to their own workspace, under
+    /// its id and with its secret (Zaru ADR-0085 S9). Nobody else moves it,
+    /// an operator included: they are answered as for an id that does not
+    /// exist. `told` are the ids of what the person was told names it; when
+    /// more does, that is [`CredentialError::NamedByMore`]. It is held to
+    /// the person's own tier first. A refusal changes nothing.
+    async fn move_to_own_workspace(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        told: &[uuid::Uuid],
+    ) -> anyhow::Result<MovedToOwn>;
 
     /// The OAuth providers this node's registry serves, by name and display
     /// name, never a client id or secret (AEGIS ADR-125, Update of
@@ -2323,15 +2364,74 @@ impl StandardCredentialManagementService {
         if let Some(scope) = refreshed.scope {
             stored.insert("scope".to_string(), SensitiveString::new(scope));
         }
-        self.secrets
-            .write_secret(&mount, binding.secret_path.path(), stored, ctx)
-            .await?;
+        self.store_refreshed(&binding, stored, ctx).await?;
         tracing::info!(
             binding_id = %binding_id,
             provider = %binding.provider,
             "OAuth access token refreshed and stored"
         );
         Ok(refreshed.access_token)
+    }
+
+    /// Write the refreshed tokens `stored` where the row of `read` names its
+    /// secret, and change the row's `updated_at` after it. The provider may
+    /// have ended the former tokens, so a move that copied those must not
+    /// stand: it changes the row only as it read it, and gives up. A move
+    /// that stood first is seen here, and the tokens are written again at
+    /// the path it gave the binding.
+    ///
+    /// Only a token that could not be written is an error. A row that could
+    /// not be read or changed is logged: the token is good all the same.
+    async fn store_refreshed(
+        &self,
+        read: &UserCredentialBinding,
+        stored: HashMap<String, SensitiveString>,
+        ctx: &AccessContext,
+    ) -> anyhow::Result<()> {
+        let mut written = read.clone();
+        self.secrets
+            .write_secret(
+                &written.secret_path.effective_mount(),
+                written.secret_path.path(),
+                stored.clone(),
+                ctx,
+            )
+            .await?;
+        for _ in 0..REFRESHED_ROW_TRIES {
+            let mut row = match self.repo.find_by_id(&read.id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    // Deleted meanwhile, so nothing names the tokens.
+                    self.owe_if_unnamed(&written).await;
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn_refresh_unmarked(&read.id, &e);
+                    return Ok(());
+                }
+            };
+            let (at, was) = (&row.secret_path, &written.secret_path);
+            if at.effective_mount() != was.effective_mount() || at.path() != was.path() {
+                self.secrets
+                    .write_secret(&at.effective_mount(), at.path(), stored.clone(), ctx)
+                    .await?;
+                self.owe_if_unnamed(&written).await;
+                written = row.clone();
+            }
+            let as_read = row.updated_at;
+            row.updated_at = later_than(as_read);
+            match self.repo.update(&row, as_read, &NO_TEAMS).await {
+                Ok(MoveAnswer::Moved) => return Ok(()),
+                // Changed meanwhile, perhaps by a move: looked at again.
+                Ok(MoveAnswer::Changed | MoveAnswer::RightEnded) => {}
+                Err(e) => {
+                    warn_refresh_unmarked(&read.id, &e);
+                    return Ok(());
+                }
+            }
+        }
+        warn_refresh_unmarked(&read.id, &CredentialError::ChangedMeanwhile.into());
+        Ok(())
     }
 
     /// The binding `id` when it is the acting person's own active one for
@@ -2731,6 +2831,24 @@ const UNUSED_SECRET_KEPT_MINUTES: i64 = 10;
 /// When the delete of a secret that is prepared now falls due.
 fn unused_secret_due() -> chrono::DateTime<Utc> {
     Utc::now() + chrono::Duration::minutes(UNUSED_SECRET_KEPT_MINUTES)
+}
+
+/// How often a refresh looks again at a row that is changed under it.
+const REFRESHED_ROW_TRIES: usize = 5;
+
+/// A refreshed token was written and its row could not be changed after it.
+fn warn_refresh_unmarked(id: &CredentialBindingId, error: &anyhow::Error) {
+    tracing::warn!(
+        binding_id = %id,
+        error = %error,
+        "an OAuth token was refreshed and its binding's row could not be marked; a move under way may keep the former token"
+    );
+}
+
+/// The time of a change to a row last changed at `last`: now, and always
+/// later than that.
+fn later_than(last: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    Utc::now().max(last + chrono::Duration::milliseconds(1))
 }
 
 /// The right of a change that rests on no team's rows.
@@ -4091,6 +4209,36 @@ impl StandardCredentialManagementService {
         } else {
             Err(not_found())
         }
+    }
+
+    /// The binding `binding_id` when it is `actor`'s alone and lies in a
+    /// team's workspace, where they act: the one a person may move to their
+    /// own (Zaru ADR-0085 S9). An operator is answered as for an id that
+    /// does not exist.
+    async fn own_in_a_team(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<UserCredentialBinding> {
+        let CredentialActor::User { user_id, .. } = actor else {
+            return Err(anyhow!("Credential binding not found: {}", binding_id));
+        };
+        let binding = self
+            .load_for(actor, binding_id, BindingAccess::Manage)
+            .await?;
+        // A sign-in that was begun and not completed holds no secret yet.
+        let connected = matches!(
+            binding.status,
+            CredentialStatus::Active | CredentialStatus::Expired
+        );
+        if &binding.owner_user_id != user_id
+            || binding.scope != CredentialScope::Personal
+            || !binding.tenant_id.is_team()
+            || !connected
+        {
+            return Err(CredentialError::NotMovable.into());
+        }
+        Ok(binding)
     }
 
     /// RFC 6749 §4.1.3 + RFC 7636 authorization-code-for-token exchange.
@@ -5757,6 +5905,61 @@ impl CredentialManagementService for StandardCredentialManagementService {
         Ok(binding)
     }
 
+    async fn named_by(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+    ) -> anyhow::Result<NamedBy> {
+        let binding = self.own_in_a_team(actor, binding_id).await?;
+        self.repo.named_by(&binding).await
+    }
+
+    async fn move_to_own_workspace(
+        &self,
+        actor: &CredentialActor,
+        binding_id: &CredentialBindingId,
+        told: &[uuid::Uuid],
+    ) -> anyhow::Result<MovedToOwn> {
+        let from = self.own_in_a_team(actor, binding_id).await?;
+        let owner = &from.owner_user_id;
+        let own = tenant_of_scope(&from.scope, owner, &from.tenant_id)?;
+        // What a new connection there is held to.
+        self.require_may_bind(&from.provider, &own)?;
+        let connection_to =
+            (from.credential_type == CredentialType::OAuth2).then_some(&from.provider);
+        self.hold_to_tier(owner, &own, connection_to).await?;
+        let name = if self.is_own_server(&from) {
+            let wanted = self.own_server_name(
+                &crate::domain::own_mcp::binding_own_name(&from),
+                &from.scope,
+                owner,
+                &own,
+                Some(from.id),
+            );
+            self.own_family_for(&wanted).await?;
+            Some(wanted)
+        } else {
+            None
+        };
+        let named = self.repo.named_by(&from).await?;
+        if named.holds_more_than(told) {
+            return Err(CredentialError::NamedByMore(named).into());
+        }
+
+        let mut moved = from.clone();
+        moved.tenant_id = own;
+        moved.updated_at = later_than(from.updated_at);
+        let right = MoveRight { name, ..NO_TEAMS };
+        let binding = self
+            .move_to_tenant(&from, moved, &right)
+            .await?
+            .ok_or(CredentialError::ChangedMeanwhile)?;
+        Ok(MovedToOwn {
+            binding,
+            moved_from: from.tenant_id,
+        })
+    }
+
     async fn revoke_binding(
         &self,
         actor: &CredentialActor,
@@ -5925,7 +6128,12 @@ impl CredentialManagementService for StandardCredentialManagementService {
             .into());
         }
         let token = if binding.credential_type == CredentialType::OAuth2 {
-            self.access_token_for(binding_id).await?
+            let token = self.access_token_for(binding_id).await?;
+            // A refreshed token changed the row.
+            binding = self
+                .load_for(actor, binding_id, BindingAccess::Manage)
+                .await?;
+            token
         } else {
             let stored = self
                 .secrets
@@ -6733,6 +6941,38 @@ mod tier_limit_tests {
         let kept = kept.iter().find(|b| b.id == shared.id).expect("kept");
         assert_eq!(kept.tenant_id, team_tenant);
         assert_eq!(kept.scope, shared.scope);
+    }
+
+    /// Moved to its person's own workspace, a credential counts against
+    /// their plan; past it nothing is moved (aegis-architecture ITEM-596).
+    #[tokio::test]
+    async fn a_free_persons_fourth_credential_is_not_moved_in_from_a_team() {
+        let bindings = Arc::new(Bindings::default());
+        let service = free_person_at_the_cap(bindings.clone()).await;
+        let team_tenant = TenantId::new(format!("t-{TEAM}")).expect("a team's tenant");
+        let theirs = {
+            let mut all = bindings.0.lock().unwrap();
+            let mut key = all[0].clone();
+            key.id = CredentialBindingId::new();
+            key.tenant_id = team_tenant.clone();
+            all.push(key.clone());
+            key
+        };
+        let refused = service
+            .move_to_own_workspace(
+                &CredentialActor::User {
+                    user_id: PERSON.to_string(),
+                    tenant_id: team_tenant.clone(),
+                },
+                &theirs.id,
+                &[],
+            )
+            .await
+            .expect_err("a fourth credential on Free was moved in");
+        assert!(is_tier_limit(&refused), "not the tier refusal: {refused}");
+        let kept = bindings.0.lock().unwrap();
+        let kept = kept.iter().find(|b| b.id == theirs.id).expect("kept");
+        assert_eq!(kept.tenant_id, team_tenant);
     }
 
     #[tokio::test]

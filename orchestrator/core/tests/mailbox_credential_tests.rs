@@ -817,6 +817,73 @@ async fn access_token_for_refreshes_when_expiry_is_inside_sixty_seconds() {
     refresh.assert_async().await;
 }
 
+/// A move copies the secret and then changes the row as it was read, so a
+/// refresh makes the row another: the move under way gives up, and does not
+/// keep the token that the provider has just replaced.
+#[tokio::test]
+async fn a_refreshed_token_is_a_change_of_its_binding() {
+    let mut server = mockito::Server::new_async().await;
+    let (h, id) = connected_google_mailbox(&mut server, 30).await;
+    let _refresh = server
+        .mock("POST", "/token")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"access_token":"ya29.second-access-token","token_type":"Bearer","expires_in":3599}"#)
+        .create_async()
+        .await;
+    let before = h.repo.find_by_id(&id).await.unwrap().unwrap().updated_at;
+    h.service.access_token_for(&id).await.expect("refreshed");
+    let after = h.repo.find_by_id(&id).await.unwrap().unwrap().updated_at;
+    assert!(after > before, "{after} is not after {before}");
+}
+
+/// The binding is moved while the provider answers the refresh: the new
+/// tokens are kept where the binding is now.
+#[tokio::test]
+async fn a_token_refreshed_during_a_move_is_kept_where_the_binding_went() {
+    let mut server = mockito::Server::new_async().await;
+    let (h, id) = connected_google_mailbox(&mut server, 30).await;
+    let repo = h.repo.clone();
+    let _refresh = server
+        .mock("POST", "/token")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |_| {
+            let mut rows = repo.bindings.try_write().expect("nobody else writes");
+            let row = rows.get_mut(&id).expect("the connected binding");
+            row.tenant_id = TenantId::for_consumer_user("elsewhere").unwrap();
+            row.secret_path = aegis_orchestrator_core::domain::secrets::SecretPath::for_tenant(
+                row.tenant_id.clone(),
+                "kv",
+                format!("users/elsewhere/credentials/{}", id.0),
+            );
+            row.updated_at += chrono::Duration::seconds(1);
+            br#"{"access_token":"ya29.second-access-token","token_type":"Bearer","expires_in":3599,"refresh_token":"1//second-refresh-token"}"#
+                .to_vec()
+        })
+        .create_async()
+        .await;
+
+    let token = h.service.access_token_for(&id).await.expect("refreshed");
+    assert_eq!(token.expose(), "ya29.second-access-token");
+
+    let row = h.repo.find_by_id(&id).await.unwrap().unwrap();
+    assert!(row.secret_path.path().starts_with("users/elsewhere/"));
+    let stored = h
+        .secrets
+        .read_secret(
+            &row.secret_path.effective_mount(),
+            row.secret_path.path(),
+            &AccessContext::system("test"),
+        )
+        .await
+        .expect("the new tokens lie where the binding is");
+    assert_eq!(
+        stored.get("refresh_token").map(|s| s.expose()),
+        Some("1//second-refresh-token")
+    );
+}
+
 #[tokio::test]
 async fn invalid_grant_on_refresh_sets_the_binding_expired_and_publishes_the_event() {
     let mut server = mockito::Server::new_async().await;

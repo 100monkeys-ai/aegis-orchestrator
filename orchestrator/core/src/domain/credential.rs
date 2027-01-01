@@ -538,6 +538,35 @@ pub struct MoveRight {
     pub name: Option<OwnServerName>,
 }
 
+/// Something that names a binding, by its id and the name its person knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Named {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// What names a binding in the workspace it is in, and stops working with it
+/// once the binding is somewhere else.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NamedBy {
+    /// Its owner's profiles.
+    pub profiles: Vec<Named>,
+    /// The workspace's repositories that are cloned with it.
+    pub repositories: Vec<Named>,
+    /// Its owner's schedules that are not completed.
+    pub schedules: Vec<Named>,
+}
+
+impl NamedBy {
+    /// Whether `told` leaves out any of them.
+    pub fn holds_more_than(&self, told: &[Uuid]) -> bool {
+        [&self.profiles, &self.repositories, &self.schedules]
+            .into_iter()
+            .flatten()
+            .any(|named| !told.contains(&named.id))
+    }
+}
+
 /// The answer of [`CredentialBindingRepository::move_binding`] and of
 /// [`CredentialBindingRepository::update`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,6 +774,14 @@ pub trait CredentialBindingRepository: Send + Sync {
         _right: &MoveRight,
     ) -> anyhow::Result<MoveAnswer> {
         anyhow::bail!("this repository moves no credential binding")
+    }
+
+    /// What names `binding` in the workspace it is in.
+    ///
+    /// The default refuses: a repository that cannot look must not answer
+    /// that nothing does.
+    async fn named_by(&self, _binding: &UserCredentialBinding) -> anyhow::Result<NamedBy> {
+        anyhow::bail!("this repository does not know what names a credential binding")
     }
 
     /// Whether any of `teams` is suspended. The default is none, for an

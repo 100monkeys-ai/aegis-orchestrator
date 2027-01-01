@@ -22,7 +22,7 @@
 use crate::domain::credential::{
     CredentialBindingId, CredentialBindingRepository, CredentialGrant, CredentialGrantId,
     CredentialMetadata, CredentialProvider, CredentialScope, CredentialStatus, CredentialType,
-    GrantTarget, MoveAnswer, MoveRight, OAuthPendingState, UserCredentialBinding,
+    GrantTarget, MoveAnswer, MoveRight, Named, NamedBy, OAuthPendingState, UserCredentialBinding,
 };
 use crate::domain::own_mcp::OwnServerName;
 use crate::domain::secrets::SecretPath;
@@ -1145,6 +1145,63 @@ impl CredentialBindingRepository for PostgresCredentialBindingRepository {
         .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(MoveAnswer::Moved)
+    }
+
+    async fn named_by(&self, binding: &UserCredentialBinding) -> anyhow::Result<NamedBy> {
+        let id = binding.id;
+        let failed = |e: sqlx::Error| {
+            anyhow::anyhow!("Failed to read what names credential binding {id}: {e}")
+        };
+        let named = |rows: Vec<(Uuid, String)>| -> Vec<Named> {
+            rows.into_iter()
+                .map(|(id, name)| Named { id, name })
+                .collect()
+        };
+        let tenant = binding.tenant_id.as_str();
+        let profiles = sqlx::query_as(
+            "SELECT p.id, p.name FROM profiles p \
+             JOIN profile_bindings b ON b.profile_id = p.id \
+             WHERE p.tenant_id = $1 AND p.user_sub = $2 AND b.binding_id = $3 \
+             AND p.deleted_at IS NULL ORDER BY p.name, p.id",
+        )
+        .bind(tenant)
+        .bind(&binding.owner_user_id)
+        .bind(id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        let repositories = sqlx::query_as(
+            "SELECT id, label FROM git_repo_bindings \
+             WHERE tenant_id = $1 AND credential_binding_id = $2 AND status <> 'Deleted' \
+             ORDER BY label, id",
+        )
+        .bind(tenant)
+        .bind(id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        // `contexts` maps a server to the binding chosen for it, or to null.
+        let schedules = sqlx::query_as(
+            "SELECT s.id, s.name FROM schedules s \
+             WHERE s.tenant_id = $1 AND s.owner_sub = $2 AND s.deleted_at IS NULL \
+             AND s.state <> 'completed' AND EXISTS ( \
+                 SELECT 1 FROM jsonb_each_text( \
+                     CASE WHEN jsonb_typeof(s.contexts) = 'object' \
+                          THEN s.contexts ELSE '{}'::jsonb END) AS chosen \
+                 WHERE lower(chosen.value) = $3) \
+             ORDER BY s.name, s.id",
+        )
+        .bind(tenant)
+        .bind(&binding.owner_user_id)
+        .bind(id.0.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(NamedBy {
+            profiles: named(profiles),
+            repositories: named(repositories),
+            schedules: named(schedules),
+        })
     }
 
     async fn any_team_suspended(&self, teams: &[Uuid]) -> anyhow::Result<bool> {

@@ -166,6 +166,18 @@ fn routes(id: &str) -> Vec<(Method, String, Option<Value>, &'static str)> {
             "credential:rotate",
         ),
         (
+            Method::GET,
+            format!("{by_id}/named-by"),
+            None,
+            "credential:read",
+        ),
+        (
+            Method::POST,
+            format!("{by_id}/move-to-own"),
+            Some(json!({})),
+            "credential:rotate",
+        ),
+        (
             Method::POST,
             format!("{by_id}/rotate"),
             Some(json!({})),
