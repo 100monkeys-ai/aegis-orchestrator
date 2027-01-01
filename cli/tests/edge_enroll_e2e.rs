@@ -672,14 +672,30 @@ fn make_builds_jwt(cep: &str) -> String {
 /// runtime directory at `home`.
 #[cfg(unix)]
 async fn enroll_command(token: &str, home: &Path, extra: &[&str]) -> std::process::Output {
+    enroll_command_in(token, home, Some(home), extra).await
+}
+
+/// [`enroll_command`] with the user's runtime directory at `runtime_dir`, or
+/// with none, as where there is no login session.
+#[cfg(unix)]
+async fn enroll_command_in(
+    token: &str,
+    home: &Path,
+    runtime_dir: Option<&Path>,
+    extra: &[&str],
+) -> std::process::Output {
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_aegis"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_aegis"));
+    match runtime_dir {
+        Some(dir) => command.env("XDG_RUNTIME_DIR", dir),
+        None => command.env_remove("XDG_RUNTIME_DIR"),
+    };
+    let mut child = command
         .args(["edge", "enroll", "--no-service", "--non-interactive"])
         .args(extra)
         .arg("--state-dir")
         .arg(home.join("state"))
         .env("HOME", home)
-        .env("XDG_RUNTIME_DIR", home)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -697,10 +713,18 @@ async fn enroll_command(token: &str, home: &Path, extra: &[&str]) -> std::proces
 /// Answer on `socket` as a rootless engine does when it is asked what it is.
 #[cfg(unix)]
 fn serve_rootless_engine(socket: &Path) {
+    serve_engine(
+        socket,
+        r#"{"SecurityOptions":["name=rootless"],"Version":"28.0.0"}"#,
+    );
+}
+
+/// Answer `body` on `socket` to whatever an engine is asked there.
+#[cfg(unix)]
+fn serve_engine(socket: &Path, body: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = tokio::net::UnixListener::bind(socket).expect("bind the engine's socket");
-    let body = r#"{"SecurityOptions":["name=rootless"],"Version":"28.0.0"}"#;
     let answer = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -791,6 +815,49 @@ async fn a_token_for_builds_is_not_used_where_no_rootless_engine_answers() {
     assert!(stderr.contains("rootless"), "{stderr}");
     assert!(!stderr.contains(&token), "the refusal repeats the token");
     assert_eq!(stub.snapshot().attest_calls, 0);
+    assert!(!home.path().join("state").exists());
+}
+
+/// Who enrolls a machine for builds is told which engines were asked and what
+/// keeps each from it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_machine_for_builds_is_told_of_each_engine_why() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let podman = home.path().join("podman/podman.sock");
+    let docker = home.path().join("docker.sock");
+    serve_engine(
+        &docker,
+        r#"{"SecurityOptions":["name=rootless"],"Version":"27.5.1"}"#,
+    );
+
+    let out = enroll_command(&make_builds_jwt("http://127.0.0.1:1"), home.path(), &[]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    let said_of = |socket: &Path| {
+        let socket = socket.display().to_string();
+        let line = stderr.lines().find(|line| line.contains(&socket));
+        line.unwrap_or_else(|| panic!("{socket} is not named: {stderr}"))
+    };
+    assert!(said_of(&podman).contains("no socket"), "{stderr}");
+    assert!(said_of(&docker).contains("27.5.1"), "{stderr}");
+}
+
+/// Without a login session there is no runtime directory to look for an
+/// engine in. Starting Podman's socket would not help there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_for_builds_without_a_login_session_is_told_so() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let token = make_builds_jwt("http://127.0.0.1:1");
+
+    let out = enroll_command_in(&token, home.path(), None, &[]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
+    assert!(stderr.contains("systemd=true"), "{stderr}");
     assert!(!home.path().join("state").exists());
 }
 

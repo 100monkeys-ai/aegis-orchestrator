@@ -321,14 +321,25 @@ fn configured_engine_socket(state_dir: &Path) -> Option<String> {
 /// A machine that runs builds is enrolled only where its daemon will find a
 /// rootless container engine to run them in.
 async fn require_rootless_engine(configured: Option<&str>) -> Result<()> {
-    if super::daemon::rootless_engine(configured).await.is_some() {
+    let Err(refused) = super::daemon::rootless_engine(configured).await else {
         return Ok(());
+    };
+    const NOT_ENROLLED: &str = "This token is for a machine that runs builds, and no rootless \
+         container engine answers here, so this machine was not enrolled and the token was not used.";
+    if refused.is_empty() {
+        anyhow::bail!(
+            "{NOT_ENROLLED} `XDG_RUNTIME_DIR` is not set, so this shell is no login session of \
+             the user whose engine is meant. Sign in as that user, not through `sudo` or `su`. In \
+             WSL, systemd has to run: put `systemd=true` under `[boot]` in /etc/wsl.conf, run \
+             `wsl --shutdown` in Windows and open Linux again. Then run `aegis edge enroll` again \
+             while the token is valid."
+        );
     }
     anyhow::bail!(
-        "This token is for a machine that runs builds, and no rootless container engine answers \
-         here, so this machine was not enrolled and the token was not used. Start rootless Podman \
-         with `systemctl --user enable --now podman.socket`, or rootless Docker 28 or newer, and \
-         run `aegis edge enroll` again while the token is valid."
+        "{NOT_ENROLLED} Asked:\n  {}\nStart rootless Podman with `systemctl --user enable --now \
+         podman.socket`, or rootless Docker 28 or newer, and run `aegis edge enroll` again while \
+         the token is valid.",
+        refused.join("\n  ")
     )
 }
 

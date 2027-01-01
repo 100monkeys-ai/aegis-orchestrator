@@ -158,17 +158,21 @@ pub async fn run(args: DaemonArgs) -> Result<()> {
             config.spec.runtime.container_socket_path.as_deref(),
             std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
         );
-        let engine = working_engine(sockets.clone()).await;
-        match &engine {
-            Some(socket) => info!(%socket, "edge daemon: this host runs containers"),
-            None => warn!(
-                asked = ?sockets,
-                "edge daemon: `cluster.edge.runner` is set, but no rootless container engine \
-                 answers on its socket, so this host is not declared a runner; for Podman, as \
-                 this daemon's user: systemctl --user enable --now podman.socket"
-            ),
+        match working_engine(sockets).await {
+            Ok(socket) => {
+                info!(%socket, "edge daemon: this host runs containers");
+                Some(socket)
+            }
+            Err(refused) => {
+                warn!(
+                    asked = ?refused,
+                    "edge daemon: `cluster.edge.runner` is set, but no rootless container engine \
+                     answers on its socket, so this host is not declared a runner; for Podman, as \
+                     this daemon's user: systemctl --user enable --now podman.socket"
+                );
+                None
+            }
         }
-        engine
     } else {
         None
     };
@@ -423,24 +427,40 @@ fn engine_sockets(configured: Option<&str>, runtime_dir: Option<&str>) -> Vec<St
 }
 
 /// The first of `sockets` an engine answers on that a run's containers may be
-/// given to: a rootless one, and no Docker that is too old.
-async fn working_engine(sockets: Vec<String>) -> Option<String> {
+/// given to: a rootless one, and no Docker that is too old. Where there is
+/// none, each socket with what keeps its engine from it.
+async fn working_engine(sockets: Vec<String>) -> Result<String, Vec<String>> {
+    let mut refused = Vec::new();
     for socket in sockets {
-        let Ok(docker) = connect_container_runtime(Some(&socket)) else {
-            continue;
+        let Some(why) = not_used(&socket).await else {
+            return Ok(socket);
         };
-        match tokio::time::timeout(ENGINE_PROBE, engine_refusal(&docker)).await {
-            Ok(None) => return Some(socket),
-            Ok(Some(why)) => info!(%socket, %why, "edge daemon: this container engine is not used"),
-            Err(_) => info!(%socket, "edge daemon: this container engine does not answer"),
-        }
+        info!(%socket, %why, "edge daemon: this container engine is not used");
+        refused.push(format!("{socket}: {why}"));
     }
-    None
+    Err(refused)
+}
+
+/// Why the engine at `socket` is given no run's containers, or `None` when it
+/// is.
+async fn not_used(socket: &str) -> Option<String> {
+    let path = socket.strip_prefix("unix://").unwrap_or(socket);
+    if !std::path::Path::new(path).exists() {
+        return Some("there is no socket".to_string());
+    }
+    let docker = match connect_container_runtime(Some(socket)) {
+        Ok(docker) => docker,
+        Err(e) => return Some(e.to_string()),
+    };
+    tokio::time::timeout(ENGINE_PROBE, engine_refusal(&docker))
+        .await
+        .unwrap_or_else(|_| Some("the engine does not answer".to_string()))
 }
 
 /// The rootless engine this host's daemon will find: at the `configured`
-/// socket, else among the user's own.
-pub(super) async fn rootless_engine(configured: Option<&str>) -> Option<String> {
+/// socket, else among the user's own. Where there is none, each socket asked
+/// with the reason; nothing was asked where there is no runtime directory.
+pub(super) async fn rootless_engine(configured: Option<&str>) -> Result<String, Vec<String>> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
     working_engine(engine_sockets(configured, runtime_dir.as_deref())).await
 }
@@ -669,9 +689,16 @@ mod tests {
             });
         }
         let mut sockets = vec![at("absent"), at("dead"), at("root"), at("old")];
-        assert_eq!(working_engine(sockets.clone()).await, None);
+        let refused = working_engine(sockets.clone()).await.unwrap_err();
+        assert_eq!(refused.len(), sockets.len(), "{refused:?}");
+        for (socket, why) in sockets.iter().zip(&refused) {
+            assert!(why.starts_with(&format!("{socket}: ")), "{why}");
+        }
+        assert!(refused[0].contains("no socket"), "{refused:?}");
+        assert!(refused[2].contains("root"), "{refused:?}");
+        assert!(refused[3].contains("27.5.1"), "{refused:?}");
         sockets.push(at("live"));
-        assert_eq!(working_engine(sockets).await, Some(at("live")));
+        assert_eq!(working_engine(sockets).await, Ok(at("live")));
     }
 
     /// The configured socket is the only one asked; with none, the user's own

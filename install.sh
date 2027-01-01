@@ -366,8 +366,21 @@ install_aegis_from_release() {
     AEGIS_BIN_PATH="$install_path"
 }
 
+# A shell runs the aegis it finds first. An older one before the one installed
+# here would be run in its place.
+say_which_aegis_runs() {
+    local found
+    found="$(command -v aegis || true)"
+    if [[ -z "$found" ]]; then
+        info "${AEGIS_BIN_PATH%/*} is not in your PATH: add it, or run $AEGIS_BIN_PATH."
+    elif [[ ! "$found" -ef "$AEGIS_BIN_PATH" ]]; then
+        info "Your shell finds another aegis first: $found. Remove it, or run $AEGIS_BIN_PATH by its whole path."
+    fi
+}
+
 # ── Step 3: Install aegis release binary ──────────────────────────────────────
 install_aegis_from_release
+say_which_aegis_runs
 
 if [[ "$AEGIS_CLI_ONLY" == "1" ]]; then
     success "The aegis program is installed. No local stack was started."
