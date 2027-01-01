@@ -1377,6 +1377,23 @@ impl Drop for StepInProgress<'_> {
     }
 }
 
+/// A step's registrations with the gateway, for as long as the call that
+/// runs it: taken away at the call's end, and when the call is dropped before
+/// its end, as its run's end and a caller that goes away drop it (ITEM-566).
+/// A step dropped while its container ran kept them otherwise, and with them
+/// its volumes entered on this node, their leases renewed, until the process
+/// ended.
+struct StepRegistrations<'a> {
+    of: &'a RunContainerStepUseCase,
+    step: ExecutionId,
+}
+
+impl Drop for StepRegistrations<'_> {
+    fn drop(&mut self) {
+        self.of.put_back(self.step);
+    }
+}
+
 impl RunContainerStepUseCase {
     /// The run `run` has ended: completed, failed or cancelled. Each of its
     /// steps in progress here ends as one whose caller went away does, so its
@@ -2234,6 +2251,9 @@ impl RunContainerStepUseCase {
         tried: &mut u32,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let step = start.mounts;
+        // Whatever ends this call takes the step's registrations with it. At
+        // its own end they are put back below, once what it wrote is stored.
+        let _registrations = StepRegistrations { of: self, step };
         let allowed = input.max_attempts;
         let on_edge = match (input.workflow_execution_id, self.networks.get()) {
             (Some(run), Some(networks)) => networks.edge_host(run).is_some(),
@@ -7827,6 +7847,95 @@ spec:
         assert!(runner.runs(ExecutionId(other)), "another run's step was ended");
         assert_eq!(runner.starts(), 2, "the step was tried again");
         others.abort();
+    }
+
+    /// The volume each run owns, kept at `/aegis/volumes/<run>`.
+    struct VolumeOfEachRun(Vec<(uuid::Uuid, VolumeId)>);
+
+    #[async_trait]
+    impl StepVolumes for VolumeOfEachRun {
+        async fn remote_path_of_run_volume(
+            &self,
+            _tenant_id: &crate::domain::tenant::TenantId,
+            run: uuid::Uuid,
+            volume: VolumeId,
+        ) -> anyhow::Result<Option<String>> {
+            let owned = self.0.iter().any(|(of, held)| *of == run && *held == volume);
+            Ok(owned.then(|| format!("/aegis/volumes/{run}")))
+        }
+    }
+
+    /// ITEM-566: a run ends, cancelled say, while this node runs a step of
+    /// it that holds the run's volume, and a second run's step reads its own.
+    /// The ended step's registration goes with it, so nothing of the ended
+    /// run stays held on this node; the second run's step keeps its own, so
+    /// every read of its volume is still answered. A caller that goes away
+    /// leaves none either.
+    #[tokio::test]
+    async fn a_runs_end_takes_its_steps_registrations_and_no_other_runs() {
+        let registry = NfsVolumeRegistry::new();
+        let runner = Arc::new(UntilLetGo::default());
+        let use_case = Arc::new(RunContainerStepUseCase::new(runner.clone()));
+        use_case.set_step_networks(Arc::new(OneNetwork));
+        let (ended, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let ended_volume = VolumeId(uuid::Uuid::new_v4());
+        let other_volume = VolumeId(uuid::Uuid::new_v4());
+        use_case.set_run_volumes(
+            Arc::new(VolumeOfEachRun(vec![(ended, ended_volume), (other, other_volume)])),
+            registry.clone(),
+        );
+        let step_of = |run: uuid::Uuid, volume: VolumeId| {
+            let use_case = use_case.clone();
+            let input = RunContainerStepInput {
+                execution_id: ExecutionId(run),
+                workflow_execution_id: Some(run),
+                max_attempts: 3,
+                volumes: vec![crate::domain::runtime::ContainerVolumeMount {
+                    name: volume.0.to_string(),
+                    mount_path: "/workspace".to_string(),
+                    read_only: true,
+                }],
+                ..make_input("copy")
+            };
+            async move { use_case.run(input).await.map(|out| out.exit_code) }
+        };
+        let step = tokio::spawn(step_of(ended, ended_volume));
+        let others = tokio::spawn(step_of(other, other_volume));
+        let limit = Duration::from_secs(10);
+        let both_run = async {
+            while runner.starts() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(limit, both_run)
+            .await
+            .expect("both steps start");
+        assert!(registry.lookup(ended_volume).is_some(), "held while it runs");
+        assert!(registry.lookup(other_volume).is_some(), "held while it runs");
+
+        assert_eq!(use_case.end_run(ended).await, 1, "its step in progress");
+        let step = tokio::time::timeout(limit, step).await;
+        let step = step.expect("the step ends with its run").expect("joined");
+        assert!(
+            matches!(&step, Err(RunContainerStepError::Refused(why)) if why == RUN_HAS_ENDED),
+            "{step:?}"
+        );
+
+        assert!(
+            registry.lookup(ended_volume).is_none(),
+            "the ended run's volume is still held on this node"
+        );
+        assert!(
+            registry.lookup(other_volume).is_some(),
+            "another run's registration went with the ended run's"
+        );
+        assert_eq!(registry.count(), 1, "only the running step holds one");
+        assert!(runner.runs(ExecutionId(other)), "another run's step was ended");
+
+        // The second step's caller goes away.
+        others.abort();
+        let _ = others.await;
+        assert_eq!(registry.count(), 0, "a caller that went away left its registration");
     }
 
     /// A step the worker still asks for after its run has ended starts no

@@ -2982,6 +2982,13 @@ fn fsal_error_to_status(e: crate::domain::fsal::FsalError) -> Status {
         FsalError::Storage(crate::domain::storage::StorageError::NotEmpty(_)) => {
             Status::failed_precondition(e.to_string())
         }
+        // A storage that cannot answer at that moment (a volume's lease that
+        // could not be confirmed, a queue not yet in storage): UNAVAILABLE,
+        // which the mount asks again for a call that changes nothing
+        // (ITEM-566), and hears as EIO only when it goes on.
+        FsalError::Storage(crate::domain::storage::StorageError::Unavailable(_)) => {
+            Status::unavailable(e.to_string())
+        }
         _ => Status::internal(e.to_string()),
     }
 }
@@ -7770,6 +7777,32 @@ mod tests {
             .code(),
             tonic::Code::Internal
         );
+    }
+
+    /// ITEM-566: a storage that cannot answer at that moment (a volume's
+    /// lease that could not be confirmed, a queue not yet in storage) is
+    /// UNAVAILABLE, which the mount asks again for a call that changes
+    /// nothing. A failure the storage answered stays INTERNAL.
+    #[test]
+    fn a_storage_unavailable_for_a_moment_is_unavailable() {
+        use crate::domain::fsal::FsalError;
+        use crate::domain::storage::StorageError;
+        assert_eq!(
+            fsal_error_to_status(FsalError::Storage(StorageError::Unavailable(
+                "the volume's lease could not be confirmed".into()
+            )))
+            .code(),
+            tonic::Code::Unavailable
+        );
+        for answered in [
+            StorageError::IoError("the filer did not answer".into()),
+            StorageError::Unknown("Failed to stat /src/a.rs: HTTP 500".into()),
+        ] {
+            assert_eq!(
+                fsal_error_to_status(FsalError::Storage(answered)).code(),
+                tonic::Code::Internal
+            );
+        }
     }
 
     /// ITEM-1418: a mode the FSAL refuses (a `chmod` to a mode a volume file

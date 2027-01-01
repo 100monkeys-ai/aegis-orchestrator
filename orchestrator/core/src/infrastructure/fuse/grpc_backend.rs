@@ -114,7 +114,9 @@ fn grpc_to_fsal_error(status: tonic::Status) -> FsalError {
 /// lost under it (a dropped or reset connection, a keepalive that went
 /// unanswered), not because the orchestrator answered it with an error.
 /// tonic reports a dropped connection as `Unknown` carrying the transport
-/// error as its source, and a keepalive timeout as `Unavailable`.
+/// error as its source, and a keepalive timeout as `Unavailable`. The
+/// orchestrator answers `Unavailable` itself for a storage that could not
+/// answer at that moment, which is asked again the same way.
 fn connection_lost(status: &tonic::Status) -> bool {
     if status.code() == tonic::Code::Unavailable {
         return true;
@@ -638,6 +640,10 @@ mod tests {
     /// The path whose read the recording orchestrator answers with an error.
     const REFUSED: &str = "/src/refused.rs";
 
+    /// The path whose first read the recording orchestrator answers as one
+    /// its storage could not answer at that moment, and whose next it serves.
+    const FOR_A_MOMENT: &str = "/src/for-a-moment.rs";
+
     /// The service the test serves, sharing its recording with the test.
     struct Recorder(Arc<Recording>);
 
@@ -686,7 +692,12 @@ mod tests {
             request: Request<FsalReadRequest>,
         ) -> Result<Response<FsalReadResponse>, Status> {
             let path = request.into_inner().path;
-            self.0.asked.lock().push(format!("read {path}"));
+            let asked = format!("read {path}");
+            let first = !self.0.asked.lock().contains(&asked);
+            self.0.asked.lock().push(asked);
+            if path == FOR_A_MOMENT && first {
+                return Err(Status::unavailable("the volume's lease could not be confirmed"));
+            }
             if path == REFUSED {
                 return Err(Status::internal("the filer did not answer"));
             }
@@ -983,6 +994,23 @@ mod tests {
         assert!(read.is_err(), "a read the orchestrator refused gave bytes");
         let asked = recording.asked.lock().clone();
         assert_eq!(asked, [format!("read {path}")]);
+    }
+
+    /// ITEM-566: the orchestrator answers a read UNAVAILABLE when its storage
+    /// could not answer at that moment. The read is asked again, and gives
+    /// the file once the storage answers.
+    #[tokio::test]
+    async fn a_read_the_orchestrator_could_not_answer_for_a_moment_gives_the_file() {
+        let (backend, recording) = backend_dropping(b"never sent", 0).await;
+        let path = FOR_A_MOMENT;
+        let handle = AegisFileHandle::new(ExecutionId::new(), VolumeId::new(), path);
+        let read = backend
+            .read(&handle, path, &FsalAccessPolicy::default(), 0, 5)
+            .await;
+
+        assert_eq!(read.map_err(|e| e.to_string()), Ok(b"bytes".to_vec()));
+        let asked = recording.asked.lock().clone();
+        assert_eq!(asked, [format!("read {path}"), format!("read {path}")]);
     }
 
     /// ITEM-1418: the mount's create carries the mode it asks for, and its
