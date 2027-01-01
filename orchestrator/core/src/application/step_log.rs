@@ -46,6 +46,20 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `text` on one line: a character that ends a line, controls a terminal or
+/// turns the direction of the text stands as its escape, such as `\n`.
+fn on_one_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
 /// What was told and is not written yet.
 #[derive(Default)]
 struct Waiting {
@@ -392,7 +406,10 @@ impl StepLog {
             None => error.to_string(),
         });
         let line = match (exit_code, &error) {
-            (_, Some(error)) => format!("\n[The step ended without a result: {error}]\n"),
+            (_, Some(error)) => format!(
+                "\n[The step ended without a result: {}]\n",
+                on_one_line(error)
+            ),
             (Some(code), None) => format!("\n[The step's command ended with exit code {code}.]\n"),
             (None, None) => String::new(),
         };
@@ -451,6 +468,58 @@ mod tests {
             let last = waiting.pieces.back().unwrap();
             assert_eq!(last.at + last.text.len() as u64, waiting.written);
         }
+    }
+
+    /// Why a step ended can be text from elsewhere, of several lines. It is
+    /// one line of the log, and nothing in it is lost.
+    #[tokio::test]
+    async fn why_a_step_ended_is_one_line_of_its_log() {
+        use crate::infrastructure::repositories::postgres_step_logs::InMemoryStepLogs;
+
+        let logs = Arc::new(InMemoryStepLogs::default());
+        let run = Uuid::new_v4();
+        let tenant = crate::domain::tenant::TenantId::consumer();
+        let step = StepLog::begin(
+            Some(logs.clone()),
+            NewTry {
+                execution_id: run,
+                tenant_id: tenant.clone(),
+                state_name: "BUILD".into(),
+                step_name: "compile".into(),
+                call: None,
+                taken_over: false,
+                server: Server {
+                    id: "node-1".into(),
+                    name: "node-1".into(),
+                },
+                image: "alpine".into(),
+                cpu_millis: None,
+                memory: None,
+            },
+        )
+        .await;
+        step.end(
+            None,
+            Some("no such file\r\n[a second line]\n\u{1b}[2Jé\u{2028}end"),
+        )
+        .await;
+
+        let tries = logs.tries_of(&tenant, run).await.unwrap();
+        let written: String = logs
+            .pieces(tries[0].log, 0, usize::MAX)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|piece| piece.text)
+            .collect();
+        let lines: Vec<&str> = written.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            lines,
+            [
+                "[node-1 runs the step compile, try 1, with the image alpine.]",
+                r"[The step ended without a result: no such file\r\n[a second line]\n\u{1b}[2Jé\u{2028}end]",
+            ]
+        );
     }
 
     #[test]

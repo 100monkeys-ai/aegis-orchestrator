@@ -574,3 +574,181 @@ async fn the_issued_session_ends_with_its_run() {
         "the session of a run that has ended should not be active, got {answer:?}"
     );
 }
+
+/// What the gateway and core's store were told at a run's start, in order.
+type Steps = Arc<Mutex<Vec<&'static str>>>;
+
+const GATEWAY_ASKED: &str = "the gateway is asked for the session";
+const GATEWAY_ENDED: &str = "the gateway's session is ended";
+const CORE_RECORDED: &str = "core records the session";
+
+/// A gateway that notes what it is told, and takes no session if `refuses`.
+struct NotedGateway {
+    steps: Steps,
+    refuses: bool,
+}
+
+#[async_trait::async_trait]
+impl SealGatewayClient for NotedGateway {
+    async fn end_session(
+        &self,
+        _execution_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.steps.lock().unwrap().push(GATEWAY_ENDED);
+        Ok(())
+    }
+
+    async fn create_session(
+        &self,
+        _request: SealSessionCreateRequest,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.steps.lock().unwrap().push(GATEWAY_ASKED);
+        if self.refuses {
+            return Err("not now".into());
+        }
+        Ok(())
+    }
+}
+
+/// Core's store, which notes each session it takes, and takes none if
+/// `fails`.
+struct NotedSessions {
+    steps: Steps,
+    fails: bool,
+    inner: InMemorySealSessionRepository,
+}
+
+#[async_trait::async_trait]
+impl SealSessionRepository for NotedSessions {
+    async fn save(&self, session: crate::domain::seal_session::SealSession) -> anyhow::Result<()> {
+        if self.fails {
+            anyhow::bail!("the store does not answer");
+        }
+        self.steps.lock().unwrap().push(CORE_RECORDED);
+        self.inner.save(session).await
+    }
+
+    async fn find_by_id(
+        &self,
+        id: &crate::domain::seal_session::SessionId,
+    ) -> anyhow::Result<Option<crate::domain::seal_session::SealSession>> {
+        self.inner.find_by_id(id).await
+    }
+
+    async fn find_active_by_security_token(
+        &self,
+        token: &SensitiveString,
+    ) -> anyhow::Result<Option<crate::domain::seal_session::SealSession>> {
+        self.inner.find_active_by_security_token(token).await
+    }
+
+    async fn find_active_by_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> anyhow::Result<Option<crate::domain::seal_session::SealSession>> {
+        self.inner.find_active_by_agent(agent_id).await
+    }
+
+    async fn revoke_for_agent(&self, agent_id: &AgentId, reason: String) -> anyhow::Result<()> {
+        self.inner.revoke_for_agent(agent_id, reason).await
+    }
+
+    async fn runs_with_sessions_to_end(&self) -> anyhow::Result<Vec<ExecutionId>> {
+        self.inner.runs_with_sessions_to_end().await
+    }
+
+    async fn revoke_for_execution(
+        &self,
+        execution_id: &ExecutionId,
+        reason: String,
+    ) -> anyhow::Result<()> {
+        self.inner.revoke_for_execution(execution_id, reason).await
+    }
+}
+
+/// Starts a run on a node whose gateway refuses sessions if
+/// `gateway_refuses` and whose own store takes none if `core_fails`. Answers
+/// how the start went, what the two were told, and the runtime.
+async fn start_noting(
+    gateway_refuses: bool,
+    core_fails: bool,
+) -> (anyhow::Result<ExecutionId>, Vec<&'static str>, Arc<TestRuntime>) {
+    let tenant = CoreTenantId::consumer();
+    let agent = make_agent("session-order-agent", None, None);
+    let agents = Arc::new(InMemoryAgentRepository::new());
+    agents.save_for_tenant(&tenant, &agent).await.unwrap();
+    let contexts =
+        Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new());
+    contexts.save(context()).await.unwrap();
+    let runtime = Arc::new(TestRuntime::default());
+    let steps = Steps::default();
+    let service = StandardExecutionService::new(
+        agents,
+        Arc::new(TestVolumeService {
+            volumes: HashMap::new(),
+        }),
+        Arc::new(Supervisor::new(runtime.clone())),
+        Arc::new(InMemoryExecutionRepository::new()),
+        Arc::new(EventBus::with_default_capacity()),
+        Arc::new(NodeConfigManifest::default()),
+    )
+    .with_seal_session_precreation(
+        Arc::new(NotedGateway {
+            steps: steps.clone(),
+            refuses: gateway_refuses,
+        }),
+        Arc::new(Issuer::default()),
+        Arc::new(NotedSessions {
+            steps: steps.clone(),
+            fails: core_fails,
+            inner: InMemorySealSessionRepository::new(),
+        }),
+        contexts,
+    );
+    let started = service
+        .start_execution(
+            agent.id,
+            input(),
+            CONTEXT.to_string(),
+            Some(&person(&tenant)),
+        )
+        .await;
+    let told = steps.lock().unwrap().clone();
+    (started, told, runtime)
+}
+
+/// Core's record is what a run's end is read from, so it is made only after
+/// the gateway was asked: an end that comes between the two finds no record
+/// and leaves none marked ended.
+#[tokio::test]
+async fn the_gateway_is_asked_before_core_records_the_session() {
+    let (started, told, runtime) = start_noting(false, false).await;
+
+    started.expect("the run starts");
+    assert_eq!(told, [GATEWAY_ASKED, CORE_RECORDED]);
+    wait_for_spawn(runtime.as_ref()).await;
+}
+
+/// A session core could not record would be ended by nobody, so the gateway's
+/// is ended at once and the run does not start.
+#[tokio::test]
+async fn a_session_core_cannot_record_is_ended_on_the_gateway_and_the_run_does_not_start() {
+    let (started, told, runtime) = start_noting(false, true).await;
+
+    assert!(started.is_err(), "the run started without its session");
+    assert_eq!(told, [GATEWAY_ASKED, GATEWAY_ENDED]);
+    assert!(runtime.spawned.lock().unwrap().is_empty());
+}
+
+/// A gateway that does not take the session is sent it again later, and the
+/// run starts meanwhile (ADR-088 §A8). Core's record is made all the same:
+/// the container's calls come to core, and the record is what ends the
+/// gateway's session with the run.
+#[tokio::test]
+async fn a_session_the_gateway_has_not_taken_is_recorded_in_core_and_the_run_starts() {
+    let (started, told, runtime) = start_noting(true, false).await;
+
+    started.expect("the run starts");
+    assert_eq!(told, [GATEWAY_ASKED, CORE_RECORDED]);
+    wait_for_spawn(runtime.as_ref()).await;
+}

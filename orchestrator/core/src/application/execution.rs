@@ -2210,8 +2210,8 @@ impl StandardExecutionService {
     /// Attach SEAL gateway client and token issuer for session pre-creation (ADR-088 §A8).
     ///
     /// `do_start_execution()` generates an ephemeral Ed25519 keypair, mints a
-    /// JWT, records the session in core's own `seal_sessions` (`sessions`),
-    /// POSTs it to the SEAL gateway, and injects `AEGIS_SEAL_PRIVATE_KEY` +
+    /// JWT, POSTs the session to the SEAL gateway, records it in core's own
+    /// `seal_sessions` (`sessions`), and injects `AEGIS_SEAL_PRIVATE_KEY` +
     /// `AEGIS_SEAL_TOKEN` into the container environment. The issued token
     /// is then accepted by core's `/v1/seal/invoke`, like an attested one.
     pub fn with_seal_session_precreation(
@@ -2229,8 +2229,9 @@ impl StandardExecutionService {
 
     /// Records the session a run is issued at start in core's own store
     /// (ADR-088 §A8): the run's agent, execution and tenant, its security
-    /// context, the issued key and token, and the token's expiry. A failure
-    /// is logged; the run still starts, and its process may attest.
+    /// context, the issued key and token, and the token's expiry. A context
+    /// that is not declared is logged and nothing is recorded; the run still
+    /// starts, and its process may attest. Any other failure is the caller's.
     #[allow(clippy::too_many_arguments)]
     async fn record_issued_session(
         &self,
@@ -2241,28 +2242,21 @@ impl StandardExecutionService {
         public_key: Vec<u8>,
         token: &str,
         exp: Option<i64>,
-    ) {
+    ) -> Result<()> {
         let Some((sessions, contexts)) = &self.issued_session_store else {
-            return;
+            return Ok(());
         };
-        let context = match contexts.find_by_name(security_context).await {
-            Ok(Some(context)) => context,
-            Ok(None) => {
-                tracing::warn!(
-                    execution_id = %execution_id,
-                    security_context,
-                    "The issued SEAL session's security context is not declared; the session is not recorded in core's store"
-                );
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    execution_id = %execution_id,
-                    error = %e,
-                    "Could not read the issued SEAL session's security context; the session is not recorded in core's store"
-                );
-                return;
-            }
+        let context = contexts
+            .find_by_name(security_context)
+            .await
+            .context("read the issued SEAL session's security context")?;
+        let Some(context) = context else {
+            tracing::warn!(
+                execution_id = %execution_id,
+                security_context,
+                "The issued SEAL session's security context is not declared; the session is not recorded in core's store"
+            );
+            return Ok(());
         };
         let mut session = crate::domain::seal_session::SealSession::new(
             agent_id,
@@ -2276,13 +2270,10 @@ impl StandardExecutionService {
         if let Some(expires_at) = exp.and_then(|exp| chrono::DateTime::from_timestamp(exp, 0)) {
             session.expires_at = expires_at;
         }
-        if let Err(e) = sessions.save(session).await {
-            tracing::warn!(
-                execution_id = %execution_id,
-                error = %e,
-                "Failed to record the issued SEAL session in core's store; its process can still attest"
-            );
-        }
+        sessions
+            .save(session)
+            .await
+            .context("record the issued SEAL session in core's store")
     }
 
     /// Attach an output handler service for post-execution egress dispatch (ADR-103).
@@ -15103,8 +15094,9 @@ impl StandardExecutionService {
         // issuer is not configured the execution proceeds — the agent can still attest
         // manually via POST /v1/seal/attest.
         // The session is posted further down, once the run's volumes are
-        // registered: the gateway is told them with it.
-        let mut gateway_session = None;
+        // registered: the gateway is told them with it. Core records it
+        // after that.
+        let mut issued_session = None;
         let seal_credentials: Option<(String, String)> = if let (Some(_), Some(token_issuer)) =
             (&self.seal_gateway_client, &self.token_issuer)
         {
@@ -15180,21 +15172,7 @@ impl StandardExecutionService {
                         volumes: None,
                     };
 
-                    // Core's own store too, with the same token, key and
-                    // expiry: a container reaches only the orchestrator, and
-                    // core's /v1/seal/invoke finds a session there.
-                    self.record_issued_session(
-                        agent_id,
-                        execution_id,
-                        &tenant_id,
-                        &seal_security_context,
-                        public_key_bytes.to_vec(),
-                        &token,
-                        claims.exp,
-                    )
-                    .await;
-
-                    gateway_session = Some(session_request);
+                    issued_session = Some((session_request, public_key_bytes.to_vec(), claims.exp));
 
                     Some((private_key_b64, token))
                 }
@@ -15580,9 +15558,10 @@ impl StandardExecutionService {
         // The run's volumes are registered, and its container is not started:
         // the gateway learns the session and the volumes it may mount for it
         // (zaru ITEM-1795).
-        if let (Some(gateway_client), Some(mut session)) =
-            (&self.seal_gateway_client, gateway_session)
+        if let (Some(gateway_client), Some((mut session, public_key, exp))) =
+            (&self.seal_gateway_client, issued_session)
         {
+            let token = session.security_token.clone();
             session.volumes = Some(self.nfs_gateway.as_ref().map_or_else(Vec::new, |gw| {
                 gw.volume_registry()
                     .find_all_by_execution(execution_id)
@@ -15600,6 +15579,37 @@ impl StandardExecutionService {
                     error = %e,
                     "The SEAL gateway did not take the run's session; it is sent again until it does"
                 );
+            }
+            // Core's own store too, with the same token, key and expiry: a
+            // container reaches only the orchestrator, and core's
+            // /v1/seal/invoke finds a session there. After the gateway, for
+            // core's record is what ends the gateway's session with the run
+            // (ended_run_sessions): made first, it could be marked ended
+            // before the gateway has a session to end.
+            if let Err(e) = self
+                .record_issued_session(
+                    agent_id,
+                    execution_id,
+                    &tenant_id,
+                    &seal_security_context,
+                    public_key,
+                    token.expose(),
+                    exp,
+                )
+                .await
+            {
+                // Nothing else would end it.
+                if let Err(error) = gateway_client
+                    .end_session(&execution_id.0.to_string())
+                    .await
+                {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        %error,
+                        "The SEAL gateway did not end the session of a run that does not start; it ends with its token"
+                    );
+                }
+                return Err(e);
             }
         }
 
