@@ -129,6 +129,22 @@ pub trait ServiceSecrets: Send + Sync {
     ) -> Result<SecretValues, String>;
 }
 
+/// Which runs, in which of their states, may have an image pulled with their
+/// workspace's registry credentials (aegis-architecture ITEM-590).
+#[async_trait::async_trait]
+pub trait RegistryCredentialUse: Send + Sync {
+    /// Refuse `state` of `run` of `tenant_id` the registry credentials
+    /// `named`, as the manifest writes them, when it may not use them; the
+    /// refusal is a sentence.
+    async fn may_use(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        state: &StateName,
+        named: &str,
+    ) -> Result<(), String>;
+}
+
 /// A service's place on the run's service network.
 #[async_trait::async_trait]
 pub trait ServiceNetworks: Send + Sync {
@@ -232,6 +248,8 @@ pub struct StateServicesUseCase {
     networks: parking_lot::RwLock<Option<Arc<dyn ServiceNetworks>>>,
     /// Unset: every service counts as one that names no size.
     resources: std::sync::OnceLock<Arc<dyn ServiceResources>>,
+    /// Unset: no service of a team's run is pulled with registry credentials.
+    credential_use: std::sync::OnceLock<Arc<dyn RegistryCredentialUse>>,
     /// Unset: a service whose env names a secret is refused.
     secrets: std::sync::OnceLock<Arc<dyn ServiceSecrets>>,
     peers: Arc<StatePeers>,
@@ -250,6 +268,7 @@ impl StateServicesUseCase {
             containers,
             networks: parking_lot::RwLock::new(None),
             resources: std::sync::OnceLock::new(),
+            credential_use: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
             peers,
             runs: std::sync::OnceLock::new(),
@@ -305,6 +324,12 @@ impl StateServicesUseCase {
     /// 2026-12-23, C1). Wired once at startup; a second call is ignored.
     pub fn set_proposed_runs(&self, runs: Arc<dyn crate::domain::proposed_run::ProposedRuns>) {
         let _ = self.runs.set(runs);
+    }
+
+    /// Hold a service that names registry credentials to the rule a step is
+    /// held to. Wired once at startup; a second call is ignored.
+    pub fn set_credential_use(&self, credential_use: Arc<dyn RegistryCredentialUse>) {
+        let _ = self.credential_use.set(credential_use);
     }
 
     /// The peers every step's binding reads.
@@ -495,6 +520,21 @@ impl StateServicesUseCase {
                 .await
                 .map_err(|e| did_not_start(&service.name, e))?;
             images.push(image);
+        }
+
+        for service in services {
+            let Some(named) = service.registry_credentials.as_deref() else {
+                continue;
+            };
+            let may_use = match self.credential_use.get() {
+                Some(credential_use) => credential_use.may_use(tenant_id, run, state, named).await,
+                None if tenant_id.is_team() => Err(
+                    "this node cannot read who started the run, so a team's registry_credentials are not used"
+                        .to_string(),
+                ),
+                None => Ok(()),
+            };
+            may_use.map_err(|e| did_not_start(&service.name, e))?;
         }
 
         let mut left = self.ready_within;
@@ -1300,6 +1340,209 @@ mod tests {
             ),
             "postgres opened its port on the second try, before pgbouncer was placed"
         );
+    }
+
+    /// aegis-architecture ITEM-590: on a node that cannot read who started a
+    /// run, a team's service names no registry credentials; one that names
+    /// none starts.
+    #[tokio::test]
+    async fn a_teams_service_with_registry_credentials_needs_its_runs_starter() {
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+        let services = use_case(Arc::new(FakeContainers::default()), networks.clone());
+        let private = ContainerService {
+            registry_credentials: Some("secret:kv/cicd/ghcr".to_string()),
+            ..postgres()
+        };
+        let refused = services
+            .start(
+                uuid::Uuid::new_v4(),
+                &team,
+                &test_state(),
+                &[redis(), private],
+            )
+            .await
+            .expect_err("refused");
+        assert!(refused.contains("service postgres"), "{refused}");
+        assert!(networks.placed.lock().is_empty(), "no service has a place");
+        services
+            .start(uuid::Uuid::new_v4(), &team, &test_state(), &[postgres()])
+            .await
+            .expect("a service that names none starts");
+    }
+
+    /// Answers what the test says for a run that names registry credentials.
+    struct Use(Result<(), &'static str>);
+
+    #[async_trait::async_trait]
+    impl RegistryCredentialUse for Use {
+        async fn may_use(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            _: &StateName,
+            _: &str,
+        ) -> Result<(), String> {
+            self.0.map_err(str::to_string)
+        }
+    }
+
+    /// A service that names registry credentials starts only in a run that
+    /// may use them; its refusal is the rule's own.
+    #[tokio::test]
+    async fn a_service_is_held_to_the_rule_on_registry_credentials() {
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        for answer in [Ok(()), Err("not this run")] {
+            let containers = Arc::new(FakeContainers::default());
+            let services = use_case(
+                containers.clone(),
+                Arc::new(FakeNetworks::new(vec![], vec![])),
+            );
+            services.set_credential_use(Arc::new(Use(answer)));
+            let private = ContainerService {
+                registry_credentials: Some("secret:kv/cicd/ghcr".to_string()),
+                ..postgres()
+            };
+            let started = services
+                .start(uuid::Uuid::new_v4(), &team, &test_state(), &[private])
+                .await;
+            match answer {
+                Ok(()) => assert!(started.is_ok(), "{started:?}"),
+                Err(refusal) => {
+                    assert!(started.unwrap_err().contains(refusal));
+                    assert!(containers.started.lock().is_empty());
+                }
+            }
+        }
+    }
+
+    /// A node's rule on registry credentials, as its steps are held to it:
+    /// every run may read its workspace's secrets, `app/production` is read
+    /// only in the environment production, `DEPLOY` has entered it and `HELD`
+    /// has not entered its own.
+    struct Node;
+
+    #[async_trait::async_trait]
+    impl crate::domain::runtime::ContainerStepRunner for Node {
+        async fn run_step(
+            &self,
+            _: crate::domain::runtime::ContainerStepConfig,
+        ) -> Result<
+            crate::domain::runtime::ContainerStepResult,
+            crate::domain::runtime::ContainerStepError,
+        > {
+            unreachable!("no step runs here")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::proposed_run::ProposedRuns for Node {
+        async fn vault_refusal(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::domain::workspace_secrets::SecretReaders for Node {
+        async fn read_refusal(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+        ) -> anyhow::Result<Option<&'static str>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::application::deploy_environment_service::StateEnvironments for Node {
+        async fn admitted(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            state: &str,
+        ) -> Result<Option<String>, String> {
+            match state {
+                "DEPLOY" => Ok(Some("production".to_string())),
+                "HELD" => Err("not entered".to_string()),
+                _ => Ok(None),
+            }
+        }
+
+        async fn check_scopes(
+            &self,
+            _: &TenantId,
+            entered: Option<&str>,
+            paths: &[String],
+        ) -> Result<(), String> {
+            if entered != Some("production") && paths.iter().any(|p| p == "app/production") {
+                return Err("read only in the environment production".to_string());
+            }
+            Ok(())
+        }
+
+        async fn check_run_scope(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// aegis-architecture ITEM-590: every service's registry credentials
+    /// follow the state's deploy environment as a step's do, and none of the
+    /// state's services starts when one may not use its own.
+    #[tokio::test]
+    async fn a_services_registry_credentials_follow_the_states_environment() {
+        use crate::application::run_container_step::RunContainerStepUseCase;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        for (state, refusal) in [
+            ("TEST", Some("read only in the environment production")),
+            ("HELD", Some("not entered")),
+            ("DEPLOY", None),
+        ] {
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let steps =
+                RunContainerStepUseCase::new(Arc::new(Node)).with_secrets(store, Arc::new(Node));
+            steps.set_secret_readers(Arc::new(Node));
+            steps.set_state_environments(Arc::new(Node));
+            let networks = Arc::new(FakeNetworks::new(vec![], vec![]));
+            let services = use_case(Arc::new(FakeContainers::default()), networks.clone());
+            services.set_credential_use(Arc::new(steps));
+            let shared = ContainerService {
+                registry_credentials: Some("secret:kv/cicd/ghcr".to_string()),
+                ..redis()
+            };
+            let scoped = ContainerService {
+                registry_credentials: Some("secret:kv/secrets/app/production".to_string()),
+                ..postgres()
+            };
+            let started = services
+                .start(
+                    uuid::Uuid::new_v4(),
+                    &team,
+                    &StateName::new(state).unwrap(),
+                    &[shared, scoped],
+                )
+                .await;
+            match refusal {
+                Some(refusal) => {
+                    let refused = started.expect_err(state);
+                    assert!(refused.contains(refusal), "{state}: {refused}");
+                    assert!(networks.placed.lock().is_empty(), "{state}");
+                }
+                None => assert!(started.is_ok(), "{state}: {started:?}"),
+            }
+        }
     }
 
     /// A service that names no peer is given none and waits for none.

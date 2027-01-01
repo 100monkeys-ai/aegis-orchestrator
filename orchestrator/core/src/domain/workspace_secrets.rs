@@ -40,13 +40,44 @@ impl SecretRef {
 
     /// Where it lives in `tenant`'s own store.
     pub fn location(&self, tenant: &TenantId) -> SecretPath {
-        let inner = if tenant.as_str().starts_with("u-") {
-            format!("users/{}/secrets/{}", tenant.as_str(), self.path)
-        } else {
-            format!("secrets/{}", self.path)
-        };
+        let inner = format!("{}{}", secrets_folder(tenant), self.path);
         SecretPath::for_tenant(tenant.clone(), "kv", inner)
     }
+}
+
+/// The folder `tenant`'s workspace secrets are under, as
+/// [`SecretPath::for_tenant`] takes it.
+fn secrets_folder(tenant: &TenantId) -> String {
+    if tenant.as_str().starts_with("u-") {
+        format!("users/{}/secrets/", tenant.as_str())
+    } else {
+        "secrets/".to_string()
+    }
+}
+
+/// The [`SecretRef::path`] of the secret that `registry_credentials`, as a
+/// step or a service of `tenant`'s run names them, are read from; `None` when
+/// they name none under the workspace's `secrets/`. A path a reference could
+/// not have is refused: which secret it is cannot be told from its text.
+pub fn registry_secret_path(
+    tenant: &TenantId,
+    registry_credentials: &str,
+) -> Result<Option<String>, String> {
+    let Some((engine, path)) = registry_credentials
+        .strip_prefix("secret:")
+        .and_then(|at| at.split_once('/'))
+    else {
+        return Ok(None);
+    };
+    if SecretRef::parse(&format!("{path}#field")).is_none() {
+        return Err(
+            "registry_credentials must be secret:engine/path, each name of the path of letters, digits, '-', '_' and '.', none '.' or '..', and none empty"
+                .to_string(),
+        );
+    }
+    let folder = SecretPath::for_tenant(tenant.clone(), engine, secrets_folder(tenant));
+    let at = SecretPath::for_tenant(tenant.clone(), engine, path);
+    Ok(at.path().strip_prefix(folder.path()).map(str::to_string))
 }
 
 /// The values read for the references of a container's env.
@@ -388,6 +419,45 @@ mod tests {
             at.path(),
             "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/secrets/cloudflare/zaru"
         );
+    }
+
+    /// aegis-architecture ITEM-590: registry credentials have the path a
+    /// reference to the same secret has, and none outside `secrets/`.
+    #[test]
+    fn registry_credentials_have_the_path_of_their_reference() {
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let person = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let organisation = TenantId::from_realm_slug("acme").unwrap();
+        let reference = SecretRef::parse("app/production#password").unwrap();
+        for tenant in [&team, &person, &organisation] {
+            let stored = format!("secret:kv/{}", reference.location(tenant).path());
+            assert_eq!(
+                registry_secret_path(tenant, &stored),
+                Ok(Some("app/production".to_string())),
+                "{stored}"
+            );
+        }
+        for (named, path) in [
+            ("secret:kv/secrets/app/production", Some("app/production")),
+            ("secret:kv/secretsapp/production", None),
+            ("secret:kv/app/production", None),
+            ("env:REGISTRY", None),
+        ] {
+            assert_eq!(
+                registry_secret_path(&team, named),
+                Ok(path.map(str::to_string)),
+                "{named}"
+            );
+        }
+        for named in [
+            "secret:kv//secrets/app",
+            "secret:kv/x/../secrets/app",
+            "secret:kv/secrets/a%70p",
+            "secret:kv/secrets/app#x",
+            "secret:kv/",
+        ] {
+            assert!(registry_secret_path(&team, named).is_err(), "{named}");
+        }
     }
 
     /// zaru ITEM-818: an edge sends a step's output a line at a time, so a

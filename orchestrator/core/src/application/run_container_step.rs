@@ -1532,6 +1532,52 @@ impl RunContainerStepUseCase {
         let _ = self.manifests.set(manifests);
     }
 
+    /// Whether `run` of `tenant` may have an image pulled with registry
+    /// credentials of its workspace (aegis-architecture ITEM-590); the
+    /// refusal is a sentence. In a team and for a person, the rule is the one
+    /// a step's `((secret.…))` is read by. An organisation's run may, and the
+    /// shared tenant, which is nobody's workspace, has none to use. That a
+    /// run which reads no vault uses none is asked before, for every tenant
+    /// ([`may_read_the_vault`]).
+    ///
+    /// Any workspace's credentials `named` under its `secrets/` are used
+    /// only by a state in an environment that path is scoped to, if it is
+    /// scoped (Carbon Forge ADR-0217 D3.9); `entered` is the state's.
+    async fn may_use_registry_credentials(
+        &self,
+        tenant: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        entered: Option<&str>,
+        named: &str,
+    ) -> Result<(), String> {
+        let not_used = |refusal: String| format!("registry_credentials are not used: {refusal}");
+        if tenant.is_consumer() {
+            return Err(not_used(
+                "only a workspace's own run may name them".to_string(),
+            ));
+        }
+        if tenant.is_team() || tenant.as_str().starts_with("u-") {
+            let Some((_, proposed)) = self.secrets.get() else {
+                return Err("this node has no secret store for registry_credentials".into());
+            };
+            may_read_secrets(proposed.as_ref(), self.readers.get(), tenant, run)
+                .await
+                .map_err(not_used)?;
+        }
+        // The platform's own runs read the global mount, which no
+        // environment scopes.
+        let Some(environments) = self.environments.get().filter(|_| !tenant.is_system()) else {
+            return Ok(());
+        };
+        match crate::domain::workspace_secrets::registry_secret_path(tenant, named)? {
+            Some(path) => environments
+                .check_scopes(tenant, entered, &[path])
+                .await
+                .map_err(not_used),
+            None => Ok(()),
+        }
+    }
+
     /// Hold every step to its state's deploy environment (Carbon Forge
     /// ADR-0217 D3.9). Wired once at startup; a second call is ignored.
     pub fn set_state_environments(
@@ -1801,6 +1847,11 @@ impl RunContainerStepUseCase {
             }
             None => None,
         };
+        if let Some(named) = input.registry_credentials.as_deref() {
+            self.may_use_registry_credentials(&input.tenant_id, run, environment.as_deref(), named)
+                .await
+                .map_err(RunContainerStepError::Refused)?;
+        }
         // Held until the step has ended.
         let _in_room = match self.rooms.get() {
             Some(rooms) => rooms
@@ -2944,6 +2995,29 @@ impl RunContainerStepUseCase {
             "retry loop exhausted without returning (max_attempts={max_attempts})"
         ))
         .into())
+    }
+}
+
+/// A state's services are held to the rule its steps are.
+#[async_trait::async_trait]
+impl crate::application::state_services::RegistryCredentialUse for RunContainerStepUseCase {
+    async fn may_use(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        run: uuid::Uuid,
+        state: &crate::domain::workflow::StateName,
+        named: &str,
+    ) -> Result<(), String> {
+        let entered = match self.environments.get() {
+            Some(environments) => {
+                environments
+                    .admitted(tenant_id, run, state.as_str())
+                    .await?
+            }
+            None => None,
+        };
+        self.may_use_registry_credentials(tenant_id, run, entered.as_deref(), named)
+            .await
     }
 }
 
@@ -5933,6 +6007,329 @@ spec:
             }
             assert!(runner.recorded_configs().is_empty());
         }
+    }
+
+    /// aegis-architecture ITEM-590: a step's `registry_credentials` are used
+    /// under the rule its `((secret.…))` is read by, in a team's run and in a
+    /// person's. A step that names none is not asked.
+    #[tokio::test]
+    async fn a_steps_registry_credentials_are_used_as_its_secrets_are_read() {
+        use crate::domain::workspace_secrets::MEMBER_RUN_READS_NO_TEAM_SECRET;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
+        const LOGIN: &str = "secret:kv/cicd/ghcr";
+        // The tenant, whether the run is proposed, what is read of who
+        // started it (None: the node cannot read it), and the refusal.
+        for (tenant, proposed, readers, refusal) in [
+            (
+                TEAM,
+                false,
+                Some(Some(MEMBER_RUN_READS_NO_TEAM_SECRET)),
+                Some(MEMBER_RUN_READS_NO_TEAM_SECRET),
+            ),
+            (TEAM, false, None, Some("cannot read who started")),
+            (TEAM, true, Some(None), Some("reads no vault")),
+            (PERSON, true, None, Some("reads no vault")),
+            (TEAM, false, Some(None), None),
+            (PERSON, false, None, None),
+        ] {
+            for login in [Some(LOGIN), None] {
+                let store = Arc::new(SecretsManager::from_store(
+                    Arc::new(TestSecretStore::new()),
+                    Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+                ));
+                let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                    "deploy".to_string(),
+                    vec![StubOutcome::Success(ok_result(0))],
+                )]));
+                let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(proposed)));
+                if let Some(read) = readers {
+                    uc.set_secret_readers(Arc::new(Readers(read)));
+                }
+                let mut input = make_input("deploy");
+                input.tenant_id = crate::domain::tenant::TenantId::new(tenant).unwrap();
+                input.registry_credentials = login.map(str::to_string);
+                let ran = uc.run(input).await;
+                let what = format!("{tenant}, proposed {proposed}, {readers:?}, {login:?}");
+                match refusal.filter(|_| login.is_some()) {
+                    Some(refusal) => {
+                        assert!(
+                            matches!(&ran, Err(RunContainerStepError::Refused(s)) if s.contains(refusal)),
+                            "{what}: not refused"
+                        );
+                        assert!(runner.recorded_configs().is_empty(), "{what}");
+                    }
+                    None => {
+                        assert!(ran.is_ok(), "{what}: did not run");
+                        assert_eq!(
+                            runner.recorded_configs()[0].registry_credentials.as_deref(),
+                            login,
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// aegis-architecture ITEM-590: a step's `registry_credentials` under its
+    /// workspace's `secrets/` are used in the deploy environments its
+    /// `((secret.…))` of the same path is read in (Carbon Forge ADR-0217
+    /// D3.9), however the path is written.
+    #[tokio::test]
+    async fn a_steps_registry_credentials_follow_their_deploy_environment() {
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
+        const SCOPED: &str = "read only in the environment production";
+        let in_full = format!("secret:kv/teams/{TEAM}/secrets/cloudflare/zaru");
+        let persons = format!("secret:kv/users/{PERSON}/secrets/cloudflare/zaru");
+        let respelled = format!("secret:kv/users/{PERSON}//secrets/cloudflare/zaru");
+        // The tenant, what it names, the environment entered, the refusal.
+        for (tenant, login, entered, refusal) in [
+            (TEAM, "secret:kv/secrets/cloudflare/zaru", None, Some(SCOPED)),
+            (TEAM, in_full.as_str(), None, Some(SCOPED)),
+            (PERSON, persons.as_str(), None, Some(SCOPED)),
+            (PERSON, respelled.as_str(), None, Some("none empty")),
+            (
+                TEAM,
+                "secret:kv/secrets/cloudflare/zaru",
+                Some("production"),
+                None,
+            ),
+            (PERSON, persons.as_str(), Some("production"), None),
+            (TEAM, "secret:kv/secrets/ci/registry", None, None),
+            (TEAM, "secret:kv/cloudflare/zaru", None, None),
+        ] {
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(crate::infrastructure::event_bus::EventBus::new(8)),
+            ));
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "deploy".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+            uc.set_state_environments(Arc::new(InEnvironment(Ok(entered))));
+            let mut input = make_input("deploy");
+            input.tenant_id = crate::domain::tenant::TenantId::new(tenant).unwrap();
+            input.registry_credentials = Some(login.to_string());
+            let ran = uc.run(input).await;
+            match refusal {
+                Some(refusal) => {
+                    assert!(
+                        matches!(&ran, Err(RunContainerStepError::Refused(s)) if s.contains(refusal)),
+                        "{login}, in {entered:?}: not refused"
+                    );
+                    assert!(runner.recorded_configs().is_empty(), "{login}");
+                }
+                None => assert!(ran.is_ok(), "{login}, in {entered:?}: did not run"),
+            }
+        }
+    }
+
+    /// aegis-architecture ITEM-590: an organisation's run uses its registry
+    /// credentials unless it reads no vault. The shared tenant's run uses
+    /// none, as it reads no `((secret.…))`; nor does a service of it.
+    #[tokio::test]
+    async fn the_shared_tenants_run_uses_no_registry_credentials() {
+        use crate::application::state_services::RegistryCredentialUse;
+        use crate::domain::tenant::TenantId;
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        const LOGIN: &str = "secret:kv/cicd/ghcr";
+        const NOT_A_WORKSPACE: &str = "only a workspace's own run";
+        let organisation = TenantId::from_realm_slug("acme").unwrap();
+        for (tenant, proposed, refusal) in [
+            (organisation.clone(), true, Some("reads no vault")),
+            (organisation, false, None),
+            (TenantId::consumer(), true, Some("reads no vault")),
+            (TenantId::consumer(), false, Some(NOT_A_WORKSPACE)),
+        ] {
+            let store = Arc::new(SecretsManager::from_store(
+                Arc::new(TestSecretStore::new()),
+                Arc::new(EventBus::new(8)),
+            ));
+            let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+                "deploy".to_string(),
+                vec![StubOutcome::Success(ok_result(0))],
+            )]));
+            let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(proposed)));
+            let what = format!("{tenant}, proposed {proposed}");
+            if !proposed {
+                let state = StateName::new("BUILD").unwrap();
+                let of_a_service = uc
+                    .may_use(&tenant, uuid::Uuid::nil(), &state, LOGIN)
+                    .await;
+                match (refusal, of_a_service) {
+                    (Some(refusal), Err(said)) => assert!(said.contains(refusal), "{said}"),
+                    (None, Ok(())) => {}
+                    (_, answer) => panic!("{what}, a service: {answer:?}"),
+                }
+            }
+            let mut input = make_input("deploy");
+            input.tenant_id = tenant;
+            input.registry_credentials = Some(LOGIN.to_string());
+            let ran = uc.run(input).await;
+            match refusal {
+                Some(refusal) => {
+                    assert!(
+                        matches!(&ran, Err(RunContainerStepError::Refused(s)) if s.contains(refusal)),
+                        "{what}: not refused"
+                    );
+                    assert!(runner.recorded_configs().is_empty(), "{what}");
+                }
+                None => assert!(ran.is_ok(), "{what}: did not run"),
+            }
+        }
+    }
+
+    /// aegis-architecture ITEM-590: a team's step from its workflow to the
+    /// real runner, on an engine socket nobody answers. A login of the
+    /// workspace itself is read where the team keeps it. One under `users/`
+    /// is refused, however its path is written, and the secret store is asked
+    /// for nothing.
+    #[tokio::test]
+    async fn a_teams_step_is_pulled_with_a_login_of_the_workspace_alone() {
+        use crate::domain::events::SecretEvent;
+        use crate::domain::secrets::{AccessContext, SensitiveString};
+        use crate::domain::workflow::StateKind;
+        use crate::infrastructure::container_step_runner::{
+            ContainerStepRunnerConfig, ContainerStepRunnerImpl,
+        };
+        use crate::infrastructure::image_manager::{
+            NodeConfigCredentialResolver, StandardDockerImageManager,
+        };
+        use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        let shared = format!("teams/{TEAM}/cicd/ghcr");
+        let of_a_person = format!("teams/{TEAM}/users/{TEAM}/sub-1/credentials/c-1");
+        let bus = Arc::new(EventBus::new(64));
+        let store = Arc::new(SecretsManager::from_store(
+            Arc::new(TestSecretStore::new()),
+            bus.clone(),
+        ));
+        for path in [&shared, &of_a_person] {
+            store
+                .write_secret(
+                    "tenant-zaru-consumer/kv",
+                    path,
+                    HashMap::from([
+                        ("username".to_string(), SensitiveString::new("robot")),
+                        ("password".to_string(), SensitiveString::new("p4ss-value")),
+                    ]),
+                    &AccessContext::system("test"),
+                )
+                .await
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        // The listener is dropped at once: its socket file stays and refuses.
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let docker = bollard::Docker::connect_with_unix(
+            socket.to_str().unwrap(),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let runner = Arc::new(ContainerStepRunnerImpl::new(
+            docker.clone(),
+            Arc::new(StandardDockerImageManager::new(
+                docker,
+                Arc::new(NodeConfigCredentialResolver::new(vec![])),
+            )),
+            ContainerStepRunnerConfig {
+                network_mode: None,
+                fuse_daemon: None,
+                fuse_mount_prefix: "/tmp/aegis-fuse-mounts".to_string(),
+                fuse_mount_client: None,
+            },
+            bus.clone(),
+            store.clone(),
+            Arc::new(NfsVolumeRegistry::new()),
+            None,
+        ));
+        for (login, read) in [
+            ("secret:kv/cicd/ghcr".to_string(), Some(shared.clone())),
+            (
+                format!("secret:kv/users/{TEAM}/sub-1/credentials/c-1"),
+                None,
+            ),
+            (format!("secret:kv/{of_a_person}"), None),
+        ] {
+            let manifest = SHADOW_RUN_WORKFLOW.replace(
+                "      command:",
+                &format!("      registry_credentials: \"{login}\"\n      command:"),
+            );
+            let workflow = WorkflowParser::parse_yaml(&manifest).unwrap();
+            let state_name = StateName::new("DRIFT").unwrap();
+            let StateKind::ContainerRun {
+                name,
+                image,
+                command,
+                registry_credentials,
+                ..
+            } = &workflow.spec.states[&state_name].kind
+            else {
+                panic!("DRIFT is not a ContainerRun");
+            };
+            assert_eq!(registry_credentials.as_ref(), Some(&login));
+            let mut input = make_input(name);
+            input.tenant_id = crate::domain::tenant::TenantId::new(TEAM).unwrap();
+            input.image = image.clone();
+            input.image_pull_policy = ImagePullPolicy::Never;
+            input.command = command.clone();
+            input.registry_credentials = registry_credentials.clone();
+            input.state_name = state_name;
+            let uc = RunContainerStepUseCase::new(runner.clone())
+                .with_secrets(store.clone(), Arc::new(Proposed(false)));
+            uc.set_step_networks(Arc::new(OneNetwork));
+            uc.set_secret_readers(Arc::new(Readers(None)));
+
+            let mut events = bus.subscribe();
+            let Err(failed) = uc.run(input).await else {
+                panic!("{login}: a step ran on an engine that does not answer");
+            };
+            let mut asked = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let DomainEvent::Secrets(event) = event {
+                    asked.push(event);
+                }
+            }
+            match read {
+                Some(path) => assert!(
+                    matches!(
+                        asked.as_slice(),
+                        [SecretEvent::SecretRetrieved { path: at, .. }] if *at == path
+                    ),
+                    "{login}: {asked:?}"
+                ),
+                None => {
+                    assert!(asked.is_empty(), "{login}: {asked:?}");
+                    let said = failed.to_string();
+                    assert!(said.contains("secret of the workspace itself"), "{said}");
+                }
+            }
+        }
+    }
+
+    /// A node with no secret store uses no workspace's registry credentials.
+    #[tokio::test]
+    async fn a_node_with_no_secret_store_uses_no_registry_credentials() {
+        let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
+            "deploy".to_string(),
+            vec![StubOutcome::Success(ok_result(0))],
+        )]));
+        let mut input = make_input("deploy");
+        input.tenant_id =
+            crate::domain::tenant::TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        input.registry_credentials = Some("secret:kv/cicd/ghcr".to_string());
+        let ran = placed(runner.clone()).run(input).await;
+        assert!(matches!(&ran, Err(RunContainerStepError::Refused(_))));
+        assert!(runner.recorded_configs().is_empty());
     }
 
     fn make_step(name: &str, command: &[&str], shell: bool) -> ContainerRunConfig {

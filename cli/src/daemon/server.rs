@@ -3355,6 +3355,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             );
         }
     }
+    // aegis-architecture ITEM-590: a service's registry credentials are used
+    // under the rule a step's are.
+    state_services.set_credential_use(run_container_step_use_case.clone());
     info!("Container step runner initialized");
 
     // AEGIS ADR-172 D1, D2: this node's harness children, run by the same

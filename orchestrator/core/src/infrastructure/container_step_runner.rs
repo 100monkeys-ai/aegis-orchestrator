@@ -2310,10 +2310,38 @@ fn registry_secret_location(
             // The tenant's own location: a team's path gains its
             // `teams/<tenant>/` prefix here, in the realm's mount.
             let at = crate::domain::secrets::SecretPath::for_tenant(t.clone(), engine, path);
+            if !t.as_str().starts_with("u-") {
+                check_shared_registry_path(t, at.path())?;
+            }
             Ok((at.effective_mount(), at.path().to_string()))
         }
         _ => Ok((engine.to_string(), path.to_string())),
     }
+}
+
+/// Refuse `path`, in the mount of `tenant`, a team or an organisation, as a
+/// registry credential of its runs unless it is a secret of the workspace
+/// itself. What is under `users/` is each member's own; in the realm's own
+/// mount, so is what is under `teams/` and `clients/` theirs. Each segment of
+/// `path` is a name ([`crate::domain::secrets::is_path_segment`]).
+fn check_shared_registry_path(
+    tenant: &crate::domain::shared_kernel::TenantId,
+    path: &str,
+) -> Result<(), String> {
+    let own = format!("teams/{}/", tenant.as_str());
+    let inner = match path.strip_prefix(own.as_str()) {
+        Some(inner) if tenant.is_team() => inner,
+        _ => path,
+    };
+    let folder = inner.split('/').next().unwrap_or_default();
+    let of_others = folder == "users"
+        || (tenant.is_consumer() && (folder == "teams" || folder == "clients"));
+    if of_others {
+        return Err(format!(
+            "registry_credentials must name a secret of the workspace itself, and what is under {folder}/ is not"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the step is the platform's own (no tenant, or the system tenant),
@@ -4564,6 +4592,47 @@ mod tests {
                 "users/u-abc/ghcr".to_string()
             )
         );
+    }
+
+    /// aegis-architecture ITEM-590: a shared workspace's registry credential
+    /// is a secret of the workspace itself, named in plain names.
+    #[test]
+    fn a_shared_workspaces_registry_secret_is_its_own() {
+        use crate::domain::shared_kernel::TenantId;
+        let team = TenantId::from_realm_slug("t-acme").unwrap();
+        let organisation = TenantId::from_realm_slug("acme").unwrap();
+        let realm = TenantId::consumer();
+        for (tenant, path) in [
+            (&team, "users/t-acme/sub-1/credentials/c-1"),
+            (&team, "teams/t-acme/users/t-acme/sub-1/credentials/c-1"),
+            (&team, "users/t-acme/sub-1/executions/e-1"),
+            (&team, "/users/t-acme/sub-1/credentials/c-1"),
+            (&team, "cicd//ghcr"),
+            (&team, "cicd/gh cr"),
+            (&organisation, "users/acme/sub-1/credentials/c-1"),
+            (&realm, "users/u-abc/ghcr"),
+            (&realm, "teams/t-acme/cicd/ghcr"),
+            (&realm, "clients/web/session/s-1"),
+        ] {
+            let Err(refusal) = super::registry_secret_location(Some(tenant), "kv", path) else {
+                panic!("{tenant}: {path} was not refused");
+            };
+            assert!(refusal.contains("registry_credentials"), "{refusal}");
+        }
+        for (tenant, path, at) in [
+            (&team, "cicd/ghcr", "teams/t-acme/cicd/ghcr"),
+            (&team, "teams/t-acme/cicd/ghcr", "teams/t-acme/cicd/ghcr"),
+            (&team, "secrets/ci/registry", "teams/t-acme/secrets/ci/registry"),
+            (&team, "cicd/users/bot", "teams/t-acme/cicd/users/bot"),
+            (&organisation, "cicd/ghcr", "cicd/ghcr"),
+        ] {
+            assert_eq!(
+                super::registry_secret_location(Some(tenant), "kv", path)
+                    .unwrap()
+                    .1,
+                at
+            );
+        }
     }
 
     #[test]
