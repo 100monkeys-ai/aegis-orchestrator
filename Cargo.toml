@@ -27,7 +27,7 @@ tokio-util = "0.7"
 # Web Framework
 axum = "0.8.8"
 tower = "0.4"
-tower-http = "0.6"
+tower-http = "0.7"
 hyper = "1.0"
 
 # Serialization
