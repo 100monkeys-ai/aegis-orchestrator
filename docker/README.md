@@ -111,7 +111,8 @@ To build the Temporal Worker image locally, clone [aegis-temporal-worker](https:
 ### AEGIS Runtime Service
 
 - **AEGIS_DATABASE_URL**: PostgreSQL connection string (required)
-- **RUST_LOG**: Logging level (default: `info,aegis_orchestrator=debug`)
+- **RUST_LOG**: Log filter, such as `info,aegis_orchestrator=debug`. Unset by default: the level is the configuration's `spec.observability.logging.level`, which a filter here goes before.
+- **AEGIS_LOG_FORMAT**: `text` or `json`. Goes before `spec.observability.logging.format`.
 - **TEMPORAL_ADDRESS**: Temporal server address (default: `temporal:7233`)
 - **TEMPORAL_WORKER_URL**: Temporal worker HTTP API URL (default: `http://temporal-worker:3000`)
 - **AEGIS_AGENT_DEFAULT_MEMORY_BYTES**: memory cap, in bytes, for an agent container whose manifest sets none (for example `2147483648` for 2 GiB). A manifest's own `memory` wins. Unset or empty: no default, and such a container has no memory cap. Anything other than a positive integer stops the orchestrator at startup.

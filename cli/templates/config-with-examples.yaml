@@ -300,11 +300,13 @@ spec:
   # --------------------------------------------------------------------------
   observability:
     logging:
-      # Local log level: trace, debug, info, warn, error
+      # The daemon's log level: trace, debug, info, warn, error. RUST_LOG, then
+      # --log-level or AEGIS_LOG_LEVEL, go before it.
       level: "info"
-      # Output format: text or json
+      # Output format: text or json. AEGIS_LOG_FORMAT goes before it.
       format: "text"
-      # Optional: Log file path (defaults to stdout)
+      # Optional: a file the log is added to, besides stdout. Its directory
+      # must exist, and nothing rotates it.
       # file: "/var/log/aegis/orchestrator.log"
       
       # Optional: Structured log export via OpenTelemetry Protocol (ADR-057)
@@ -339,10 +341,6 @@ spec:
       bind_address: "127.0.0.1"
       port: 9091
       path: "/metrics"
-
-    tracing:
-      # Enable distributed tracing
-      enabled: false
 
   # --------------------------------------------------------------------------
   # Storage (Optional)

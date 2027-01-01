@@ -39,8 +39,8 @@ use aegis_orchestrator::commands::{
 };
 use aegis_orchestrator::output::{structured_output_unsupported, OutputFormat};
 use aegis_orchestrator::{auth, commands, daemon};
-use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
-use anyhow::{Context, Result};
+use aegis_orchestrator_core::domain::node_config::{LoggingConfig, NodeConfigManifest};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
@@ -49,6 +49,7 @@ use tracing::{info, warn};
 use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
 mod log_export;
+mod log_output;
 mod low_ports;
 
 /// AEGIS Agent Host - Enable autonomous agent execution
@@ -90,9 +91,11 @@ struct Cli {
     #[arg(long, global = true, env = "AEGIS_WORKSPACE", value_name = "WORKSPACE")]
     workspace: Option<String>,
 
-    /// Log level (trace, debug, info, warn, error)
-    #[arg(long, global = true, env = "AEGIS_LOG_LEVEL", default_value = "info")]
-    log_level: String,
+    /// Log level (trace, debug, info, warn, error). Default: for the daemon
+    /// its configuration's `spec.observability.logging.level`, else info.
+    /// `RUST_LOG`, when set, goes before it.
+    #[arg(long, global = true, env = "AEGIS_LOG_LEVEL")]
+    log_level: Option<String>,
 
     /// Output format for supported scriptable commands
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -329,7 +332,7 @@ async fn run() -> Result<()> {
         };
 
     // Initialize logging
-    let log_provider = init_logging(&cli.log_level, &config)?;
+    let log_provider = init_logging(cli.daemon, cli.log_level.as_deref(), &config)?;
 
     // Handle daemon mode (background service)
     if cli.daemon {
@@ -354,6 +357,7 @@ async fn run() -> Result<()> {
             commands::daemon::handle_command(
                 command,
                 cli.config,
+                cli.log_level.as_deref(),
                 &local_host,
                 local_port,
                 cli.output,
@@ -519,55 +523,54 @@ fn with_own_modules_level(filter: &str) -> String {
     format!("{filter},aegis_orchestrator::={}", own.unwrap_or(default))
 }
 
-/// Initialize tracing subscriber for logging
-fn init_logging(level: &str, node: &NodeConfigManifest) -> Result<Option<SdkLoggerProvider>> {
-    // Each layer carries its own filter, so the database timing layer sees
-    // sqlx's TRACE timings that the log output and its export leave out.
-    let log_filter = || {
-        std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV)
-            .ok()
-            .and_then(|filter| {
-                tracing_subscriber::EnvFilter::try_new(with_own_modules_level(&filter)).ok()
-            })
-            .map_or_else(
-                || tracing_subscriber::EnvFilter::try_new(with_own_modules_level(level)),
-                Ok,
-            )
-            .context("Failed to create log filter")
-    };
-
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_target(false)
-        .with_thread_ids(false)
-        .with_file(false)
-        .with_line_number(false)
-        .compact();
-
-    let subscriber = tracing_subscriber::registry()
-        .with(fmt_layer.with_filter(log_filter()?))
-        .with(daemon::db_timing::db_timing_layer());
-
+/// Initialize tracing subscriber for logging. `level` is the one this process
+/// was started with. What the configuration says of the level, the format and
+/// the file is the daemon's: `is_daemon`.
+fn init_logging(
+    is_daemon: bool,
+    level: Option<&str>,
+    node: &NodeConfigManifest,
+) -> Result<Option<SdkLoggerProvider>> {
     let logging = node
         .spec
         .observability
         .as_ref()
         .and_then(|o| o.logging.as_ref());
-    if let Some(cfg) = logging {
-        if let Some(provider) = log_export::provider(node, cfg)? {
+    let unset = LoggingConfig::default();
+    let output = log_output::LogOutput::new(
+        &log_output::Asked::of_this_process(level),
+        is_daemon.then(|| logging.unwrap_or(&unset)),
+    );
+
+    // Each layer carries its own filter, so the database timing layer sees
+    // sqlx's TRACE timings that the log output and its export leave out.
+    let subscriber = tracing_subscriber::registry()
+        .with(output.layers::<tracing_subscriber::Registry, _>(std::io::stdout)?)
+        .with(daemon::db_timing::db_timing_layer());
+
+    let exporter = match logging {
+        Some(cfg) => log_export::provider(node, cfg)?.map(|provider| (provider, cfg)),
+        None => None,
+    };
+    let provider = match exporter {
+        Some((provider, cfg)) => {
             let otlp_layer =
                 opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&provider);
             let min_level_filter = tracing_subscriber::EnvFilter::new(&cfg.min_level);
 
             subscriber
-                .with(otlp_layer.with_filter(log_filter()?.and(min_level_filter)))
+                .with(otlp_layer.with_filter(output.filter()?.and(min_level_filter)))
                 .init();
-
-            return Ok(Some(provider));
+            Some(provider)
         }
-    }
+        None => {
+            subscriber.init();
+            None
+        }
+    };
 
-    subscriber.init();
-    Ok(None)
+    output.warn_of_values_not_applied();
+    Ok(provider)
 }
 
 #[cfg(test)]

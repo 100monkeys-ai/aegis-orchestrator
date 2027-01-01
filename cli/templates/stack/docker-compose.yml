@@ -139,7 +139,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      - RUST_LOG=info,aegis_orchestrator=debug
+      # The log level is spec.observability.logging.level of
+      # aegis-config.yaml; a RUST_LOG set here would go before it.
       - AEGIS_CONFIG_PATH=/app/aegis-config.yaml
       # -----------------------------------------------------------------------
       # Environment variables below are referenced by aegis-config.yaml via

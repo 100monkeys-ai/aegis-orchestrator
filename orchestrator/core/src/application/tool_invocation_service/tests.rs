@@ -8670,9 +8670,6 @@ spec:
       otlp_endpoint: "https://u:Mk5-logging-otlp-endpoint@otlp.example.invalid"
       otlp_headers:
         authorization: "Mk5-logging-otlp-header"
-    tracing:
-      enabled: true
-      otlp_endpoint: "https://u:Mk5-tracing-otlp-endpoint@otlp.example.invalid"
   storage:
     backend: seaweedfs
     seaweedfs:
@@ -8790,7 +8787,7 @@ spec:
         let markers = markers();
         assert_eq!(
             markers.len(),
-            35,
+            34,
             "the fixture has {} markers",
             markers.len()
         );

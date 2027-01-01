@@ -70,12 +70,13 @@ pub enum DaemonCommand {
 pub async fn handle_command(
     command: DaemonCommand,
     config_path: Option<PathBuf>,
+    log_level: Option<&str>,
     host: &str,
     port: u16,
     output_format: OutputFormat,
 ) -> Result<()> {
     match command {
-        DaemonCommand::Start => start(config_path, host, port, output_format).await,
+        DaemonCommand::Start => start(config_path, log_level, host, port, output_format).await,
         DaemonCommand::Stop { force, timeout } => {
             stop(force, timeout, host, port, output_format).await
         }
@@ -130,6 +131,7 @@ struct DaemonStatusOutput {
 
 async fn start(
     config_path: Option<PathBuf>,
+    log_level: Option<&str>,
     host: &str,
     port: u16,
     output_format: OutputFormat,
@@ -198,6 +200,9 @@ async fn start(
 
     if let Some(config) = config_path {
         cmd.arg("--config").arg(config);
+    }
+    if let Some(level) = log_level {
+        cmd.arg("--log-level").arg(level);
     }
 
     // Spawn detached process

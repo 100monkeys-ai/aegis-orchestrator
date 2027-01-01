@@ -162,7 +162,6 @@ mod tests {
                 ..Default::default()
             }),
             metrics: None,
-            tracing: None,
         });
         node
     }

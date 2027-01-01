@@ -86,8 +86,6 @@ spec:
     #   enabled: true
     #   port: 9091
     #   path: "/metrics"
-    # tracing:
-    #   enabled: false
 
   # Mutual TLS between AEGIS's own services (required): the temporal worker
   # publishes run events to this listener with its platform certificate, and

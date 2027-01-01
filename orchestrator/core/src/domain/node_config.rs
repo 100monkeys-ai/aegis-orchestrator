@@ -959,23 +959,21 @@ pub struct ObservabilityConfig {
     /// Metrics configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<MetricsConfig>,
-
-    /// Tracing configuration
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tracing: Option<TracingConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Log level (e.g., "info", "debug", "trace")
+    /// The daemon's log level: error, warn, info, debug or trace. `RUST_LOG`,
+    /// then `--log-level` or `AEGIS_LOG_LEVEL`, go before it.
     #[serde(default = "default_log_level")]
     pub level: String,
 
-    /// Output format ("json" or "text")
+    /// The daemon's log format: "text" or "json". `AEGIS_LOG_FORMAT` goes
+    /// before it.
     #[serde(default = "default_log_format")]
     pub format: String,
 
-    /// Log file path (optional, defaults to stdout)
+    /// A file the daemon's log is added to, besides stdout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 
@@ -1127,17 +1125,6 @@ pub struct MetricsConfig {
     /// metrics endpoint answers that no metrics source is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TracingConfig {
-    /// Enable distributed tracing
-    #[serde(default)]
-    pub enabled: bool,
-
-    /// OpenTelemetry collector endpoint
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub otlp_endpoint: Option<SensitiveUrl>,
 }
 
 /// Storage configuration for distributed agent file systems
@@ -3432,7 +3419,7 @@ fn default_orchestrator_url() -> SensitiveUrl {
 }
 
 fn default_log_format() -> String {
-    "json".to_string()
+    "text".to_string()
 }
 
 fn default_metrics_port() -> u16 {
@@ -4071,6 +4058,8 @@ impl NodeConfigManifest {
         for key in keys {
             let instead = if key.starts_with("spec.runtime.") && key.ends_with("network_mode") {
                 ". What agents and steps may reach is their manifests' `network`, through spec.network_layer"
+            } else if key == "spec.observability.tracing" {
+                ". Logs are exported through spec.observability.logging.otlp_endpoint; traces are not exported"
             } else {
                 ""
             };
@@ -4409,28 +4398,12 @@ impl NodeConfigManifest {
             }
         }
 
-        // AEGIS_LOG_LEVEL → spec.observability.logging.level (only if at default)
-        if let Ok(level) = std::env::var("AEGIS_LOG_LEVEL") {
-            if !level.is_empty() {
-                let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
-                    logging: None,
-                    metrics: None,
-                    tracing: None,
-                });
-                let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
-                if logging.level == default_log_level() {
-                    logging.level = level;
-                }
-            }
-        }
-
         // AEGIS_OTLP_ENDPOINT
         if let Ok(endpoint) = std::env::var("AEGIS_OTLP_ENDPOINT") {
             if !endpoint.is_empty() {
                 let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
                     logging: None,
                     metrics: None,
-                    tracing: None,
                 });
                 let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
                 logging.otlp_endpoint = Some(SensitiveUrl::new(endpoint));
@@ -4443,7 +4416,6 @@ impl NodeConfigManifest {
                 let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
                     logging: None,
                     metrics: None,
-                    tracing: None,
                 });
                 let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
                 logging.otlp_protocol = match protocol.to_lowercase().as_str() {
@@ -4459,7 +4431,6 @@ impl NodeConfigManifest {
                 let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
                     logging: None,
                     metrics: None,
-                    tracing: None,
                 });
                 let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
                 for pair in headers.split(',') {
@@ -4478,7 +4449,6 @@ impl NodeConfigManifest {
                 let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
                     logging: None,
                     metrics: None,
-                    tracing: None,
                 });
                 let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
                 logging.min_level = min_level;
@@ -4491,7 +4461,6 @@ impl NodeConfigManifest {
                 let obs = self.spec.observability.get_or_insert(ObservabilityConfig {
                     logging: None,
                     metrics: None,
-                    tracing: None,
                 });
                 let logging = obs.logging.get_or_insert_with(LoggingConfig::default);
                 logging.service_name = Some(service_name);
@@ -5849,7 +5818,6 @@ path: "/metrics"
                     ..Default::default()
                 }),
                 metrics: None,
-                tracing: None,
             });
             manifest.apply_env_overrides();
             std::env::remove_var(variable);
