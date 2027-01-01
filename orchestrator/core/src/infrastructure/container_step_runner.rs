@@ -33,6 +33,7 @@ use crate::domain::secrets::AccessContext;
 use crate::domain::step_log::{LogStream, StepPhase};
 use crate::domain::step_output::{CapturedStream, KeptOutput, StreamCapture};
 use crate::domain::volume::VolumeId;
+use crate::domain::workspace_secrets::scrub;
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::image_manager::DockerImageManager;
 use crate::infrastructure::network_layer::{
@@ -339,6 +340,23 @@ impl ContainerStepRunnerImpl {
         config: &ContainerStepConfig,
         reason: ContainerRunFailureReason,
     ) {
+        use ContainerRunFailureReason as Reason;
+        // The event is read where the step's output is.
+        let clean = |text: String| scrub(&text, &config.output.secrets);
+        let reason = match reason {
+            Reason::ImagePullFailed { image, error } => Reason::ImagePullFailed {
+                image,
+                error: clean(error),
+            },
+            Reason::VolumeMountFailed { volume, error } => Reason::VolumeMountFailed {
+                volume,
+                error: clean(error),
+            },
+            Reason::ResourceExhausted { detail } => Reason::ResourceExhausted {
+                detail: clean(detail),
+            },
+            code @ (Reason::NonZeroExitCode { .. } | Reason::TimeoutExpired { .. }) => code,
+        };
         self.event_bus
             .publish_container_run_event(ContainerRunEvent::ContainerRunFailed {
                 execution_id: config.execution_id,
@@ -5170,6 +5188,50 @@ mod tests {
             restore: Vec::new(),
             collect: Vec::new(),
             output: KeptOutput::of_a_run_step(Default::default()),
+        }
+    }
+
+    /// The event of a failed step reads as its output does
+    /// (aegis-architecture ITEM-494).
+    #[tokio::test]
+    async fn a_failed_steps_event_reads_as_its_output() {
+        use super::ContainerStepRunnerImpl;
+        use crate::application::git_test_server::container_runner;
+        use crate::domain::runtime::ContainerStepError;
+        use crate::domain::workspace_secrets::SecretRef;
+        use crate::infrastructure::event_bus::EventBus;
+
+        let bus = std::sync::Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let nobody = "http://127.0.0.1:9";
+        let docker =
+            bollard::Docker::connect_with_http(nobody, 1, bollard::API_DEFAULT_VERSION).unwrap();
+        let runner = container_runner(docker, bus);
+        let mut step = shell_step("true", None, std::time::Duration::from_secs(1));
+        let password = SecretRef::parse("db/zaru#password").unwrap();
+        step.output = KeptOutput::of_a_run_step([(password, "pa55-w0rd".to_string())].into());
+
+        let text = || "refused: PGPASSWORD=pa55-w0rd".to_string();
+        for error in [
+            ContainerStepError::ImagePullFailed {
+                image: "rust".to_string(),
+                error: text(),
+            },
+            ContainerStepError::VolumeMountFailed {
+                volume: "tree".to_string(),
+                error: text(),
+            },
+            ContainerStepError::ResourceExhausted { detail: text() },
+            ContainerStepError::DockerError(text()),
+        ] {
+            let reason = ContainerStepRunnerImpl::failure_reason_for_error(&error);
+            runner.publish_failed_event(&step, reason);
+            let event = events.try_recv().expect("the event is published");
+            let told = serde_json::to_string(&event).unwrap();
+            assert!(
+                told.contains("refused: PGPASSWORD=[secret db/zaru#password]"),
+                "{told}"
+            );
         }
     }
 

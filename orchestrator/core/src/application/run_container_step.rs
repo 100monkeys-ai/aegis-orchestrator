@@ -2754,12 +2754,14 @@ impl RunContainerStepUseCase {
         Ok(())
     }
 
-    /// Wait for the end of `left`, for the time it has left.
+    /// Wait for the end of `left`, for the time it has left. Its error reads as
+    /// its output does.
     async fn follow(
         &self,
         left: &LeftStep,
         config: &ContainerStepConfig,
     ) -> Result<crate::domain::runtime::ContainerStepResult, ContainerStepError> {
+        let secrets = &config.output.secrets;
         let mut config = config.clone();
         let time_left = (left.ends_at - Utc::now())
             .to_std()
@@ -2776,7 +2778,8 @@ impl RunContainerStepUseCase {
                 });
         resources.timeout = Some(time_left);
         config.resources = Some(resources);
-        self.runner.take_over_step(left, config).await
+        let ended = self.runner.take_over_step(left, config).await;
+        ended.map_err(|e| e.scrubbed(secrets))
     }
 
     /// How the step that takes over `left` ended, or None when it must be run
@@ -2943,6 +2946,7 @@ impl RunContainerStepUseCase {
                     self.runner
                         .run_step_called(config, start.mounts, call)
                         .await
+                        .map_err(|e| e.scrubbed(&start.secrets))
                 }
             };
             match outcome {
@@ -4497,6 +4501,65 @@ spec:
         );
     }
 
+    /// A runner whose engine loses a container that is taken over.
+    struct LosesTheLeftStep;
+
+    #[async_trait]
+    impl ContainerStepRunner for LosesTheLeftStep {
+        async fn run_step(
+            &self,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            Ok(ended(0, "anew"))
+        }
+
+        async fn take_over_step(
+            &self,
+            _left: &LeftStep,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            Err(ContainerStepError::DockerError(
+                "wait: PGPASSWORD=pa55-w0rd".to_string(),
+            ))
+        }
+    }
+
+    /// aegis-architecture ITEM-494: the error of a step taken over reads as
+    /// its output does, in the log line where the step is run again, and in
+    /// the step's own error where it is not.
+    #[test]
+    fn the_error_of_a_step_taken_over_reads_as_its_output() {
+        use crate::presentation::test_log_capture::capture_logs;
+        for files_stored in [true, false] {
+            let (ended, logs) = capture_logs(async {
+                let uc = RunContainerStepUseCase::new(Arc::new(LosesTheLeftStep));
+                let input = make_input("lint");
+                let log = uc.begin_log(input.execution_id.0, &input, None, true).await;
+                let password = SecretRef::parse("db/zaru#password").unwrap();
+                let start = StepStart {
+                    mounts: input.execution_id,
+                    call: Some("call-7".to_string()),
+                    attempt: 1,
+                    taken: Some(left_step("mine", "lint", "call-7")),
+                    files_stored,
+                    secrets: HashMap::from([(password, "pa55-w0rd".to_string())]),
+                    log: Arc::new(log),
+                };
+                uc.execute_with(input, start, endpoint(), Vec::new(), Vec::new(), None)
+                    .await
+            });
+            let error = ended.err().map(|e| e.to_string());
+            assert_eq!(error.is_none(), files_stored, "{error:?}");
+            for told in [Some(logs), error].into_iter().flatten() {
+                assert!(
+                    told.contains("wait: PGPASSWORD=[secret db/zaru#password]"),
+                    "{told}"
+                );
+                assert!(!told.contains("pa55-w0rd"), "{told}");
+            }
+        }
+    }
+
     /// Another step of the run still has its container: it is left alone,
     /// and its address is given to nobody.
     #[tokio::test]
@@ -4566,7 +4629,12 @@ spec:
         };
         let runner = Arc::new(StubContainerStepRunner::with_step_outcomes([(
             "deploy".to_string(),
-            vec![StubOutcome::Success(echo)],
+            vec![
+                StubOutcome::Success(echo),
+                StubOutcome::Error(ContainerStepError::DockerError(
+                    "start_container: DATABASE_URL=postgres://zaru:cf-T0K3N-value@db/zaru".into(),
+                )),
+            ],
         )]));
         let uc = placed(runner.clone()).with_secrets(store, Arc::new(Proposed(false)));
         uc.set_secret_readers(Arc::new(Readers(None)));
@@ -4591,7 +4659,7 @@ spec:
             "DATABASE_URL".into(),
             "postgres://zaru:((secret.cloudflare/zaru#api_token))@db/zaru".into(),
         );
-        let out = uc.run(input).await.expect("the step runs");
+        let out = uc.run(input.clone()).await.expect("the step runs");
         assert_eq!(
             runner.recorded_configs()[0].env["CLOUDFLARE_API_TOKEN"],
             "cf-T0K3N-value"
@@ -4612,6 +4680,16 @@ spec:
         assert_eq!(
             out.stdout,
             "deployed with postgres://zaru:[secret cloudflare/zaru#api_token]@db/zaru"
+        );
+        // A failed step's error is read where its output is
+        // (aegis-architecture ITEM-494).
+        let Err(failed) = uc.run(input).await else {
+            panic!("the step ran");
+        };
+        assert_eq!(
+            failed.to_string(),
+            "docker error: start_container: \
+             DATABASE_URL=postgres://zaru:[secret cloudflare/zaru#api_token]@db/zaru"
         );
 
         let mut shared = make_input("deploy");

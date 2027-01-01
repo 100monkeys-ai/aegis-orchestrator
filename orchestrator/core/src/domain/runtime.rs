@@ -29,6 +29,7 @@ use crate::domain::shared_kernel::{ExecutionId, ImagePullPolicy};
 // The infrastructure layer (ContainerRuntime) accesses VolumeMount fields including
 // AccessMode enum variants, so a full ACL wrapper is not cost-effective here.
 use crate::domain::volume::VolumeMount;
+use crate::domain::workspace_secrets::{scrub, SecretRef};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -887,6 +888,29 @@ pub enum ContainerStepError {
     /// An unexpected Docker API error
     #[error("docker error: {0}")]
     DockerError(String),
+}
+
+impl ContainerStepError {
+    /// The error with each value of `secrets` taken out of its text, as it is
+    /// taken out of the step's output.
+    pub fn scrubbed(self, secrets: &HashMap<SecretRef, String>) -> Self {
+        let clean = |text: String| scrub(&text, secrets);
+        match self {
+            Self::ImagePullFailed { image, error } => Self::ImagePullFailed {
+                image,
+                error: clean(error),
+            },
+            Self::TimeoutExpired { timeout_secs } => Self::TimeoutExpired { timeout_secs },
+            Self::VolumeMountFailed { volume, error } => Self::VolumeMountFailed {
+                volume,
+                error: clean(error),
+            },
+            Self::ResourceExhausted { detail } => Self::ResourceExhausted {
+                detail: clean(detail),
+            },
+            Self::DockerError(message) => Self::DockerError(clean(message)),
+        }
+    }
 }
 
 /// What a run step's container is started for: the worker's call, and which
