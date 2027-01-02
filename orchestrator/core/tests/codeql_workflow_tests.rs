@@ -37,7 +37,10 @@ fn codeql_stays_on_github_in_a_workflow_that_needs_no_other() {
 
     let job = &workflow["jobs"]["codeql"];
     assert_eq!(keys(job), ["name", "permissions", "runs-on", "steps"]);
-    assert_eq!(job["permissions"]["security-events"].as_str(), Some("write"));
+    assert_eq!(
+        job["permissions"]["security-events"].as_str(),
+        Some("write")
+    );
     let steps = job["steps"].as_sequence().expect("codeql has steps");
     let actions: Vec<&str> = steps
         .iter()

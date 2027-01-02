@@ -2453,7 +2453,10 @@ pub(crate) mod tests {
     /// other. No answer here says whether the tenant exists.
     #[tokio::test]
     async fn a_service_account_naming_an_unknown_tenant_is_not_told_so() {
-        for unknown in ["u-nobody".to_string(), format!("t-{}", uuid::Uuid::new_v4())] {
+        for unknown in [
+            "u-nobody".to_string(),
+            format!("t-{}", uuid::Uuid::new_v4()),
+        ] {
             let state = state_with_repos(
                 Arc::new(InMemoryTeamRepo::default()),
                 Arc::new(InMemoryMembershipRepo::default()),

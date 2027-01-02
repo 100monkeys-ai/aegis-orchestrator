@@ -5175,9 +5175,7 @@ impl ToolInvocationService {
         // AEGIS ADR-164 W2: the tenant's workload identities: listed, a
         // change only on its person's answer.
         if super::identity::IDENTITY_TOOLS.contains(&tool_name) {
-            return Some(
-                apart(|| self.invoke_aegis_identity_tool(tool_name, tenant_scope)).await,
-            );
+            return Some(apart(|| self.invoke_aegis_identity_tool(tool_name, tenant_scope)).await);
         }
         // AEGIS ADR-157 D10: the tenant's spokes, daemon release and
         // bootstrap through a hub, and its hub rings.
@@ -5252,9 +5250,9 @@ impl ToolInvocationService {
             "aegis.agent.archive" | "aegis.agent.unarchive" => Some(
                 apart(|| self.invoke_aegis_agent_archive_tool(tool_name, args, tenant_scope)).await,
             ),
-            "aegis.agent.versions" => Some(
-                apart(|| self.invoke_aegis_agent_versions_tool(args, tenant_scope)).await,
-            ),
+            "aegis.agent.versions" => {
+                Some(apart(|| self.invoke_aegis_agent_versions_tool(args, tenant_scope)).await)
+            }
             "aegis.agent.promote" | "aegis.agent.demote" => Some(
                 apart(|| {
                     self.invoke_aegis_agent_scope_tool(
@@ -5278,25 +5276,25 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.agent.export" => Some(
-                apart(|| self.invoke_aegis_agent_export_tool(args, tenant_scope)).await,
-            ),
-            "aegis.agent.list" => Some(
-                apart(|| self.invoke_aegis_agent_list_tool(args, tenant_scope)).await,
-            ),
-            "aegis.agent.logs" => Some(
-                apart(|| self.invoke_aegis_agent_logs_tool(args, tenant_scope)).await,
-            ),
+            "aegis.agent.export" => {
+                Some(apart(|| self.invoke_aegis_agent_export_tool(args, tenant_scope)).await)
+            }
+            "aegis.agent.list" => {
+                Some(apart(|| self.invoke_aegis_agent_list_tool(args, tenant_scope)).await)
+            }
+            "aegis.agent.logs" => {
+                Some(apart(|| self.invoke_aegis_agent_logs_tool(args, tenant_scope)).await)
+            }
             "aegis.workflow.archive" | "aegis.workflow.unarchive" => Some(
                 apart(|| self.invoke_aegis_workflow_archive_tool(tool_name, args, tenant_scope))
                     .await,
             ),
-            "aegis.workflow.versions" => Some(
-                apart(|| self.invoke_aegis_workflow_versions_tool(args, tenant_scope)).await,
-            ),
-            "aegis.workflow.validate" => Some(
-                apart(|| self.invoke_aegis_workflow_validate_tool(args)).await,
-            ),
+            "aegis.workflow.versions" => {
+                Some(apart(|| self.invoke_aegis_workflow_versions_tool(args, tenant_scope)).await)
+            }
+            "aegis.workflow.validate" => {
+                Some(apart(|| self.invoke_aegis_workflow_validate_tool(args)).await)
+            }
             "aegis.workflow.run" => {
                 // The run it starts has the workload of the run it is called
                 // from, also where the call is a person's session's.
@@ -5335,25 +5333,25 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.workflow.logs" => Some(
-                apart(|| self.invoke_aegis_workflow_logs_tool(args, tenant_scope)).await,
-            ),
-            "aegis.workflow.wait" => Some(
-                apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await,
-            ),
-            "aegis.workflow.cancel" => Some(
-                apart(|| self.invoke_aegis_workflow_cancel_tool(args, tenant_scope)).await,
-            ),
+            "aegis.workflow.logs" => {
+                Some(apart(|| self.invoke_aegis_workflow_logs_tool(args, tenant_scope)).await)
+            }
+            "aegis.workflow.wait" => {
+                Some(apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await)
+            }
+            "aegis.workflow.cancel" => {
+                Some(apart(|| self.invoke_aegis_workflow_cancel_tool(args, tenant_scope)).await)
+            }
             "aegis.workflow.signal" => Some(
                 apart(|| self.answer_gate_from(execution_id, args, caller_identity, tenant_scope))
                     .await,
             ),
-            "aegis.workflow.remove" => Some(
-                apart(|| self.invoke_aegis_workflow_remove_tool(args, tenant_scope)).await,
-            ),
-            "aegis.workflow.list" => Some(
-                apart(|| self.invoke_aegis_workflow_list_tool(args, tenant_scope)).await,
-            ),
+            "aegis.workflow.remove" => {
+                Some(apart(|| self.invoke_aegis_workflow_remove_tool(args, tenant_scope)).await)
+            }
+            "aegis.workflow.list" => {
+                Some(apart(|| self.invoke_aegis_workflow_list_tool(args, tenant_scope)).await)
+            }
             "aegis.workflow.promote" => Some(
                 apart(|| {
                     self.invoke_aegis_workflow_promote_tool(
@@ -5376,9 +5374,9 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.workflow.export" => Some(
-                apart(|| self.invoke_aegis_workflow_export_tool(args, tenant_scope)).await,
-            ),
+            "aegis.workflow.export" => {
+                Some(apart(|| self.invoke_aegis_workflow_export_tool(args, tenant_scope)).await)
+            }
             "aegis.workflow.update" => Some(
                 apart(|| {
                     self.invoke_aegis_workflow_update_tool(
@@ -5420,24 +5418,24 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.task.status" => Some(
-                apart(|| self.invoke_aegis_task_status_tool(args, tenant_scope)).await,
-            ),
-            "aegis.task.wait" | "aegis.agent.wait" => Some(
-                apart(|| self.invoke_aegis_task_wait_tool(args, tenant_scope)).await,
-            ),
-            "aegis.task.logs" => Some(
-                apart(|| self.invoke_aegis_task_logs_tool(args, tenant_scope)).await,
-            ),
-            "aegis.task.list" => Some(
-                apart(|| self.invoke_aegis_task_list_tool(args, tenant_scope)).await,
-            ),
-            "aegis.task.cancel" => Some(
-                apart(|| self.invoke_aegis_task_cancel_tool(args, tenant_scope)).await,
-            ),
-            "aegis.task.remove" => Some(
-                apart(|| self.invoke_aegis_task_remove_tool(args, tenant_scope)).await,
-            ),
+            "aegis.task.status" => {
+                Some(apart(|| self.invoke_aegis_task_status_tool(args, tenant_scope)).await)
+            }
+            "aegis.task.wait" | "aegis.agent.wait" => {
+                Some(apart(|| self.invoke_aegis_task_wait_tool(args, tenant_scope)).await)
+            }
+            "aegis.task.logs" => {
+                Some(apart(|| self.invoke_aegis_task_logs_tool(args, tenant_scope)).await)
+            }
+            "aegis.task.list" => {
+                Some(apart(|| self.invoke_aegis_task_list_tool(args, tenant_scope)).await)
+            }
+            "aegis.task.cancel" => {
+                Some(apart(|| self.invoke_aegis_task_cancel_tool(args, tenant_scope)).await)
+            }
+            "aegis.task.remove" => {
+                Some(apart(|| self.invoke_aegis_task_remove_tool(args, tenant_scope)).await)
+            }
             "aegis.system.info" => Some(apart(|| self.invoke_aegis_system_info_tool()).await),
             "aegis.system.config" => Some(apart(|| self.invoke_aegis_system_config_tool()).await),
             "aegis.approval.status" => Some(
@@ -5497,9 +5495,9 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.edge.fleet.list" => Some(
-                apart(|| self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)).await,
-            ),
+            "aegis.edge.fleet.list" => {
+                Some(apart(|| self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)).await)
+            }
             "aegis.edge.fleet.invoke" => Some(
                 apart(|| {
                     self.invoke_aegis_edge_fleet_invoke_tool(
@@ -5512,9 +5510,9 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.edge.fleet.cancel" => Some(
-                apart(|| self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)).await,
-            ),
+            "aegis.edge.fleet.cancel" => {
+                Some(apart(|| self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)).await)
+            }
             "aegis.tools.list" | "aegis.tools.search" => Some(
                 apart(|| {
                     self.invoke_aegis_tools_discovery(
@@ -5560,12 +5558,12 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.execute.status" => Some(
-                apart(|| self.invoke_aegis_execute_status_tool(args, tenant_scope)).await,
-            ),
-            "aegis.execute.wait" => Some(
-                apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await,
-            ),
+            "aegis.execute.status" => {
+                Some(apart(|| self.invoke_aegis_execute_status_tool(args, tenant_scope)).await)
+            }
+            "aegis.execute.wait" => {
+                Some(apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await)
+            }
             "aegis.runtime.list" => Some(apart(|| self.invoke_aegis_runtime_list_tool(args)).await),
             // AEGIS ADR-135 D6: a document rendered by the renderer's fixed
             // program, answered as the file it produced.

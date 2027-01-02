@@ -418,12 +418,21 @@ async fn the_pages_of_the_active_executions_hold_none_that_has_ended() {
         agent,
     };
     for (of, expected) in [
-        (active(Some(&mine), None, None), vec![ids[0], ids[3], ids[6]]),
+        (
+            active(Some(&mine), None, None),
+            vec![ids[0], ids[3], ids[6]],
+        ),
         (active(Some(&mine), Some("me"), None), vec![ids[0], ids[6]]),
-        (active(Some(&mine), None, Some(second)), vec![ids[3], ids[6]]),
+        (
+            active(Some(&mine), None, Some(second)),
+            vec![ids[3], ids[6]],
+        ),
         (active(Some(&mine), Some("me"), Some(second)), vec![ids[6]]),
         (active(Some(&mine), None, Some(foreign)), vec![]),
-        (active(None, None, None), vec![ids[0], ids[2], ids[3], ids[6]]),
+        (
+            active(None, None, None),
+            vec![ids[0], ids[2], ids[3], ids[6]],
+        ),
     ] {
         let paged = each_page_of_executions(&repo, &of).await;
         assert_eq!(paged, expected, "{of:?}");
