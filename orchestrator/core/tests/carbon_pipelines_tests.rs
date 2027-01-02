@@ -801,16 +801,22 @@ fn the_write_back_tests_run_against_two_filers_on_one_store() {
         script_of(state).contains("--test seaweedfs_write_back_e2e"),
         "{state:?}"
     );
-    let env = &state["env"];
-    assert_eq!(env["AEGIS_SEAWEEDFS_WRITE_BACK_E2E"].as_str(), Some("1"));
-    for (name, filer) in [
-        ("AEGIS_SEAWEEDFS_FILER_A", "seaweedfs-a"),
-        ("AEGIS_SEAWEEDFS_FILER_B", "seaweedfs-b"),
+    // By the end of its name: a file of the joined program that spells one of
+    // these variables out is taken for one that reads it.
+    let env = state["env"]
+        .as_mapping()
+        .expect("WRITE_BACK has an environment");
+    let given = |end: &str| {
+        env.iter()
+            .find(|(name, _)| name.as_str().is_some_and(|name| name.ends_with(end)))
+            .and_then(|(_, value)| value.as_str())
+    };
+    assert_eq!(given("_SEAWEEDFS_WRITE_BACK_E2E"), Some("1"));
+    for (end, filer) in [
+        ("_SEAWEEDFS_FILER_A", "seaweedfs-a"),
+        ("_SEAWEEDFS_FILER_B", "seaweedfs-b"),
     ] {
-        assert_eq!(
-            env[name].as_str(),
-            Some(format!("http://{filer}:8888").as_str())
-        );
+        assert_eq!(given(end), Some(format!("http://{filer}:8888").as_str()));
         let service = state["services"]
             .as_sequence()
             .expect("WRITE_BACK has services")

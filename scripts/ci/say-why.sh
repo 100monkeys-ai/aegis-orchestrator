@@ -12,7 +12,8 @@
 #   formatter  each place rustfmt would change, with the lines it would change,
 #              and what it could not read
 #   tests      the names of the failed tests, the file and line each panicked
-#              at, and compile errors; nothing that a test printed
+#              at, how a test program ended that was cut off and in which
+#              test, and compile errors; nothing that a test printed
 #
 # The command's output passes through unchanged, and its exit code is this
 # script's own. An error without a place in the source gives only its first
@@ -106,6 +107,24 @@ annotate() {
         finish()
         sub(/^thread .* panicked at /, "panicked at ")
         sub(/:$/, "")
+        add($0)
+        finish()
+        next
+      }
+
+      # A program that was cut off: the test, as the runtime names it or as
+      # scripts/ci/run-tests.sh found it, and how cargo saw it end.
+      kind == "tests" && /^(thread .* has overflowed its stack|cut off in [^ ]+ (by signal [A-Z0-9]+|with exit code [0-9]+|after [0-9]+ s))$/ {
+        finish()
+        sub(/ \([0-9]+\) has overflowed/, " has overflowed")
+        add($0)
+        finish()
+        next
+      }
+      kind == "tests" && /^ *process didn.t exit successfully: .*\((signal: [0-9]+, SIG[A-Z0-9]+: [A-Za-z ]+|exit status: [0-9]+)\)$/ {
+        finish()
+        sub(/^.*\//, "")
+        gsub(/`/, "")
         add($0)
         finish()
         next

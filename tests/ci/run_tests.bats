@@ -27,7 +27,11 @@ echo "$*" >>"$dir/calls"
 running() { [ "$1" = "${LEFT_OUT:-}" ] || sed -n "s|^ *Executable \(.*$1.*\)|     Running \1|p" "$dir/built" >&2; }
 case "$*" in
   *--no-run*) cat "$dir/built" >&2; exit 0 ;;
-  *--lib*) touch "$dir/at/units"; running unittests ;;
+  *--lib*)
+    touch "$dir/at/units"
+    running unittests
+    [ -z "${CUT_OFF:-}" ] || { cat "$dir/cut_off"; exit 101; }
+    ;;
   *--doc*) echo '   Doc-tests core' >&2; exit 0 ;;
   *) touch "$dir/at/${*: -1}" ;;
 esac
@@ -84,6 +88,79 @@ teardown() {
   [[ "$output" == *"  services | test store::it ... FAILED"* ]]
   [[ "$output" == *"rest: exit 0"* ]]
   [[ "$output" == *"docs: exit 0"* ]]
+}
+
+# The unit tests' program: it dies in `c::overflows`, and tells what a failed
+# test said only at its end, as a real one does.
+a_program_that_is_cut_off() {
+  mkdir -p "$dir/ws/target/debug/deps"
+  printf '[package]\nname = "core"\n' >"$dir/ws/orchestrator/core/Cargo.toml"
+  cat >"$dir/cut_off" <<'TXT'
+
+running 4 tests
+test a::ends ... ok
+test b::fails ... FAILED
+
+thread 'c::overflows' (7) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+error: test failed, to rerun pass `-p core --lib`
+
+Caused by:
+  process didn't exit successfully: `/ws/target/debug/deps/core-0000000000000001` (signal: 6, SIGABRT: process abort signal)
+TXT
+  cat >"$dir/ws/target/debug/deps/core-0000000000000001" <<'SH'
+#!/usr/bin/env bash
+echo "${PWD##*/} $*" >>"$dir/again"
+if [ "$1" = --list ]; then
+  printf '%s: test\n' a::ends b::fails c::overflows d::later
+  exit 0
+fi
+shift 2
+for name in "$@"; do
+  printf 'test %s ... ' "$name"
+  case "$name" in
+    c::*)
+      printf "\nthread '%s' (7) has overflowed its stack\n" "$name"
+      kill -ABRT $$
+      ;;
+    b::*) echo FAILED ;;
+    *) echo ok ;;
+  esac
+done
+printf "\nthread 'b::fails' (8) panicked at core/src/b.rs:3:5:\nit was so\n\n"
+echo 'test result: FAILED. 1 passed; 1 failed'
+exit 101
+SH
+  chmod +x "$dir/ws/target/debug/deps/core-0000000000000001"
+}
+
+@test "of a program that is cut off the test it ended in is named, and the others tell their result" {
+  a_program_that_is_cut_off
+  CUT_OFF=1 run "$root/scripts/ci/run-tests.sh"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  # In its package, without the test that went well, then without the one it ended in.
+  [ "$(wc -l <"$dir/again")" -eq 3 ]
+  grep -qx 'core --list' "$dir/again"
+  grep -qx 'core --test-threads=1 --exact b::fails c::overflows d::later' "$dir/again"
+  grep -qx 'core --test-threads=1 --exact b::fails d::later' "$dir/again"
+  [[ "$output" == *"  units | cut off in c::overflows by signal ABRT"* ]]
+  [[ "$output" == *"  units | test b::fails ... FAILED"* ]]
+  [[ "$output" == *"  units | thread 'b::fails' (8) panicked at core/src/b.rs:3:5:"* ]]
+  [[ "$output" == *"  units | "*"(signal: 6, SIGABRT: process abort signal)"* ]]
+  [[ "$output" == *"rest: exit 0"* ]]
+}
+
+@test "a program that told its result is not run again" {
+  a_program_that_is_cut_off
+  cat >"$dir/cut_off" <<'TXT'
+test result: FAILED. 1 passed; 1 failed
+error: test failed, to rerun pass `-p core --lib`
+TXT
+  CUT_OFF=1 run "$root/scripts/ci/run-tests.sh"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [ ! -e "$dir/again" ]
 }
 
 @test "a binary that was built and not run fails the run" {

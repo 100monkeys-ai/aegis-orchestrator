@@ -162,6 +162,33 @@ TXT
   [[ "$said" != *somewhere* ]]
 }
 
+@test "of a test program that was cut off it is told how it ended and in which test" {
+  cat >"$dir/text" <<'TXT'
+units | test store::keeps ... ok
+units | 
+units | thread 'store::deep' (4711) has overflowed its stack
+units | fatal runtime error: stack overflow, aborting
+units | error: test failed, to rerun pass `-p core --lib`
+units | 
+units | Caused by:
+units |   process didn't exit successfully: `/a/place/core-0123456789abcdef` (signal: 6, SIGABRT: process abort signal)
+units | cut off in store::deep by signal ABRT
+
+units: exit 101 after 3 s
+  units | cut off in store::deep by signal ABRT
+TXT
+  CODE=1 run "$why" tests 'Run tests' "$dir/command"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  said="$(annotations)"
+  [[ "$said" == *'4 found'* ]]
+  [[ "$said" == *"thread 'store::deep' has overflowed its stack%0A"* ]]
+  [[ "$said" == *'to rerun pass `-p core --lib`%0A'* ]]
+  [[ "$said" == *'%0Acore-0123456789abcdef (signal: 6, SIGABRT: process abort signal)%0A'* ]]
+  [[ "$said" == *'%0Acut off in store::deep by signal ABRT'* ]]
+  [[ "$said" != */a/place* ]]
+}
+
 @test "more errors than fit are counted, in eight annotations at most" {
   for n in $(seq 1 900); do
     printf 'error[E0308]: mismatched types, number %s\n  --> cli/src/main.rs:%s:9\n\n' "$n" "$n"

@@ -56,13 +56,22 @@ pub fn listen(path: &Path) -> Result<UnixListenerStream> {
 mod tests {
     use super::*;
 
+    /// A directory of its owner alone. `tempfile::tempdir` makes one that
+    /// every user of the host may enter, under the usual umask.
+    fn private_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn refusal(path: &Path) -> Option<ErrorKind> {
         listen(path).err().map(|e| e.kind())
     }
 
     #[tokio::test]
     async fn a_socket_left_behind_is_replaced() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_directory();
         let path = directory.path().join("core.sock");
         drop(listen(&path).unwrap());
         assert!(path.exists(), "a listener leaves its file behind");
@@ -71,7 +80,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_file_is_not_removed() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_directory();
         let path = directory.path().join("notes");
         std::fs::write(&path, "kept").unwrap();
         assert_eq!(refusal(&path), Some(ErrorKind::AlreadyExists));

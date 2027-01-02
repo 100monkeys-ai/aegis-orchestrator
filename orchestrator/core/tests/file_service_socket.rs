@@ -30,6 +30,7 @@ use aegis_orchestrator_core::presentation::grpc::server::serve_file_service;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,7 +97,12 @@ fn serve(
 #[tokio::test]
 async fn a_client_finds_the_service_on_its_socket_now_and_after_a_restart() {
     let files = tempfile::tempdir().unwrap();
-    let door = tempfile::tempdir().unwrap();
+    // The service refuses a directory every user of the host may enter, which
+    // is what `tempfile::tempdir` makes under the usual umask.
+    let door = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let path = door.path().join("core.sock");
     let execution = ExecutionId::new();
     let (fsal, volume) = volume_of(execution, files.path()).await;

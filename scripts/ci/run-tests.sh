@@ -19,6 +19,12 @@
 # binaries use the database at a time: the server takes 100 connections.
 # Every line runs to its end when another fails. The run fails if a test
 # fails, or if a binary cargo built was not run exactly once.
+#
+# A test binary tells what its failed tests said, and its result, at its end.
+# One that is cut off (a stack that overflows, a signal) takes that with it,
+# and every test it had not come to. What is lost is then run again, one test
+# at a time, to name the test it ends in, and once more without that one,
+# until the rest tell their result. That only says why: the run stays failed.
 set -euo pipefail
 
 # What an integration test that belongs to `services` names in its source.
@@ -62,6 +68,85 @@ run_line() {
   echo "$code $((SECONDS - began))" >"$logs/$line.end"
 }
 
+# Each binary of the log $1 that failed and told no result: its package and
+# its file.
+cut_off() {
+  awk '
+    /^ *Running .* \(.*\)$/ {
+      program = $0
+      sub(/^.* \(/, "", program)
+      sub(/\)$/, "", program)
+      told = 0
+    }
+    /^test result: / { told = 1 }
+    /^error: test failed, to rerun pass `-p / && !told {
+      package = $0
+      sub(/^[^`]*`-p /, "", package)
+      sub(/[ `].*$/, "", package)
+      print package, program
+    }' "$1"
+}
+
+# The tests of the binary $2 that the log $1 says went well or were left out.
+went_well() {
+  awk -v program="$2" '
+    /^ *Running / { here = index($0, "(" program ")") > 0 }
+    here && /^test .* \.\.\. (ok|ignored)/ { print $2 }' "$1"
+}
+
+# Run the binary $2 of the package in the directory $1, as cargo does.
+run_binary() {
+  local directory="$1" program="$2"
+  shift 2
+  [[ "$program" == /* ]] || program="$PWD/$program"
+  (cd "$directory" && CARGO_MANIFEST_DIR="$PWD" exec timeout 1800 "$program" "$@")
+}
+
+# What the binary $3 of the package $2 lost when it was cut off in the line $1.
+run_again() {
+  local line="$1" package="$2" program="$3" directory code how last
+  local names=()
+  directory="$(grep -lsx "name = \"$package\"" Cargo.toml ./*/Cargo.toml ./*/*/Cargo.toml | sed -n 1p)"
+  if [ -z "$directory" ]; then
+    echo "$line | no Cargo.toml names the package $package"
+    return 0
+  fi
+  directory="$(dirname "$directory")"
+  went_well "$logs/$line.log" "$program" | sort -u >"$logs/past"
+  run_binary "$directory" "$program" --list | sed -n 's/: test$//p' | sort -u >"$logs/all"
+  # Each round leaves out the test the one before ended in.
+  for _ in {1..20}; do
+    mapfile -t names < <(comm -23 "$logs/all" "$logs/past")
+    [ "${#names[@]}" -gt 0 ] || return 0
+    code=0
+    {
+      echo "     Running ${#names[@]} tests again, one at a time ($program)"
+      run_binary "$directory" "$program" --test-threads=1 --exact "${names[@]}" 2>&1
+    } | tee "$logs/round" | sed -u "s/^/$line | /" || code=$?
+    echo
+    cat "$logs/round" >>"$logs/$line.again"
+    echo >>"$logs/$line.again"
+    if grep -q '^test result: ' "$logs/round"; then
+      return 0
+    fi
+    how="with exit code $code"
+    if [ "$code" -eq 124 ]; then
+      how="after 1800 s"
+    elif [ "$code" -gt 128 ]; then
+      how="by signal $(kill -l $((code - 128)))"
+    fi
+    last="$(awk '/^test [^ ]+ .*\.\.\./ { name = $2 } END { print name }' "$logs/round")"
+    echo "cut off in ${last:-no test} $how" | tee -a "$logs/$line.again" | sed "s/^/$line | /"
+    [ -n "$last" ] || return 0
+    {
+      cat "$logs/past"
+      went_well "$logs/round" "$program"
+      echo "$last"
+    } | sort -u >"$logs/next"
+    mv "$logs/next" "$logs/past"
+  done
+}
+
 lines=(units docs)
 run_line units "${all[@]}" --lib --bins &
 if [ "${#services[@]}" -gt 0 ]; then
@@ -79,6 +164,20 @@ fi
 } &
 wait
 
+for line in "${lines[@]}"; do
+  : >"$logs/$line.again"
+  cut_off "$logs/$line.log" >"$logs/cut_off"
+  while read -r package program <&3; do
+    run_again "$line" "$package" "$program" || echo "$line | $program could not be run again"
+  done 3<"$logs/cut_off"
+done
+
+# What a failed line says of itself: its failed tests, where each panicked, and
+# how a binary ended that was cut off.
+says='^test .* FAILED$|^test result: FAILED|^error|^cut off in '
+says+='|^thread .* (panicked at |has overflowed its stack)'
+says+='|^ *process didn.t exit successfully: '
+
 failed=0
 echo
 for line in "${lines[@]}"; do
@@ -89,7 +188,7 @@ for line in "${lines[@]}"; do
   echo "$line: exit $code after $took s"
   if [ "$code" -ne 0 ]; then
     failed=1
-    grep -E '^test .* FAILED$|^test result: FAILED|^error' "$logs/$line.log" | sed "s/^/  $line | /" || true
+    cat "$logs/$line.log" "$logs/$line.again" | grep -aE "$says" | sed "s/^/  $line | /" || true
   fi
 done
 
