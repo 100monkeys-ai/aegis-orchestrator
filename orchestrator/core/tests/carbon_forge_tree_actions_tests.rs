@@ -1623,7 +1623,7 @@ async fn archive_deploy_wait_refuses_a_json_message_it_cannot_read_and_waits_for
 
 /// The refusal of an alert step whose arguments do not read, as
 /// `trees.rs` words it; nothing is sent to Carbon Forge.
-const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; nothing was sent";
+const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; alert_heartbeat takes source; nothing was sent";
 
 /// Carbon Forge's answer to a first raise (`catalog-alerts.ts`,
 /// `alerts.server.ts` `raiseToolCore`): the outcome and the alert.
@@ -1657,6 +1657,7 @@ fn the_alert_actions_name_the_tree_touch_no_world_and_reach_only_their_tool() {
     for (literal, tool) in [
         ("alert_raise", "alerts.raise"),
         ("alert_resolve", "alerts.resolve"),
+        ("alert_heartbeat", "alerts.heartbeat"),
     ] {
         let action = ActionName::from_literal(literal).unwrap_or_else(|e| {
             panic!("Carbon Forge ADR-0228 D5: {literal} is not an action: {e}")
@@ -1710,6 +1711,15 @@ fn the_alert_actions_name_the_tree_touch_no_world_and_reach_only_their_tool() {
     assert!(
         resolve.check_args(&full).is_err(),
         "alert_resolve takes no severity, subject, link or details"
+    );
+    let heartbeat = ActionName::from_literal("alert_heartbeat").unwrap();
+    assert!(heartbeat.check_args(&args(&[("source", "aegis")])).is_ok());
+    assert!(heartbeat.check_args(&args(&[])).is_err());
+    assert!(
+        heartbeat
+            .check_args(&args(&[("source", "aegis"), ("dedupe_key", "deploy:main")]))
+            .is_err(),
+        "alert_heartbeat takes its source alone"
     );
 }
 
@@ -1802,44 +1812,140 @@ async fn alert_resolve_resolves_by_source_and_key_and_answers_not_open_as_an_out
     fx.assert_each_call_is_the_persons_in_the_workspace();
 }
 
-/// zaru ITEM-2566: a step on a tree in a run whose start named none is told
-/// what the start names, and an alert step that the tree is named by a lane.
+/// Carbon Forge's answer to a heartbeat (`catalog-alerts.ts`).
+fn heartbeat_answer() -> Answer {
+    Answer::Result(json!({ "ok": true, "last_call_at": "2026-12-31T20:00:00.000Z" }))
+}
+
+/// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W6: a heartbeat says
+/// that its source is alive, in the workspace of the run's tree.
 #[tokio::test]
-async fn a_step_of_a_run_that_named_no_tree_is_told_what_its_start_names() {
-    use aegis_orchestrator_core::domain::run_tree::TREES_SHAPE;
-    let fx = fixture().await;
+async fn alert_heartbeat_beats_for_its_source_in_the_runs_workspace() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert("alerts.heartbeat".to_string(), heartbeat_answer());
+    })
+    .await;
+    let answer = answered(run_action(
+        &fx,
+        "alert_heartbeat",
+        Some(r#"{"source": "aegis"}"#),
+    ))
+    .await;
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    assert!(
+        answer
+            .diff
+            .as_deref()
+            .is_some_and(|d| d.contains("last_call_at")),
+        "Carbon Forge's whole answer rides `diff`: {answer:?}"
+    );
+    assert_eq!(
+        alert_calls(&fx, "alerts.heartbeat"),
+        vec![json!({ "workspace": WORKSPACE, "source": "aegis" })]
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+/// The same Update, W1, W6: the alert steps of a run that names a workspace
+/// and no tree are sent in that workspace with the run's token, whatever
+/// workspace their arguments name. The run still holds no tree.
+#[tokio::test]
+async fn the_alert_steps_of_a_run_without_a_tree_are_sent_in_the_workspace_it_names() {
+    let fx = fixture_answering(|_, answers| {
+        answers.insert(
+            "alerts.raise".to_string(),
+            alert_answer("raised", "ALERT-7"),
+        );
+        answers.insert(
+            "alerts.resolve".to_string(),
+            alert_answer("resolved", "ALERT-7"),
+        );
+        answers.insert("alerts.heartbeat".to_string(), heartbeat_answer());
+    })
+    .await;
+    without_a_tree(&fx, Some(WORKSPACE)).await;
+    for (action, message, outcome) in [
+        (
+            "alert_raise",
+            r#"{"source": "aegis", "severity": "high", "subject": "x", "dedupe_key": "k", "workspace": "another"}"#,
+            "raised",
+        ),
+        (
+            "alert_resolve",
+            r#"{"source": "aegis", "dedupe_key": "k", "workspace": "another"}"#,
+            "resolved",
+        ),
+        (
+            "alert_heartbeat",
+            r#"{"source": "aegis", "workspace": "another"}"#,
+            "",
+        ),
+    ] {
+        let answer = answered(run_action(&fx, action, Some(message))).await;
+        assert_eq!(answer.sentence, None, "{action}: {answer:?}");
+        assert_eq!(answer.branch, outcome, "{action}: {answer:?}");
+    }
+    let tools: Vec<String> = fx.calls().into_iter().map(|(tool, _)| tool).collect();
+    assert_eq!(
+        tools,
+        vec!["alerts.raise", "alerts.resolve", "alerts.heartbeat"]
+    );
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+
+    let answer = answered(run_action(&fx, "tree_diff", None)).await;
+    let sentence = answer.sentence.unwrap_or_default();
+    assert!(sentence.contains("holds no tree"), "{sentence}");
+}
+
+/// `fx`'s run as a start naming no tree records it, naming the Carbon Forge
+/// workspace `workspace` or none.
+async fn without_a_tree(fx: &Fixture, workspace: Option<&str>) {
     let mut execution = fx
         .executions
         .find_by_id_for_tenant(&fx.tenant, ExecutionId(fx.run))
         .await
         .unwrap()
         .expect("the run is recorded");
-    execution.input.as_object_mut().unwrap().remove("trees");
+    let input = execution.input.as_object_mut().unwrap();
+    input.remove("trees");
+    if let Some(workspace) = workspace {
+        input.insert("carbon_forge".to_string(), json!({ "workspace": workspace }));
+    }
     fx.executions
         .save_for_tenant(&fx.tenant, &execution)
         .await
         .unwrap();
-    for (action, message, of_alerts) in [
-        ("tree_diff", None, false),
+}
+
+/// zaru ITEM-2566: a step on a tree in a run whose start named none is told
+/// what the start names, and an alert step that a workspace is enough.
+#[tokio::test]
+async fn a_step_of_a_run_that_named_no_tree_is_told_what_its_start_names() {
+    use aegis_orchestrator_core::domain::run_tree::TREES_SHAPE;
+    let fx = fixture().await;
+    without_a_tree(&fx, None).await;
+    let answer = answered(run_action(&fx, "tree_diff", None)).await;
+    let sentence = answer.sentence.unwrap_or_default();
+    assert!(
+        sentence.contains("holds no tree") && sentence.contains(TREES_SHAPE),
+        "{sentence}"
+    );
+    for (action, message) in [
         (
             "alert_resolve",
-            Some(r#"{"source": "aegis", "dedupe_key": "deploy:main"}"#),
-            true,
+            r#"{"source": "aegis", "dedupe_key": "deploy:main"}"#,
         ),
+        ("alert_heartbeat", r#"{"source": "aegis"}"#),
     ] {
-        let answer = answered(run_action(&fx, action, message)).await;
+        let answer = answered(run_action(&fx, action, Some(message))).await;
         let sentence = answer.sentence.unwrap_or_default();
-        assert!(
-            sentence.contains("holds no tree")
-                && sentence.contains("`trees`")
-                && sentence.contains(TREES_SHAPE),
-            "{action}: {sentence}"
-        );
-        assert_eq!(
-            sentence.contains("alert"),
-            of_alerts,
-            "{action}: {sentence}"
-        );
+        for named in [
+            TREES_SHAPE,
+            "`carbon_forge`, {workspace}",
+            "`spec.carbon_forge.workspace`",
+        ] {
+            assert!(sentence.contains(named), "{action}: {sentence}");
+        }
     }
     assert!(fx.calls().is_empty(), "{:?}", fx.calls());
 }
@@ -1879,6 +1985,8 @@ async fn an_alert_step_whose_arguments_do_not_read_sends_nothing() {
             ),
         ),
         ("alert_resolve", Some(r#"{"source": "aegis"}"#)),
+        ("alert_heartbeat", None),
+        ("alert_heartbeat", Some(r#"{"source": " "}"#)),
     ] {
         let answer = answered(run_action(&fx, action, message)).await;
         assert_eq!(
@@ -1888,8 +1996,7 @@ async fn an_alert_step_whose_arguments_do_not_read_sends_nothing() {
         );
     }
     assert!(
-        alert_calls(&fx, "alerts.raise").is_empty()
-            && alert_calls(&fx, "alerts.resolve").is_empty(),
+        fx.calls().is_empty(),
         "an alert step that did not read was sent"
     );
 }

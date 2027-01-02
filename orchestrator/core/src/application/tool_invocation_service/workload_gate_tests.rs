@@ -613,6 +613,7 @@ fn chain_workflow() -> crate::domain::workflow::Workflow {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap()

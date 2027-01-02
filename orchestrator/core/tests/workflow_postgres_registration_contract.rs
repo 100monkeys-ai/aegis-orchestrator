@@ -97,6 +97,7 @@ fn build_workflow_with_description(name: &str, description: Option<&str>) -> Wor
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap()

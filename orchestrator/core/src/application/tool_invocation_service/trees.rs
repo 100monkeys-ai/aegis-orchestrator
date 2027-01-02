@@ -56,7 +56,7 @@ use crate::domain::run_tree::{
     blob_mismatch, checkout_blobs, file_mode_of, git_mode_of, lane_in_conflict, lane_moved,
     lane_not_open, mode_diff, parse_run_trees, recorded_lane_changed, sha256_hex, unified_diff,
     CheckoutFile, FileChange, LaneMark, RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob,
-    ALERTS_NAME_A_LANE, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE,
+    ALERTS_NAME_A_WORKSPACE, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE,
     TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
@@ -363,11 +363,12 @@ const DEPLOY_WAIT_ARGUMENTS: &str = "archive_deploy_wait takes a cut name, or a 
 
 /// The refusal of an alert step whose arguments do not read (Carbon Forge
 /// ADR-0228 D5); nothing is sent to Carbon Forge.
-const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; nothing was sent";
+const ALERT_ARGUMENTS: &str = "alert_raise takes source, severity, subject and dedupe_key, and optionally link and details (a JSON object); alert_resolve takes source and dedupe_key; alert_heartbeat takes source; nothing was sent";
 
-/// The arguments of an `alert_raise` or `alert_resolve` step (Carbon Forge
-/// ADR-0228 D5), as Carbon Forge's `alerts.raise` and `alerts.resolve`
-/// take them, or `None` for a `message` that does not read.
+/// The arguments of an `alert_raise`, `alert_resolve` or `alert_heartbeat`
+/// step (Carbon Forge ADR-0228 D5), as Carbon Forge's `alerts.raise`,
+/// `alerts.resolve` and `alerts.heartbeat` take them, or `None` for a
+/// `message` that does not read.
 ///
 /// The state's arguments ride the step's `message` as one JSON object of
 /// strings, since the proto is not changed. An argument the state does not
@@ -383,6 +384,7 @@ fn alert_arguments(action: &str, message: &str) -> Option<serde_json::Map<String
             &["link", "details"],
         ),
         "alert_resolve" => (&["source", "dedupe_key"], &[]),
+        "alert_heartbeat" => (&["source"], &[]),
         _ => return None,
     };
     let text = |key: &str| {
@@ -2357,6 +2359,117 @@ impl ToolInvocationService {
         }))
     }
 
+    /// The Carbon Forge workspace the run `run` names in place of a tree
+    /// (AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`, W1), read from
+    /// its record in `tenant_id`, with who its own steps act for there;
+    /// `None` when it names none.
+    async fn workspace_of_run(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+    ) -> Result<Option<(GatewayActing, String)>, RepositoryActionError> {
+        let executions =
+            self.workflow_execution_repo
+                .as_ref()
+                .ok_or(RepositoryActionError::NotConfigured(
+                    "the workflow execution store",
+                ))?;
+        let execution = executions
+            .find_by_id_for_tenant(tenant_id, ExecutionId(run))
+            .await
+            .map_err(|e| RepositoryActionError::Failed(e.to_string()))?
+            .ok_or(RepositoryActionError::RunNotFound(run))?;
+        let Some(workspace) = crate::domain::run_tree::named_workspace(&execution.input) else {
+            return Ok(None);
+        };
+        let person = execution.initiating_user_sub.clone().unwrap_or_default();
+        let contexts =
+            self.remote_tool_former_names
+                .execution_contexts(ExecutionContexts::from_value(
+                    execution.input.get(CONTEXTS_INPUT_KEY),
+                ));
+        let acting = Self::run_acting(
+            Some(person.as_str()),
+            Some(execution.workflow_id.as_uuid()),
+            contexts,
+        );
+        Ok(Some((acting, workspace.to_string())))
+    }
+
+    /// Carbon Forge ADR-0228 D2, D5; AEGIS ADR-147 Update
+    /// `run-without-a-tree-2026-12-31` W6: an alert raised or resolved, or a
+    /// heartbeat sent, in `workspace` with the run's execution token, never
+    /// gated. The alert's key rides `ref`, the outcome (raised, repeated,
+    /// resolved or not_open) `branch`, and Carbon Forge's whole answer
+    /// `diff`. Nothing open to resolve is an outcome, not a refusal. The
+    /// step's arguments name no workspace: it is the run's.
+    #[allow(clippy::too_many_arguments)]
+    async fn alert_step(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        acting: &GatewayActing,
+        workspace: &str,
+        action: &str,
+        message: Option<&str>,
+        answer: RepositoryActionAnswer,
+    ) -> Result<RepositoryActionAnswer, RepositoryActionError> {
+        let Some(arguments) = message.and_then(|m| alert_arguments(action, m)) else {
+            return Ok(RepositoryActionAnswer {
+                sentence: Some(ALERT_ARGUMENTS.to_string()),
+                ..answer
+            });
+        };
+        let tool = match action {
+            "alert_raise" => "alerts.raise",
+            "alert_resolve" => "alerts.resolve",
+            _ => "alerts.heartbeat",
+        };
+        let text_of = |value: &Value, key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_default()
+        };
+        let sent = self
+            .carbon_forge(
+                run,
+                tenant_id,
+                acting,
+                workspace,
+                tool,
+                Value::Object(arguments),
+            )
+            .await;
+        match sent {
+            Ok(answered) => {
+                tracing::info!(
+                    workflow_execution_id = %run,
+                    tool = %tool,
+                    result = %answered.get("result").cloned().unwrap_or_default(),
+                    "A run called an alert tool in its workspace"
+                );
+                Ok(RepositoryActionAnswer {
+                    git_ref: answered
+                        .get("alert")
+                        .map(|alert| text_of(alert, "key"))
+                        .unwrap_or_default(),
+                    branch: text_of(&answered, "result"),
+                    diff: Some(answered.to_string()),
+                    ..answer
+                })
+            }
+            Err(e) => match step_refusal(&e) {
+                Some(sentence) => Ok(RepositoryActionAnswer {
+                    sentence: Some(sentence),
+                    ..answer
+                }),
+                None => Err(RepositoryActionError::Failed(e.to_string())),
+            },
+        }
+    }
+
     /// The volume the run's tree was materialized into: a tree named and not
     /// materialized has no files (AEGIS ADR-149 C2).
     fn volume_of(tree: &TreeOfRun) -> Result<VolumeId, RepositoryActionError> {
@@ -2577,12 +2690,23 @@ impl ToolInvocationService {
         action: &str,
         message: Option<&str>,
     ) -> Result<RepositoryActionAnswer, RepositoryActionError> {
+        let alert = matches!(action, "alert_raise" | "alert_resolve" | "alert_heartbeat");
         let tree = match self.tree_of_run(tenant_id, run).await? {
             Ok(tree) => tree,
-            Err(sentence) if matches!(action, "alert_raise" | "alert_resolve") => {
-                return Ok(RepositoryActionAnswer::refused(format!(
-                    "{sentence} {ALERTS_NAME_A_LANE}"
-                )))
+            // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W1, W6: an
+            // alert step of a run that names a workspace and no tree goes to
+            // that workspace.
+            Err(sentence) if alert => {
+                let named = self.workspace_of_run(tenant_id, run).await?;
+                let Some((acting, workspace)) = named else {
+                    return Ok(RepositoryActionAnswer::refused(format!(
+                        "{sentence} {ALERTS_NAME_A_WORKSPACE}"
+                    )));
+                };
+                let answer = RepositoryActionAnswer::default();
+                return self
+                    .alert_step(tenant_id, run, &acting, &workspace, action, message, answer)
+                    .await;
             }
             Err(sentence) => return Ok(RepositoryActionAnswer::refused(sentence)),
         };
@@ -2755,53 +2879,20 @@ impl ToolInvocationService {
                     Err(e) => refused_or_failed(e, answer),
                 }
             }
-            // Carbon Forge ADR-0228 D2, D5: an alert raised or resolved in the
-            // run's workspace with its execution token, never gated; the
-            // alert's key rides `ref`, the outcome (raised, repeated,
-            // resolved or not_open) `branch`, and Carbon Forge's whole answer
-            // `diff`. Nothing open to resolve is an outcome, not a refusal.
-            "alert_raise" | "alert_resolve" => {
-                let Some(arguments) = message.and_then(|m| alert_arguments(action, m)) else {
-                    return Ok(RepositoryActionAnswer {
-                        sentence: Some(ALERT_ARGUMENTS.to_string()),
-                        ..answer
-                    });
-                };
-                let tool = if action == "alert_raise" {
-                    "alerts.raise"
-                } else {
-                    "alerts.resolve"
-                };
-                match self
-                    .carbon_forge(
-                        tree.run,
-                        tenant_id,
-                        &tree.acting,
-                        &tree.tree.workspace,
-                        tool,
-                        Value::Object(arguments),
-                    )
-                    .await
-                {
-                    Ok(answered) => {
-                        tracing::info!(
-                            workflow_execution_id = %tree.run,
-                            tool = %tool,
-                            result = %answered.get("result").cloned().unwrap_or_default(),
-                            "A run raised or resolved an alert in its workspace"
-                        );
-                        Ok(RepositoryActionAnswer {
-                            git_ref: answered
-                                .get("alert")
-                                .and_then(|alert| string_of(alert, "key"))
-                                .unwrap_or_default(),
-                            branch: string_of(&answered, "result").unwrap_or_default(),
-                            diff: Some(answered.to_string()),
-                            ..answer
-                        })
-                    }
-                    Err(e) => refused_or_failed(e, answer),
-                }
+            // Carbon Forge ADR-0228 D2, D5: an alert raised or resolved, or a
+            // heartbeat sent, in the workspace of the run's tree
+            // ([`Self::alert_step`]).
+            "alert_raise" | "alert_resolve" | "alert_heartbeat" => {
+                self.alert_step(
+                    tenant_id,
+                    run,
+                    &tree.acting,
+                    &tree.tree.workspace,
+                    action,
+                    message,
+                    answer,
+                )
+                .await
             }
             "tree_land" => {
                 let message = message
@@ -2864,7 +2955,7 @@ impl ToolInvocationService {
             }
             other => Ok(RepositoryActionAnswer {
                 sentence: Some(format!(
-                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise or alert_resolve"
+                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise, alert_resolve or alert_heartbeat"
                 )),
                 ..answer
             }),
@@ -3541,9 +3632,14 @@ impl ToolInvocationService {
     /// - this node holds no SEAL key for it;
     /// - the run checks no candidate and is not pinned to a lane's
     ///   composition: a run on a trunk revision works on a lane of its own
-    ///   that does not exist yet, so there is no composition to attest;
+    ///   that does not exist yet, so there is no composition to attest.
+    ///   With `alerts`, the run's workflow names an alert tool, and such a
+    ///   run is attested by its tree and its own lane with no composition,
+    ///   so that Carbon Forge takes its alert; it approves nothing (AEGIS
+    ///   ADR-147 Update `run-without-a-tree-2026-12-31`, W5);
     /// - the grounding names no `origin`, so the attestation has no
     ///   audience. This is logged once per process, not per run.
+    #[allow(clippy::too_many_arguments)]
     async fn mint_attestation(
         &self,
         tenant_id: &TenantId,
@@ -3551,17 +3647,51 @@ impl ToolInvocationService {
         workflow: &RunWorkflow,
         tree: &RunTree,
         candidate: Option<&str>,
+        alerts: bool,
         ground: &Value,
     ) -> Result<Option<String>, RunTreeError> {
-        let Some(issuer) = &self.mint_attestation_issuer else {
-            return Ok(None);
-        };
         let (lane, composition_hash) = match (candidate, &tree.lane, &tree.composition_hash) {
             (Some(_), _, _) => (None, None),
             (None, Some(lane), Some(composition_hash)) => {
                 (Some(lane.clone()), Some(composition_hash.clone()))
             }
+            (None, None, _) if alerts => (Some(tree.lane_of_run(run)), None),
             (None, _, _) => return Ok(None),
+        };
+        self.sign_attestation(
+            tenant_id,
+            run,
+            workflow,
+            Some(tree.path.as_str()),
+            lane,
+            composition_hash,
+            candidate,
+            ground,
+        )
+        .await
+    }
+
+    /// The SEAL mint attestation of the run `run` of `workflow`, naming
+    /// `tree`, `lane`, `composition_hash` and `candidate` as given, signed
+    /// with this node's SEAL key and addressed to the origin the grounding
+    /// `ground` names. A run that names a workspace and no tree names none of
+    /// the four (AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`, W4).
+    /// `None` when this node holds no SEAL key for it, or the grounding
+    /// names no `origin`.
+    #[allow(clippy::too_many_arguments)]
+    async fn sign_attestation(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        workflow: &RunWorkflow,
+        tree: Option<&str>,
+        lane: Option<String>,
+        composition_hash: Option<String>,
+        candidate: Option<&str>,
+        ground: &Value,
+    ) -> Result<Option<String>, RunTreeError> {
+        let Some(issuer) = &self.mint_attestation_issuer else {
+            return Ok(None);
         };
         let Some(origin) = ground
             .get("origin")
@@ -3590,7 +3720,7 @@ impl ToolInvocationService {
             exec_id: run.to_string(),
             workflow_id: workflow.id.clone(),
             workflow_version: workflow.version.clone(),
-            tree: tree.path.clone(),
+            tree: tree.map(str::to_string),
             lane,
             composition_hash,
             candidate: candidate.map(str::to_string),
@@ -3663,7 +3793,7 @@ impl ToolInvocationService {
             exec_id: run.to_string(),
             workflow_id: workflow.id.clone(),
             workflow_version: workflow.version.clone(),
-            tree: tree.path.clone(),
+            tree: Some(tree.path.clone()),
             lane,
             composition_hash,
             candidate: candidate.map(str::to_string),
@@ -3928,6 +4058,60 @@ impl ToolInvocationService {
     }
 }
 
+impl ToolInvocationService {
+    /// X2, X3: mint a run's execution token with `arguments` through the
+    /// binding `acting` chose, and keep the child's secret in `source` keyed
+    /// by the run. A child that cannot be kept is revoked at once.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_and_keep(
+        &self,
+        source: &dyn crate::application::credential_service::ToolCredentialSource,
+        tenant_id: &TenantId,
+        person: &str,
+        run: uuid::Uuid,
+        acting: &GatewayActing,
+        arguments: Value,
+        user_id: String,
+        tools: usize,
+    ) -> Result<(), RunTreeError> {
+        let minted = self
+            .carbon_forge_with_binding(run, tenant_id, acting, MINT_EXECUTION_TOOL, arguments)
+            .await
+            .map_err(|e| tree_call_failed("minting the run's execution token", &e))?;
+        let (Some(token_id), Some(secret)) = (
+            minted.get("token_id").and_then(Value::as_str),
+            minted.get("secret").and_then(Value::as_str),
+        ) else {
+            return Err(RunTreeError::Failed(
+                "Carbon Forge's mint answered no token id or secret".to_string(),
+            ));
+        };
+        let token = ExecutionToken {
+            token_id: token_id.to_string(),
+            secret: SensitiveString::new(secret),
+            user_id,
+        };
+        drop(minted);
+        if let Err(e) = source
+            .store_execution_token(tenant_id, person, run, &token)
+            .await
+        {
+            self.revoke_execution_token(run, tenant_id, acting, &token.token_id)
+                .await;
+            return Err(RunTreeError::Failed(format!(
+                "keeping the run's execution token failed: {e}"
+            )));
+        }
+        tracing::info!(
+            workflow_execution_id = %run,
+            token_id = %token.token_id,
+            tools,
+            "A run's execution token was minted"
+        );
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl ExecutionTokens for ToolInvocationService {
     /// `spec.trees.server` as this node resolved it, the server `tool_call`
@@ -4018,47 +4202,103 @@ impl ExecutionTokens for ToolInvocationService {
                 arguments["lane_label"] = Value::String(tree.lane_of_run(run));
             }
         }
+        // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W5: a run
+        // whose workflow names an alert tool.
+        let alerts = tools.iter().any(|tool| tool.starts_with("alerts."));
         if let Some(attestation) = self
-            .mint_attestation(tenant_id, run, workflow, tree, candidate, &ground)
+            .mint_attestation(tenant_id, run, workflow, tree, candidate, alerts, &ground)
             .await?
         {
             arguments["attestation"] = Value::String(attestation);
         }
-        let minted = self
-            .carbon_forge_with_binding(run, tenant_id, &acting, MINT_EXECUTION_TOOL, arguments)
-            .await
-            .map_err(refused_or_failed("minting the run's execution token"))?;
-        let (Some(token_id), Some(secret)) = (
-            minted.get("token_id").and_then(Value::as_str),
-            minted.get("secret").and_then(Value::as_str),
-        ) else {
-            return Err(RunTreeError::Failed(
-                "Carbon Forge's mint answered no token id or secret".to_string(),
+        self.mint_and_keep(
+            &**source,
+            tenant_id,
+            person,
+            run,
+            &acting,
+            arguments,
+            user_id,
+            tools.len(),
+        )
+        .await
+    }
+
+    /// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W2 to W4: ground
+    /// `workspace` and mint the run's token for it and `tools` alone, with
+    /// the binding its `contexts` chose. The mint names no tree, lane or
+    /// candidate, and carries the run's attestation, which names none
+    /// either.
+    async fn mint_for_workspace_run(
+        &self,
+        tenant_id: &TenantId,
+        person: Option<&str>,
+        run: uuid::Uuid,
+        workflow: &RunWorkflow,
+        contexts: &ExecutionContexts,
+        workspace: &str,
+        tools: &[&str],
+    ) -> Result<(), RunTreeError> {
+        if let crate::domain::run_tree::RunTreeServer::Unresolved(sentence) = &self.run_tree_server
+        {
+            return Err(RunTreeError::Refused(sentence.clone()));
+        }
+        let Some(person) = person.filter(|p| !p.is_empty()) else {
+            return Err(RunTreeError::Refused(
+                "This run has no recorded person, so it cannot be given an execution token for Carbon Forge."
+                    .to_string(),
             ));
         };
-        let token = ExecutionToken {
-            token_id: token_id.to_string(),
-            secret: SensitiveString::new(secret),
-            user_id,
-        };
-        drop(minted);
-        if let Err(e) = source
-            .store_execution_token(tenant_id, person, run, &token)
-            .await
-        {
-            self.revoke_execution_token(run, tenant_id, &acting, &token.token_id)
-                .await;
-            return Err(RunTreeError::Failed(format!(
-                "keeping the run's execution token failed: {e}"
-            )));
-        }
-        tracing::info!(
-            workflow_execution_id = %run,
-            token_id = %token.token_id,
-            tools = tools.len(),
-            "A run's execution token was minted"
+        let source = self.tool_credentials.as_ref().ok_or_else(|| {
+            RunTreeError::Failed(
+                "this node has no credential source to keep a run's execution token".to_string(),
+            )
+        })?;
+        let acting = Self::run_acting(
+            Some(person),
+            None,
+            self.remote_tool_former_names
+                .execution_contexts(contexts.clone()),
         );
-        Ok(())
+        let ground = self
+            .carbon_forge_with_binding(
+                run,
+                tenant_id,
+                &acting,
+                crate::domain::run_tree::CARBON_FORGE_GROUND_TOOL,
+                json!({ "workspace": workspace }),
+            )
+            .await
+            .map_err(|e| tree_call_failed("grounding the run's workspace", &e))?;
+        let Some((instance_id, workspace_id, user_id)) = grounded_ids(&ground) else {
+            return Err(RunTreeError::Failed(format!(
+                "Carbon Forge's grounding of the workspace '{workspace}' named no instance, workspace or user"
+            )));
+        };
+        let mut arguments = json!({
+            "execution_id": run,
+            "instance_id": instance_id,
+            "workspace_id": workspace_id,
+            "tools": tools,
+            "lifetime_seconds": EXECUTION_TOKEN_LIFETIME_SECONDS,
+        });
+        let attestation = self
+            .sign_attestation(tenant_id, run, workflow, None, None, None, None, &ground)
+            .await?;
+        if let Some(attestation) = attestation {
+            arguments["attestation"] = Value::String(attestation);
+        }
+        self.mint_and_keep(
+            &**source,
+            tenant_id,
+            person,
+            run,
+            &acting,
+            arguments,
+            user_id,
+            tools.len(),
+        )
+        .await
     }
 
     /// X4: revoke the run's execution token with its binding and delete its

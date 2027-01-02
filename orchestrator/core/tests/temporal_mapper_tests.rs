@@ -125,6 +125,7 @@ fn test_map_100monkeys_workflow() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();
@@ -205,6 +206,7 @@ fn test_map_workflow_defaults_missing_version_to_one_zero_zero() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();
@@ -272,6 +274,7 @@ fn test_spec_storage_is_mapped_to_temporal_definition() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();
@@ -367,6 +370,7 @@ fn test_scope_mapped_to_temporal_definition() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();
@@ -403,6 +407,7 @@ fn test_scope_mapped_to_temporal_definition() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();

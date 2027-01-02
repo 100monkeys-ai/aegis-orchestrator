@@ -1105,6 +1105,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let mut wf = Workflow::new(metadata, spec).expect("valid workflow");

@@ -3584,6 +3584,7 @@ mod tests {
         use aegis_orchestrator_core::domain::{execution, git_repo, run_tree};
         let removed = [
             run_tree::TREES_INPUT_KEY,
+            run_tree::CARBON_FORGE_INPUT_KEY,
             git_repo::REPOSITORIES_INPUT_KEY,
             execution::CONTEXTS_INPUT_KEY,
             execution::CONVERSATION_INPUT_KEY,

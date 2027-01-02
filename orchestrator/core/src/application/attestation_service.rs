@@ -745,7 +745,7 @@ mod tests {
             exec_id: "exec-1".to_string(),
             workflow_id: "wf-1".to_string(),
             workflow_version: Some("1.0.0".to_string()),
-            tree: "code/x".to_string(),
+            tree: Some("code/x".to_string()),
             lane: Some("feature/x".to_string()),
             composition_hash: Some("a".repeat(64)),
             candidate: None,

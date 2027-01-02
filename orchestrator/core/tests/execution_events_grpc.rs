@@ -354,6 +354,7 @@ async fn the_worker_publishes_over_the_platform_listener_and_no_one_else_does() 
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap();

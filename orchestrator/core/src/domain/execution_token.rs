@@ -18,8 +18,9 @@ use async_trait::async_trait;
 
 use crate::domain::execution::ExecutionContexts;
 use crate::domain::run_tree::{
-    LaneMark, RecordedLane, RunTree, RunTreeError, ALERTS_NAME_A_LANE, CARBON_FORGE_ACTION_TOOLS,
-    CARBON_FORGE_GROUND_TOOL, CARBON_FORGE_MATERIALIZE_TOOLS, RUN_TREE_VOLUME, TREES_SHAPE,
+    LaneMark, RecordedLane, RunTree, RunTreeError, CARBON_FORGE_ACTION_TOOLS,
+    CARBON_FORGE_GROUND_TOOL, CARBON_FORGE_MATERIALIZE_TOOLS, NAMES_A_WORKSPACE,
+    NO_WORKSPACE_SERVICE, RUN_TREE_VOLUME, TREES_SHAPE,
 };
 use crate::domain::secrets::SensitiveString;
 use crate::domain::tenant::TenantId;
@@ -217,8 +218,9 @@ pub const EXECUTION_TOKEN_LIFETIME_SECONDS: u64 = 86_400;
 
 /// The refusal of a Carbon Forge call of a run that holds no execution
 /// token (X3): the binding is never its fallback. It says what gives a run
-/// one.
-pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call. A run is given one when it starts, and only when its start names a code tree: `trees`, [{workspace, path, revision | lane}]. For an alert, name the tree by a lane.";
+/// one: a code tree, or the workspace of a run that works on none (Update
+/// `run-without-a-tree-2026-12-31`, W8).
+pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call. A run is given one when it starts: for the code tree its start names with `trees`, [{workspace, path, revision | lane}], or for the Carbon Forge workspace its start names with `carbon_forge`, {workspace}, or its manifest with `spec.carbon_forge.workspace`.";
 
 /// A run's execution token as the secret store keeps it: its id in Carbon
 /// Forge, its secret, and the Carbon Forge user it acts as (its person,
@@ -275,6 +277,24 @@ pub fn materializes(workflow: &Workflow) -> bool {
 /// from a rendered value: a `tool` that is a template reaches nothing.
 /// Empty when the workflow calls no Carbon Forge tool.
 pub fn declared_reach(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSet<String> {
+    let mut reach = named_reach(workflow, tree_server);
+    if materializes(workflow) {
+        reach.extend(
+            CARBON_FORGE_MATERIALIZE_TOOLS
+                .iter()
+                .map(|tool| tool.to_string()),
+        );
+        reach.insert(CARBON_FORGE_GROUND_TOOL.to_string());
+    }
+    reach
+}
+
+/// The Carbon Forge tools `workflow` names (AEGIS ADR-147 Update
+/// `run-without-a-tree-2026-12-31`, W2): the tools its Action states call,
+/// the tool of each `tool_call` on `tree_server`, and `cortex.ground`. It is
+/// the whole reach of a run that names a workspace and no tree, which
+/// materializes nothing. Empty when the workflow calls no Carbon Forge tool.
+pub fn named_reach(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSet<String> {
     let mut reach: BTreeSet<String> = workflow
         .spec
         .states
@@ -287,13 +307,6 @@ pub fn declared_reach(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSe
         .map(|tool| tool.to_string())
         .collect();
     reach.extend(tool_call_tools(workflow, tree_server));
-    if materializes(workflow) {
-        reach.extend(
-            CARBON_FORGE_MATERIALIZE_TOOLS
-                .iter()
-                .map(|tool| tool.to_string()),
-        );
-    }
     if !reach.is_empty() {
         reach.insert(CARBON_FORGE_GROUND_TOOL.to_string());
     }
@@ -334,10 +347,11 @@ fn tree_server_tool<'a>(tool: &'a str, tree_server: &str) -> Option<&'a str> {
 
 /// What registering `workflow` tells its person when it calls Carbon Forge,
 /// the node's `tree_server`, and nothing in it shows that its runs name a
-/// tree: a run started without one holds no execution token (X3), so those
-/// states are refused. It refuses nothing itself, because any start may name
-/// a tree the manifest does not mention. `None` on a node with no tree
-/// server, which gives no run a tree.
+/// tree or a Carbon Forge workspace: a run started with neither holds no
+/// execution token (X3), so those states are refused. It refuses nothing
+/// itself, because any start may name one the manifest does not mention
+/// (Update `run-without-a-tree-2026-12-31`, W8). `None` on a node with no
+/// tree server, which gives no run a token.
 pub fn no_tree_warning(workflow: &Workflow, tree_server: Option<&str>) -> Option<String> {
     let tree_server = tree_server.filter(|server| !server.is_empty())?;
     let mut calls: Vec<(&str, &str)> = workflow
@@ -350,32 +364,46 @@ pub fn no_tree_warning(workflow: &Workflow, tree_server: Option<&str>) -> Option
             };
             let tool = match action {
                 ActionName::ToolCall => tree_server_tool(args.get("tool")?, tree_server)?,
-                ActionName::AlertRaise | ActionName::AlertResolve => {
-                    action_tools(*action).first().copied()?
-                }
+                alert if is_alert(*alert) => action_tools(*alert).first().copied()?,
                 _ => return None,
             };
             Some((name.as_str(), tool))
         })
         .collect();
-    if calls.is_empty() || shows_a_tree(workflow) {
+    if calls.is_empty() || shows_a_tree(workflow) || names_a_workspace(workflow) {
         return None;
     }
     calls.sort_unstable();
-    let of_alerts = calls.iter().any(|(_, tool)| tool.starts_with("alerts."));
     let named: Vec<String> = calls
         .iter()
         .map(|(state, tool)| format!("{state} ({tool})"))
         .collect();
-    let mut sentence = format!(
-        "{}: a run calls Carbon Forge only with the token its start gets for a code tree, and nothing in this manifest shows that its runs name one. A run started without `trees`, {TREES_SHAPE}, is refused there.",
+    Some(format!(
+        "{}: a run calls Carbon Forge only with the token its start gets, and nothing in this manifest shows that its runs get one. A run that works on a code tree names it with `trees`, {TREES_SHAPE}. {NAMES_A_WORKSPACE} A run started with neither is refused there.",
         named.join(", ")
-    );
-    if of_alerts {
-        sentence.push(' ');
-        sentence.push_str(ALERTS_NAME_A_LANE);
-    }
-    Some(sentence)
+    ))
+}
+
+/// Whether `action` is an alert step: it calls Carbon Forge and reads no
+/// code.
+fn is_alert(action: ActionName) -> bool {
+    matches!(
+        action,
+        ActionName::AlertRaise | ActionName::AlertResolve | ActionName::AlertHeartbeat
+    )
+}
+
+/// Whether `workflow` shows that its runs name a Carbon Forge workspace
+/// (Update `run-without-a-tree-2026-12-31`, W1): its manifest names one, or
+/// its input schema takes `carbon_forge`.
+fn names_a_workspace(workflow: &Workflow) -> bool {
+    workflow.spec.carbon_forge.is_some()
+        || workflow
+            .metadata
+            .input_schema
+            .as_ref()
+            .and_then(|schema| schema.pointer("/properties/carbon_forge"))
+            .is_some()
 }
 
 /// Whether `workflow` shows that its runs name a tree: its input schema
@@ -398,10 +426,7 @@ fn shows_a_tree(workflow: &Workflow) -> bool {
             .states
             .values()
             .any(|state| match &state.kind {
-                StateKind::Action {
-                    action: ActionName::AlertRaise | ActionName::AlertResolve,
-                    ..
-                } => false,
+                StateKind::Action { action, .. } if is_alert(*action) => false,
                 StateKind::Action { action, args, .. } => {
                     action.needs() == ActionNeed::RunTreeRef || action.needs_tree_files(args)
                 }
@@ -492,6 +517,27 @@ pub trait ExecutionTokens: Send + Sync {
         candidate: Option<&str>,
         tools: &[&str],
     ) -> Result<(), RunTreeError>;
+
+    /// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W2 to W4: mint
+    /// the execution token of a run that names the Carbon Forge workspace
+    /// `workspace` and no tree, from its person's binding, for that
+    /// workspace and `tools` alone, and keep its secret keyed by `run`. The
+    /// mint names no tree, lane or candidate, and neither does the run's
+    /// mint attestation that it carries. A refusal is Carbon Forge's own
+    /// sentence.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_for_workspace_run(
+        &self,
+        _tenant_id: &TenantId,
+        _person: Option<&str>,
+        _run: uuid::Uuid,
+        _workflow: &RunWorkflow,
+        _contexts: &ExecutionContexts,
+        _workspace: &str,
+        _tools: &[&str],
+    ) -> Result<(), RunTreeError> {
+        Err(RunTreeError::Refused(NO_WORKSPACE_SERVICE.to_string()))
+    }
 
     /// Revoke the execution token of `run`, if it holds one, and delete its
     /// secret (X4). Never fails the caller: its expiry bounds a revoke that
@@ -687,7 +733,8 @@ spec:
         let said = RUN_HOLDS_NO_EXECUTION_TOKEN;
         assert!(said.contains("`trees`"), "{said}");
         assert!(said.contains(TREES_SHAPE), "{said}");
-        assert!(said.contains("alert") && said.contains("lane"), "{said}");
+        assert!(said.contains("`carbon_forge`, {workspace}"), "{said}");
+        assert!(said.contains("`spec.carbon_forge.workspace`"), "{said}");
     }
 
     const HEARTBEAT: &str =
@@ -695,12 +742,18 @@ spec:
 
     /// A workflow of the Action states FIRST and LAST.
     fn ending_with(first: &str, last: &str) -> Workflow {
+        ending_with_spec("", first, last)
+    }
+
+    /// [`ending_with`], `spec` among the keys of its spec.
+    fn ending_with_spec(spec: &str, first: &str, last: &str) -> Workflow {
         let yaml = format!(
             r#"apiVersion: 100monkeys.ai/v1
 kind: Workflow
 metadata:
   name: site-check
 spec:
+  {spec}
   initial_state: FIRST
   states:
     FIRST:
@@ -726,19 +779,38 @@ spec:
         let note = "action: update_blackboard\n      args: { note: checked }";
         let warned = no_tree_warning(&ending_with(note, HEARTBEAT), Some("carbon-forge"))
             .expect("a heartbeat no tree gives a token is warned of");
-        for named in ["LAST (alerts.heartbeat)", "`trees`", "lane"] {
+        for named in [
+            "LAST (alerts.heartbeat)",
+            "`trees`",
+            "`carbon_forge`, {workspace}",
+            "`spec.carbon_forge.workspace`",
+        ] {
             assert!(warned.contains(named), "{named}: {warned}");
         }
         let resolve = "action: alert_resolve\n      args: { source: checks, dedupe_key: sites }";
-        let warned = no_tree_warning(&ending_with(resolve, HEARTBEAT), Some("carbon-forge"))
-            .expect("an alert action no tree gives a token is warned of");
+        let beat = "action: alert_heartbeat\n      args: { source: checks }";
+        let warned = no_tree_warning(&ending_with(resolve, beat), Some("carbon-forge"))
+            .expect("an alert action nothing gives a token is warned of");
         assert!(warned.contains("FIRST (alerts.resolve)"), "{warned}");
         assert!(warned.contains("LAST (alerts.heartbeat)"), "{warned}");
+    }
 
-        // A call of a tool that is no alert says nothing of alerts.
-        let read = "action: tool_call\n      args: { tool: carbon-forge.lanes.get }";
-        let warned = no_tree_warning(&ending_with(note, read), Some("carbon-forge")).unwrap();
-        assert!(!warned.contains("alert"), "{warned}");
+    /// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W8: a manifest
+    /// that names its Carbon Forge workspace, or whose input takes one, is
+    /// not warned of.
+    #[test]
+    fn a_workflow_naming_its_carbon_forge_workspace_is_not_warned_of() {
+        let forge = Some("carbon-forge");
+        let note = "action: update_blackboard\n      args: { note: checked }";
+        let named = ending_with_spec("carbon_forge: { workspace: my-team }", note, HEARTBEAT);
+        assert_eq!(no_tree_warning(&named, forge), None);
+
+        let mut takes_one = ending_with(note, HEARTBEAT);
+        takes_one.metadata.input_schema = Some(json!({
+            "type": "object",
+            "properties": { "carbon_forge": { "type": "object" } }
+        }));
+        assert_eq!(no_tree_warning(&takes_one, forge), None);
     }
 
     /// A manifest that shows its runs hold a tree, or that calls no Carbon

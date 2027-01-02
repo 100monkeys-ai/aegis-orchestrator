@@ -179,6 +179,8 @@ pub const CARBON_FORGE_ACTION_TOOLS: &[(ActionName, &[&str])] = &[
     // verified.
     (ActionName::AlertRaise, &["alerts.raise"]),
     (ActionName::AlertResolve, &["alerts.resolve"]),
+    // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W6.
+    (ActionName::AlertHeartbeat, &["alerts.heartbeat"]),
 ];
 
 /// The refusal of a start naming a tree on a node that cannot materialize
@@ -193,10 +195,115 @@ pub const RUN_HOLDS_NO_TREE: &str = "this run holds no tree";
 /// what a start names.
 pub const RUN_NAMES_NO_TREE: &str = "This run holds no tree: a run works on a code tree only when its start names it in `trees`, [{workspace, path, revision | lane}].";
 
-/// What a run that raises or resolves an alert names its tree by: Carbon
-/// Forge takes an alert from a run whose attestation verified (Carbon Forge
-/// ADR-0228 D2), and a run on a lane is given one.
-pub const ALERTS_NAME_A_LANE: &str = "For an alert, name the tree by a lane.";
+/// The reserved input key by which a start names the Carbon Forge workspace
+/// of a run that names no tree (AEGIS ADR-147 Update
+/// `run-without-a-tree-2026-12-31`, W1).
+pub const CARBON_FORGE_INPUT_KEY: &str = "carbon_forge";
+
+/// The shape a start's `carbon_forge` takes (W1).
+pub const CARBON_FORGE_SHAPE: &str = "{workspace}";
+
+/// What a run that works on no code names to be given its execution token
+/// (W1, W8).
+pub const NAMES_A_WORKSPACE: &str = "A run that works on no code names its Carbon Forge workspace: its start with `carbon_forge`, {workspace}, or its manifest with `spec.carbon_forge.workspace`.";
+
+/// What the refusal of an alert step adds in a run that names neither a tree
+/// nor a workspace (W6, W8).
+pub const ALERTS_NAME_A_WORKSPACE: &str = "An alert needs no tree: the run names its Carbon Forge workspace, its start with `carbon_forge`, {workspace}, or its manifest with `spec.carbon_forge.workspace`.";
+
+/// The refusal of a start naming a workspace on a node with no Carbon Forge
+/// server to mint its token at.
+pub const NO_WORKSPACE_SERVICE: &str = "this node has no Carbon Forge server, so a run cannot be given a token for the workspace it names";
+
+/// The sentence refusing a `carbon_forge` of any other shape (W1).
+pub fn carbon_forge_refusal() -> String {
+    format!(
+        "carbon_forge must be {CARBON_FORGE_SHAPE}: the one Carbon Forge workspace the run calls, by its slug or its UUID, and nothing else"
+    )
+}
+
+/// A workspace as a start names it (W1).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedWorkspace {
+    workspace: String,
+}
+
+/// The workspace a start's `carbon_forge` names, or the refusal of one that
+/// does not read.
+pub fn parse_requested_workspace(value: &Value) -> Result<String, String> {
+    let requested = RequestedWorkspace::deserialize(value).map_err(|_| carbon_forge_refusal())?;
+    let workspace = requested.workspace.trim();
+    if workspace.is_empty() {
+        return Err(carbon_forge_refusal());
+    }
+    Ok(workspace.to_string())
+}
+
+/// The workspace a run's record `input` names in place of a tree, as
+/// [`name_workspace`] wrote it; `None` when it names none.
+pub fn named_workspace(input: &Value) -> Option<&str> {
+    input
+        .get(CARBON_FORGE_INPUT_KEY)?
+        .get("workspace")?
+        .as_str()
+        .map(str::trim)
+        .filter(|workspace| !workspace.is_empty())
+}
+
+/// Write `workspace` into a run's record `input` as the Carbon Forge
+/// workspace it names in place of a tree.
+pub fn name_workspace(input: &mut Value, workspace: &str) {
+    if input.is_null() {
+        *input = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(map) = input {
+        map.insert(
+            CARBON_FORGE_INPUT_KEY.to_string(),
+            serde_json::json!({ "workspace": workspace }),
+        );
+    }
+}
+
+/// W1: the one Carbon Forge workspace of a run that names no tree, which its
+/// workflow's manifest (`spec.carbon_forge.workspace`) or its start's `input`
+/// (`carbon_forge`) names; `None` when neither names one, and for a run that
+/// names a tree, which keeps its tree's workspace. The names are compared as
+/// written, before anything is asked of Carbon Forge. Refused with the
+/// sentence returned are a `carbon_forge` that does not read, a start naming
+/// another workspace than its manifest, and a tree in another workspace than
+/// the one named beside it.
+pub fn run_workspace(manifest: Option<&str>, input: &Value) -> Result<Option<String>, String> {
+    let started = input
+        .get(CARBON_FORGE_INPUT_KEY)
+        .map(parse_requested_workspace)
+        .transpose()?;
+    let manifest = manifest.map(str::trim).filter(|named| !named.is_empty());
+    if let (Some(manifest), Some(started)) = (manifest, started.as_deref()) {
+        if manifest != started {
+            return Err(format!(
+                "This workflow's manifest names the Carbon Forge workspace '{manifest}' and the start names '{started}'. A run calls Carbon Forge in one workspace: name it as the manifest does, or not at all."
+            ));
+        }
+    }
+    let named = started.or_else(|| manifest.map(str::to_string));
+    let trees = input.get(TREES_INPUT_KEY).and_then(Value::as_array);
+    let Some(trees) = trees.filter(|trees| !trees.is_empty()) else {
+        return Ok(named);
+    };
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    for tree in trees {
+        let of_tree = tree.get("workspace").and_then(Value::as_str).map(str::trim);
+        if let Some(of_tree) = of_tree.filter(|of_tree| *of_tree != named.as_str()) {
+            return Err(format!(
+                "This run's tree is in the Carbon Forge workspace '{of_tree}' and `carbon_forge` names '{named}'. A run that names a tree calls Carbon Forge in its tree's workspace: name it as the tree does, or not at all."
+            ));
+        }
+    }
+    Ok(None)
+}
 
 /// The refusal of `trees` given to anything but a workflow's start.
 pub const TREES_ARE_A_WORKFLOWS: &str =

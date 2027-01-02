@@ -36,6 +36,8 @@
 //! | the same: a refused grant refuses the run with Carbon Forge's sentence | `a_refused_grant_refuses_the_workload_started_run_with_carbon_forges_sentence` |
 //! | the same: a run naming no dispatched pipeline run is refused before any grant | `a_workload_started_run_naming_no_dispatched_pipeline_run_is_refused_before_any_grant` |
 //! | the same, X4: the granted token revokes itself at the run's end | `a_workload_started_runs_token_revokes_itself_at_the_end` |
+//! | ADR-147 Update `run-without-a-tree-2026-12-31` W2 to W4: a run naming a workspace and no tree is minted for that workspace and its manifest's tools, attested | `a_run_naming_a_workspace_and_no_tree_is_minted_for_it_and_its_manifests_tools` |
+//! | the same, W5: a revision run that alerts is attested by its tree and its own lane | `a_revision_run_that_alerts_is_attested_with_no_composition` |
 //! | ADR-167 D12, Update of 2026-12-22 (CLAUSE-1199): an attestation sent to `tokens.mint_execution` with a person's binding names no `pipeline_run` | `a_person_binding_mint_attestation_names_no_pipeline_run` |
 
 mod carbon_forge_support;
@@ -225,7 +227,8 @@ enum Starter {
     Linked(TreeLinks),
 }
 
-/// [`start_naming_with`], the run started by `starter`.
+/// [`start_naming_with`], the run started by `starter`. A `tree` of `null`
+/// names none.
 async fn start_naming_as(
     workflow: aegis_orchestrator_core::domain::workflow::Workflow,
     tree: Value,
@@ -342,7 +345,9 @@ async fn start_naming_as(
                 workflow_id: workflow.metadata.name.clone(),
                 input: {
                     let mut input = input;
-                    input["trees"] = json!([tree]);
+                    if !tree.is_null() {
+                        input["trees"] = json!([tree]);
+                    }
                     if !matches!(starter, Starter::Workload { .. }) {
                         input["contexts"] = json!({ SERVER: BINDING });
                     }
@@ -1368,6 +1373,342 @@ async fn a_start_on_a_revision_is_minted_for_without_an_attestation() {
         None,
         "a run with no pinned composition was attested: {mint}"
     );
+}
+
+// ===========================================================================
+// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`: a run without a tree
+// ===========================================================================
+
+/// The line of a manifest's spec that names `WORKSPACE`.
+fn names_the_workspace() -> String {
+    format!("carbon_forge: {{ workspace: {WORKSPACE} }}")
+}
+
+/// A workflow that has nothing to do with code: it looks something up at
+/// another server, resolves its alert with a `tool_call`, and ends with a
+/// heartbeat. `spec` is one more line of its spec. Its schema is closed to
+/// all but `task`.
+fn site_check(spec: &str) -> aegis_orchestrator_core::domain::workflow::Workflow {
+    WorkflowParser::parse_yaml(&format!(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: site-check
+  version: "1.0.0"
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      task: {{ type: string }}
+spec:
+  {spec}
+  initial_state: LOOK
+  states:
+    LOOK:
+      kind: Action
+      action: tool_call
+      args: {{ tool: github.get_me }}
+      transitions:
+        - condition: on_success
+          target: RESOLVE
+    RESOLVE:
+      kind: Action
+      action: tool_call
+      args: {{ tool: {SERVER}.alerts.resolve }}
+      transitions:
+        - condition: on_success
+          target: BEAT
+    BEAT:
+      kind: Action
+      action: alert_heartbeat
+      args: {{ source: site-checks }}
+      transitions: []
+"#
+    ))
+    .unwrap()
+}
+
+/// `workflow` started by its person with `input`, naming no tree.
+async fn start_without_a_tree(
+    workflow: aegis_orchestrator_core::domain::workflow::Workflow,
+    input: Value,
+    answers: impl FnOnce(&mut HashMap<String, Answer>),
+) -> Started {
+    start_naming_with(workflow, Value::Null, input, README_BEFORE, answers).await
+}
+
+/// The sentence that refused `started`, which reached no engine and was given
+/// no token.
+fn refused_before_any_mint(started: &Started) -> String {
+    let Err(refusal) = &started.answer else {
+        panic!("the run was started");
+    };
+    assert!(started.temporal.is_empty(), "a refused run reached Temporal");
+    assert!(
+        calls_of(&started.calls)
+            .iter()
+            .all(|(tool, _)| tool != "tokens.mint_execution"),
+        "a token was minted for a run that was refused"
+    );
+    refusal.to_string()
+}
+
+/// W2 to W4: one token for exactly the workspace and the Carbon Forge tools
+/// the manifest names, minted with the person's binding, attested with no
+/// tree, lane, composition or candidate, and revoked at the run's end.
+#[tokio::test]
+async fn a_run_naming_a_workspace_and_no_tree_is_minted_for_it_and_its_manifests_tools() {
+    let started = start_without_a_tree(
+        site_check(&names_the_workspace()),
+        json!({ "task": "the task" }),
+        |_| {},
+    )
+    .await;
+    let run = run_of(&started);
+    let calls = started.calls.lock().unwrap().clone();
+    let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+    assert_eq!(tools, vec!["cortex.ground", "tokens.mint_execution"]);
+    for call in &calls {
+        let credential = call.credential.as_ref().map(|c| c.value.as_str());
+        assert_eq!(credential, Some(TOKEN), "{}", call.tool);
+    }
+
+    let mut mint = the_mint(&started);
+    let claims = attested(&mint);
+    mint.as_object_mut().unwrap().remove("attestation");
+    assert_eq!(
+        mint,
+        json!({
+            "execution_id": run,
+            "instance_id": INSTANCE_ID,
+            "workspace_id": WORKSPACE,
+            "tools": ["alerts.heartbeat", "alerts.resolve", "cortex.ground"],
+            "lifetime_seconds": 86400
+        }),
+        "W2: the token is not for the workspace and the manifest's tools alone"
+    );
+    assert_eq!(claims["tenant_id"].as_str(), Some(started.tenant.as_str()));
+    assert_eq!(claims["exec_id"].as_str(), Some(run.to_string().as_str()));
+    assert_eq!(claims["workflow_id"].as_str(), Some("site-check"));
+    assert_eq!(claims["workflow_version"].as_str(), Some("1.0.0"));
+    for absent in [
+        "tree",
+        "lane",
+        "composition_hash",
+        "candidate",
+        "pipeline_run",
+    ] {
+        assert_eq!(claims.get(absent), None, "W4: {absent}: {claims}");
+    }
+
+    assert!(
+        !started.temporal[0].contains_key("carbon_forge"),
+        "Temporal was handed the platform's `carbon_forge`"
+    );
+    assert!(started.binding.holds_child(run), "X3: the secret was not kept");
+    complete(&started, run).await;
+    assert!(
+        !started.binding.holds_child(run),
+        "X4: the secret outlives the run"
+    );
+    assert!(
+        calls_of(&started.calls)
+            .iter()
+            .any(|(tool, _)| tool == "tokens.revoke_execution"),
+        "X4: the run's end did not revoke its token"
+    );
+}
+
+/// W1, W6: a workspace named by the start alone is as good, and the run's
+/// last step goes there with the run's own token. The workflow's closed
+/// schema never sees the key.
+#[tokio::test]
+async fn a_start_may_name_the_workspace_and_the_heartbeat_goes_there() {
+    let started = start_without_a_tree(
+        site_check(""),
+        json!({ "task": "the task", "carbon_forge": { "workspace": WORKSPACE } }),
+        |answers| {
+            answers.insert(
+                "alerts.heartbeat".to_string(),
+                Answer::Result(json!({ "ok": true })),
+            );
+        },
+    )
+    .await;
+    let run = run_of(&started);
+    assert_eq!(the_mint(&started)["workspace_id"].as_str(), Some(WORKSPACE));
+    let answer = started
+        .service
+        .run_repository_action(
+            &started.tenant,
+            run,
+            Some("BEAT"),
+            "alert_heartbeat",
+            Some(r#"{"source": "site-checks"}"#),
+        )
+        .await
+        .expect("the heartbeat is answered");
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    let calls = started.calls.lock().unwrap().clone();
+    let beat = calls
+        .iter()
+        .find(|call| call.tool == "alerts.heartbeat")
+        .expect("the heartbeat reached Carbon Forge");
+    assert_eq!(
+        beat.credential.as_ref().map(|c| c.value.as_str()),
+        Some(CHILD_TOKEN)
+    );
+    let sent: Value = serde_json::from_str(&beat.arguments_json).unwrap();
+    assert_eq!(
+        sent,
+        json!({ "workspace": WORKSPACE, "source": "site-checks" })
+    );
+}
+
+/// W1: the manifest, the start and the tree name one workspace. A start that
+/// names another is refused before anything is asked of Carbon Forge.
+#[tokio::test]
+async fn a_start_naming_another_workspace_than_its_manifest_or_its_tree_is_refused() {
+    let another = json!({ "task": "t", "carbon_forge": { "workspace": "another" } });
+    let of_manifest =
+        start_without_a_tree(site_check(&names_the_workspace()), another.clone(), |_| {}).await;
+    let of_tree = start_naming_with(
+        workflow(),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "revision": REVISION }),
+        another,
+        README_BEFORE,
+        |_| {},
+    )
+    .await;
+    for started in [of_manifest, of_tree] {
+        let sentence = refused_before_any_mint(&started);
+        assert!(
+            sentence.contains(WORKSPACE) && sentence.contains("another"),
+            "the refusal does not name both workspaces: {sentence}"
+        );
+        assert!(started.calls.lock().unwrap().is_empty());
+    }
+}
+
+/// W1: a `carbon_forge` of any other shape refuses the start with the shape.
+#[tokio::test]
+async fn a_start_whose_carbon_forge_does_not_read_is_refused_with_the_shape() {
+    for value in [
+        json!(WORKSPACE),
+        json!({ "workspace": " " }),
+        json!({ "workspace": WORKSPACE, "tools": ["trees.put"] }),
+    ] {
+        let started = start_without_a_tree(
+            site_check(""),
+            json!({ "task": "t", "carbon_forge": value }),
+            |_| {},
+        )
+        .await;
+        let sentence = refused_before_any_mint(&started);
+        assert!(sentence.contains("{workspace}"), "{value}: {sentence}");
+    }
+}
+
+/// W2, W7: a person whom Carbon Forge gives no access to the workspace, or no
+/// token, starts nothing there, and reads Carbon Forge's own sentence.
+#[tokio::test]
+async fn a_person_carbon_forge_refuses_in_the_workspace_starts_no_run() {
+    const REFUSAL: &str = "No workspace of that name is in your reach.";
+    for tool in ["cortex.ground", "tokens.mint_execution"] {
+        let started = start_without_a_tree(
+            site_check(&names_the_workspace()),
+            json!({ "task": "t" }),
+            |answers| {
+                answers.insert(tool.to_string(), Answer::RemoteError(REFUSAL.to_string()));
+            },
+        )
+        .await;
+        let Err(refusal) = &started.answer else {
+            panic!("{tool}: a refused run was started");
+        };
+        assert!(refusal.to_string().contains(REFUSAL), "{tool}: {refusal:#}");
+        assert!(started.temporal.is_empty(), "{tool}");
+        assert!(
+            started
+                .executions
+                .find_active_for_tenant(&started.tenant)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{tool}: a refused run is still active"
+        );
+    }
+}
+
+/// W2, W8: a run that names no workspace, or whose workflow names no Carbon
+/// Forge tool, starts and is given no token.
+#[tokio::test]
+async fn a_run_with_no_workspace_or_no_carbon_forge_tool_is_given_no_token() {
+    let no_tool = WorkflowParser::parse_yaml(&format!(
+        r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: note
+spec:
+  {}
+  initial_state: NOTE
+  states:
+    NOTE:
+      kind: ContainerRun
+      name: note
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+"#,
+        names_the_workspace()
+    ))
+    .unwrap();
+    for workflow in [site_check(""), no_tool] {
+        let started = start_without_a_tree(workflow, json!({ "task": "t" }), |_| {}).await;
+        run_of(&started);
+        assert!(
+            started.calls.lock().unwrap().is_empty(),
+            "a run given no token called Carbon Forge"
+        );
+    }
+}
+
+/// W7: a run a workload started has no person, so a workspace gives it no
+/// token.
+#[tokio::test]
+async fn a_workload_started_run_is_given_no_token_for_a_workspace() {
+    let started = start_naming_as(
+        site_check(&names_the_workspace()),
+        Value::Null,
+        json!({ "task": "t" }),
+        README_BEFORE,
+        |_| {},
+        Starter::Workload {
+            origin: FORGE_ORIGIN.to_string(),
+        },
+    )
+    .await;
+    run_of(&started);
+    assert!(started.calls.lock().unwrap().is_empty());
+}
+
+/// W5: a run on a trunk revision whose workflow names an alert tool is
+/// attested by its tree and its own lane, which its mint names too, and by no
+/// composition. One that names none is not
+/// (`a_start_on_a_revision_is_minted_for_without_an_attestation`).
+#[tokio::test]
+async fn a_revision_run_that_alerts_is_attested_with_no_composition() {
+    let started = start_workflow_answering(site_check(""), README_BEFORE, |_| {}).await;
+    let run = run_of(&started);
+    let mint = the_mint(&started);
+    assert_eq!(mint["tree_path"].as_str(), Some(TREE_PATH));
+    assert_eq!(mint["lane_label"], json!(lane_of(run)));
+    let claims = attested(&mint);
+    assert_eq!(claims["tree"].as_str(), Some(TREE_PATH));
+    assert_eq!(claims["lane"], json!(lane_of(run)));
+    for absent in ["composition_hash", "candidate"] {
+        assert_eq!(claims.get(absent), None, "{absent}: {claims}");
+    }
 }
 
 #[tokio::test]

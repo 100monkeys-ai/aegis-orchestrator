@@ -556,6 +556,7 @@ fn one_state_workflow(name: &str) -> Workflow {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap()

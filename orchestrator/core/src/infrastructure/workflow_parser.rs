@@ -149,6 +149,11 @@ pub struct WorkflowSpecYaml {
     /// `{group, cancel_in_progress}`: the group every run holds while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<crate::domain::workflow::ConcurrencyGroup>,
+    // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`, W1.
+    /// `{workspace}`: the Carbon Forge workspace, by its slug or its UUID,
+    /// that a run naming no code tree calls with a token of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carbon_forge: Option<crate::domain::workflow::CarbonForgeSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -718,6 +723,18 @@ impl WorkflowParser {
             ));
         }
 
+        if manifest
+            .spec
+            .carbon_forge
+            .as_ref()
+            .is_some_and(|forge| forge.workspace.trim().is_empty())
+        {
+            return Err(WorkflowParseError::ValidationError(
+                "spec.carbon_forge.workspace must name a Carbon Forge workspace, by its slug or its UUID"
+                    .to_string(),
+            ));
+        }
+
         let spec = WorkflowSpec {
             initial_state,
             context: manifest.spec.context,
@@ -731,6 +748,7 @@ impl WorkflowParser {
             approvals: Self::checked_approvals(manifest.spec.approvals)?,
             network: manifest.spec.network,
             concurrency: manifest.spec.concurrency,
+            carbon_forge: manifest.spec.carbon_forge,
         };
 
         // Create and validate workflow
@@ -1167,6 +1185,7 @@ impl WorkflowParser {
             approvals: workflow.spec.approvals.clone(),
             network: workflow.spec.network.clone(),
             concurrency: workflow.spec.concurrency.clone(),
+            carbon_forge: workflow.spec.carbon_forge.clone(),
         };
 
         WorkflowManifest {

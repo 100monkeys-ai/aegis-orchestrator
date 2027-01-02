@@ -132,6 +132,7 @@ fn workflow_with_schema(name: &str, schema: serde_json::Value) -> Workflow {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     )
     .unwrap()

@@ -1413,6 +1413,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap();
@@ -1490,6 +1491,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap();
@@ -1571,6 +1573,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap();
@@ -1636,6 +1639,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap();

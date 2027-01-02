@@ -1604,6 +1604,7 @@ impl ToolInvocationService {
                 | "archive_deploy_wait"
                 | "alert_raise"
                 | "alert_resolve"
+                | "alert_heartbeat"
         ) {
             return self.run_tree_action(tenant_id, run, action, message).await;
         }

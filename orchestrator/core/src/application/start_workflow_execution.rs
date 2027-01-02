@@ -933,7 +933,9 @@ impl StandardStartWorkflowExecutionUseCase {
         use crate::domain::run_tree::NO_TREE_SERVICE;
         let unarmed = ExecutionTokenGuard { armed: None };
         let Some(tree) = requested.first() else {
-            return Ok(unarmed);
+            return self
+                .mint_workspace_token(workflow, tenant_id, identity, run, input)
+                .await;
         };
         let tokens = self.execution_tokens.get();
         let tree_server = tokens.and_then(|tokens| tokens.tree_server());
@@ -1001,6 +1003,70 @@ impl StandardStartWorkflowExecutionUseCase {
                 run: run.0,
                 contexts,
                 issued,
+            }),
+        })
+    }
+
+    /// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W2, W7: a run a
+    /// person started that names a Carbon Forge workspace and no tree, and
+    /// whose workflow names a Carbon Forge tool, is given its execution
+    /// token for that workspace and those tools alone, by the same mint. A
+    /// refusal refuses the run with Carbon Forge's sentence. A run that names
+    /// no workspace, whose workflow names no such tool, or that a workload
+    /// started, is given none.
+    async fn mint_workspace_token(
+        &self,
+        workflow: &Workflow,
+        tenant_id: &TenantId,
+        identity: Option<&UserIdentity>,
+        run: ExecutionId,
+        input: &serde_json::Value,
+    ) -> Result<ExecutionTokenGuard> {
+        use crate::domain::execution::ExecutionError;
+        use crate::domain::execution_token::named_reach;
+        use crate::domain::run_tree::{named_workspace, NO_WORKSPACE_SERVICE};
+        let unarmed = ExecutionTokenGuard { armed: None };
+        let Some(workspace) = named_workspace(input) else {
+            return Ok(unarmed);
+        };
+        if workload_started(identity) {
+            return Ok(unarmed);
+        }
+        let tokens = self.execution_tokens.get();
+        let tree_server = tokens.and_then(|tokens| tokens.tree_server());
+        let reach = named_reach(workflow, tree_server.as_deref());
+        if reach.is_empty() {
+            return Ok(unarmed);
+        }
+        let Some(tokens) = tokens else {
+            return Err(ExecutionError::Refused(NO_WORKSPACE_SERVICE.to_string()).into());
+        };
+        let reach: Vec<&str> = reach.iter().map(String::as_str).collect();
+        let person = crate::application::execution::person_sub(identity);
+        let contexts = crate::domain::execution::ExecutionContexts::from_value(
+            input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        );
+        let run_workflow = crate::domain::execution_token::RunWorkflow::of(workflow);
+        tokens
+            .mint_for_workspace_run(
+                tenant_id,
+                person.as_deref(),
+                run.0,
+                &run_workflow,
+                &contexts,
+                workspace,
+                &reach,
+            )
+            .await
+            .map_err(tree_error)?;
+        Ok(ExecutionTokenGuard {
+            armed: Some(ArmedExecutionToken {
+                tokens: tokens.clone(),
+                tenant_id: tenant_id.clone(),
+                person,
+                run: run.0,
+                contexts,
+                issued: false,
             }),
         })
     }
@@ -1749,7 +1815,8 @@ impl StandardStartWorkflowExecutionUseCase {
         // So are the run's repositories (AEGIS ADR-136 G3), the
         // conversation it was started from (AEGIS ADR-126, Update of
         // 2026-10-07 (2), clause 3), its profile (AEGIS ADR-140 D6) and its
-        // trees (AEGIS ADR-147 C2).
+        // trees (AEGIS ADR-147 C2), and the Carbon Forge workspace of a run
+        // that names none (Update `run-without-a-tree-2026-12-31`, W1).
         let input_without_contexts = match &request.input {
             serde_json::Value::Object(map)
                 if map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
@@ -1759,6 +1826,7 @@ impl StandardStartWorkflowExecutionUseCase {
                     || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
                     || map.contains_key(crate::domain::run_tree::TREES_INPUT_KEY)
+                    || map.contains_key(crate::domain::run_tree::CARBON_FORGE_INPUT_KEY)
                     || map.contains_key(NAMED_MACHINE_INPUT_KEY) =>
             {
                 let mut map = map.clone();
@@ -1769,6 +1837,7 @@ impl StandardStartWorkflowExecutionUseCase {
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
                 map.remove(crate::domain::execution::PROFILE_INPUT_KEY);
                 map.remove(crate::domain::run_tree::TREES_INPUT_KEY);
+                map.remove(crate::domain::run_tree::CARBON_FORGE_INPUT_KEY);
                 map.remove(crate::domain::execution::STARTED_FROM_INPUT_KEY);
                 serde_json::Value::Object(map)
             }
@@ -1819,6 +1888,23 @@ impl StandardStartWorkflowExecutionUseCase {
             crate::domain::git_repo::parse_requested_repositories(value).map_err(|sentence| {
                 crate::domain::execution::ExecutionError::Refused(sentence.to_string())
             })?;
+        }
+        // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W1: the one
+        // Carbon Forge workspace of a run that names no tree, by its manifest
+        // or its start. One that does not read, or that differs from the
+        // manifest's or the tree's, starts nothing. The run's record keeps it
+        // for its steps.
+        let named_workspace = crate::domain::run_tree::run_workspace(
+            workflow
+                .spec
+                .carbon_forge
+                .as_ref()
+                .map(|forge| forge.workspace.as_str()),
+            &persisted_input,
+        )
+        .map_err(crate::domain::execution::ExecutionError::Refused)?;
+        if let Some(workspace) = named_workspace {
+            crate::domain::run_tree::name_workspace(&mut persisted_input, &workspace);
         }
         // From here on the run is accepted: what follows may take minutes,
         // and it is on record while it does (zaru ITEM-2054).
@@ -2693,6 +2779,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap()
@@ -4308,6 +4395,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap()

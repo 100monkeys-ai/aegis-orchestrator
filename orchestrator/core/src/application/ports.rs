@@ -255,8 +255,10 @@ pub struct MintAttestationClaims {
     pub exec_id: String,
     pub workflow_id: String,
     pub workflow_version: Option<String>,
-    /// The run's tree path.
-    pub tree: String,
+    /// The run's tree path; absent for a run that names a workspace and no
+    /// tree (AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`, W4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// The lane label the mint names; absent for a candidate's mint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,

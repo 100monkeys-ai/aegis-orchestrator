@@ -79,6 +79,7 @@ fn single_system_state_spec(state_name: &str) -> WorkflowSpec {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     }
 }
 
@@ -144,6 +145,7 @@ fn two_state_spec(from: &str, to: &str) -> WorkflowSpec {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     }
 }
 
@@ -226,6 +228,7 @@ fn workflow_rejects_empty_states() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one state"));
@@ -268,6 +271,7 @@ fn workflow_rejects_missing_initial_state() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("not found"));
@@ -314,6 +318,7 @@ fn workflow_rejects_transition_to_nonexistent_state() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad"), spec).unwrap_err();
     assert!(err.to_string().contains("NOWHERE"));
@@ -380,6 +385,7 @@ fn workflow_allows_duplicate_state_name_inserts_overwrite_in_hashmap() {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         },
     );
     assert!(wf.is_ok());
@@ -652,6 +658,7 @@ fn workflow_validates_all_transition_targets() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-transition"), spec).unwrap_err();
     assert!(err.to_string().contains("GHOST"));
@@ -1128,6 +1135,7 @@ fn container_run_rejects_empty_name() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-name"), spec).unwrap_err();
     assert!(err.to_string().contains("name cannot be empty"));
@@ -1166,6 +1174,7 @@ fn container_run_rejects_empty_image() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-image"), spec).unwrap_err();
     assert!(err.to_string().contains("image cannot be empty"));
@@ -1204,6 +1213,7 @@ fn container_run_rejects_empty_command() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1251,6 +1261,7 @@ fn container_run_rejects_non_absolute_mount_path() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("absolute path"));
@@ -1298,6 +1309,7 @@ fn container_run_accepts_valid_mount() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     assert!(Workflow::new(minimal_metadata("good-mount"), spec).is_ok());
 }
@@ -1345,6 +1357,7 @@ fn parallel_container_run_rejects_empty_steps() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("empty-par"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one step"));
@@ -1405,6 +1418,7 @@ fn parallel_container_run_rejects_duplicate_step_names() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("dup-par"), spec).unwrap_err();
     assert!(err.to_string().contains("must be unique"));
@@ -1468,6 +1482,7 @@ fn parallel_container_run_rejects_non_absolute_step_mount() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-mount"), spec).unwrap_err();
     assert!(err.to_string().contains("non-absolute mount_path"));
@@ -1527,6 +1542,7 @@ fn parallel_container_run_rejects_empty_step_image() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("empty-img"), spec).unwrap_err();
     assert!(err.to_string().contains("empty image"));
@@ -1586,6 +1602,7 @@ fn parallel_container_run_rejects_empty_step_command() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("empty-cmd"), spec).unwrap_err();
     assert!(err.to_string().contains("at least one token"));
@@ -1633,6 +1650,7 @@ fn subworkflow_blocking_requires_result_key() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad"), spec).unwrap_err();
     assert!(err.to_string().contains("result_key"));
@@ -1676,6 +1694,7 @@ fn subworkflow_fire_and_forget_forbids_result_key() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("sub-bad2"), spec).unwrap_err();
     assert!(err.to_string().contains("must not specify result_key"));
@@ -1719,6 +1738,7 @@ fn subworkflow_rejects_empty_workflow_id() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("sub-empty"), spec).unwrap_err();
     assert!(err.to_string().contains("workflow_id cannot be empty"));
@@ -1762,6 +1782,7 @@ fn subworkflow_blocking_with_result_key_accepted() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok"), spec).is_ok());
 }
@@ -1804,6 +1825,7 @@ fn subworkflow_fire_and_forget_without_result_key_accepted() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     assert!(Workflow::new(minimal_metadata("sub-ok2"), spec).is_ok());
 }
@@ -1861,6 +1883,7 @@ fn volume_mount_rejects_undeclared_volume() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("ghost-vol"));
@@ -1916,6 +1939,7 @@ fn volume_mount_accepts_declared_volume() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     assert!(Workflow::new(minimal_metadata("good-vol"), spec).is_ok());
 }
@@ -1963,6 +1987,7 @@ fn volume_mount_skips_validation_when_no_volumes_declared() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     assert!(Workflow::new(minimal_metadata("no-vol-decl"), spec).is_ok());
 }
@@ -2032,6 +2057,7 @@ fn parallel_container_run_mount_rejects_undeclared_volume() {
         approvals: Vec::new(),
         network: None,
         concurrency: None,
+        carbon_forge: None,
     };
     let err = Workflow::new(minimal_metadata("bad-par-vol"), spec).unwrap_err();
     assert!(err.to_string().contains("missing-vol"));

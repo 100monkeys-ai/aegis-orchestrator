@@ -1518,6 +1518,22 @@ pub struct WorkflowSpec {
     /// (AEGIS ADR-050, Update of 2026-12-19, E4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<ConcurrencyGroup>,
+
+    /// The Carbon Forge workspace a run of this workflow calls when its
+    /// start names no code tree (AEGIS ADR-147 Update
+    /// `run-without-a-tree-2026-12-31`, W1). A start that names another one
+    /// is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carbon_forge: Option<CarbonForgeSpec>,
+}
+
+// AEGIS ADR-147 Update `run-without-a-tree-2026-12-31`, W1.
+/// `spec.carbon_forge`: the one Carbon Forge workspace, by its slug or its
+/// UUID, that a run naming no code tree is given its execution token for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CarbonForgeSpec {
+    pub workspace: String,
 }
 
 // AEGIS ADR-050, Update of 2026-12-19, E4.
@@ -2648,6 +2664,7 @@ fn has_an_agent(spec: &WorkflowSpec) -> bool {
             | ActionName::ArchiveDeployWait
             | ActionName::AlertRaise
             | ActionName::AlertResolve
+            | ActionName::AlertHeartbeat
             | ActionName::HostStatePlan
             | ActionName::HostStateApply
             | ActionName::EdgeFleetInvoke
@@ -3450,6 +3467,10 @@ pub enum ActionName {
     /// Resolves the run's tree's workspace's open alert of `source` and
     /// `dedupe_key` with `alerts.resolve` (Carbon Forge ADR-0228 D1).
     AlertResolve,
+    /// Tells the run's workspace that the alert source `source` is alive,
+    /// with `alerts.heartbeat` (AEGIS ADR-147 Update
+    /// `run-without-a-tree-2026-12-31`, W6).
+    AlertHeartbeat,
     /// Plans the HostState named by the argument `name` over its target:
     /// each edge reports what it would change, and changes nothing (AEGIS
     /// ADR-157 D4).
@@ -3537,7 +3558,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 25] = [
+    pub const ALL: [ActionName; 26] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -3553,6 +3574,7 @@ impl ActionName {
         ActionName::ArchiveDeployWait,
         ActionName::AlertRaise,
         ActionName::AlertResolve,
+        ActionName::AlertHeartbeat,
         ActionName::HostStatePlan,
         ActionName::HostStateApply,
         ActionName::EdgeFleetInvoke,
@@ -3583,6 +3605,7 @@ impl ActionName {
             ActionName::ArchiveDeployWait => "archive_deploy_wait",
             ActionName::AlertRaise => "alert_raise",
             ActionName::AlertResolve => "alert_resolve",
+            ActionName::AlertHeartbeat => "alert_heartbeat",
             ActionName::HostStatePlan => "host_state_plan",
             ActionName::HostStateApply => "host_state_apply",
             ActionName::EdgeFleetInvoke => "edge_fleet_invoke",
@@ -3646,6 +3669,7 @@ impl ActionName {
                 optional: &["link", "details"],
             },
             ActionName::AlertResolve => ActionArguments::Required(&["source", "dedupe_key"]),
+            ActionName::AlertHeartbeat => ActionArguments::Required(&["source"]),
             ActionName::HostStatePlan => ActionArguments::Required(&["name"]),
             // `vars`, a JSON object of strings, is set on the state as its next
             // version before the apply: a deploy of a new image tag. `path`
@@ -3701,7 +3725,8 @@ impl ActionName {
             | ActionName::ArchivePush
             | ActionName::ArchiveDeployWait
             | ActionName::AlertRaise
-            | ActionName::AlertResolve => ActionNeed::RunTreeRef,
+            | ActionName::AlertResolve
+            | ActionName::AlertHeartbeat => ActionNeed::RunTreeRef,
             ActionName::HostStatePlan
             | ActionName::HostStateApply
             | ActionName::EdgeFleetInvoke
@@ -4693,6 +4718,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
     }
@@ -4910,6 +4936,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
             created_at: Utc::now(),
             updated_at: None,
@@ -4952,6 +4979,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -5006,6 +5034,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -5096,6 +5125,7 @@ mod tests {
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             };
             let metadata = WorkflowMetadata {
                 name: "registry-credentials".to_string(),
@@ -5192,6 +5222,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -5282,6 +5313,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -5354,6 +5386,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let result = Workflow::new(metadata, spec);
@@ -5410,6 +5443,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -5467,6 +5501,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_err());
@@ -5524,6 +5559,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -5576,6 +5612,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
         let result = Workflow::new(metadata, spec);
         assert!(result.is_ok());
@@ -5633,6 +5670,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");
@@ -5697,6 +5735,7 @@ mod tests {
             approvals: Vec::new(),
             network: None,
             concurrency: None,
+            carbon_forge: None,
         };
 
         let workflow = Workflow::new(metadata, spec).expect("valid workflow");

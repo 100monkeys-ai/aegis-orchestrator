@@ -1236,10 +1236,15 @@ impl TemporalEventListener {
         // the binding that minted it) and deletes its secret, whichever
         // terminal event comes first; a run that holds none has nothing to
         // release.
-        if let (Some(tokens), Some(_)) = (
-            self.execution_tokens.get(),
-            current.input.get(crate::domain::run_tree::TREES_INPUT_KEY),
-        ) {
+        // A run that names a workspace and no tree holds one too (Update
+        // `run-without-a-tree-2026-12-31`, W2).
+        let named = [
+            crate::domain::run_tree::TREES_INPUT_KEY,
+            crate::domain::run_tree::CARBON_FORGE_INPUT_KEY,
+        ]
+        .into_iter()
+        .any(|key| current.input.get(key).is_some());
+        if let (Some(tokens), true) = (self.execution_tokens.get(), named) {
             // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a token Carbon
             // Forge granted to the issuer for a workload's run revokes itself.
             match (
@@ -2350,6 +2355,7 @@ spec:
                 approvals: Vec::new(),
                 network: None,
                 concurrency: None,
+                carbon_forge: None,
             },
         )
         .unwrap()
