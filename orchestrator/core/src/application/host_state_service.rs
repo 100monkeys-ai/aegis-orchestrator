@@ -5482,7 +5482,11 @@ spec:
             .register_unless_active(&tenant, "web", &changed, "workflow_run:r")
             .await
             .expect_err("a manifest naming another state is refused");
-        assert!(other.to_string().contains("\"motd\""), "{other}");
+        assert!(
+            other.to_string().contains("metadata.name must be \"web\""),
+            "{other}"
+        );
+        assert!(!other.to_string().contains("motd"), "{other}");
     }
 
     /// H4: a step applies exactly the version it pinned; a version that
