@@ -357,6 +357,14 @@ const DUE_SQL: &str = "SELECT t.slug::text FROM tenants t \
                        AND a.created_at > t.deleted_at) \
      ORDER BY t.deleted_at LIMIT $3";
 
+/// The persons' tenants that are erased, by an audit row older than `$2`.
+const ERASED_PERSONS_SQL: &str = "SELECT t.slug::text FROM tenants t \
+     WHERE t.status = 'deleted' AND starts_with(t.slug::text, 'u-') \
+       AND EXISTS (SELECT 1 FROM admin_audit_log a WHERE a.action = $1 \
+                   AND a.target_resource = 'tenant:' || t.slug \
+                   AND a.created_at > t.deleted_at AND a.created_at < $2) \
+     ORDER BY t.deleted_at";
+
 /// Held by every batch: a tenant restored meanwhile loses nothing more.
 const STILL_DUE_SQL: &str = "SELECT 1 FROM tenants \
      WHERE slug = $1 AND status = 'deleted' AND deleted_at < $2 FOR SHARE";
@@ -466,6 +474,26 @@ impl TenantErasure {
             }
         }
         Ok(passes)
+    }
+
+    /// The persons who have been erased for a day, by the id of their login,
+    /// for the web client to erase what it holds of them. All of them each
+    /// time: one it was not told of, or holds again from a backup, is still
+    /// named. Nobody while erasing is off.
+    pub async fn erased_persons(&self, now: DateTime<Utc>) -> anyhow::Result<Vec<String>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        let slugs: Vec<String> = sqlx::query_scalar(ERASED_PERSONS_SQL)
+            .bind(ERASED_ACTION)
+            .bind(now - chrono::Duration::days(1))
+            .fetch_all(&self.pool)
+            .await
+            .context("the erased persons could not be read")?;
+        Ok(slugs
+            .iter()
+            .filter_map(|slug| TenantId::from_string(slug).ok()?.consumer_user_sub())
+            .collect())
     }
 
     async fn take(&self, tenant: &str, cutoff: DateTime<Utc>) -> anyhow::Result<Erasure> {

@@ -5017,7 +5017,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     // The erase of deleted tenants, daily: the `tenant-erasure` cluster duty.
     // Every batch asks again whether the tenant is still due, and a second
-    // pass finds nothing, so it carries no fence. Off, it only counts.
+    // pass finds nothing, so it carries no fence. Off, it only counts. The
+    // web client is then told whom it has to erase too.
     if let Some(ref pool) = db_pool {
         use aegis_orchestrator_core::infrastructure::tenant_erasure::{
             TenantErasure, PASS_INTERVAL,
@@ -5031,14 +5032,33 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             erasure = erasure.with_logins(admin);
         }
         let erasure = Arc::new(erasure);
+        let web_client = config.spec.zaru.as_ref().and_then(|cfg| {
+            let url = resolve_env_value(cfg.public_url.expose()).ok()?;
+            let secret = resolve_env_value(cfg.internal_secret.expose()).ok()?;
+            Some((url, secret))
+        });
         duty_runner.register(
             aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::TENANT_ERASURE,
             aegis_orchestrator_core::application::cluster::DutySchedule::every(PASS_INTERVAL),
             move |_fence| {
                 let erasure = erasure.clone();
+                let web_client = web_client.clone();
                 async move {
-                    if let Err(e) = erasure.pass(chrono::Utc::now()).await {
+                    let now = chrono::Utc::now();
+                    if let Err(e) = erasure.pass(now).await {
                         tracing::error!(error = %format!("{e:#}"), "the tenant erasure pass failed");
+                    }
+                    let Some((url, secret)) = web_client else {
+                        return;
+                    };
+                    match erasure.erased_persons(now).await {
+                        Ok(persons) => {
+                            crate::daemon::handlers::erased_accounts::tell(&url, &secret, &persons)
+                                .await;
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %format!("{e:#}"), "the web client was not told who is erased")
+                        }
                     }
                 }
             },

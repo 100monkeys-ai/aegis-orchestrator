@@ -949,6 +949,50 @@ async fn rows_of_the_newer_tables_go_and_the_audit_row_says_what_is_left() {
     db.drop().await;
 }
 
+/// The web client is told of a person once their erase is a day old, and every
+/// day after: of no team, of nobody whose erase is not done or whose tenant is
+/// in use again, and of nobody while erasing is off.
+#[tokio::test]
+async fn the_persons_erased_for_a_day_are_named() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let storage = Arc::new(TestStorageProvider::new());
+    let waiting = "u-0b1e2c3d000040008000000000000002";
+    for slug in [OWN, waiting, TEAM] {
+        tenant(&db.pool, slug).await;
+    }
+    let now = Utc::now();
+    for slug in [OWN, TEAM] {
+        deleted_since(&db.pool, slug, now - Duration::days(22)).await;
+    }
+    deleted_since(&db.pool, waiting, now - Duration::days(3)).await;
+    let logins = Arc::new(Logins {
+        removed: Mutex::default(),
+        refuse: AtomicBool::new(false),
+    });
+    let on = erasure(&db, &storage, true).with_logins(logins);
+    let off = erasure(&db, &storage, false);
+    let (soon, later) = (now + Duration::hours(23), now + Duration::hours(25));
+
+    assert!(on.erased_persons(later).await.unwrap().is_empty());
+    assert_eq!(on.pass(now).await.unwrap().len(), 2);
+
+    assert!(on.erased_persons(soon).await.unwrap().is_empty());
+    for at in [later, later + Duration::days(90)] {
+        assert_eq!(on.erased_persons(at).await.unwrap(), [SUB]);
+    }
+    assert!(off.erased_persons(later).await.unwrap().is_empty());
+
+    sqlx::query("UPDATE tenants SET status = 'active', deleted_at = NULL WHERE slug = $1")
+        .bind(OWN)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(on.erased_persons(later).await.unwrap().is_empty());
+    db.drop().await;
+}
+
 /// What is kept under the person's own id, with no tenant's column, goes with
 /// their own tenant, and another person's stays.
 #[tokio::test]
