@@ -6,7 +6,10 @@
 //! out, and so are the runs below another run.
 
 use super::*;
+use crate::application::cluster::execution_adoption::tests::{beside_a_dead_node, held};
 use crate::application::runs_below_failed::RunsBelowFailed;
+use crate::domain::cluster::NodeId;
+use crate::domain::cluster_membership::{DutyFence, ExecutionAdoptionRepository, NodeProcess};
 
 /// `agent`, with `seconds` as the time limit of a whole run.
 fn limited(mut agent: Agent, seconds: u64) -> Agent {
@@ -100,6 +103,63 @@ async fn a_run_ended_as_failed_from_outside_leaves_no_run_below_it_at_work() {
         .await
         .unwrap();
     assert!(ended, "the run outlived its bound");
+
+    for id in [child, childs_child] {
+        assert_eq!(node.ended(id).await, ExecutionStatus::Cancelled);
+        node.container_is_ended(id).await;
+    }
+    assert_eq!(node.status(run).await, ExecutionStatus::Failed);
+    assert_eq!(node.status(others_child).await, ExecutionStatus::Running);
+    assert!(!node.container_ended(others_child));
+    hearing.abort();
+}
+
+/// The dead node owned `run` alone; its end is written to `records`.
+struct OwnedByTheDead {
+    records: Arc<Records>,
+    run: ExecutionId,
+}
+
+#[async_trait]
+impl ExecutionAdoptionRepository for OwnedByTheDead {
+    async fn unfinished_of(&self, _: NodeId) -> anyhow::Result<Vec<(Execution, bool)>> {
+        let run = self.records.find_by_id_unscoped(self.run).await?;
+        Ok(run.into_iter().map(|run| (run, false)).collect())
+    }
+
+    async fn adopt(
+        &self,
+        ended: &Execution,
+        _: NodeId,
+        _: NodeProcess,
+        _: DutyFence,
+    ) -> anyhow::Result<bool> {
+        Ok(self.records.end_for_tenant(&ended.tenant_id, ended).await?)
+    }
+}
+
+/// A run adopted as failed from a dead node leaves no run below it at work on
+/// a live one, at whatever depth. The runs below another run go on.
+#[tokio::test]
+async fn a_run_adopted_as_failed_leaves_no_run_below_it_at_work() {
+    let slow = make_agent("slow", None, None);
+    let node = node(&[&slow], &[&slow]).await;
+    let hearing = node.hearing_ends();
+    let run = node.on_record(ExecutionStatus::Running).await;
+    let other = node.on_record(ExecutionStatus::Running).await;
+    let child = node.start_below(run, &slow).await.unwrap();
+    let childs_child = node.start_below(child, &slow).await.unwrap();
+    let others_child = node.start_below(other, &slow).await.unwrap();
+    for parent in [run, child, other] {
+        node.at_work_below(parent).await;
+    }
+    let owned = Arc::new(OwnedByTheDead {
+        records: node.records.clone(),
+        run,
+    });
+    let adoption = beside_a_dead_node(owned, node.bus.clone()).await;
+
+    assert_eq!(adoption.run_once(held()).await, 1);
 
     for id in [child, childs_child] {
         assert_eq!(node.ended(id).await, ExecutionStatus::Cancelled);

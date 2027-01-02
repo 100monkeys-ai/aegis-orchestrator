@@ -146,7 +146,7 @@ impl ExecutionAdoption {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::application::cluster::membership::tests::{join_request, FakeLeases};
     use crate::application::cluster::peer_prober::{FenceAnswer, PeerTransport, ProbeAnswer};
@@ -198,6 +198,35 @@ mod tests {
         }
         async fn fence(&self, _: &str, _: NodeProcess, _: &str) -> anyhow::Result<FenceAnswer> {
             unreachable!()
+        }
+    }
+
+    /// The duty over `repository`, on a node whose one peer is dead.
+    pub(crate) async fn beside_a_dead_node(
+        repository: Arc<dyn ExecutionAdoptionRepository>,
+        event_bus: Arc<EventBus>,
+    ) -> ExecutionAdoption {
+        let dead = Arc::new(DeadPeer(NodeId::new()));
+        let me = NodeMembership::join(
+            Arc::new(FakeLeases::default()),
+            join_request(NodeId::new()),
+            LeaseTiming::default(),
+        )
+        .await
+        .unwrap();
+        let process = me.process();
+        let prober = PeerProber::new(me, dead.clone(), dead.clone(), Duration::from_secs(1), 1);
+        prober.refresh_peers().await.unwrap();
+        prober.probe_round().await;
+        assert_eq!(prober.suspects(), vec![dead.0]);
+        ExecutionAdoption::new(Arc::new(prober), repository, process, event_bus)
+    }
+
+    /// The duty as its holder has it.
+    pub(crate) fn held() -> DutyFence {
+        DutyFence::Leased {
+            duty: ClusterDutyName::EXECUTION_ADOPTION,
+            epoch: DutyEpoch(1),
         }
     }
 
@@ -256,40 +285,19 @@ mod tests {
     }
 
     /// A cancel its dead owner no longer carried out reaches the runs below:
-    /// they are cancelled once the run is adopted as cancelled. One adopted as
-    /// failed asks for nothing.
+    /// they are cancelled once the run is adopted as cancelled. For one adopted
+    /// as failed nothing is asked here: whoever hears its end does that.
     #[tokio::test]
     async fn the_runs_below_one_adopted_as_cancelled_are_cancelled() {
         let tenant = TenantId::for_consumer_user("adopted-cancel").unwrap();
         let (cancelled, lost) = (running(&tenant), running(&tenant));
-        let dead = Arc::new(DeadPeer(NodeId::new()));
-        let me = NodeMembership::join(
-            Arc::new(FakeLeases::default()),
-            join_request(NodeId::new()),
-            LeaseTiming::default(),
-        )
-        .await
-        .unwrap();
-        let process = me.process();
-        let prober = PeerProber::new(me, dead.clone(), dead.clone(), Duration::from_secs(1), 1);
-        prober.refresh_peers().await.unwrap();
-        prober.probe_round().await;
-        assert_eq!(prober.suspects(), vec![dead.0]);
         let asked = Arc::new(Asked::default());
-        let adoption = ExecutionAdoption::new(
-            Arc::new(prober),
-            Arc::new(Left(vec![(cancelled.clone(), true), (lost, false)])),
-            process,
-            Arc::new(EventBus::new(16)),
-        )
-        .with_canceller(asked.clone());
+        let left = Arc::new(Left(vec![(cancelled.clone(), true), (lost, false)]));
+        let adoption = beside_a_dead_node(left, Arc::new(EventBus::new(16)))
+            .await
+            .with_canceller(asked.clone());
 
-        let ended = adoption
-            .run_once(DutyFence::Leased {
-                duty: ClusterDutyName::EXECUTION_ADOPTION,
-                epoch: DutyEpoch(1),
-            })
-            .await;
+        let ended = adoption.run_once(held()).await;
 
         assert_eq!(ended, 2);
         assert_eq!(*asked.0.lock().unwrap(), vec![(tenant, cancelled.id)]);
