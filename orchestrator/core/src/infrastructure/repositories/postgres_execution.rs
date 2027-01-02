@@ -1402,12 +1402,15 @@ impl ExecutionRepository for PostgresExecutionRepository {
         tenant_id: &TenantId,
         id: ExecutionId,
     ) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM executions WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant_id.as_str())
-            .bind(id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        sqlx::query(
+            "DELETE FROM executions WHERE tenant_id = $1 AND id = $2 \
+             AND status NOT IN ('running', 'pending')",
+        )
+        .bind(tenant_id.as_str())
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
         Ok(())
     }
 

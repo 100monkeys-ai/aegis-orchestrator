@@ -21,11 +21,11 @@ use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
 use aegis_orchestrator_core::application::run_access::{
-    is_member_now, may_act_on_run, sees_run, who_asks, Asker, RunAct, RunAnswer,
+    is_member_now, may_act_on_run, may_remove_run, sees_run, who_asks, Asker, RunAct, RunAnswer,
 };
 use aegis_orchestrator_core::application::CorrelatedActivityStreamService;
 use aegis_orchestrator_core::domain::agent::AgentId;
-use aegis_orchestrator_core::domain::execution::ExecutionId;
+use aegis_orchestrator_core::domain::execution::{ExecutionError, ExecutionId};
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::{
     ExecutionRepository, ExecutionsOf, ListPage, OperatorRead, WorkflowExecutionRepository,
@@ -180,7 +180,7 @@ impl RunRoutes {
 
     /// Refuses the run `execution_id` unless `tenant` holds it and the caller
     /// may do `act` with it. An operator and a service account are not asked
-    /// here.
+    /// here, except that an operator who may only read deletes no run.
     async fn refuse_run(
         &self,
         tenant: &TenantId,
@@ -190,6 +190,14 @@ impl RunRoutes {
     ) -> Result<(), Refusal> {
         let asker = who_asks(identity, tenant);
         if asker == Asker::TrustedService {
+            if act == RunAct::Delete && !may_remove_run(identity, false, tenant, None).await {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "An operator who may only read cannot delete a run."
+                    })),
+                ));
+            }
             return Ok(());
         }
         let run = self
@@ -786,12 +794,27 @@ pub(crate) async fn delete_execution_handler(
             StatusCode::OK,
             axum::Json(serde_json::json!({"success": true})),
         )),
-        // Audit 002 §4.37.6 — return 500 on backend error instead of 200.
-        Err(e) => Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        )),
+        Err(e) => Ok(delete_failure(&e)),
     }
+}
+
+/// The delete route's answer when the record was not deleted: a 409 while the
+/// run or one below it goes on, and otherwise a 500, never a 200 (Audit 002
+/// §4.37.6), whose cause is in the log.
+fn delete_failure(error: &anyhow::Error) -> Refusal {
+    let (status, error) = match error.downcast_ref::<ExecutionError>() {
+        Some(refusal @ (ExecutionError::NotEnded | ExecutionError::NotEndedBelow)) => {
+            (StatusCode::CONFLICT, refusal.to_string())
+        }
+        _ => {
+            tracing::error!(%error, "a run could not be deleted");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The run could not be deleted.".to_string(),
+            )
+        }
+    };
+    (status, axum::Json(serde_json::json!({ "error": error })))
 }
 
 /// Maximum number of executions that can be returned by a single
@@ -2512,6 +2535,38 @@ mod cancel_ends_goal_tests {
         assert!(error.to_string().contains(&left.to_string()), "{error}");
         let stored = repo.find_goal(goal.id).await.unwrap().unwrap();
         assert_eq!(stored.state, GoalState::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod delete_answer_tests {
+    use super::delete_failure;
+    use aegis_orchestrator_core::domain::execution::ExecutionError;
+    use axum::http::StatusCode;
+
+    /// A run that goes on, or one below it, is a 409 that says what to do.
+    /// Any other failure is a 500 that keeps the store's words to the log.
+    #[test]
+    fn a_run_that_has_not_ended_answers_409_and_what_to_do() {
+        for (error, words) in [
+            (
+                ExecutionError::NotEnded,
+                "The run has not ended yet. Cancel it first.",
+            ),
+            (
+                ExecutionError::NotEndedBelow,
+                "A run that this run started has not ended yet. Cancel it first.",
+            ),
+        ] {
+            let (status, body) = delete_failure(&error.into());
+            assert_eq!(status, StatusCode::CONFLICT, "{words}");
+            assert_eq!(body.0["error"], words);
+        }
+
+        let (status, body) = delete_failure(&anyhow::anyhow!("the database is away"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body.0.to_string();
+        assert!(!body.contains("the database is away"), "{body}");
     }
 }
 

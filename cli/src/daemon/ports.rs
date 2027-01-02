@@ -480,6 +480,11 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
             .find_by_id_for_tenant(tenant_id, execution_id)
             .await
         {
+            Ok(Some(run)) if !run.status.has_ended() => {
+                return Err(
+                    aegis_orchestrator_core::domain::execution::ExecutionError::NotEnded.into(),
+                );
+            }
             Ok(Some(_)) => {}
             Ok(None) => {
                 return Err(format!(
@@ -1150,6 +1155,40 @@ pub(crate) mod tests {
                 .is_some(),
             "the owner's record is untouched"
         );
+    }
+
+    /// The record of a run goes only after the run has ended.
+    #[tokio::test]
+    async fn remove_of_a_workflow_execution_that_has_not_ended_is_refused() {
+        let tenant_id = TenantId::consumer();
+        for status in [ExecutionStatus::Pending, ExecutionStatus::Running] {
+            let (execution_id, repo) = record(&tenant_id, status).await;
+            let control = DaemonWorkflowExecutionControl {
+                config: NodeConfigManifest::default(),
+                temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
+                workflow_execution_repo: repo.clone(),
+                event_bus: Arc::new(EventBus::new(16)),
+                run_agents: AskedAgents::port(),
+                db_pool: None,
+            };
+
+            let refused = aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort::remove_workflow_execution(
+                &control,
+                &tenant_id,
+                execution_id,
+            )
+            .await
+            .expect_err("a run that has not ended keeps its record");
+            assert_eq!(
+                refused.to_string(),
+                "The run has not ended yet. Cancel it first."
+            );
+            assert!(repo
+                .find_by_id_for_tenant(&tenant_id, execution_id)
+                .await
+                .unwrap()
+                .is_some());
+        }
     }
 
     /// ITEM-1461 (AEGIS ADR-025): removing a workflow execution's row runs on

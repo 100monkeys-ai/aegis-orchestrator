@@ -5346,9 +5346,12 @@ impl ToolInvocationService {
                 apart(|| self.answer_gate_from(execution_id, args, caller_identity, tenant_scope))
                     .await,
             ),
-            "aegis.workflow.remove" => {
-                Some(apart(|| self.invoke_aegis_workflow_remove_tool(args, tenant_scope)).await)
-            }
+            "aegis.workflow.remove" => Some(
+                apart(|| {
+                    self.invoke_aegis_workflow_remove_tool(args, caller_identity, tenant_scope)
+                })
+                .await,
+            ),
             "aegis.workflow.list" => {
                 Some(apart(|| self.invoke_aegis_workflow_list_tool(args, tenant_scope)).await)
             }
@@ -5433,9 +5436,10 @@ impl ToolInvocationService {
             "aegis.task.cancel" => {
                 Some(apart(|| self.invoke_aegis_task_cancel_tool(args, tenant_scope)).await)
             }
-            "aegis.task.remove" => {
-                Some(apart(|| self.invoke_aegis_task_remove_tool(args, tenant_scope)).await)
-            }
+            "aegis.task.remove" => Some(
+                apart(|| self.invoke_aegis_task_remove_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
             "aegis.system.info" => Some(apart(|| self.invoke_aegis_system_info_tool()).await),
             "aegis.system.config" => Some(apart(|| self.invoke_aegis_system_config_tool()).await),
             "aegis.approval.status" => Some(

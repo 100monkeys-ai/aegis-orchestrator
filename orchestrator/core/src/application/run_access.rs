@@ -133,6 +133,27 @@ pub async fn may_act_on_run(
     }
 }
 
+/// Whether the caller may have the record of a run of `tenant` removed that
+/// `started_by` started. `operator`: the call is made with an operator's
+/// right to change something, whoever `identity` is.
+pub async fn may_remove_run(
+    identity: Option<&UserIdentity>,
+    operator: bool,
+    tenant: &TenantId,
+    started_by: Option<&str>,
+) -> bool {
+    if operator {
+        return true;
+    }
+    if let Some(IdentityKind::Operator { aegis_role }) = identity.map(|i| &i.identity_kind) {
+        return aegis_role.decides_approvals();
+    }
+    let asker = who_asks(identity, tenant);
+    // Whether a person manages the team is not asked for this act.
+    let answer = may_act_on_run(None, None, asker, tenant, started_by, RunAct::Delete).await;
+    answer == RunAnswer::Allowed
+}
+
 /// Whether `person` is an active member of the team `tenant` is, asked of the
 /// stores now. An error says that it could not be read, and allows nothing. A
 /// team that is not there, or a node with no team stores, has no members.
@@ -310,6 +331,48 @@ mod tests {
                 assert_eq!(answers, NOTHING, "{tenant}, started by {started_by:?}");
                 assert!(!sees_run(Asker::Unknown, tenant, started_by), "{tenant}");
             }
+        }
+    }
+
+    /// The record of a run goes only by its starter, by a person in their own
+    /// workspace, or by a service or an operator that may change something.
+    #[tokio::test]
+    async fn a_record_is_removed_by_its_starter_and_who_may_change_it() {
+        let team = shared().team;
+        let own = TenantId::for_consumer_user(STARTER).expect("a person's own tenant");
+        let starter = consumer(STARTER, own.clone());
+        let colleague = consumer("colleague", team.clone());
+        let operator = |aegis_role| identity("operator", IdentityKind::Operator { aegis_role });
+        let service = identity(
+            "service",
+            IdentityKind::ServiceAccount {
+                client_id: "a-worker".into(),
+            },
+        );
+        let workload = identity(
+            STARTER,
+            IdentityKind::Workload {
+                tenant_id: team.clone(),
+                binding: uuid::Uuid::new_v4(),
+                issuer: uuid::Uuid::new_v4(),
+            },
+        );
+        let by_starter = Some(STARTER);
+        for (caller, as_operator, tenant, started_by, may) in [
+            (Some(starter.clone()), false, &team, by_starter, true),
+            (Some(starter.clone()), false, &team, None, false),
+            (Some(starter), false, &own, None, true),
+            (Some(colleague.clone()), false, &team, by_starter, false),
+            (Some(colleague), true, &team, by_starter, true),
+            (Some(operator(AegisRole::Admin)), false, &team, None, true),
+            (Some(operator(AegisRole::Operator)), false, &team, None, true),
+            (Some(operator(AegisRole::Readonly)), false, &team, None, false),
+            (Some(service), false, &team, by_starter, true),
+            (Some(workload), false, &team, by_starter, false),
+            (None, false, &team, by_starter, false),
+        ] {
+            let answer = may_remove_run(caller.as_ref(), as_operator, tenant, started_by).await;
+            assert_eq!(answer, may, "{caller:?}, {as_operator}, {tenant}");
         }
     }
 

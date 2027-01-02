@@ -606,9 +606,13 @@ impl ToolInvocationService {
         Ok(ToolInvocationResult::Direct(answer))
     }
 
+    /// Handler for `aegis.task.remove`: asks who may remove the record first
+    /// and whether the run has ended second, so that nobody else learns that
+    /// there is a run.
     pub(super) async fn invoke_aegis_task_remove_tool(
         &self,
         args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -630,6 +634,42 @@ impl ToolInvocationService {
                 .map_err(|e| SealSessionError::InvalidArguments(format!("Invalid UUID: {e}")))?,
         );
 
+        let not_removed = |why: &str| {
+            Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.task.remove",
+                "removed": false,
+                "error": format!("Failed to remove execution: {why}")
+            })))
+        };
+
+        let run = match self
+            .execution_service
+            .get_execution_record_for_tenant(&tenant_id, exec_id)
+            .await
+        {
+            Ok(run) => Some(run),
+            Err(error) if error.is::<crate::domain::repository::RepositoryError>() => {
+                tracing::error!(%error, execution = %exec_id, "a run to remove could not be read");
+                return not_removed("the run could not be read");
+            }
+            Err(_) => None,
+        };
+        let may = match &run {
+            Some(run) => {
+                crate::application::run_access::may_remove_run(
+                    caller_identity,
+                    scope.decides_approvals(),
+                    &tenant_id,
+                    run.initiating_user_sub.as_deref(),
+                )
+                .await
+            }
+            None => false,
+        };
+        if !may {
+            return not_removed("Execution not found");
+        }
+
         match self
             .execution_service
             .delete_execution_for_tenant(&tenant_id, exec_id)
@@ -640,11 +680,15 @@ impl ToolInvocationService {
                 "removed": true,
                 "execution_id": exec_id_str
             }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.task.remove",
-                "removed": false,
-                "error": format!("Failed to remove execution: {e}")
-            }))),
+            Err(error) => {
+                match error.downcast_ref::<crate::domain::execution::ExecutionError>() {
+                    Some(refusal) => not_removed(&refusal.to_string()),
+                    None => {
+                        tracing::error!(%error, execution = %exec_id, "a run could not be removed");
+                        not_removed("the run could not be deleted")
+                    }
+                }
+            }
         }
     }
 }

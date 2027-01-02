@@ -743,7 +743,12 @@ impl ExecutionRepository for InMemoryExecutionRepository {
     ) -> Result<(), RepositoryError> {
         let mut executions = self.executions.write().unwrap();
         if let Some(tenant_execs) = executions.get_mut(tenant_id) {
-            tenant_execs.remove(&id);
+            if tenant_execs
+                .get(&id)
+                .is_some_and(|run| run.status.has_ended())
+            {
+                tenant_execs.remove(&id);
+            }
         }
         Ok(())
     }
@@ -2164,6 +2169,26 @@ mod tests {
         // Test deleting non-existent execution (should not error)
         let delete_result = repo.delete_for_tenant(&tenant, execution_id).await;
         assert!(delete_result.is_ok());
+    }
+
+    /// The store itself keeps an execution that has not ended.
+    #[tokio::test]
+    async fn an_execution_that_has_not_ended_is_not_deleted() {
+        use crate::domain::execution::ExecutionStatus;
+        let repo = InMemoryExecutionRepository::new();
+        let tenant = TenantId::consumer();
+        let mut run = make_execution(&tenant, 0);
+        for (status, stays) in [
+            (ExecutionStatus::Pending, true),
+            (ExecutionStatus::Running, true),
+            (ExecutionStatus::Completed, false),
+        ] {
+            run.status = status.clone();
+            repo.save_for_tenant(&tenant, &run).await.unwrap();
+            repo.delete_for_tenant(&tenant, run.id).await.unwrap();
+            let after = repo.find_by_id_for_tenant(&tenant, run.id).await.unwrap();
+            assert_eq!(after.is_some(), stays, "{status:?}");
+        }
     }
 
     fn make_execution(tenant: &TenantId, started_secs: i64) -> Execution {

@@ -1595,10 +1595,13 @@ impl ToolInvocationService {
         }
     }
 
-    /// Handler for `aegis.workflow.remove` — removes a workflow execution record.
+    /// Handler for `aegis.workflow.remove` — removes a workflow execution
+    /// record. It asks who may remove it first and whether the run has ended
+    /// second, so that nobody else learns that there is a run.
     pub(super) async fn invoke_aegis_workflow_remove_tool(
         &self,
         args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -1624,26 +1627,42 @@ impl ToolInvocationService {
             })?,
         );
 
-        // Pre-flight tenant validation: a foreign-tenant execution must not
-        // be deleted via this surface.
-        if let Some(repo) = &self.workflow_execution_repo {
-            match repo.find_by_id_for_tenant(&tenant_id, exec_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                        "tool": "aegis.workflow.remove",
-                        "removed": false,
-                        "error": format!("Workflow execution '{exec_id_str}' not found")
-                    })));
-                }
+        let not_removed = |why: String| {
+            Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.remove",
+                "removed": false,
+                "error": why
+            })))
+        };
+
+        // A run of another tenant, one the caller may not remove and one on
+        // a node that keeps no workflow runs are all answered as unknown.
+        let run = match &self.workflow_execution_repo {
+            Some(repo) => match repo.find_by_id_for_tenant(&tenant_id, exec_id).await {
+                Ok(run) => run,
                 Err(error) => {
-                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                        "tool": "aegis.workflow.remove",
-                        "removed": false,
-                        "error": format!("Failed to verify workflow execution tenancy: {error}")
-                    })));
+                    tracing::error!(%error, execution = %exec_id, "a run to remove could not be read");
+                    return not_removed(
+                        "Failed to remove workflow execution: the run could not be read".to_string(),
+                    );
                 }
+            },
+            None => None,
+        };
+        let may = match &run {
+            Some(run) => {
+                crate::application::run_access::may_remove_run(
+                    caller_identity,
+                    scope.decides_approvals(),
+                    &tenant_id,
+                    run.initiating_user_sub.as_deref(),
+                )
+                .await
             }
+            None => false,
+        };
+        if !may {
+            return not_removed(format!("Workflow execution '{exec_id_str}' not found"));
         }
 
         let port = match &self.workflow_execution_control {
@@ -1662,11 +1681,16 @@ impl ToolInvocationService {
                 "removed": true,
                 "execution_id": exec_id_str
             }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.remove",
-                "removed": false,
-                "error": format!("Failed to remove workflow execution: {e}")
-            }))),
+            Err(error) => {
+                let why = match error.downcast_ref::<crate::domain::execution::ExecutionError>() {
+                    Some(refusal) => refusal.to_string(),
+                    None => {
+                        tracing::error!(%error, execution = %exec_id, "a run could not be removed");
+                        "the run could not be deleted".to_string()
+                    }
+                };
+                not_removed(format!("Failed to remove workflow execution: {why}"))
+            }
         }
     }
 

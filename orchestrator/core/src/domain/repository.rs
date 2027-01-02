@@ -814,6 +814,8 @@ pub trait ExecutionRepository: Send + Sync {
         offset: usize,
     ) -> Result<Vec<Execution>, RepositoryError>;
 
+    /// Deletes the execution if it has ended. One that is pending or running
+    /// stays, and so does one the tenant does not hold; neither is an error.
     async fn delete_for_tenant(
         &self,
         tenant_id: &TenantId,

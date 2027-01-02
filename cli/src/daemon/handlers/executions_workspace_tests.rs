@@ -83,6 +83,7 @@ const REPORT: &[u8] = b"what the run wrote";
 const MAY_NOT_STOP: &str =
     "Only the person who started this run, or an owner or admin of the team, can stop it.";
 const MAY_NOT_DELETE: &str = "Only the person who started this run can delete it.";
+const READS_ONLY: &str = "An operator who may only read cannot delete a run.";
 const MEMBERSHIP_NOT_READ: &str = "Your membership in this team could not be read just now, so nothing was done. Try again in a moment.";
 
 struct NoStorageEvents;
@@ -275,6 +276,7 @@ async fn world() -> World {
             ),
             ("worker", service_account(), SCOPES),
             ("operator", operator(AegisRole::Admin), SCOPES),
+            ("reader", operator(AegisRole::Readonly), SCOPES),
             (
                 "company-starter",
                 tenant_user("company-starter", COMPANY),
@@ -1100,4 +1102,19 @@ async fn an_operator_acts_where_it_did() {
         assert_eq!(status, 500, "{body}");
     }
     assert_eq!(w.listed("operator", None).await.len(), 5);
+}
+
+/// An operator who may only read deletes no run, and is told so whether or
+/// not there is one by that id.
+#[tokio::test]
+async fn an_operator_who_may_only_read_deletes_no_run() {
+    let w = world().await;
+    let missing = Run {
+        id: ExecutionId::new(),
+        volume: VolumeId::new(),
+    };
+    for run in [w.in_team, missing] {
+        w.refused(Method::DELETE, &path(run), "reader", None, READS_ONLY)
+            .await;
+    }
 }

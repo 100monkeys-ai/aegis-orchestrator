@@ -7379,7 +7379,7 @@ async fn aegis_workflow_remove_rejects_cross_tenant_args() {
     });
 
     let err = service
-        .invoke_aegis_workflow_remove_tool(&mut args, &scope)
+        .invoke_aegis_workflow_remove_tool(&mut args, None, &scope)
         .await
         .expect_err("cross-tenant request must be rejected");
 
@@ -7387,6 +7387,193 @@ async fn aegis_workflow_remove_rejects_cross_tenant_args() {
         matches!(err, SealSessionError::TenantMismatch { .. }),
         "expected TenantMismatch, got {err:?}"
     );
+}
+
+/// The daemon's removal, of runs that have not ended: it records each run it
+/// is asked to remove, and refuses.
+#[derive(Default)]
+struct RunningRuns(std::sync::Mutex<Vec<ExecutionId>>);
+
+#[async_trait]
+impl crate::application::ports::WorkflowExecutionControlPort for RunningRuns {
+    async fn cancel_workflow_execution(
+        &self,
+        _: &TenantId,
+        _: ExecutionId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("not exercised".into())
+    }
+    async fn signal_workflow_execution(
+        &self,
+        _: &TenantId,
+        _: ExecutionId,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("not exercised".into())
+    }
+    async fn remove_workflow_execution(
+        &self,
+        _: &TenantId,
+        execution_id: ExecutionId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(execution_id);
+        Err(crate::domain::execution::ExecutionError::NotEnded.into())
+    }
+}
+
+/// Who asks a tool to remove a run `starter` started in the team `team`, the
+/// scope they ask in, and whether they may.
+fn removal_callers(
+    team: &TenantId,
+) -> Vec<(
+    &'static str,
+    Option<crate::domain::iam::UserIdentity>,
+    crate::domain::iam::TenantScope,
+    bool,
+)> {
+    use crate::domain::iam::tenant_scope::EscalationScope;
+    use crate::domain::iam::{AegisRole, IdentityKind, TenantScope, UserIdentity, ZaruTier};
+    let person = IdentityKind::ConsumerUser {
+        zaru_tier: ZaruTier::Pro,
+        tenant_id: team.clone(),
+    };
+    let operator = IdentityKind::Operator {
+        aegis_role: AegisRole::Operator,
+    };
+    let reader = IdentityKind::Operator {
+        aegis_role: AegisRole::Readonly,
+    };
+    let service = IdentityKind::ServiceAccount {
+        client_id: "aegis-temporal-worker".to_string(),
+    };
+    let workload = IdentityKind::Workload {
+        tenant_id: team.clone(),
+        binding: uuid::Uuid::nil(),
+        issuer: uuid::Uuid::nil(),
+    };
+    let caller = |sub: &str, kind: &IdentityKind| {
+        let identity = UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: kind.clone(),
+        };
+        (Some(identity), TenantScope::new(team.clone(), kind.clone()))
+    };
+    let (starter, in_team) = caller("starter", &person);
+    let (colleague, _) = caller("colleague", &person);
+    let escalation = EscalationScope {
+        aegis_role: AegisRole::Operator,
+    };
+    let escalated = in_team.clone().with_operator_escalation(escalation);
+    let (operator, as_operator) = caller("operator", &operator);
+    let (reader, as_reader) = caller("reader", &reader);
+    let (service, as_service) = caller("service", &service);
+    let (workload, as_workload) = caller("starter", &workload);
+    vec![
+        ("the starter", starter, in_team.clone(), true),
+        ("another member", colleague.clone(), in_team.clone(), false),
+        ("nobody", None, in_team, false),
+        ("an escalated member", colleague, escalated, true),
+        ("an operator", operator, as_operator, true),
+        ("a read-only operator", reader, as_reader, false),
+        ("a service account", service, as_service, true),
+        ("a workload", workload, as_workload, false),
+    ]
+}
+
+/// `aegis.workflow.remove` asks the right to the run first and whether it
+/// has ended second: to a caller who may not remove it, a running run is one
+/// that does not exist.
+#[tokio::test]
+async fn aegis_workflow_remove_tells_nobody_else_of_a_running_run() {
+    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    for (who, identity, scope, may) in removal_callers(&team) {
+        let mut run = crate::domain::workflow::WorkflowExecution::new(
+            &build_test_workflow("ci"),
+            ExecutionId::new(),
+            serde_json::json!({}),
+            "zaru-business".to_string(),
+        );
+        run.initiating_user_sub = Some("starter".to_string());
+        run.status = ExecutionStatus::Running;
+        let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        runs.save_for_tenant(&team, &run).await.expect("saved");
+        let removals = Arc::new(RunningRuns::default());
+        let service = build_minimal_tool_invocation_service()
+            .with_workflow_execution_repo(runs)
+            .with_workflow_execution_control(removals.clone());
+        let mut answers = Vec::new();
+        for id in [run.id, ExecutionId::new()] {
+            let mut args = serde_json::json!({ "execution_id": id.to_string() });
+            let answer = service
+                .invoke_aegis_workflow_remove_tool(&mut args, identity.as_ref(), &scope)
+                .await
+                .expect("answered");
+            let ToolInvocationResult::Direct(answer) = answer else {
+                panic!("{who}: expected a direct answer, got {answer:?}");
+            };
+            assert_eq!(answer["removed"], false, "{who}: {answer}");
+            answers.push(answer.to_string().replace(&id.to_string(), "<id>"));
+        }
+
+        let reached = removals.0.lock().unwrap().clone();
+        // `answers[1]` is for a run that does not exist.
+        if may {
+            assert_eq!(reached, vec![run.id], "{who}: {answers:?}");
+            assert!(
+                answers[0].contains("The run has not ended yet. Cancel it first."),
+                "{who}: {answers:?}"
+            );
+        } else {
+            assert!(reached.is_empty(), "{who}: {answers:?}");
+            assert_eq!(answers[0], answers[1], "{who}");
+        }
+    }
+}
+
+/// `aegis.task.remove` too asks the right to the run first: a caller who may
+/// not remove it never reaches the removal, and is answered as for a run
+/// that does not exist.
+#[tokio::test]
+async fn aegis_task_remove_tells_nobody_else_of_a_running_run() {
+    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    for (who, identity, scope, may) in removal_callers(&team) {
+        let mut run = make_execution_with_tenant(team.clone());
+        run.initiating_user_sub = Some("starter".to_string());
+        run.start();
+        let id = run.id;
+        let runs = Arc::new(TenantScopedTaskExecutionService::new(team.clone(), run));
+        let service = build_task_service_with(runs.clone());
+        let mut answers = Vec::new();
+        for id in [ExecutionId::new(), id] {
+            *runs.delete_called.lock().unwrap() = None;
+            let mut args = serde_json::json!({ "execution_id": id.to_string() });
+            let answer = service
+                .invoke_aegis_task_remove_tool(&mut args, identity.as_ref(), &scope)
+                .await
+                .expect("answered");
+            let ToolInvocationResult::Direct(answer) = answer else {
+                panic!("{who}: expected a direct answer, got {answer:?}");
+            };
+            answers.push(answer);
+        }
+
+        let reached = runs.delete_called.lock().unwrap().clone();
+        // `answers[0]` is for a run that does not exist.
+        assert_eq!(answers[0]["removed"], false, "{who}: {answers:?}");
+        if may {
+            assert_eq!(reached, Some((team.clone(), id)), "{who}: {answers:?}");
+            assert_eq!(answers[1]["removed"], true, "{who}: {answers:?}");
+        } else {
+            assert_eq!(reached, None, "{who}: {answers:?}");
+            assert_eq!(answers[1], answers[0], "{who}");
+        }
+    }
 }
 
 // =============================================================================
@@ -8044,7 +8231,8 @@ impl ExecutionService for TenantScopedTaskExecutionService {
         if *tenant_id == self.stored_tenant && self.execution.id == id {
             Ok(self.execution.clone())
         } else {
-            anyhow::bail!("execution not found")
+            // The words of `StandardExecutionService`.
+            anyhow::bail!("Execution not found")
         }
     }
     async fn get_execution_unscoped(&self, _: ExecutionId) -> Result<Execution> {
@@ -8679,9 +8867,9 @@ async fn aegis_task_cancel_names_the_runs_it_left_below_a_cancelled_execution() 
 
 /// Bug 2 — `aegis.task.remove` regression: a caller in tenant A must not
 /// be able to delete an execution owned by tenant B by guessing its
-/// UUID. Asserts both that the repo was called with the caller's tenant
-/// (gate in place) and that the foreign execution is reported as
-/// not-removed.
+/// UUID. Asserts both that the removal is never reached for a run the
+/// caller's tenant does not hold and that the foreign execution is reported
+/// as not-removed.
 #[tokio::test]
 async fn aegis_task_remove_rejects_cross_tenant_execution_id() {
     let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
@@ -8697,18 +8885,11 @@ async fn aegis_task_remove_rejects_cross_tenant_execution_id() {
     let scope = consumer_tenant_scope(tenant_a.clone());
     let mut args = serde_json::json!({ "execution_id": exec_b_id.0.to_string() });
     let result = service
-        .invoke_aegis_task_remove_tool(&mut args, &scope)
+        .invoke_aegis_task_remove_tool(&mut args, None, &scope)
         .await
         .expect("remove tool returns a Direct payload");
 
-    let (called_tenant, called_id) = svc
-        .delete_called
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("delete_execution_for_tenant must have been invoked with the caller's tenant");
-    assert_eq!(called_tenant, tenant_a);
-    assert_eq!(called_id, exec_b_id);
+    assert_eq!(*svc.delete_called.lock().unwrap(), None);
 
     let ToolInvocationResult::Direct(payload) = result else {
         panic!("expected direct payload");
