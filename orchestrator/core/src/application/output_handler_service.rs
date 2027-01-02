@@ -642,9 +642,16 @@ async fn invoke_agent_handler(
     let max_attempts = (timeout_secs * 1000) / poll_interval_ms;
 
     for _ in 0..max_attempts {
-        let exec = execution_service
+        let exec = match execution_service
             .get_execution_for_tenant(tenant_id, child_exec_id)
-            .await?;
+            .await
+        {
+            Ok(exec) => exec,
+            Err(e) => {
+                give_up_handler_agent(execution_service, tenant_id, child_exec_id).await;
+                return Err(e);
+            }
+        };
         match exec.status {
             ExecutionStatus::Completed => {
                 let output = exec.iterations().last().and_then(|it| it.output.clone());
@@ -662,10 +669,26 @@ async fn invoke_agent_handler(
         }
     }
 
+    give_up_handler_agent(execution_service, tenant_id, child_exec_id).await;
     Err(refused!(
         "Output handler agent execution timed out after {} seconds",
         timeout_secs
     ))
+}
+
+/// Cancel the agent of a handler that no longer waits for it, and what it
+/// started. The handler fails for its own reason, whatever becomes of this.
+async fn give_up_handler_agent(
+    execution_service: &Arc<dyn ExecutionService>,
+    tenant_id: &TenantId,
+    agent_execution: ExecutionId,
+) {
+    if let Err(e) = execution_service
+        .cancel_execution_for_tenant(tenant_id, agent_execution)
+        .await
+    {
+        tracing::warn!(execution_id = %agent_execution, error = %e, "The agent of an output handler that gave up was not cancelled in full");
+    }
 }
 
 /// `template` rendered with `data`. A missing key fails (AEGIS DEC-31 c3,

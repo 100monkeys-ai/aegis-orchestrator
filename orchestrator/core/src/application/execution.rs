@@ -525,6 +525,10 @@ pub trait ExecutionService: Send + Sync {
 /// its own tenant, and `IterationFailed` (when an iteration was in flight)
 /// and `ExecutionFailed` are published as for any other failure. An
 /// execution the pass cannot save is logged and left for the next start.
+///
+/// One on which a cancel is recorded, and every one below it, is ended as
+/// cancelled instead, and `ExecutionCancelled` is published: its person had
+/// asked for that end.
 pub async fn fail_executions_cut_by_restart(
     repository: &dyn ExecutionRepository,
     event_bus: &EventBus,
@@ -533,11 +537,12 @@ pub async fn fail_executions_cut_by_restart(
         .take_unfinished_left_by_earlier_process()
         .await
         .context("list the executions an earlier process left unfinished")?;
+    let cancelled = cancelled_before_restart(repository, &unfinished).await;
 
     let mut ended = Vec::with_capacity(unfinished.len());
     for mut execution in unfinished {
         let previous_status = execution.status.clone();
-        let failed_iteration = execution.fail_cut_by_restart();
+        let failed_iteration = execution.end_cut_by_restart(cancelled.contains(&execution.id));
         let reason = execution.error.clone().unwrap_or_default();
         let tenant_id = execution.tenant_id.clone();
 
@@ -555,7 +560,18 @@ pub async fn fail_executions_cut_by_restart(
             }
         }
 
-        publish_execution_failure(event_bus, &execution, failed_iteration, reason);
+        if execution.status == ExecutionStatus::Cancelled {
+            event_bus.publish_execution_event(ExecutionEvent::ExecutionCancelled {
+                execution_id: execution.id,
+                agent_id: execution.agent_id,
+                reason: Some(
+                    "cancel requested; the orchestrator restarted before it stopped".to_string(),
+                ),
+                cancelled_at: execution.ended_at.unwrap_or_else(Utc::now),
+            });
+        } else {
+            publish_execution_failure(event_bus, &execution, failed_iteration, reason);
+        }
 
         tracing::info!(
             execution_id = %execution.id,
@@ -563,11 +579,44 @@ pub async fn fail_executions_cut_by_restart(
             agent_id = %execution.agent_id.0,
             parent_execution_id = ?execution.hierarchy.parent_execution_id.map(|p| p.0),
             previous_status = ?previous_status,
-            "Ended an execution an earlier orchestrator process left unfinished: failed, orchestrator restarted"
+            status = ?execution.status,
+            "Ended an execution an earlier orchestrator process left unfinished: orchestrator restarted"
         );
         ended.push(execution.id);
     }
     Ok(ended)
+}
+
+/// Those of `unfinished` on which a cancel is recorded, and every unfinished
+/// execution below one of them. What cannot be read is logged and taken for
+/// not cancelled: the execution has to end either way.
+async fn cancelled_before_restart(
+    repository: &dyn ExecutionRepository,
+    unfinished: &[Execution],
+) -> std::collections::HashSet<ExecutionId> {
+    let mut cancelled = std::collections::HashSet::new();
+    for execution in unfinished {
+        let id = execution.id;
+        match repository.cancel_requested(id).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(execution_id = %id, error = %e, "Whether a cancel is recorded on an execution an earlier process left could not be read; it is ended as failed");
+                continue;
+            }
+        }
+        cancelled.insert(id);
+        match repository
+            .unfinished_below_for_tenant(&execution.tenant_id, id)
+            .await
+        {
+            Ok(below) => cancelled.extend(below),
+            Err(e) => {
+                tracing::warn!(execution_id = %id, error = %e, "The executions below a cancelled one could not be read; those an earlier process left are ended as failed");
+            }
+        }
+    }
+    cancelled
 }
 
 /// End, as failed, every execution of this process still pending or running
@@ -1574,22 +1623,26 @@ impl StandardExecutionService {
         false
     }
 
-    /// Whether the workflow run `workflow_run`, if there is one, was
-    /// cancelled.
-    async fn workflow_run_was_cancelled(
+    /// How the workflow run `workflow_run`, if there is one, ended, where
+    /// nothing more may start in it: it "was cancelled" or "has failed".
+    async fn workflow_run_stopped(
         &self,
         tenant_id: &TenantId,
         workflow_run: Option<uuid::Uuid>,
-    ) -> Result<bool> {
+    ) -> Result<Option<&'static str>> {
         let (Some(run), Some(workflow_executions)) = (workflow_run, &self.workflow_executions)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let run = workflow_executions
             .find_by_id_for_tenant(tenant_id, ExecutionId(run))
             .await
-            .context("reading whether the workflow execution was cancelled")?;
-        Ok(run.is_some_and(|run| run.status == ExecutionStatus::Cancelled))
+            .context("reading whether the workflow execution was cancelled or has failed")?;
+        Ok(run.and_then(|run| match run.status {
+            ExecutionStatus::Cancelled => Some("was cancelled"),
+            ExecutionStatus::Failed => Some("has failed"),
+            _ => None,
+        }))
     }
 
     /// Whether the run `id`, supervised here, was told to stop. Its record
@@ -1602,7 +1655,7 @@ impl StandardExecutionService {
 
     /// Whether the run `id` may not go to work although it was just
     /// recorded: it has ended already, `parent` was told to stop, or `parent`
-    /// or its workflow run was cancelled.
+    /// or its workflow run was cancelled or has failed.
     async fn was_stopped_while_starting(
         &self,
         tenant_id: &TenantId,
@@ -1622,12 +1675,17 @@ impl StandardExecutionService {
                 .repository
                 .find_by_id_for_tenant(tenant_id, parent)
                 .await?;
-            if parent.is_some_and(|run| run.status == ExecutionStatus::Cancelled) {
+            if parent.is_some_and(|run| {
+                matches!(
+                    run.status,
+                    ExecutionStatus::Cancelled | ExecutionStatus::Failed
+                )
+            }) {
                 return Ok(true);
             }
         }
-        self.workflow_run_was_cancelled(tenant_id, workflow_run)
-            .await
+        let stopped = self.workflow_run_stopped(tenant_id, workflow_run).await?;
+        Ok(stopped.is_some())
     }
 
     /// The last step of a start, once the run is recorded and its `token` can
@@ -15020,13 +15078,13 @@ impl StandardExecutionService {
         // Either way the record is saved before the rest of the start, so a
         // start that fails after it is ended, never left pending and counted
         // against the tenant's executions (ADR-040, Update of 2026-12-12).
-        if self
-            .workflow_run_was_cancelled(&tenant_id, workflow_execution_id)
+        if let Some(how) = self
+            .workflow_run_stopped(&tenant_id, workflow_execution_id)
             .await?
         {
-            return Err(ExecutionError::Refused(
-                "the workflow execution was cancelled; nothing more is started in it".to_string(),
-            )
+            return Err(ExecutionError::Refused(format!(
+                "the workflow execution {how}; nothing more is started in it"
+            ))
             .into());
         }
         let prepares_repositories = workflow_execution_id.is_none()
@@ -16555,6 +16613,11 @@ impl ExecutionService for StandardExecutionService {
         if told_to_stop || parent.status == ExecutionStatus::Cancelled {
             return Err(anyhow!(
                 "Execution {parent_execution_id} was cancelled; nothing more is started below it"
+            ));
+        }
+        if parent.status == ExecutionStatus::Failed {
+            return Err(anyhow!(
+                "Execution {parent_execution_id} has failed; nothing more is started below it"
             ));
         }
 

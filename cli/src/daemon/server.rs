@@ -1930,7 +1930,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // End the executions an earlier process left running, now that their
     // failure events are recorded and before the container reaper's first
     // pass and any listener: see `end_executions_cut_by_restart`.
-    end_executions_cut_by_restart(execution_repo.as_ref(), &event_bus).await;
+    let ended_at_start = end_executions_cut_by_restart(execution_repo.as_ref(), &event_bus).await;
 
     // Initialize NFS Server Gateway (ADR-036)
     info!("Initializing NFS Server Gateway...");
@@ -3694,7 +3694,18 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         };
 
-    // A workflow run that is cancelled leaves none of its agents at work.
+    // A run that fails or reaches its time limit leaves none of the runs it
+    // started at work.
+    let runs_below_failed = Arc::new(
+        aegis_orchestrator_core::application::runs_below_failed::RunsBelowFailed::new(
+            execution_service.clone(),
+            execution_repo.clone(),
+        ),
+    );
+    runs_below_failed.clone().listen(&event_bus);
+
+    // A workflow run that is cancelled or fails leaves none of its agents at
+    // work.
     let cancelled_run_agents = Arc::new(
         aegis_orchestrator_core::application::cancelled_run_agents::CancelledRunAgents::new(
             execution_service.clone(),
@@ -6830,6 +6841,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
     }
 
+    // The start-up pass told its ends before anything listened. A run below
+    // one of them may be at work on another node, which a cancel reaches from
+    // here on.
+    tokio::spawn(async move { runs_below_failed.cancel_below_each(ended_at_start).await });
+
     // ─── Start the duties (AEGIS ADR-152 D2) ────────────────────────────────
     // Every background loop has been registered above; from here the runner
     // owns their ticks. The handle lives until the daemon exits, and its
@@ -8377,6 +8393,34 @@ models:
         ] {
             assert_eq!(body.matches(wiring).count(), times, "{wiring}");
         }
+    }
+
+    /// A run that fails leaves none of the runs it started at work: the daemon
+    /// hears every such end, and hands on what the start-up pass ended before
+    /// anything listened, once a cancel can reach another node. Read from
+    /// start_daemon's own source; what it does is proved where it is written.
+    #[test]
+    fn the_daemon_wires_what_ends_the_runs_below_a_failed_one() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        for wiring in [
+            "runs_below_failed::RunsBelowFailed::new(",
+            "runs_below_failed.clone().listen(&event_bus);",
+            "let ended_at_start = end_executions_cut_by_restart(",
+        ] {
+            assert_eq!(body.matches(wiring).count(), 1, "{wiring}");
+        }
+        let cluster_cancel = body
+            .find("execution_service.set_cluster_cancel(")
+            .expect("cancels reach other nodes");
+        let handed_on = body
+            .find(".cancel_below_each(ended_at_start)")
+            .expect("what the start-up pass ended is handed on");
+        assert!(cluster_cancel < handed_on);
     }
 
     /// AEGIS ADR-073 section 5b: a joined node answers its configuration file

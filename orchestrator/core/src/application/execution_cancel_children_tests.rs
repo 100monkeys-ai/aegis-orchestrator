@@ -156,6 +156,8 @@ struct Records {
     /// This run cannot be read once a run below another is being recorded.
     unreadable: Mutex<Option<ExecutionId>>,
     recording_below: AtomicBool,
+    /// A cancel is recorded on these.
+    cancel_recorded: Mutex<Vec<ExecutionId>>,
 }
 
 async fn opened(gate: &Semaphore) {
@@ -324,6 +326,16 @@ impl ExecutionRepository for Records {
         id: ExecutionId,
     ) -> Result<Vec<ExecutionId>, RepositoryError> {
         self.inner.unfinished_below_for_tenant(tenant_id, id).await
+    }
+
+    async fn cancel_requested(&self, id: ExecutionId) -> Result<bool, RepositoryError> {
+        Ok(self.cancel_recorded.lock().unwrap().contains(&id))
+    }
+
+    async fn take_unfinished_left_by_earlier_process(
+        &self,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        self.inner.take_unfinished_left_by_earlier_process().await
     }
 }
 
@@ -1434,3 +1446,6 @@ async fn a_start_with_no_record_at_the_end_of_the_stop_is_told_to_stop() {
     drop(starting);
     assert!(node.service.starting.is_empty());
 }
+
+#[path = "execution_ends_below_tests.rs"]
+mod ends_below;

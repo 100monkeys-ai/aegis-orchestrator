@@ -5,8 +5,8 @@
 //! A workflow run ends as cancelled at once, while an agent one of its states
 //! started may still be at work: above all the agent of a state's output
 //! handler, which nobody else asks to stop. When a run's record reads
-//! cancelled, every unfinished agent execution of it is cancelled here, by the
-//! same way as any other cancel, so the runs below it are too.
+//! cancelled or failed, every unfinished agent execution of it is cancelled
+//! here, by the same way as any other cancel, so the runs below it are too.
 //!
 //! Each node hears every end (ADR-152 D3) and may ask; a second cancel changes
 //! nothing. On one node a run's agents are cancelled in one pass at a time:
@@ -14,11 +14,11 @@
 //!
 //! An end can go unheard: events are delivered at most once, and a node can
 //! stop between writing an end and telling it. [`LeftRunAgents`] therefore
-//! finds the cancelled runs with an unfinished agent by their records.
+//! finds the ended runs with an unfinished agent by their records.
 //!
-//! It finds the failed ones too, a run past its time limit among them. No
-//! agent is meant to outlive its failed run: a run fails once all its branches
-//! have ended, and what may go on after it, a `fire_and_forget` child workflow
+//! A run past its time limit is among the failed ones. No agent is meant to
+//! outlive its failed run: a run fails once all its branches have ended,
+//! and what may go on after it, a `fire_and_forget` child workflow
 //! or an agent that an agent started by a tool, does not name it as its run.
 //! One is left when the workflow engine ended the run, or when an agent of a
 //! `ParallelAgents` state failed while the others were at work.
@@ -158,25 +158,25 @@ impl CancelledRunAgents {
         }
     }
 
-    /// Cancel the agents of each workflow run that is cancelled, until the
-    /// bus is closed.
+    /// Cancel the agents of each workflow run that is cancelled or fails,
+    /// until the bus is closed.
     pub fn listen(self: Arc<Self>, event_bus: &EventBus) -> tokio::task::JoinHandle<()> {
         let mut events = event_bus.subscribe_cluster_wide();
         let this = self;
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(DomainEvent::Workflow(WorkflowEvent::WorkflowExecutionCancelled {
-                        execution_id,
-                        ..
-                    })) => {
+                    Ok(DomainEvent::Workflow(
+                        WorkflowEvent::WorkflowExecutionCancelled { execution_id, .. }
+                        | WorkflowEvent::WorkflowExecutionFailed { execution_id, .. },
+                    )) => {
                         // Apart, so a slow cancel keeps no later event waiting.
                         let this = this.clone();
                         tokio::spawn(async move { this.cancel_agents_of(execution_id).await });
                     }
                     Ok(_) | Err(EventBusError::Empty) => {}
                     Err(EventBusError::Lagged(missed)) => {
-                        tracing::warn!(missed, "Events were missed; the agents of a workflow run cancelled meanwhile may go on");
+                        tracing::warn!(missed, "Events were missed; the agents of a workflow run that ended meanwhile go on until the next pass");
                     }
                     Err(EventBusError::Closed) => return,
                 }
@@ -215,9 +215,8 @@ impl RunAgentsCanceller for CancelledRunAgents {
 }
 
 impl Agents {
-    /// An agent started meanwhile in a cancelled run reads the run's end
-    /// itself, which is on record before it is told, and does not go to work.
-    /// One started in a failed run is found by the next pass.
+    /// An agent started meanwhile in such a run reads the run's end itself,
+    /// which is on record before it is told, and does not go to work.
     async fn cancel_all_of(&self, run: ExecutionId) -> usize {
         let tenant_id = match self.runs.find_tenant_id_by_execution(run).await {
             Ok(Some(tenant_id)) => tenant_id,

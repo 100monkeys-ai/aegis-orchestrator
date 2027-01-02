@@ -1685,6 +1685,19 @@ impl Execution {
         self.fail_with_iteration_in_flight(ORCHESTRATOR_RESTART_FAILURE_REASON.to_string())
     }
 
+    /// End an execution an earlier process left unfinished: as cancelled when
+    /// a cancel had been asked for, of it or of one above it, otherwise as
+    /// [`Self::fail_cut_by_restart`] does. Returns the number of the iteration
+    /// it failed, if any.
+    pub fn end_cut_by_restart(&mut self, cancel_requested: bool) -> Option<u8> {
+        if cancel_requested && !self.is_completed() {
+            self.status = ExecutionStatus::Cancelled;
+            self.ended_at = Some(Utc::now());
+            return None;
+        }
+        self.fail_cut_by_restart()
+    }
+
     /// End an execution its draining node could not finish in time
     /// (ADR-152 D5.9): failed with [`NODE_DRAINED_FAILURE_REASON`], its
     /// iteration in flight failing too. `None` for an execution already
