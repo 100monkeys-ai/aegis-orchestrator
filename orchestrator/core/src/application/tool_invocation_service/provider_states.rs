@@ -485,9 +485,12 @@ impl ToolInvocationService {
                 let manifest = ProviderStateManifest::from_yaml(yaml).map_err(invalid)?;
                 if manifest.metadata.name != name {
                     return Err(invalid(format!(
-                        "the manifest names {:?}, not {name:?}",
-                        manifest.metadata.name
+                        "the provider state is not valid: metadata.name must be {name:?}"
                     )));
+                }
+                let problems = service.validate(tenant, yaml).await;
+                if !problems.is_empty() {
+                    return Err(err(ProviderStateError::Invalid(problems)));
                 }
                 service.get(tenant, name).await.map_err(err)?;
                 let saved = service.register(tenant, yaml, &actor).await.map_err(err)?;

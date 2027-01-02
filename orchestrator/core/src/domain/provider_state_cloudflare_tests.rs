@@ -209,7 +209,7 @@ fn a_bad_spectrum_application_is_refused() {
     refused(
         "name: ssh.carbonforge.dev",
         "name: a.b.com",
-        "not in the zone",
+        "name must be in its zone",
     );
     refused(", script: nuclear-notes-production", "", "needs script");
     refused(
@@ -318,8 +318,12 @@ fn a_notification_policy_that_could_stay_silent_is_refused() {
     for (from, to, problem) in [
         ("load_balancing_health_alert", "dos_attack_l7", "alert_type"),
         ("pools: [vm]", "pools: []", "needs filters.pools"),
-        ("pools: [vm]", "pools: [nope]", "\"nope\""),
-        ("pools: [vm]", "pool_id: [vm]", "pool_id"),
+        (
+            "pools: [vm]",
+            "pools: [nope]",
+            "filters.pools must be the id of a lb_pool",
+        ),
+        ("pools: [vm]", "pool_id: [vm]", "and no other field"),
         (
             "pools: [vm]",
             "pools: [{ name: a, id: b }]",
@@ -400,8 +404,8 @@ spec:
     for needle in [
         "[0] (zone_setting): needs zone",
         "[1] (zone_setting): needs setting",
-        "[2] (zone_setting): setting \"development_mode\" is not one of",
-        "[3] (zone_setting): setting \"../dns_records\" is not one of",
+        "[2] (zone_setting): setting must be one of",
+        "[3] (zone_setting): setting must be one of",
         "[4] (zone_setting): value of ssl must be one of off, flexible, full, strict",
         "[5] (zone_setting): value of tls_client_auth must be one of on, off",
         "[6] (zone_setting): value of tls_client_auth must be one of on, off",
@@ -477,15 +481,15 @@ spec:
     let p = parse(bad).unwrap_err();
     for needle in [
         "[0] (d1_database): needs name",
-        "[1] (d1_database): name \"../workers\"",
+        "[1] (d1_database): name must be a D1 database's name",
         "[2] (d1_database): cannot be absent",
         "[3] (d1_database): primary_location_hint must be one of",
-        "[4] (d1_database): does not take colour",
+        "[4] (d1_database): takes only name and primary_location_hint",
         "[5] (r2_bucket): needs name",
-        "[6] (r2_bucket): name \"Game_Bundles\"",
+        "[6] (r2_bucket): name must be an R2 bucket's name",
         "[7] (r2_bucket): cannot be absent",
         "[8] (r2_bucket): locationHint must be one of",
-        "[9] (r2_bucket): does not take public",
+        "[9] (r2_bucket): takes only name and locationHint",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
@@ -524,14 +528,14 @@ spec:
     let p = parse(bad).unwrap_err();
     for needle in [
         "[0] (r2_bucket_lifecycle): needs bucket",
-        "[1] (r2_bucket_lifecycle): bucket \"../copies\"",
+        "[1] (r2_bucket_lifecycle): bucket must be an R2 bucket's name",
         "[2] (r2_bucket_lifecycle): needs delete_after_days",
-        "[3] (r2_bucket_lifecycle): delete_after_days names \"\"",
-        "[4] (r2_bucket_lifecycle): delete_after_days names \"gone\"",
-        "[5] (r2_bucket_lifecycle): the days of \"gone/\"",
-        "[6] (r2_bucket_lifecycle): the days of \"gone/\"",
+        "[3] (r2_bucket_lifecycle): delete_after_days: each prefix must be a folder",
+        "[4] (r2_bucket_lifecycle): delete_after_days: each prefix must be a folder",
+        "[5] (r2_bucket_lifecycle): delete_after_days: each number of days must be whole",
+        "[6] (r2_bucket_lifecycle): delete_after_days: each number of days must be whole",
         "[7] (r2_bucket_lifecycle): cannot be absent",
-        "[8] (r2_bucket_lifecycle): does not take prefix",
+        "[8] (r2_bucket_lifecycle): takes only bucket and delete_after_days",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
@@ -561,13 +565,13 @@ spec:
     let p = parse(bad).unwrap_err();
     for needle in [
         "[0] (r2_bucket_lock): needs bucket",
-        "[1] (r2_bucket_lock): bucket \"../copies\"",
+        "[1] (r2_bucket_lock): bucket must be an R2 bucket's name",
         "[2] (r2_bucket_lock): needs keep_days",
         "[3] (r2_bucket_lock): needs keep_days",
         "[4] (r2_bucket_lock): needs keep_days",
         "[5] (r2_bucket_lock): needs keep_days",
         "[6] (r2_bucket_lock): cannot be absent",
-        "[7] (r2_bucket_lock): does not take prefix",
+        "[7] (r2_bucket_lock): takes only bucket and keep_days",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
@@ -625,13 +629,13 @@ spec:
     let p = parse(bad).unwrap_err();
     for needle in [
         "[0] (container_application): needs name",
-        "[1] (container_application): name \"../app\"",
+        "[1] (container_application): name must be a container application's name",
         "[2] (container_application): needs max_instances",
         "[3] (container_application): needs max_instances",
         "[4] (container_application): needs max_instances",
         "[5] (container_application): needs max_instances",
         "[6] (container_application): cannot be absent",
-        "[7] (container_application): does not take configuration",
+        "[7] (container_application): takes only name and max_instances",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
@@ -662,14 +666,14 @@ spec:
 "#;
     let p = parse(bad).unwrap_err();
     for needle in [
-        "[0] (worker_route): pattern \"ask.other.com/*\" is not in the zone",
+        "[0] (worker_route): pattern must be in its zone",
         "[1] (worker_route): needs script",
-        "[2] (worker_domain): hostname \"c.other.com\" is not in the zone",
-        "[3] (worker_settings): script \"../accounts\"",
+        "[2] (worker_domain): hostname must be in its zone",
+        "[3] (worker_settings): script must be",
         "[4] (worker_settings): a Worker's settings cannot be absent",
         "[5] (pages_project): needs production_branch",
         "[6] (pages_domain): needs project",
-        "[7] (pages_project): name \"Bad Name\"",
+        "[7] (pages_project): name must be a Pages",
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }

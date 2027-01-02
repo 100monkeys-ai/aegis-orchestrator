@@ -128,7 +128,7 @@ fn a_state_naming_no_registered_provider_is_refused() {
     let p = m.problems(None);
     assert!(
         p.iter()
-            .any(|x| x.contains("\"cloudflare\" is not a provider registered in this workspace")),
+            .any(|x| x.contains("must name a provider registered in this workspace")),
         "{p:?}"
     );
     assert!(ProviderStateManifest::parse(DNS_STATE, Some(&cloudflare())).is_ok());
@@ -143,7 +143,7 @@ fn a_kind_must_be_one_of_the_registrations_kinds() {
     let p = ProviderStateManifest::parse(&wrong, Some(&labels())).unwrap_err();
     assert!(
         p.iter()
-            .any(|x| x.contains("kind \"dns_record\" is not one of label, milestone")),
+            .any(|x| x.contains("kind must be one of label, milestone")),
         "{p:?}"
     );
     // And Cloudflare's own kinds are its registration's, not a constant.
@@ -156,7 +156,10 @@ fn a_kind_must_be_one_of_the_registrations_kinds() {
         ..cloudflare()
     };
     let p = ProviderStateManifest::parse(DNS_STATE, Some(&narrowed)).unwrap_err();
-    assert!(p.iter().any(|x| x.contains("kind \"dns_record\"")), "{p:?}");
+    assert!(
+        p.iter().any(|x| x.contains("[0]: kind must be one of")),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -527,7 +530,8 @@ fn a_field_a_shaped_kind_does_not_place_is_refused() {
     let state = KUBERNETES_STATE.replace("data: { ca.pem: PEM }", "binary_data: { x: eA== }");
     let p = ProviderStateManifest::parse(&state, Some(&kubernetes())).unwrap_err();
     assert!(
-        p.iter().any(|x| x.contains("binary_data is not a field")),
+        p.iter()
+            .any(|x| x.contains("a field its kind does not take")),
         "{p:?}"
     );
 }

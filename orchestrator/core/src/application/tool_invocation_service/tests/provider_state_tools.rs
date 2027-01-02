@@ -165,6 +165,40 @@ fn every_provider_state_tool_is_dispatched() {
     );
 }
 
+/// The tools tell where a manifest is wrong and nothing it holds.
+#[tokio::test]
+async fn a_state_tools_refusal_names_the_place_and_no_value() {
+    let svc = service();
+    for (from, to, place) in [
+        (
+            "provider: cloudflare",
+            "provider: [held-1f9c]",
+            "spec.provider",
+        ),
+        ("type: CNAME", "type: held-1f9c", "spec.resources[0]"),
+        (
+            "{ name: zaru-dns }",
+            "{ name: held-1f9c_ }",
+            "metadata.name",
+        ),
+    ] {
+        let manifest = DNS.replace(from, to);
+        for (verb, args) in [
+            ("validate", json!({ "manifest_yaml": manifest })),
+            ("create", json!({ "manifest_yaml": manifest })),
+            (
+                "update",
+                json!({ "name": "zaru-dns", "manifest_yaml": manifest }),
+            ),
+        ] {
+            let tool = format!("aegis.provider_state.{verb}");
+            let told = call(&svc, ALICE, &tool, args).await.to_string();
+            assert!(told.contains(place), "{verb}: {told}");
+            assert!(!told.contains("held-1f9c"), "{verb}: {told}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_state_tools_act_in_the_callers_tenant_only() {
     let svc = service();
@@ -370,7 +404,7 @@ async fn validate_resolves_the_provider_in_the_callers_workspace() {
     assert!(
         v["problems"]
             .to_string()
-            .contains("not a provider registered"),
+            .contains("must name a provider registered"),
         "{v}"
     );
     let put = call(

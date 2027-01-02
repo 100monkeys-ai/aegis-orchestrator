@@ -244,16 +244,21 @@ fn without_receivers(resource: &Value) -> Value {
     rest
 }
 
-/// A problem for each `((platform.NAME))` that names no platform value, and
-/// for each value of one workspace that is not a receiver.
+/// A problem for each resource with a `((platform.NAME))` that names no
+/// platform value, and for each value of one workspace that is not a receiver.
 pub fn problems(resources: &[Value]) -> Vec<String> {
-    let unknown = used(resources)
-        .into_iter()
-        .filter(|name| kind_of(name).is_none())
-        .map(|name| {
+    let names_an_unknown = |resource: &Value| {
+        let used = used(std::slice::from_ref(resource));
+        used.iter().any(|name| kind_of(name).is_none())
+    };
+    let unknown = resources
+        .iter()
+        .enumerate()
+        .filter(|(_, resource)| names_an_unknown(resource))
+        .map(|(i, _)| {
             let known: Vec<&str> = PLATFORM_VALUES.iter().map(|kind| kind.name).collect();
             format!(
-                "((platform.{name})) names no platform value: the platform values are {}",
+                "spec.resources[{i}] uses a ((platform.NAME)) that is no platform value; the platform values are {}",
                 known.join(", ")
             )
         });
@@ -320,7 +325,7 @@ mod tests {
         assert_eq!(
             problems(&unknown),
             vec![
-                "((platform.ca_key)) names no platform value: the platform values are trust_bundle, alert_receiver"
+                "spec.resources[0] uses a ((platform.NAME)) that is no platform value; the platform values are trust_bundle, alert_receiver"
             ]
         );
 

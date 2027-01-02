@@ -100,6 +100,9 @@ pub mod local_config;
 #[cfg(test)]
 mod local_config_tests;
 pub mod machine_read;
+pub(crate) mod manifest_reading;
+#[cfg(test)]
+mod manifest_reading_tests;
 pub mod matrix;
 pub mod mcp;
 pub mod model_api;

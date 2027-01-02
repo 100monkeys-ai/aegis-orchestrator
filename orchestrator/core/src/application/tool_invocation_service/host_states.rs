@@ -588,8 +588,7 @@ impl ToolInvocationService {
                     .map_err(|p| refused_by(HostStateError::Invalid(p)))?;
                 if manifest.metadata.name != name {
                     return Err(invalid(format!(
-                        "the manifest names {:?}, not {name:?}",
-                        manifest.metadata.name
+                        "the host state is not valid: metadata.name must be {name:?}"
                     )));
                 }
                 service.get(tenant, name).await.map_err(err)?;

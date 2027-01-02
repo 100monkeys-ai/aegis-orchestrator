@@ -75,7 +75,8 @@ async fn a_workspace_registration_is_invisible_to_another_workspace() {
     let (a, b) = (tenant("a"), tenant("b"));
     let p = svc.validate(&a, LABELS).await;
     assert!(
-        p.iter().any(|x| x.contains("not a provider registered")),
+        p.iter()
+            .any(|x| x.contains("must name a provider registered")),
         "{p:?}"
     );
 
@@ -87,7 +88,8 @@ async fn a_workspace_registration_is_invisible_to_another_workspace() {
 
     let p = svc.validate(&b, LABELS).await;
     assert!(
-        p.iter().any(|x| x.contains("not a provider registered")),
+        p.iter()
+            .any(|x| x.contains("must name a provider registered")),
         "{p:?}"
     );
     assert!(matches!(
@@ -438,7 +440,7 @@ spec:
         .await;
     assert!(
         p.iter()
-            .any(|x| x.contains("((platform.ca_key)) names no platform value")),
+            .any(|x| x.contains("a ((platform.NAME)) that is no platform value")),
         "{p:?}"
     );
 }

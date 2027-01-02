@@ -164,12 +164,13 @@ fn a_set_with_calls_of_its_own_is_no_field_of_the_object() {
         .is_empty());
     for (bad, needle) in [
         (", projects: web", "list of names"),
-        (", projects: [web, web]", "twice"),
+        (", projects: [web, web]", "twice: entries 1 and 2"),
         (", projects: [7]", "list of names"),
         (", flows: a", "must be a list"),
     ] {
         let p = state(bad).unwrap_err();
         assert!(p.iter().any(|x| x.contains(needle)), "{bad}: {p:?}");
+        assert!(!p.iter().any(|x| x.contains("web")), "{bad}: {p:?}");
     }
 }
 
@@ -184,7 +185,8 @@ fn a_field_that_names_the_object_need_not_be_placed() {
     assert_eq!(converge.declared, json!({ "name": "deploy" }));
     let p = state(", colour: red").unwrap_err();
     assert!(
-        p.iter().any(|x| x.contains("colour is not a field")),
+        p.iter()
+            .any(|x| x.contains("a field its kind does not take")),
         "{p:?}"
     );
 }

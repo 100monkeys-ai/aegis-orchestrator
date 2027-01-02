@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 
 use crate::domain::bucket_lifecycle::BucketLifecycle;
 use crate::domain::bucket_lock::BucketLock;
+use crate::domain::manifest_reading::{self, Field, Holds, Shape};
 use crate::domain::provider_api::ApiKind;
 use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
 use crate::domain::provider_registration::{
@@ -76,6 +77,29 @@ pub struct ProviderStateSpec {
     pub resources: Vec<Value>,
 }
 
+/// What a provider state's manifest holds, for the refusal of one that does
+/// not.
+const SHAPE: Shape = Shape {
+    fields: &[
+        Field::needed("apiVersion", Holds::Text),
+        Field::needed("kind", Holds::Text),
+        Field::needed("metadata", Holds::Fields(METADATA)),
+        Field::needed("spec", Holds::Fields(SPEC)),
+    ],
+    closed: false,
+};
+
+const METADATA: &[Field] = &[
+    Field::needed("name", Holds::Text),
+    Field::optional("description", Holds::Text),
+];
+
+const SPEC: &[Field] = &[
+    Field::needed("provider", Holds::Text),
+    Field::optional("account_id", Holds::Text),
+    Field::needed("resources", Holds::List),
+];
+
 fn str_field<'a>(r: &'a Value, k: &str) -> Option<&'a str> {
     r.get(k).and_then(Value::as_str)
 }
@@ -84,8 +108,7 @@ impl ProviderStateManifest {
     /// Read a manifest without validating it, through JSON values as a host
     /// state is.
     pub fn from_yaml(yaml: &str) -> Result<Self, String> {
-        let value: Value = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        manifest_reading::read(yaml, &SHAPE)
     }
 
     /// Parse and validate against the registration `spec.provider` names
@@ -107,13 +130,10 @@ impl ProviderStateManifest {
     pub fn problems(&self, provider: Option<&ProviderRegistrationSpec>) -> Vec<String> {
         let mut p = Vec::new();
         if self.api_version != "100monkeys.ai/v1" {
-            p.push(format!(
-                "apiVersion must be 100monkeys.ai/v1, not {:?}",
-                self.api_version
-            ));
+            p.push("apiVersion must be 100monkeys.ai/v1".into());
         }
         if self.kind != "ProviderState" {
-            p.push(format!("kind must be ProviderState, not {:?}", self.kind));
+            p.push("kind must be ProviderState".into());
         }
         let name = &self.metadata.name;
         let name_ok = !name.is_empty()
@@ -126,26 +146,18 @@ impl ProviderStateManifest {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
         if !name_ok {
-            p.push(format!(
-                "metadata.name {name:?} must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit"
-            ));
+            p.push("metadata.name must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit".into());
         }
         let provider = match provider {
             Some(r) if r.name == self.spec.provider => Some(r),
             _ => {
-                p.push(format!(
-                    "spec.provider {:?} is not a provider registered in this workspace",
-                    self.spec.provider
-                ));
+                p.push("spec.provider must name a provider registered in this workspace".into());
                 None
             }
         };
         if let Some(account) = &self.spec.account_id {
             if provider.is_some_and(|r| !r.uses_generator("cloudflare")) {
-                p.push(format!(
-                    "spec.account_id is taken only by a Cloudflare provider, not by {:?}",
-                    self.spec.provider
-                ));
+                p.push("spec.account_id is taken only by a Cloudflare provider".into());
             } else if account.len() != 32 || !account.chars().all(|c| c.is_ascii_hexdigit()) {
                 p.push("spec.account_id must be a 32-character Cloudflare account id".into());
             }
@@ -156,13 +168,17 @@ impl ProviderStateManifest {
         if self.spec.resources.is_empty() {
             p.push("spec.resources must name at least one resource".into());
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::<String, usize>::new();
         for (i, r) in self.spec.resources.iter().enumerate() {
             let at = format!("spec.resources[{i}]");
             match str_field(r, "id") {
                 Some(id) if !id.is_empty() => {
-                    if !seen.insert(id.to_string()) {
-                        p.push(format!("{at}: duplicate id {id:?}"));
+                    if let Some(first) = seen.get(id) {
+                        p.push(format!(
+                            "{at}: duplicate id, which spec.resources[{first}] has too"
+                        ));
+                    } else {
+                        seen.insert(id.to_string(), i);
                     }
                 }
                 _ => p.push(format!("{at} needs an id")),
@@ -173,7 +189,7 @@ impl ProviderStateManifest {
             let kind = str_field(r, "kind").unwrap_or("");
             let Some(mapping) = provider.kind(kind) else {
                 p.push(format!(
-                    "{at}: kind {kind:?} is not one of {}",
+                    "{at}: kind must be one of {}",
                     provider.kind_names()
                 ));
                 continue;
@@ -363,9 +379,9 @@ fn tools_resource(
         // the object has its place in what the object is called by.
         if let (Some(placed), Some(fields)) = (shape.placed(), declared.as_object()) {
             let mut names = fields.keys().filter(|f| !identity.contains(*f));
-            if let Some(f) = names.find(|f| !placed.contains(&f.as_str())) {
+            if names.any(|f| !placed.contains(&f.as_str())) {
                 return Err(format!(
-                    "{f} is not a field of its kind, which has {}",
+                    "has a field its kind does not take; it takes {}",
                     placed.join(", ")
                 ));
             }
@@ -396,13 +412,11 @@ fn policy_body(r: &Value, mut body: Value, spec: &ProviderStateSpec) -> Result<V
     }
     let filters = r.get("filters").and_then(Value::as_object);
     let filters = filters.ok_or("needs filters: pools, new_health and event_source")?;
-    if let Some(other) = filters
+    if filters
         .keys()
-        .find(|k| !["pools", "new_health", "event_source"].contains(&k.as_str()))
+        .any(|k| !["pools", "new_health", "event_source"].contains(&k.as_str()))
     {
-        return Err(format!(
-            "filters has pools, new_health and event_source, not {other}"
-        ));
+        return Err("filters has pools, new_health and event_source, and no other field".into());
     }
     let list = |field: &str| {
         filters
@@ -415,7 +429,7 @@ fn policy_body(r: &Value, mut body: Value, spec: &ProviderStateSpec) -> Result<V
         .iter()
         .map(|p| {
             if let Some(id) = p.as_str() {
-                return reference(spec, id, "lb_pool");
+                return reference(spec, "filters.pools", id, "lb_pool");
             }
             let name = p.as_object().filter(|o| o.len() == 1);
             let name = name.and_then(|o| o.get("name")).and_then(Value::as_str);
@@ -490,22 +504,26 @@ pub struct ApiObject {
 /// The account's notification policies.
 const POLICIES: &str = "alerting/v3/policies";
 
-fn reference(spec: &ProviderStateSpec, id: &str, want_kind: &str) -> Result<Value, String> {
+/// The object `id` names, which `field` refers to as a `want_kind`.
+fn reference(
+    spec: &ProviderStateSpec,
+    field: &str,
+    id: &str,
+    want_kind: &str,
+) -> Result<Value, String> {
     let target = spec
         .resources
         .iter()
         .find(|r| str_field(r, "id") == Some(id))
-        .ok_or_else(|| format!("refers to {id:?}, which is no resource of this state"))?;
-    if str_field(target, "kind") != Some(want_kind) {
-        return Err(format!("refers to {id:?}, which is not a {want_kind}"));
-    }
-    let (collection, field) = match want_kind {
+        .filter(|r| str_field(r, "kind") == Some(want_kind))
+        .ok_or_else(|| format!("{field} must be the id of a {want_kind} of this state"))?;
+    let (collection, name_field) = match want_kind {
         "lb_monitor" => ("load_balancers/monitors", "description"),
         _ => ("load_balancers/pools", "name"),
     };
-    let name = str_field(target, field)
-        .ok_or_else(|| format!("refers to {id:?}, which has no {field}"))?;
-    Ok(json!({ "$ref": { "collection": collection, "name_field": field, "name": name } }))
+    let name = str_field(target, name_field)
+        .ok_or_else(|| format!("{field} refers to a {want_kind} that has no {name_field}"))?;
+    Ok(json!({ "$ref": { "collection": collection, "name_field": name_field, "name": name } }))
 }
 
 impl ApiObject {
@@ -529,7 +547,7 @@ impl ApiObject {
             "lb_pool" => ("account", "load_balancers/pools", "name"),
             "load_balancer" => ("zone", "load_balancers", "name"),
             "notification_policy" => ("account", POLICIES, "name"),
-            other => return Err(format!("kind {other:?} is not a Load Balancing object")),
+            _ => return Err("kind must be a Load Balancing object".into()),
         };
         let name = str_field(r, name_field)
             .ok_or_else(|| format!("needs {name_field}, its name at Cloudflare"))?
@@ -548,7 +566,7 @@ impl ApiObject {
                         return Err("needs origins".into());
                     }
                     if let Some(monitor) = str_field(r, "monitor") {
-                        body["monitor"] = reference(spec, monitor, "lb_monitor")?;
+                        body["monitor"] = reference(spec, "monitor", monitor, "lb_monitor")?;
                     }
                 }
             }
@@ -560,7 +578,7 @@ impl ApiObject {
             _ => {
                 let z = str_field(r, "zone").ok_or("needs zone, the zone's name")?;
                 if !hostname_ok(z) || !(name == z || name.ends_with(&format!(".{z}"))) {
-                    return Err(format!("name {name:?} is not in the zone {z:?}"));
+                    return Err("name must be in its zone, and zone a domain name".into());
                 }
                 zone = Some(z.to_string());
                 if present {
@@ -572,19 +590,21 @@ impl ApiObject {
                     let mut refs = Vec::new();
                     for p in pools {
                         let id = p.as_str().ok_or("default_pools names pools by id")?;
-                        refs.push(reference(spec, id, "lb_pool")?);
+                        refs.push(reference(spec, "default_pools", id, "lb_pool")?);
                     }
                     body["default_pools"] = Value::Array(refs);
                     let fallback = str_field(r, "fallback_pool")
                         .ok_or("needs fallback_pool, the id of one of this state's pools")?;
-                    body["fallback_pool"] = reference(spec, fallback, "lb_pool")?;
+                    body["fallback_pool"] = reference(spec, "fallback_pool", fallback, "lb_pool")?;
                     if let Some(weights) = r
                         .pointer("/random_steering/pool_weights")
                         .and_then(Value::as_object)
                     {
                         let mut pairs = Vec::new();
                         for (id, weight) in weights {
-                            pairs.push(json!([reference(spec, id, "lb_pool")?, weight]));
+                            let pool =
+                                reference(spec, "random_steering.pool_weights", id, "lb_pool")?;
+                            pairs.push(json!([pool, weight]));
                         }
                         body["random_steering"]["pool_weights"] = json!({ "$pairs": pairs });
                     }
@@ -849,16 +869,16 @@ impl CfObject {
         let zone_of = || -> Result<String, String> {
             let z = str_field(r, "zone").ok_or("needs zone, the zone's name")?;
             if !hostname_ok(z) {
-                return Err(format!("zone {z:?} is not a domain name"));
+                return Err("zone must be a domain name".into());
             }
             Ok(z.to_string())
         };
         let script_of = || -> Result<String, String> {
             let s = str_field(r, "script").ok_or("needs script, the Worker's name")?;
             if !script_ok(s) {
-                return Err(format!(
-                    "script {s:?} must be a Worker's name: lowercase letters, digits, '-' or '_'"
-                ));
+                return Err(
+                    "script must be a Worker's name: lowercase letters, digits, '-' or '_'".into(),
+                );
             }
             Ok(s.to_string())
         };
@@ -874,7 +894,7 @@ impl CfObject {
                     .any(|c| c.is_whitespace() || c == '"' || c == '\'')
                     || !in_zone(host, &zone)
                 {
-                    return Err(format!("pattern {pattern:?} is not in the zone {zone:?}"));
+                    return Err("pattern must be in its zone, with no space or quote".into());
                 }
                 if present {
                     script_of()?;
@@ -900,14 +920,14 @@ impl CfObject {
                 let zone = zone_of()?;
                 let hostname = str_field(r, "hostname").ok_or("needs hostname")?;
                 if !in_zone(hostname, &zone) {
-                    return Err(format!("hostname {hostname:?} is not in the zone {zone:?}"));
+                    return Err("hostname must be in its zone".into());
                 }
                 let mut body = declared(&["zone"]);
                 if present {
                     let service =
                         str_field(r, "service").ok_or("needs service, the Worker's name")?;
                     if !script_ok(service) {
-                        return Err(format!("service {service:?} must be a Worker's name"));
+                        return Err("service must be a Worker's name".into());
                     }
                     if body.get("environment").is_none() {
                         body["environment"] = json!("production");
@@ -956,9 +976,10 @@ impl CfObject {
             "pages_project" => {
                 let name = str_field(r, "name").ok_or("needs name, the Pages project's name")?;
                 if !project_ok(name) {
-                    return Err(format!(
-                        "name {name:?} must be a Pages project's name: lowercase letters, digits and '-'"
-                    ));
+                    return Err(
+                        "name must be a Pages project's name: lowercase letters, digits and '-'"
+                            .into(),
+                    );
                 }
                 if present && str_field(r, "production_branch").is_none() {
                     return Err("needs production_branch".into());
@@ -984,13 +1005,11 @@ impl CfObject {
                 let project =
                     str_field(r, "project").ok_or("needs project, the Pages project's name")?;
                 if !project_ok(project) {
-                    return Err(format!(
-                        "project {project:?} must be a Pages project's name"
-                    ));
+                    return Err("project must be a Pages project's name".into());
                 }
                 let name = str_field(r, "name").ok_or("needs name, the custom domain")?;
                 if !hostname_ok(name) {
-                    return Err(format!("name {name:?} is not a domain name"));
+                    return Err("name must be a domain name".into());
                 }
                 Ok(Self {
                     scope: "account",
@@ -1014,10 +1033,7 @@ impl CfObject {
                 let setting = str_field(r, "setting").ok_or("needs setting, as tls_client_auth")?;
                 let Some((_, values)) = ZONE_SETTINGS.iter().find(|(s, _)| *s == setting) else {
                     let known: Vec<&str> = ZONE_SETTINGS.iter().map(|(s, _)| *s).collect();
-                    return Err(format!(
-                        "setting {setting:?} is not one of {}",
-                        known.join(", ")
-                    ));
+                    return Err(format!("setting must be one of {}", known.join(", ")));
                 };
                 if !present {
                     return Err(
@@ -1063,14 +1079,14 @@ impl CfObject {
                     bucket_ok(name)
                 };
                 if !named {
-                    return Err(format!("name {name:?} is not {what}"));
+                    return Err(format!("name must be {what}"));
                 }
                 if !present {
                     return Err("cannot be absent: it holds data, which no state deletes".into());
                 }
                 let given = declared(&["name", hint]);
-                if let Some(field) = given.as_object().and_then(|o| o.keys().next()) {
-                    return Err(format!("does not take {field}: only name and {hint}"));
+                if given.as_object().is_some_and(|o| !o.is_empty()) {
+                    return Err(format!("takes only name and {hint}"));
                 }
                 let mut create_only = json!({});
                 if let Some(place) = r.get(hint) {
@@ -1107,7 +1123,7 @@ impl CfObject {
                 let zone = zone_of()?;
                 let name = str_field(r, "name").ok_or("needs name, the application's hostname")?;
                 if !in_zone(name, &zone) {
-                    return Err(format!("name {name:?} is not in the zone {zone:?}"));
+                    return Err("name must be in its zone".into());
                 }
                 let protocol = str_field(r, "protocol").ok_or("needs protocol, as tcp/22")?;
                 let port = protocol
@@ -1115,9 +1131,7 @@ impl CfObject {
                     .or_else(|| protocol.strip_prefix("udp/"))
                     .and_then(|p| p.parse::<u16>().ok().filter(|n| n.to_string() == p));
                 if matches!(port, None | Some(0)) {
-                    return Err(format!(
-                        "protocol {protocol:?} must be one TCP or UDP port, as tcp/22"
-                    ));
+                    return Err("protocol must be one TCP or UDP port, as tcp/22".into());
                 }
                 let dns = json!({ "type": "CNAME", "name": name });
                 let mut body = declared(&["zone", "name", "script"]);
@@ -1150,9 +1164,10 @@ impl CfObject {
                 let name =
                     str_field(r, "name").ok_or("needs name, the container application's name")?;
                 if !database_ok(name) {
-                    return Err(format!(
-                        "name {name:?} must be a container application's name: letters, digits, '-' or '_'"
-                    ));
+                    return Err(
+                        "name must be a container application's name: letters, digits, '-' or '_'"
+                            .into(),
+                    );
                 }
                 if !present {
                     return Err("cannot be absent: the application is made and removed by its own deploy, not declared here".into());
@@ -1160,11 +1175,9 @@ impl CfObject {
                 let body = declared(&["name"]);
                 let other = body
                     .as_object()
-                    .and_then(|o| o.keys().find(|k| *k != "max_instances"));
-                if let Some(field) = other {
-                    return Err(format!(
-                        "does not take {field}: only name and max_instances"
-                    ));
+                    .is_some_and(|o| o.keys().any(|k| k != "max_instances"));
+                if other {
+                    return Err("takes only name and max_instances".into());
                 }
                 if body["max_instances"].as_u64().is_none_or(|n| n < 1) {
                     return Err(
@@ -1188,9 +1201,10 @@ impl CfObject {
                     present,
                 })
             }
-            other => Err(format!(
-                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket, a Spectrum application or a container application"
-            )),
+            _ => Err(
+                "kind must be a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket, a Spectrum application or a container application"
+                    .into(),
+            ),
         }
     }
 
@@ -1367,19 +1381,16 @@ impl DnsRecord {
         let name = str_field(r, "name").ok_or("needs name, the record's full name")?;
         let record_type = str_field(r, "type").ok_or("needs type")?;
         if !hostname_ok(zone) {
-            return Err(format!("zone {zone:?} is not a domain name"));
+            return Err("zone must be a domain name".into());
         }
         if !hostname_ok(name) {
-            return Err(format!("name {name:?} is not a domain name"));
+            return Err("name must be a domain name".into());
         }
         if name != zone && !name.ends_with(&format!(".{zone}")) {
-            return Err(format!("name {name:?} is not in the zone {zone:?}"));
+            return Err("name must be in its zone".into());
         }
         if !DNS_TYPES.contains(&record_type) {
-            return Err(format!(
-                "type {record_type:?} is not one of {}",
-                DNS_TYPES.join(", ")
-            ));
+            return Err(format!("type must be one of {}", DNS_TYPES.join(", ")));
         }
         let present = str_field(r, "state") != Some("absent");
         let content = str_field(r, "content").map(str::to_string);
@@ -1816,12 +1827,12 @@ spec:
         for needle in [
             "metadata.name",
             "account_id",
-            "not in the zone",
+            "name must be in its zone",
             "duplicate id",
-            "type \"SPF\"",
+            "type must be one of",
             "needs content",
             "ttl must be",
-            "kind \"waf_rule\"",
+            "kind must be one of",
         ] {
             assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
         }
@@ -1872,8 +1883,12 @@ spec:
             .replace("monitor: ready", "monitor: vm")
             .replace("fallback_pool: vm", "fallback_pool: nope");
         let p = parse(&bad).unwrap_err();
-        assert!(p.iter().any(|x| x.contains("not a lb_monitor")), "{p:?}");
-        assert!(p.iter().any(|x| x.contains("\"nope\"")), "{p:?}");
+        for needle in [
+            "monitor must be the id of a lb_monitor",
+            "fallback_pool must be the id of a lb_pool",
+        ] {
+            assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+        }
         let no_account = LB.replace("  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9\n", "");
         assert!(parse(&no_account)
             .unwrap_err()

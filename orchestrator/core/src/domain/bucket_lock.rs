@@ -31,15 +31,15 @@ impl BucketLock {
         let text = |field: &str| r.get(field).and_then(Value::as_str);
         let bucket = text("bucket").ok_or("needs bucket, the R2 bucket's name")?;
         if !bucket_ok(bucket) {
-            return Err(format!("bucket {bucket:?} is not an R2 bucket's name"));
+            return Err("bucket must be an R2 bucket's name".into());
         }
         if text("state") == Some("absent") {
             return Err("cannot be absent: no state takes a bucket's lock away".into());
         }
         let known = ["id", "kind", "state", "bucket", "keep_days"];
         let mut fields = r.as_object().into_iter().flat_map(|o| o.keys());
-        if let Some(other) = fields.find(|f| !known.contains(&f.as_str())) {
-            return Err(format!("does not take {other}: only bucket and keep_days"));
+        if fields.any(|f| !known.contains(&f.as_str())) {
+            return Err("takes only bucket and keep_days".into());
         }
         let days = r
             .get("keep_days")

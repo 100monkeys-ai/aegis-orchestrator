@@ -593,8 +593,7 @@ impl HostStateService {
         let manifest = HostStateManifest::parse(yaml).map_err(HostStateError::Invalid)?;
         if manifest.metadata.name != name {
             return Err(HostStateError::Invalid(vec![format!(
-                "the manifest names {:?}, not {name:?}",
-                manifest.metadata.name
+                "metadata.name must be {name:?}"
             )]));
         }
         let active = self.get(tenant, name).await?;

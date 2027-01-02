@@ -16,6 +16,7 @@
 
 use serde_json::{json, Value};
 
+use crate::domain::manifest_reading::unfit;
 use crate::domain::provider_state::{bucket_ok, ProviderStateSpec};
 
 /// The longest age a rule may name: ten years.
@@ -46,7 +47,7 @@ impl BucketLifecycle {
         let text = |field: &str| r.get(field).and_then(Value::as_str);
         let bucket = text("bucket").ok_or("needs bucket, the R2 bucket's name")?;
         if !bucket_ok(bucket) {
-            return Err(format!("bucket {bucket:?} is not an R2 bucket's name"));
+            return Err("bucket must be an R2 bucket's name".into());
         }
         if text("state") == Some("absent") {
             return Err(
@@ -56,30 +57,28 @@ impl BucketLifecycle {
         }
         let known = ["id", "kind", "state", "bucket", "delete_after_days"];
         let mut fields = r.as_object().into_iter().flat_map(|o| o.keys());
-        if let Some(other) = fields.find(|f| !known.contains(&f.as_str())) {
-            return Err(format!(
-                "does not take {other}: only bucket and delete_after_days"
-            ));
+        if fields.any(|f| !known.contains(&f.as_str())) {
+            return Err("takes only bucket and delete_after_days".into());
         }
         let declared = r
             .get("delete_after_days")
             .and_then(Value::as_object)
             .ok_or("needs delete_after_days, the days for each prefix, as { gone/: 30 }")?;
-        let mut rules = Vec::new();
-        for (prefix, days) in declared {
-            if !folder_ok(prefix) {
-                return Err(format!(
-                    "delete_after_days names {prefix:?}, which is not a folder as gone/; without one the rule would delete every object"
-                ));
-            }
-            let days = days
-                .as_u64()
-                .filter(|d| (1..=MAX_DAYS).contains(d))
-                .ok_or_else(|| {
-                    format!("the days of {prefix:?} must be a whole number from 1 to {MAX_DAYS}")
-                })?;
-            rules.push((prefix.clone(), days));
+        if let Some(which) = unfit(declared, |prefix, _| folder_ok(prefix)) {
+            return Err(format!(
+                "delete_after_days: each prefix must be a folder as gone/; without one the rule would delete every object ({which})"
+            ));
         }
+        let whole = |days: &Value| days.as_u64().filter(|d| (1..=MAX_DAYS).contains(d));
+        if let Some(which) = unfit(declared, |_, days| whole(days).is_some()) {
+            return Err(format!(
+                "delete_after_days: each number of days must be whole, from 1 to {MAX_DAYS} ({which})"
+            ));
+        }
+        let rules = declared
+            .iter()
+            .filter_map(|(prefix, days)| Some((prefix.clone(), whole(days)?)))
+            .collect();
         let account = spec
             .account_id
             .clone()

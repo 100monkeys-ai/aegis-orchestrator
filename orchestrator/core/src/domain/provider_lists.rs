@@ -356,8 +356,12 @@ pub fn take_sets(
         });
         let names = names.ok_or_else(|| format!("{field} must be a list of names"))?;
         for (i, name) in names.iter().enumerate() {
-            if names[..i].contains(name) {
-                return Err(format!("{field} names {name:?} twice"));
+            if let Some(first) = names[..i].iter().position(|earlier| earlier == name) {
+                return Err(format!(
+                    "{field} names the same twice: entries {} and {}",
+                    first + 1,
+                    i + 1
+                ));
             }
         }
         taken.push(DeclaredSet {

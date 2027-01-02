@@ -25,6 +25,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::domain::edge::EdgeTarget;
+use crate::domain::manifest_reading::{self, unfit, Field, Holds, Shape};
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::workspace_secrets::lines_sought;
@@ -100,6 +101,61 @@ pub struct HostStateSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, String>,
 }
+
+/// Whether `value` is a target, as its own type reads it.
+fn is_a_target(value: &Value) -> bool {
+    EdgeTarget::deserialize(value).is_ok()
+}
+
+/// Whether `value` maps each host to a map of names to text.
+fn are_values_of_hosts(value: &Value) -> bool {
+    let texts = |own: &Value| {
+        own.as_object()
+            .is_some_and(|own| own.values().all(Value::is_string))
+    };
+    value
+        .as_object()
+        .is_some_and(|hosts| hosts.values().all(texts))
+}
+
+/// What a host state's manifest holds, for the refusal of one that does not.
+const SHAPE: Shape = Shape {
+    fields: &[
+        Field::needed("apiVersion", Holds::Text),
+        Field::needed("kind", Holds::Text),
+        Field::needed("metadata", Holds::Fields(METADATA)),
+        Field::needed("spec", Holds::Fields(SPEC)),
+    ],
+    closed: true,
+};
+
+const METADATA: &[Field] = &[
+    Field::needed("name", Holds::Text),
+    Field::optional("description", Holds::Text),
+    Field::optional("labels", Holds::Texts),
+];
+
+const SPEC: &[Field] = &[
+    Field::needed(
+        "target",
+        Holds::As(
+            is_a_target,
+            "All, or one of Node, Group and Selector with its value",
+        ),
+    ),
+    Field::optional("security_context", Holds::Text),
+    Field::optional("continue_on_failure", Holds::Flag),
+    Field::needed("resources", Holds::List),
+    Field::optional("vars", Holds::Texts),
+    Field::optional(
+        "host_vars",
+        Holds::As(
+            are_values_of_hosts,
+            "a map of node ids, each to a map of names to text",
+        ),
+    ),
+    Field::optional("secrets", Holds::Texts),
+];
 
 /// One secret a state names: its OpenBao path under `host-states/` and its
 /// field.
@@ -333,7 +389,7 @@ pub fn with_vars(
     manifest_yaml: &str,
     vars: &BTreeMap<String, String>,
 ) -> Result<Option<String>, String> {
-    let mut doc: Value = serde_yaml::from_str(manifest_yaml).map_err(|e| e.to_string())?;
+    let mut doc = manifest_reading::yaml_value(manifest_yaml)?;
     let spec = doc
         .get_mut("spec")
         .and_then(Value::as_object_mut)
@@ -380,8 +436,7 @@ pub fn manifest_from_tree(
     };
     if manifest.metadata.name != name {
         return Err(format!(
-            "'{path}' of the run's tree names the host state {:?}, not {name:?}",
-            manifest.metadata.name
+            "'{path}' of the run's tree is another host state: its metadata.name must be {name:?}"
         ));
     }
     match with_vars(written, vars) {
@@ -827,35 +882,39 @@ impl HostStateSpec {
         .collect()
     }
 
-    /// What is wrong with `host_vars`.
+    /// What is wrong with `host_vars`, and for which hosts, by their numbers.
     fn host_vars_problems(&self) -> Vec<String> {
-        let mut p = Vec::new();
-        let Some(first) = self.host_vars.values().next() else {
-            return p;
+        type Own = BTreeMap<String, String>;
+        let hosts = &self.host_vars;
+        let Some(first) = hosts.values().next() else {
+            return Vec::new();
         };
-        for (host, own) in &self.host_vars {
-            let at = format!("spec.host_vars.{host}");
-            if !uuid::Uuid::parse_str(host).is_ok_and(|id| id.to_string() == *host) {
-                p.push(format!("{at}: a host is named by an edge's node id"));
-            }
-            if !own.keys().eq(first.keys()) {
-                p.push(format!("{at}: every host must have the same names"));
-            }
-            for (name, value) in own {
-                if !ident_ok(name) {
-                    p.push(format!(
-                        "{at}: {name:?} must be letters, digits and '_', not starting with a digit"
-                    ));
-                }
-                if self.vars.contains_key(name) {
-                    p.push(format!("{at}: {name} is also in spec.vars"));
-                }
-                if value.contains("((") {
-                    p.push(format!("{at}: {name} must be a plain value"));
-                }
-            }
-        }
-        p
+        let is_a_node = |host: &str, _: &Own| {
+            uuid::Uuid::parse_str(host).is_ok_and(|id| id.to_string() == host)
+        };
+        let has_the_names = |_: &str, own: &Own| own.keys().eq(first.keys());
+        let is_named_well = |_: &str, own: &Own| own.keys().all(|name| ident_ok(name));
+        let shares_none = |_: &str, own: &Own| !own.keys().any(|name| self.vars.contains_key(name));
+        let is_plain = |_: &str, own: &Own| !own.values().any(|value| value.contains("(("));
+        [
+            (
+                unfit(hosts, is_a_node),
+                "a host is named by an edge's node id",
+            ),
+            (
+                unfit(hosts, has_the_names),
+                "every host must have the same names",
+            ),
+            (
+                unfit(hosts, is_named_well),
+                "each name must be letters, digits and '_', not starting with a digit",
+            ),
+            (unfit(hosts, shares_none), "a name is also in spec.vars"),
+            (unfit(hosts, is_plain), "each value must be a plain value"),
+        ]
+        .into_iter()
+        .filter_map(|(which, rule)| Some(format!("spec.host_vars: {rule} ({})", which?)))
+        .collect()
     }
 }
 
@@ -916,20 +975,16 @@ impl HostStateManifest {
     /// target is written as a map, `{ Selector: { tags: [ { Has: vm } ] } }`,
     /// which serde_yaml reads only as a YAML tag (`!Selector`).
     pub fn from_yaml(yaml: &str) -> Result<Self, String> {
-        let value: Value = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        manifest_reading::read(yaml, &SHAPE)
     }
 
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
         if self.api_version != "100monkeys.ai/v1" {
-            p.push(format!(
-                "apiVersion must be 100monkeys.ai/v1, not {:?}",
-                self.api_version
-            ));
+            p.push("apiVersion must be 100monkeys.ai/v1".into());
         }
         if self.kind != "HostState" {
-            p.push(format!("kind must be HostState, not {:?}", self.kind));
+            p.push("kind must be HostState".into());
         }
         let name = &self.metadata.name;
         let name_ok = !name.is_empty()
@@ -942,55 +997,56 @@ impl HostStateManifest {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
         if !name_ok {
-            p.push(format!(
-                "metadata.name {name:?} must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit"
-            ));
+            p.push("metadata.name must be 1-63 lowercase letters, digits, '-' or '.', starting with a letter or digit".into());
         }
         if self.spec.resources.is_empty() {
             p.push("spec.resources must name at least one resource".into());
         }
-        for name in self.spec.vars.keys() {
-            if !ident_ok(name) {
-                p.push(format!("spec.vars: {name:?} must be letters, digits and '_', not starting with a digit"));
+        for (field, map) in [("vars", &self.spec.vars), ("secrets", &self.spec.secrets)] {
+            if let Some(which) = unfit(map, |name, _| ident_ok(name)) {
+                p.push(format!(
+                    "spec.{field}: each name must be letters, digits and '_', not starting with a digit ({which})"
+                ));
             }
         }
         p.extend(self.spec.host_vars_problems());
         p.extend(crate::domain::pod_health::problems(&self.spec.resources));
         let vars_of_hosts = self.spec.vars_of_hosts();
-        for (name, reference) in &self.spec.secrets {
-            if !ident_ok(name) {
-                p.push(format!("spec.secrets: {name:?} must be letters, digits and '_', not starting with a digit"));
-            }
-            if vars_of_hosts
+        let is_a_reference = |_: &str, reference: &String| {
+            vars_of_hosts
                 .iter()
-                .any(|vars| SecretRef::parse(&fill_vars(reference, vars)).is_none())
-            {
-                p.push(format!(
-                    "spec.secrets.{name}: {reference:?} must be path#field, the path under host-states/ (segments of letters, digits, '-', '_', '.'; no '..')"
-                ));
-            }
+                .all(|vars| SecretRef::parse(&fill_vars(reference, vars)).is_some())
+        };
+        if let Some(which) = unfit(&self.spec.secrets, is_a_reference) {
+            p.push(format!(
+                "spec.secrets: each value must be path#field, the path under host-states/ (segments of letters, digits, '-', '_', '.'; no '..') ({which})"
+            ));
         }
         p.extend(crate::domain::platform_values::problems(
             &self.spec.resources,
         ));
-        for resource in &self.spec.resources {
+        for (i, resource) in self.spec.resources.iter().enumerate() {
+            let (mut no_var, mut no_secret) = (false, false);
             each_string(resource, &mut |s| {
                 for (_, scope, name) in placeholders(s) {
-                    let declared = match scope {
-                        "secret" => self.spec.secrets.contains_key(name),
-                        _ => vars_of_hosts.iter().any(|vars| vars.contains_key(name)),
-                    };
-                    let key = if scope == "secret" { "secrets" } else { "vars" };
-                    let problem = format!(
-                        "(({scope}.{name})) is used but spec.{key} does not declare {name}"
-                    );
-                    if !declared && !p.contains(&problem) {
-                        p.push(problem);
+                    if scope == "secret" {
+                        no_secret |= !self.spec.secrets.contains_key(name);
+                    } else {
+                        no_var |= !vars_of_hosts.iter().any(|vars| vars.contains_key(name));
                     }
                 }
             });
+            for (undeclared, scope, field) in
+                [(no_var, "vars", "vars"), (no_secret, "secret", "secrets")]
+            {
+                if undeclared {
+                    p.push(format!(
+                        "spec.resources[{i}] uses a (({scope}.NAME)) that spec.{field} does not declare"
+                    ));
+                }
+            }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::<String, usize>::new();
         for (i, r) in self.spec.resources.iter().enumerate() {
             let at = format!("spec.resources[{i}]");
             if !r.is_object() {
@@ -999,12 +1055,16 @@ impl HostStateManifest {
             }
             match str_field(r, "id") {
                 Some(id) if !id.is_empty() => {
-                    if !seen.insert(id.to_string()) {
-                        p.push(format!("{at}: duplicate id {id:?}"));
+                    if let Some(first) = seen.get(id) {
+                        p.push(format!(
+                            "{at}: duplicate id, which spec.resources[{first}] has too"
+                        ));
+                    } else {
+                        seen.insert(id.to_string(), i);
                     }
                     if id.contains("((") {
                         p.push(format!(
-                            "{at}: id {id:?} holds a placeholder; an id is written out"
+                            "{at}: id holds a placeholder; an id is written out"
                         ));
                     }
                 }
@@ -1013,7 +1073,7 @@ impl HostStateManifest {
             let kind = str_field(r, "kind").unwrap_or("");
             if !RESOURCE_KINDS.contains(&kind) {
                 p.push(format!(
-                    "{at}: kind {kind:?} is not one of {}",
+                    "{at}: kind must be one of {}",
                     RESOURCE_KINDS.join(", ")
                 ));
                 continue;
@@ -1090,7 +1150,7 @@ impl HostStateManifest {
                     if let Some(pki) = str_field(r, "pki") {
                         if !pki_issue_path_ok(pki) {
                             p.push(format!(
-                                "{at} (certificate): pki {pki:?} must be <mount>/issue/<role>"
+                                "{at} (certificate): pki must be <mount>/issue/<role>"
                             ));
                         }
                     }
@@ -1124,10 +1184,8 @@ impl HostStateManifest {
                     ));
                 } else if let Some(ids) = w.as_array() {
                     for id in ids.iter().filter_map(Value::as_str) {
-                        if !seen.contains(id) {
-                            p.push(format!(
-                                "{at}: watches {id:?}, which no earlier resource is"
-                            ));
+                        if !seen.contains_key(id) {
+                            p.push(format!("{at}: watches an id that no earlier resource has"));
                         }
                     }
                 }
@@ -1302,7 +1360,11 @@ spec:
                 "a plain value",
             ),
             ("-000000000002\"", "-2\"", "an edge's node id"),
-            ("((vars.port))", "((vars.nope))", "does not declare nope"),
+            (
+                "((vars.port))",
+                "((vars.nope))",
+                "uses a ((vars.NAME)) that spec.vars does not declare",
+            ),
         ] {
             assert!(PER_HOST.contains(from), "{from}");
             let all = HostStateManifest::parse(&PER_HOST.replace(from, to))
@@ -1332,9 +1394,9 @@ spec:
             "metadata.name",
             "idempotent",
             "duplicate id",
-            "mystery",
+            "kind must be one of",
             "needs content",
-            "watches \"later\"",
+            "watches an id that no earlier resource has",
         ] {
             assert!(all.contains(needle), "missing {needle:?} in:\n{all}");
         }
@@ -1605,11 +1667,11 @@ spec:
             .replace("((vars.port))", "((vars.nope))");
         let problems = HostStateManifest::parse(&bad).unwrap_err();
         assert!(
-            problems.iter().any(|p| p.contains("spec.secrets.db")),
+            problems.iter().any(|p| p.contains("spec.secrets")),
             "{problems:?}"
         );
         assert!(
-            problems.iter().any(|p| p.contains("((vars.nope))")),
+            problems.iter().any(|p| p.contains("((vars.NAME))")),
             "{problems:?}"
         );
         for refused in ["/abs#f", "a/../b#f", "a#", "#f", "a b#f", "a#f.g"] {
