@@ -105,17 +105,30 @@ fn names() -> Vec<&'static str> {
     LATER_INDEXES.iter().map(|index| index.name).collect()
 }
 
+/// What [`Db::usable`] answers when every index is there and whole.
+fn all_usable() -> Vec<Option<bool>> {
+    vec![Some(true); LATER_INDEXES.len()]
+}
+
+/// The lists of archived runs are read by these.
+#[test]
+fn the_indexes_of_the_archived_runs_are_among_them() {
+    for name in ["idx_executions_archived", "idx_workflow_executions_archived"] {
+        assert!(names().contains(&name), "{name}");
+    }
+}
+
 #[tokio::test]
-async fn the_migrations_leave_the_index_to_be_built_after_the_start() {
+async fn the_migrations_leave_the_indexes_to_be_built_after_the_start() {
     let Some(db) = Db::new().await else { return };
     let after_the_migrations = db.usable().await;
     let built = build_missing(&db.pool).await.expect("it is built");
     let after_the_build = db.usable().await;
     let again = build_missing(&db.pool).await.expect("nothing is to do");
     db.drop().await;
-    assert_eq!(after_the_migrations, [None]);
+    assert_eq!(after_the_migrations, vec![None; LATER_INDEXES.len()]);
     assert_eq!(built, names());
-    assert_eq!(after_the_build, [Some(true)]);
+    assert_eq!(after_the_build, all_usable());
     assert!(again.is_empty(), "built twice: {again:?}");
 }
 
@@ -129,7 +142,7 @@ async fn a_write_does_not_wait_while_the_index_is_built() {
     let build = tokio::spawn(async move { build_missing(&pool).await });
     let mut begun = false;
     for _ in 0..100 {
-        begun = db.usable().await == [Some(false)];
+        begun = db.usable().await[0] == Some(false);
         if begun {
             break;
         }
@@ -145,7 +158,7 @@ async fn a_write_does_not_wait_while_the_index_is_built() {
     assert!(begun, "no build began");
     assert_eq!(waited, None);
     assert_eq!(built.expect("it is built"), names());
-    assert_eq!(usable, [Some(true)]);
+    assert_eq!(usable, all_usable());
 }
 
 /// A build that broke off leaves an index that is kept up and never read. The
@@ -168,9 +181,9 @@ async fn a_build_that_broke_off_is_done_again() {
     let usable = db.usable().await;
     db.drop().await;
     assert!(broke_off);
-    assert_eq!(left, [Some(false)]);
+    assert_eq!(left[0], Some(false));
     assert_eq!(built, names());
-    assert_eq!(usable, [Some(true)]);
+    assert_eq!(usable, all_usable());
 }
 
 #[tokio::test]

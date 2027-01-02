@@ -4839,6 +4839,25 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         );
     }
+    // The archive of runs that ended, one for the tools and the routes.
+    let run_archive = db_pool.as_ref().map(|pool| {
+        use aegis_orchestrator_core::application::run_archive_service::RunArchiveService;
+        use aegis_orchestrator_core::application::run_container_step::RepositoryTeamRoles;
+        use aegis_orchestrator_core::infrastructure::repositories::{
+            postgres_run_archive::PostgresRunArchive, PgMembershipRepository, PgTeamRepository,
+        };
+        Arc::new(RunArchiveService::new(
+            Arc::new(PostgresRunArchive::new(pool.clone())),
+            Arc::new(RepositoryTeamRoles::new(
+                Arc::new(PgTeamRepository::new(pool.clone())),
+                Arc::new(PgMembershipRepository::new(pool.clone())),
+            )),
+        ))
+    });
+    if let Some(runs) = &run_archive {
+        tool_invocation_service_builder =
+            tool_invocation_service_builder.with_run_archive(runs.clone());
+    }
     let tool_invocation_service = Arc::new(tool_invocation_service_builder);
     // A profile offers and keeps an own server's tools one by one, as a
     // call reads them (AEGIS ADR-158 Update of 2026-12-11).
@@ -5784,6 +5803,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             .and_then(|cfg| resolve_env_value(cfg.internal_secret.expose()).ok()),
         edge_api: edge_api_state,
         schedule_service: Some(schedule_service),
+        run_archive,
         profile_service,
     };
 

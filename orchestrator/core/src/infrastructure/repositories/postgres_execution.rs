@@ -686,6 +686,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 initiating_user_kind, workload_initiator
             FROM executions
             WHERE tenant_id = $1 AND agent_id = $2
+              AND archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $3 OFFSET $4
             "#,
@@ -812,6 +813,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             INNER JOIN workflow_executions we
                 ON e.input->>'workflow_execution_id' = we.id::text
             WHERE e.tenant_id = $1 AND we.workflow_id = $2
+              AND e.archived_at IS NULL
             ORDER BY e.started_at DESC
             LIMIT $3 OFFSET $4
             "#,
@@ -999,6 +1001,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             r#"
             SELECT e.id FROM executions e
             WHERE e.tenant_id = $1 AND e.initiating_user_sub = $2
+              AND e.archived_at IS NULL
               AND ($3::uuid IS NULL OR e.agent_id = $3)
               AND ($4::uuid[] IS NULL OR EXISTS (
                   SELECT 1 FROM workflow_executions we
@@ -1046,7 +1049,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 security_context_name, initiating_user_sub, timeout_seconds,
                 initiating_user_kind, workload_initiator
             FROM executions
-            WHERE tenant_id = $1
+            WHERE tenant_id = $1 AND archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $2 OFFSET $3
             "#,
@@ -1151,6 +1154,8 @@ impl ExecutionRepository for PostgresExecutionRepository {
         Ok(executions)
     }
 
+    /// An archived execution is in no list.
+    ///
     /// The columns a list shows: of the input the beginning of its intent,
     /// and only where asked; of the iterations their recorded number. A
     /// workflow's executions are those whose input names one of its runs (the
@@ -1191,7 +1196,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 initiating_user_sub, initiating_user_kind, workload_initiator,
                 CASE WHEN $1 THEN left(input->>'intent', {LISTED_INTENT_CHARS}) END AS intent_start
             FROM executions
-            WHERE {held}
+            WHERE {held} AND archived_at IS NULL
             ORDER BY started_at DESC, id DESC
             LIMIT $2 OFFSET $3
             "#
@@ -1289,6 +1294,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 security_context_name, initiating_user_sub, timeout_seconds,
                 initiating_user_kind, workload_initiator
             FROM executions
+            WHERE archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
             "#,

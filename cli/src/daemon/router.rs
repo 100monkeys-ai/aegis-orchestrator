@@ -77,6 +77,7 @@ use crate::daemon::handlers::operator_escalations::{
     operator_escalations_router, OperatorEscalationsState,
 };
 use crate::daemon::handlers::profiles::{profiles_router, ProfilesState};
+use crate::daemon::handlers::run_archive::{run_archive_router, RunArchiveState};
 use crate::daemon::handlers::schedules::{schedules_router, SchedulesState};
 use crate::daemon::handlers::script::{scripts_router, ScriptsState};
 use crate::daemon::handlers::seal::{
@@ -588,6 +589,11 @@ pub(crate) fn create_router(
         service: app_state.schedule_service.clone(),
         agents: app_state.agent_service.clone(),
         workflows: app_state.workflow_repo.clone(),
+    }));
+
+    // The archive of runs that ended, over its own narrow state.
+    let router = router.merge(run_archive_router(RunArchiveState {
+        service: app_state.run_archive.clone(),
     }));
 
     // Profiles (AEGIS ADR-140 D3): a person's named sets of their own

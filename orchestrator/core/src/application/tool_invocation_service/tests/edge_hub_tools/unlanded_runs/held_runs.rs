@@ -509,8 +509,8 @@ async fn an_agent_of_such_a_run_saves_no_agent_and_no_workflow() {
     }
 }
 
-/// Such an agent cancels and removes the executions of its own run and those
-/// that were started from it, and the runs that were started from it. Any
+/// Such an agent cancels, archives and removes the executions of its own run
+/// and those that were started from it, and the runs started from it. Any
 /// other, its own run and one that does not exist are refused in the same
 /// words. It ends no goal, and it answers no gate, not even of a run that it
 /// started: a person does (AEGIS ADR-141 CLAUSE-1158).
@@ -529,7 +529,12 @@ async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
         agent.on_record_with(&[&beside, &started, &earlier, &from_another, &alone]);
         let unknown = ExecutionId::new();
         let of = |id: ExecutionId| json!({ "execution_id": id.to_string() });
-        for tool in ["aegis.task.cancel", "aegis.task.remove"] {
+        for tool in [
+            "aegis.task.archive",
+            "aegis.task.cancel",
+            "aegis.task.remove",
+            "aegis.task.unarchive",
+        ] {
             for (id, refused) in [
                 (agent.execution.id, false),
                 (beside.id, false),
@@ -555,7 +560,12 @@ async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
         let started_run = run_with_input(&agent.w, ALICE, from(own)).await;
         let another = run_with_input(&agent.w, ALICE, json!({})).await;
         let from_another_run = run_with_input(&agent.w, ALICE, from(uuid::Uuid::new_v4())).await;
-        for tool in ["aegis.workflow.cancel", "aegis.workflow.remove"] {
+        for tool in [
+            "aegis.workflow.cancel",
+            "aegis.workflow.executions.archive",
+            "aegis.workflow.executions.unarchive",
+            "aegis.workflow.remove",
+        ] {
             for (id, refused) in [
                 (started_run, false),
                 (another, true),
@@ -626,6 +636,8 @@ async fn an_agent_of_the_trunks_run_ends_what_its_person_may_end() {
     for (tool, id) in [
         ("aegis.task.cancel", alone.id.0),
         ("aegis.task.remove", alone.id.0),
+        ("aegis.task.archive", alone.id.0),
+        ("aegis.workflow.executions.archive", another),
         ("aegis.workflow.cancel", another),
         ("aegis.workflow.remove", another),
     ] {
@@ -646,8 +658,10 @@ async fn a_saving_or_ending_call_whose_run_cannot_be_read_is_refused() {
     for tool in [
         "aegis.agent.update",
         "aegis.workflow.update",
+        "aegis.task.archive",
         "aegis.task.cancel",
         "aegis.workflow.cancel",
+        "aegis.workflow.executions.archive",
         "aegis.goal.cancel",
     ] {
         let args = json!({

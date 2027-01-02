@@ -64,6 +64,7 @@ pub(crate) mod operator_escalations;
 pub(crate) mod payment_notice;
 pub(crate) mod price_list;
 pub(crate) mod profiles;
+pub(crate) mod run_archive;
 pub(crate) mod schedules;
 pub(crate) mod script;
 pub(crate) mod seal;

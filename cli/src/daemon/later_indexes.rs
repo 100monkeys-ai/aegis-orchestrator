@@ -43,13 +43,22 @@ impl LaterIndex {
 }
 
 /// Every such index.
-pub const LATER_INDEXES: [LaterIndex; 1] = [
+pub const LATER_INDEXES: [LaterIndex; 3] = [
     // The executions of a workflow run, which their stored input names; the
     // column `workflow_execution_id` is never written.
     LaterIndex {
         name: "idx_executions_tenant_input_workflow_run",
         on: "executions (tenant_id, (input ->> 'workflow_execution_id')) \
              WHERE input ->> 'workflow_execution_id' IS NOT NULL",
+    },
+    // The archived runs of a workspace, the last archived first.
+    LaterIndex {
+        name: "idx_executions_archived",
+        on: "executions (tenant_id, archived_at DESC) WHERE archived_at IS NOT NULL",
+    },
+    LaterIndex {
+        name: "idx_workflow_executions_archived",
+        on: "workflow_executions (tenant_id, archived_at DESC) WHERE archived_at IS NOT NULL",
     },
 ];
 

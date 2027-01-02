@@ -9,7 +9,8 @@ use aegis_orchestrator_core::{
         canvas_service::CanvasService, credential_service::CredentialManagementService,
         execution::StandardExecutionService, file_operations_service::FileOperationsService,
         lifecycle::StandardAgentLifecycleService,
-        register_workflow::StandardRegisterWorkflowUseCase, schedule_service::ScheduleService,
+        register_workflow::StandardRegisterWorkflowUseCase,
+        run_archive_service::RunArchiveService, schedule_service::ScheduleService,
         start_workflow_execution::StandardStartWorkflowExecutionUseCase,
         user_volume_service::UserVolumeService, CorrelatedActivityStreamService,
     },
@@ -252,6 +253,9 @@ pub(crate) struct AppState {
     /// A person's schedules and their fires (AEGIS ADR-139); `None` on a
     /// node without one, where every schedule route answers 503.
     pub(crate) schedule_service: Option<Arc<ScheduleService>>,
+    /// The archive of runs that ended; `None` on a node with no database,
+    /// where its routes answer 503.
+    pub(crate) run_archive: Option<Arc<RunArchiveService>>,
     /// A person's profiles (AEGIS ADR-140); `None` on a node without a
     /// credential service, where every profile route answers 503.
     pub(crate) profile_service: Option<

@@ -103,9 +103,13 @@ pub const PRESETS: &[AegisPreset] = &[
         tools: &[
             "aegis.task.execute",
             "aegis.task.cancel",
+            "aegis.task.archive",
+            "aegis.task.unarchive",
             "aegis.execute.intent",
             "aegis.workflow.run",
             "aegis.workflow.cancel",
+            "aegis.workflow.executions.archive",
+            "aegis.workflow.executions.unarchive",
             "aegis.workflow.signal",
             "aegis.goal.create",
             "aegis.goal.cancel",

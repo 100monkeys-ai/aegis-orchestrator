@@ -404,7 +404,9 @@ impl ApiScope {
             | "aegis.workflow.demote" => &[Self::WorkflowDeploy],
             "aegis.workflow.run" => &[Self::WorkflowRun],
             "aegis.workflow.signal" => &[Self::WorkflowSignal],
-            "aegis.workflow.cancel" => &[Self::WorkflowCancel],
+            "aegis.workflow.cancel"
+            | "aegis.workflow.executions.archive"
+            | "aegis.workflow.executions.unarchive" => &[Self::WorkflowCancel],
             "aegis.workflow.archive" | "aegis.workflow.unarchive" | "aegis.workflow.remove" => {
                 &[Self::WorkflowDelete]
             }
@@ -419,7 +421,9 @@ impl ApiScope {
             "aegis.task.list" => &[Self::ExecutionList],
             "aegis.task.logs" => &[Self::ExecutionLogs],
             "aegis.task.cancel" => &[Self::ExecutionCancel],
-            "aegis.task.remove" => &[Self::ExecutionRemove],
+            "aegis.task.remove" | "aegis.task.archive" | "aegis.task.unarchive" => {
+                &[Self::ExecutionRemove]
+            }
 
             "aegis.schedule.list" | "aegis.schedule.get" | "aegis.schedule.runs" => {
                 &[Self::ScheduleRead]
@@ -719,6 +723,10 @@ mod tests {
             ("aegis.workflow.update", false, false, true),
             ("aegis.workflow.generate", false, false, true),
             ("aegis.task.remove", false, false, true),
+            ("aegis.task.archive", false, false, true),
+            ("aegis.task.unarchive", false, false, true),
+            ("aegis.workflow.executions.archive", false, true, true),
+            ("aegis.workflow.executions.unarchive", false, true, true),
             ("aegis.secret.write", false, false, false),
             ("aegis.secret.list", false, false, false),
         ] {

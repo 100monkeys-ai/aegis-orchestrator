@@ -264,6 +264,8 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.workflow.demote", "Demotes a global workflow to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.executions.get", "Returns details of a specific workflow execution.").read_only().skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.executions.archive", "Archives a workflow execution that has ended: it leaves the lists, and its record and log stay readable by its id. Cancel a running one first.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.workflow.executions.unarchive", "Brings an archived workflow execution back into the lists.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.status", "Returns current status of a workflow execution.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.search", "Semantic search over registered workflows.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.archive", "Archives one of your workflows' versions: it leaves your lists and can no longer run, and nothing is deleted.").skip_judge(),
@@ -274,6 +276,8 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.task.list", "Lists recent executions, optionally filtered by agent.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.cancel", "Cancel one running agent execution by its id. The person's goal stays open, so you can start the corrected execution next. To end the whole request, call aegis.goal.cancel."),
     BuiltinToolDefinition::new("aegis.task.remove", "Removes a completed or failed execution record by UUID."),
+    BuiltinToolDefinition::new("aegis.task.archive", "Archives an agent execution that has ended: it leaves the lists, and its record and log stay readable by its id. Cancel a running one first.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.task.unarchive", "Brings an archived agent execution back into the lists.").skip_judge(),
     BuiltinToolDefinition::new("aegis.task.logs", "Returns paginated execution events for a task by UUID.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.wait", "Polls an execution until it reaches a terminal state and returns the result.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.wait", "Alias for aegis.task.wait. Blocks until an agent execution completes.").read_only().skip_judge(),
@@ -540,6 +544,10 @@ impl ToolRouter {
             "aegis.workflow.run" => Self::schema_aegis_workflow_run(),
             "aegis.workflow.executions.list" => Self::schema_aegis_workflow_executions_list(),
             "aegis.workflow.executions.get" => Self::schema_aegis_workflow_executions_get(),
+            "aegis.workflow.executions.archive"
+            | "aegis.workflow.executions.unarchive"
+            | "aegis.task.archive"
+            | "aegis.task.unarchive" => Self::schema_run_archive(),
             "aegis.workflow.status" => Self::schema_aegis_workflow_status(),
             "aegis.workflow.generate" => Self::schema_aegis_workflow_generate(),
             "aegis.workflow.wait" => Self::schema_aegis_workflow_wait(),
@@ -2220,6 +2228,11 @@ impl ToolRouter {
                     "type": "string",
                     "description": "Optional workflow UUID or workflow name filter."
                 },
+                "archived": {
+                    "type": "boolean",
+                    "description": "True lists the archived executions instead, all of them.",
+                    "default": false
+                },
                 "active": {
                     "type": "boolean",
                     "description": "True lists only the runs that are pending or running.",
@@ -2376,6 +2389,24 @@ impl ToolRouter {
                 }
             },
             "required": ["name"]
+        })
+    }
+
+    /// JSON schema for the tools that archive a run and bring it back.
+    fn schema_run_archive() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "execution_id": {
+                    "type": "string",
+                    "description": "UUID of the execution."
+                },
+                "tenant_id": {
+                    "type": "string",
+                    "description": "Optional tenant identifier. Defaults to the local tenant."
+                }
+            },
+            "required": ["execution_id"]
         })
     }
 
@@ -2978,6 +3009,11 @@ impl ToolRouter {
                 "agent_id": {
                     "type": "string",
                     "description": "Optional UUID to filter by agent."
+                },
+                "archived": {
+                    "type": "boolean",
+                    "description": "True lists the archived executions instead, all of them.",
+                    "default": false
                 },
                 "limit": {
                     "type": "integer",
@@ -3606,6 +3642,22 @@ mod tests {
         assert_eq!(schema["properties"]["limit"]["maximum"], json!(200));
         assert_eq!(schema["properties"]["offset"]["type"], "integer");
         assert_eq!(schema["properties"]["offset"]["default"], json!(0));
+    }
+
+    /// A run that ended leaves the lists by being archived, and comes back.
+    #[tokio::test]
+    async fn the_tools_that_archive_a_run_are_listed() {
+        let router = ToolRouter::new(ToolRouter::builtin_dispatchers());
+        let tools = router.list_tools().await.unwrap();
+        for name in [
+            "aegis.task.archive",
+            "aegis.task.unarchive",
+            "aegis.workflow.executions.archive",
+            "aegis.workflow.executions.unarchive",
+        ] {
+            assert!(tools.iter().any(|tool| tool.name == name), "{name}");
+            assert!(!ToolRouter::builtin_is_read_only(name), "{name}");
+        }
     }
 
     #[tokio::test]

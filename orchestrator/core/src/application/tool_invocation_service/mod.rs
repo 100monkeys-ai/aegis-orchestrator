@@ -47,6 +47,7 @@ mod provider_states;
 mod provider_turns;
 mod pull_requests;
 mod repository_args;
+mod run_archive;
 #[cfg(test)]
 mod run_input_tests;
 #[cfg(test)]
@@ -199,6 +200,8 @@ pub struct ToolInvocationService {
     /// The node's harness children, whose calls are held to their root run's
     /// limits; `None` on a node that runs none.
     harness_children: Option<Arc<dyn crate::domain::harness::HarnessRepository>>,
+    /// The archive of runs; `None` on a node without a database.
+    run_archive: Option<Arc<crate::application::run_archive_service::RunArchiveService>>,
     /// Reads a run's steps and their output for `aegis.workflow.status` and
     /// `aegis.workflow.logs` (zaru ITEM-2054).
     run_steps: Option<Arc<crate::application::run_steps::RunStepsReader>>,

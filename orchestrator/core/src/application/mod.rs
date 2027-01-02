@@ -115,6 +115,7 @@ pub mod register_workflow;
 pub mod registration_authority;
 pub mod repository_factory;
 pub mod run_access;
+pub mod run_archive_service;
 pub mod run_container_step;
 pub mod run_context;
 pub mod run_image_build;

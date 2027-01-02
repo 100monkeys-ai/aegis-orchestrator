@@ -843,6 +843,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 security_context_name
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
+              AND archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $3 OFFSET $4
             "#,
@@ -1341,7 +1342,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
-            WHERE tenant_id = $1
+            WHERE tenant_id = $1 AND archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $2 OFFSET $3
             "#,
@@ -1458,6 +1459,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         Ok(active)
     }
 
+    /// An archived run is in no list.
+    ///
     /// The columns a list shows: of the input where the run came from, and
     /// the beginning of its `intent` only where asked; of the blackboard and
     /// the outputs nothing.
@@ -1490,7 +1493,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 END AS intent_start,
                 {carbon_pipeline} AS carbon_pipeline
             FROM workflow_executions
-            WHERE {held}
+            WHERE {held} AND archived_at IS NULL
             ORDER BY started_at DESC, id DESC
             LIMIT $2 OFFSET $3
             "#
@@ -1572,6 +1575,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
+            WHERE archived_at IS NULL
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
             "#,

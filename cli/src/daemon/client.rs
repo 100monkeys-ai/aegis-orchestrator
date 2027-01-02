@@ -16,6 +16,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use aegis_orchestrator_core::domain::events::CorrelatedActivityEvent;
+use aegis_orchestrator_core::domain::run_archive::RunKind;
 use aegis_orchestrator_sdk::AgentManifest;
 
 #[derive(Deserialize)]
@@ -23,6 +24,27 @@ use aegis_orchestrator_sdk::AgentManifest;
 enum WorkflowListResponse {
     Wrapped { workflows: Vec<serde_json::Value> },
     Bare(Vec<serde_json::Value>),
+}
+
+/// One archived run, as `GET /v1/archived-runs` lists it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ArchivedRunInfo {
+    pub execution_id: Uuid,
+    pub target_id: Uuid,
+    pub status: String,
+    pub started_at: String,
+    pub started_by: Option<String>,
+    pub archived_at: String,
+    pub archived_by: Option<String>,
+}
+
+/// The sentence of an answer that is no success, or its whole text.
+async fn error_sentence(response: reqwest::Response) -> String {
+    let text = response.text().await.unwrap_or_default();
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|body| body["error"].as_str().map(str::to_string))
+        .unwrap_or(text)
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +254,66 @@ impl DaemonClient {
         }
 
         Ok(())
+    }
+
+    /// Archive a run that ended, or bring it back. `false`: it was so already.
+    pub async fn set_run_archived(&self, kind: RunKind, id: Uuid, archive: bool) -> Result<bool> {
+        let runs = match kind {
+            RunKind::Agent => "executions",
+            RunKind::Workflow => "workflows/executions",
+        };
+        let change = if archive { "archive" } else { "unarchive" };
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                format!("{}/v1/{runs}/{id}/{change}", self.base_url),
+            )
+            .send()
+            .await
+            .with_context(|| format!("Failed to {change} the run"))?;
+        if !response.status().is_success() {
+            anyhow::bail!("{}", error_sentence(response).await);
+        }
+        let body: Value = response
+            .json()
+            .await
+            .context("Failed to parse the archive's answer")?;
+        Ok(body["changed"].as_bool().unwrap_or(false))
+    }
+
+    /// The workspace's archived runs of `kind`, the last archived first.
+    pub async fn list_archived_runs(
+        &self,
+        kind: RunKind,
+        limit: usize,
+    ) -> Result<Vec<ArchivedRunInfo>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            runs: Vec<ArchivedRunInfo>,
+        }
+        let kind = match kind {
+            RunKind::Agent => "agent",
+            RunKind::Workflow => "workflow",
+        };
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                format!(
+                    "{}/v1/archived-runs?kind={kind}&limit={limit}",
+                    self.base_url
+                ),
+            )
+            .send()
+            .await
+            .context("Failed to list the archived runs")?;
+        if !response.status().is_success() {
+            anyhow::bail!("{}", error_sentence(response).await);
+        }
+        let answer: Answer = response
+            .json()
+            .await
+            .context("Failed to parse the list of archived runs")?;
+        Ok(answer.runs)
     }
 
     pub async fn list_executions(

@@ -655,6 +655,10 @@ impl ToolInputContract {
             "aegis.workflow.logs"
             | "aegis.workflow.status"
             | "aegis.workflow.executions.get"
+            | "aegis.workflow.executions.archive"
+            | "aegis.workflow.executions.unarchive"
+            | "aegis.task.archive"
+            | "aegis.task.unarchive"
             | "aegis.workflow.cancel"
             | "aegis.workflow.remove" => &["execution_id"],
             "aegis.workflow.signal" => &["execution_id", "response"],

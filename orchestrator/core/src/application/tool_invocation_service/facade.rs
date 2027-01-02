@@ -345,6 +345,7 @@ impl ToolInvocationService {
             workflow_execution_repo: None,
             run_steps: None,
             harness_children: None,
+            run_archive: None,
             start_workflow_execution_use_case: None,
             generated_manifests_root: None,
             node_config_path: None,
@@ -5375,6 +5376,36 @@ impl ToolInvocationService {
                             security_context,
                             caller_identity,
                             &scope,
+                        )
+                    })
+                    .await,
+                )
+            }
+            "aegis.task.archive"
+            | "aegis.task.unarchive"
+            | "aegis.workflow.executions.archive"
+            | "aegis.workflow.executions.unarchive" => Some(
+                apart(|| {
+                    self.invoke_run_archive_tool(
+                        tool_name,
+                        args,
+                        execution_id,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
+                .await,
+            ),
+            "aegis.task.list" | "aegis.workflow.executions.list"
+                if super::run_archive::asks_archived(args) =>
+            {
+                Some(
+                    apart(|| {
+                        self.invoke_archived_runs_tool(
+                            tool_name,
+                            args,
+                            caller_identity,
+                            tenant_scope,
                         )
                     })
                     .await,

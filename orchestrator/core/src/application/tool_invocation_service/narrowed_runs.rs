@@ -20,7 +20,7 @@ const MAX_LEVELS: usize = 32;
 
 /// The tools an agent of a narrowed run is refused. A signal or a cancel is
 /// among them because such an agent starts nothing it could signal or cancel.
-const REFUSED_TOOLS: [&str; 47] = [
+const REFUSED_TOOLS: [&str; 51] = [
     "aegis.agent.archive",
     "aegis.agent.create",
     "aegis.agent.demote",
@@ -54,12 +54,16 @@ const REFUSED_TOOLS: [&str; 47] = [
     "aegis.script.delete",
     "aegis.script.save",
     "aegis.script.update",
+    "aegis.task.archive",
     "aegis.task.cancel",
     "aegis.task.execute",
+    "aegis.task.unarchive",
     "aegis.workflow.archive",
     "aegis.workflow.cancel",
     "aegis.workflow.create",
     "aegis.workflow.demote",
+    "aegis.workflow.executions.archive",
+    "aegis.workflow.executions.unarchive",
     "aegis.workflow.generate",
     "aegis.workflow.promote",
     "aegis.workflow.run",

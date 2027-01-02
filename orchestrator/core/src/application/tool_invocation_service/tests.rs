@@ -7576,6 +7576,140 @@ async fn aegis_task_remove_tells_nobody_else_of_a_running_run() {
     }
 }
 
+/// One ended agent run of `starter`, and who archived it.
+struct OneEndedRun {
+    team: TenantId,
+    id: uuid::Uuid,
+    archived_by: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl crate::domain::run_archive::RunArchive for OneEndedRun {
+    async fn find(
+        &self,
+        tenant_id: &TenantId,
+        _: crate::domain::run_archive::RunKind,
+        id: uuid::Uuid,
+    ) -> Result<
+        Option<crate::domain::run_archive::RunRecord>,
+        crate::domain::repository::RepositoryError,
+    > {
+        let found = *tenant_id == self.team && id == self.id;
+        Ok(found.then(|| crate::domain::run_archive::RunRecord {
+            started_by: Some("starter".to_string()),
+        }))
+    }
+    async fn set(
+        &self,
+        change: &crate::domain::run_archive::ArchiveChange,
+    ) -> Result<
+        crate::domain::run_archive::SetArchived,
+        crate::domain::repository::RepositoryError,
+    > {
+        self.archived_by.lock().unwrap().push(change.by.clone());
+        Ok(crate::domain::run_archive::SetArchived::Done)
+    }
+    async fn list(
+        &self,
+        _: &TenantId,
+        _: crate::domain::run_archive::RunKind,
+        _: Option<&str>,
+        _: usize,
+        _: usize,
+    ) -> Result<
+        Vec<crate::domain::run_archive::ArchivedRun>,
+        crate::domain::repository::RepositoryError,
+    > {
+        Ok(vec![crate::domain::run_archive::ArchivedRun {
+            execution_id: self.id,
+            target_id: uuid::Uuid::nil(),
+            status: "completed".to_string(),
+            started_at: chrono::Utc::now(),
+            started_by: Some("starter".to_string()),
+            archived_at: chrono::Utc::now(),
+            archived_by: Some("starter".to_string()),
+        }])
+    }
+}
+
+struct NobodyManages;
+
+#[async_trait]
+impl crate::domain::workspace_secrets::TeamRoles for NobodyManages {
+    async fn is_owner_or_admin(&self, _: &TenantId, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// `aegis.task.archive` is for the person who started the run. Whoever else
+/// sees the run is told who may; a workload, which sees none, is told that
+/// there is no such run, and is listed none.
+#[tokio::test]
+async fn aegis_task_archive_is_the_starters_and_others_are_told_what_they_may_know() {
+    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
+    for (who, identity, scope, _) in removal_callers(&team) {
+        let runs = Arc::new(OneEndedRun {
+            team: team.clone(),
+            id: uuid::Uuid::new_v4(),
+            archived_by: std::sync::Mutex::default(),
+        });
+        let archive = crate::application::run_archive_service::RunArchiveService::new(
+            runs.clone(),
+            Arc::new(NobodyManages),
+        );
+        let below = make_execution_with_tenant(team.clone());
+        let service = build_task_service_with(Arc::new(TenantScopedTaskExecutionService::new(
+            team.clone(),
+            below,
+        )))
+        .with_run_archive(Arc::new(archive));
+
+        let mut args = serde_json::json!({ "execution_id": runs.id.to_string() });
+        let answer = service
+            .invoke_run_archive_tool(
+                "aegis.task.archive",
+                &mut args,
+                ExecutionId::new(),
+                identity.as_ref(),
+                &scope,
+            )
+            .await;
+        let archived_by = runs.archived_by.lock().unwrap().clone();
+        let refused = match who {
+            "the starter" => None,
+            "nobody" => Some("this call names none"),
+            "a workload" => Some("This workspace has no such run."),
+            _ => Some("Only the person who started the run"),
+        };
+        match refused {
+            None => {
+                assert!(answer.is_ok(), "{who}: {answer:?}");
+                assert_eq!(archived_by, ["starter"], "{who}");
+            }
+            Some(words) => {
+                let told = answer.expect_err(who).to_string();
+                assert!(told.contains(words), "{who}: {told}");
+                assert!(archived_by.is_empty(), "{who}");
+            }
+        }
+
+        let mut args = serde_json::json!({ "archived": true });
+        let listed = service
+            .invoke_archived_runs_tool("aegis.task.list", &mut args, identity.as_ref(), &scope)
+            .await
+            .expect("answered");
+        let ToolInvocationResult::Direct(listed) = listed else {
+            panic!("{who}: expected a direct answer, got {listed:?}");
+        };
+        let shown = if matches!(who, "nobody" | "a workload") {
+            0
+        } else {
+            1
+        };
+        assert_eq!(listed["count"], shown, "{who}: {listed}");
+    }
+}
+
 // =============================================================================
 // Regression coverage: list responses surface a derived `summary` from intent.
 // =============================================================================

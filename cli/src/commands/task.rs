@@ -9,6 +9,7 @@
 //! - **Layer:** Interface / Presentation Layer
 //! - **Purpose:** Implements internal responsibilities for task
 
+use aegis_orchestrator_core::domain::run_archive::RunKind;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use colored::Colorize;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::commands::archived_runs::{list_archived, set_archived};
 use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, structured_output_unsupported, OutputFormat};
 
@@ -111,6 +113,21 @@ pub enum TaskCommand {
         execution_id: Uuid,
     },
 
+    /// Archive an execution that ended: it leaves the lists and stays
+    /// readable by its id
+    Archive {
+        /// Execution ID
+        #[arg(value_name = "EXECUTION_ID")]
+        execution_id: Uuid,
+    },
+
+    /// Bring an archived execution back into the lists
+    Unarchive {
+        /// Execution ID
+        #[arg(value_name = "EXECUTION_ID")]
+        execution_id: Uuid,
+    },
+
     /// List recent executions
     List {
         /// Show only for specific agent
@@ -120,6 +137,10 @@ pub enum TaskCommand {
         /// Maximum number of results
         #[arg(short, long, default_value = "20")]
         limit: usize,
+
+        /// List the archived runs of the workspace instead
+        #[arg(long, conflicts_with = "agent_id")]
+        archived: bool,
     },
 }
 
@@ -209,9 +230,20 @@ async fn handle_command_daemon(
         TaskCommand::Remove { execution_id } => {
             remove_daemon(execution_id, client, output_format).await
         }
-        TaskCommand::List { agent_id, limit } => {
-            list_daemon(agent_id, limit, client, output_format).await
+        TaskCommand::Archive { execution_id } => {
+            set_archived(&client, RunKind::Agent, execution_id, true, output_format).await
         }
+        TaskCommand::Unarchive { execution_id } => {
+            set_archived(&client, RunKind::Agent, execution_id, false, output_format).await
+        }
+        TaskCommand::List {
+            limit,
+            archived: true,
+            ..
+        } => list_archived(&client, RunKind::Agent, limit, output_format).await,
+        TaskCommand::List {
+            agent_id, limit, ..
+        } => list_daemon(agent_id, limit, client, output_format).await,
     }
 }
 
@@ -541,6 +573,31 @@ async fn remove_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TaskTestCli {
+        #[command(subcommand)]
+        _command: TaskCommand,
+    }
+
+    #[test]
+    fn a_run_is_archived_brought_back_and_listed_among_the_archived() {
+        let id = "00000000-0000-0000-0000-000000000007";
+        for args in [
+            vec!["task", "archive", id],
+            vec!["task", "unarchive", id],
+            vec!["task", "list", "--archived"],
+        ] {
+            assert!(
+                TaskTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        // The archived runs are listed for the whole workspace.
+        let of_one = ["task", "list", "--archived", "--agent-id", id];
+        assert!(TaskTestCli::try_parse_from(of_one).is_err());
+    }
 
     #[tokio::test]
     async fn parse_input_supports_yaml_files() {

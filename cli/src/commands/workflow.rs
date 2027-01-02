@@ -20,6 +20,7 @@
 //! - **Layer:** Interface / Presentation Layer
 //! - **Purpose:** Implements internal responsibilities for workflow
 
+use aegis_orchestrator_core::domain::run_archive::RunKind;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use colored::Colorize;
@@ -28,6 +29,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::commands::archived_runs::{list_archived, set_archived};
 use crate::commands::builtins;
 use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, structured_output_unsupported, OutputFormat};
@@ -264,6 +266,25 @@ pub enum ExecutionsCommand {
         /// Show detailed information (current state, timestamps)
         #[arg(long, short = 'l')]
         long: bool,
+
+        /// List the archived runs of the workspace instead
+        #[arg(long, conflicts_with = "workflow")]
+        archived: bool,
+    },
+
+    /// Archive an execution that ended: it leaves the lists and stays
+    /// readable by its id
+    Archive {
+        /// Execution ID
+        #[arg(value_name = "EXECUTION_ID")]
+        execution_id: Uuid,
+    },
+
+    /// Bring an archived execution back into the lists
+    Unarchive {
+        /// Execution ID
+        #[arg(value_name = "EXECUTION_ID")]
+        execution_id: Uuid,
     },
 
     /// Get workflow execution details
@@ -411,10 +432,27 @@ async fn handle_executions_command(
     output_format: OutputFormat,
 ) -> Result<()> {
     match command {
+        ExecutionsCommand::Archive { execution_id } => {
+            let client = crate::auth::api_client(host, port).await?;
+            set_archived(&client, RunKind::Workflow, execution_id, true, output_format).await
+        }
+        ExecutionsCommand::Unarchive { execution_id } => {
+            let client = crate::auth::api_client(host, port).await?;
+            set_archived(&client, RunKind::Workflow, execution_id, false, output_format).await
+        }
+        ExecutionsCommand::List {
+            limit,
+            archived: true,
+            ..
+        } => {
+            let client = crate::auth::api_client(host, port).await?;
+            list_archived(&client, RunKind::Workflow, limit, output_format).await
+        }
         ExecutionsCommand::List {
             limit,
             workflow,
             long,
+            ..
         } => list_workflow_executions(limit, workflow, long, host, port, output_format).await,
         ExecutionsCommand::Get { execution_id } => {
             get_workflow_execution(execution_id, host, port, output_format).await
@@ -1497,6 +1535,31 @@ mod tests {
             WorkflowTestCli::try_parse_from(["workflow", "delete", "triage"]).is_err(),
             "workflow delete still parses"
         );
+    }
+
+    #[test]
+    fn a_run_is_archived_brought_back_and_listed_among_the_archived() {
+        let id = "00000000-0000-0000-0000-000000000007";
+        for args in [
+            vec!["workflow", "executions", "archive", id],
+            vec!["workflow", "executions", "unarchive", id],
+            vec!["workflow", "executions", "list", "--archived"],
+        ] {
+            assert!(
+                WorkflowTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        // The archived runs are listed for the whole workspace.
+        let of_one = [
+            "workflow",
+            "executions",
+            "list",
+            "--archived",
+            "--workflow",
+            "triage",
+        ];
+        assert!(WorkflowTestCli::try_parse_from(of_one).is_err());
     }
 
     #[test]

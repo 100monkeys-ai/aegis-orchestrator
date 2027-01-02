@@ -8,6 +8,7 @@
 //! - **Purpose:** Implements internal responsibilities for mod
 
 pub mod agent;
+mod archived_runs;
 pub mod auth;
 pub mod builtins;
 pub mod config;
