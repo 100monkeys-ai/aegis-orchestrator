@@ -4242,11 +4242,63 @@ impl NodeConfigManifest {
         Ok(())
     }
 
+    /// Filesystem locations [`Self::discover_config`] probes, in order, after
+    /// `--config` and `AEGIS_CONFIG_PATH`.
+    ///
+    /// 1. `./aegis-config.yaml` (working directory)
+    /// 2. `~/.aegis/aegis-config.yaml` (user home), when a home directory is known
+    /// 3. `/etc/aegis/aegis-config.yaml` (Unix) or `%ProgramData%\Aegis\aegis-config.yaml` (Windows)
+    pub fn discovery_search_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(3);
+        paths.push(PathBuf::from("./aegis-config.yaml"));
+        if let Some(home) = dirs::home_dir() {
+            paths.push(home.join(".aegis").join("aegis-config.yaml"));
+        }
+        paths.push(Self::system_discovery_path());
+        paths
+    }
+
+    /// Labels for [`Self::discovery_search_paths`], in the same order, as
+    /// `aegis config show --paths` prints them.
+    pub fn discovery_search_path_labels() -> Vec<String> {
+        Self::discovery_search_paths()
+            .into_iter()
+            .map(|path| {
+                if path.as_path() == Path::new("./aegis-config.yaml") {
+                    "./aegis-config.yaml".to_string()
+                } else if dirs::home_dir()
+                    .map(|home| path == home.join(".aegis").join("aegis-config.yaml"))
+                    .unwrap_or(false)
+                {
+                    "~/.aegis/aegis-config.yaml".to_string()
+                } else {
+                    path.display().to_string()
+                }
+            })
+            .collect()
+    }
+
+    fn system_discovery_path() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/")
+                .join("etc")
+                .join("aegis")
+                .join("aegis-config.yaml")
+        }
+        #[cfg(windows)]
+        {
+            std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Aegis")
+                .join("aegis-config.yaml")
+        }
+    }
+
     /// Discover configuration file using precedence order
     /// 1. AEGIS_CONFIG_PATH environment variable
-    /// 2. ./aegis-config.yaml (working directory)
-    /// 3. ~/.aegis/config.yaml (user home)
-    /// 4. /etc/aegis/config.yaml (system, Unix) or C:\ProgramData\Aegis\config.yaml (Windows)
+    /// 2. the paths [`Self::discovery_search_paths`] returns, in that order
     pub fn discover_config() -> Option<PathBuf> {
         // 1. Environment variable
         if let Ok(path) = std::env::var("AEGIS_CONFIG_PATH") {
@@ -4256,35 +4308,10 @@ impl NodeConfigManifest {
             }
         }
 
-        // 2. Working directory
-        let cwd = PathBuf::from("./aegis-config.yaml");
-        if cwd.exists() {
-            return Some(cwd);
-        }
-
-        // 3. User home (~/.aegis/aegis-config.yaml — matches what `aegis init` writes)
-        if let Some(home) = dirs::home_dir() {
-            let user_config = home.join(".aegis").join("aegis-config.yaml");
-            if user_config.exists() {
-                return Some(user_config);
+        for path in Self::discovery_search_paths() {
+            if path.exists() {
+                return Some(path);
             }
-        }
-
-        // 4. System config
-        #[cfg(unix)]
-        let system_config = PathBuf::from("/")
-            .join("etc")
-            .join("aegis")
-            .join("aegis-config.yaml");
-        #[cfg(windows)]
-        let system_config = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir())
-            .join("Aegis")
-            .join("aegis-config.yaml");
-
-        if system_config.exists() {
-            return Some(system_config);
         }
 
         None
@@ -5345,6 +5372,32 @@ mod tests {
             discovered.as_deref(),
             Some(config_file.as_path()),
             "discover_config() should find ~/.aegis/aegis-config.yaml (the file aegis init writes)",
+        );
+    }
+
+    #[test]
+    fn discovery_search_paths_name_aegis_config_yaml_in_probe_order() {
+        let paths = NodeConfigManifest::discovery_search_paths();
+        assert_eq!(
+            paths.first().map(|path| path.as_path()),
+            Some(Path::new("./aegis-config.yaml"))
+        );
+        for path in &paths {
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("aegis-config.yaml"),
+                "every discovery path must be the file aegis init writes: {path:?}"
+            );
+        }
+        assert_eq!(
+            NodeConfigManifest::discovery_search_path_labels().len(),
+            paths.len(),
+            "config show labels must cover every path discover_config probes"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            paths.last().map(|path| path.as_path()),
+            Some(Path::new("/etc/aegis/aegis-config.yaml"))
         );
     }
 

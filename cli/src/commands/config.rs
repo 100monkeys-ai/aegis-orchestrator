@@ -97,7 +97,7 @@ async fn show(
 
     if output_format.is_structured() {
         let discovery_paths = show_paths.then(|| {
-            vec![
+            let mut paths = vec![
                 config_override
                     .as_ref()
                     .map(|path| format!("--config: {}", path.display()))
@@ -106,10 +106,9 @@ async fn show(
                     "AEGIS_CONFIG_PATH: {}",
                     std::env::var("AEGIS_CONFIG_PATH").unwrap_or_else(|_| "(not set)".to_string())
                 ),
-                "./aegis-config.yaml".to_string(),
-                "~/.aegis/config.yaml".to_string(),
-                "/etc/aegis/config.yaml".to_string(),
-            ]
+            ];
+            paths.extend(listed_filesystem_discovery_paths());
+            paths
         });
 
         return render_serialized(
@@ -134,9 +133,9 @@ async fn show(
                 .unwrap_or_else(|_| "(not set)".to_string())
                 .dimmed()
         );
-        println!("  3. ./aegis-config.yaml");
-        println!("  4. ~/.aegis/config.yaml");
-        println!("  5. /etc/aegis/config.yaml");
+        for (index, path) in listed_filesystem_discovery_paths().iter().enumerate() {
+            println!("  {}. {path}", index + 3);
+        }
         println!();
     }
 
@@ -380,9 +379,63 @@ async fn generate(output: PathBuf, with_examples: bool, output_format: OutputFor
     Ok(())
 }
 
+/// Filesystem locations `aegis config show --paths` lists, in the order it prints them.
+fn listed_filesystem_discovery_paths() -> Vec<String> {
+    NodeConfigManifest::discovery_search_path_labels()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::listed_filesystem_discovery_paths;
     use aegis_orchestrator_core::domain::node_config::NodeConfigManifest;
+
+    /// The filesystem paths `discover_config` probes, labelled as `config show` prints them.
+    /// Built here from the same locations discovery opens, not from the show helper,
+    /// so a drift between the two lists fails this test.
+    fn paths_discover_config_probes() -> Vec<String> {
+        let mut paths = vec!["./aegis-config.yaml".to_string()];
+        if dirs_next::home_dir().is_some() {
+            paths.push("~/.aegis/aegis-config.yaml".to_string());
+        }
+        #[cfg(unix)]
+        paths.push("/etc/aegis/aegis-config.yaml".to_string());
+        #[cfg(windows)]
+        {
+            let system = std::env::var_os("ProgramData")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Aegis")
+                .join("aegis-config.yaml");
+            paths.push(system.display().to_string());
+        }
+        paths
+    }
+
+    /// The shared probe list and the labels `config show` prints name the same files.
+    #[test]
+    fn discovery_search_paths_match_the_labels_config_show_prints() {
+        let probed = NodeConfigManifest::discovery_search_paths();
+        let labels = listed_filesystem_discovery_paths();
+        assert_eq!(probed.len(), labels.len());
+        assert_eq!(labels, paths_discover_config_probes());
+        for path in &probed {
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("aegis-config.yaml")
+            );
+        }
+    }
+
+    /// A person who follows `aegis config show --paths` must be told the
+    /// files discovery actually opens, in the same order.
+    #[test]
+    fn config_show_paths_equal_discover_config_probes_in_order() {
+        assert_eq!(
+            listed_filesystem_discovery_paths(),
+            paths_discover_config_probes(),
+            "config show must list the paths discover_config probes, in order"
+        );
+    }
 
     /// The configuration `aegis config generate` writes bounds every model
     /// call: each chat model entry of both templates carries a positive
