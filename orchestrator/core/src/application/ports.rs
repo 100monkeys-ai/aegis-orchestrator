@@ -384,13 +384,15 @@ pub trait WorkflowExecutionControlPort: Send + Sync {
 /// from whatever storage backend is in use. The `tenant_id` argument is
 /// authoritative — adapters MUST scope the underlying query to it (ADR-097)
 /// so that callers cannot read another tenant's agent activity by guessing
-/// an agent UUID.
+/// an agent UUID. The snapshot holds the runs `shown` names and no others;
+/// `limit` and `offset` count those.
 #[async_trait]
 pub trait AgentActivityPort: Send + Sync {
     async fn agent_logs_snapshot(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
         agent_id: uuid::Uuid,
+        shown: &crate::application::run_access::RunsShown,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>;

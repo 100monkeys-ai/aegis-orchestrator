@@ -1,6 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
+use crate::application::run_access::RunsShown;
 use crate::domain::agent::AgentId;
 use crate::domain::events::{
     AgentLifecycleEvent, CorrelatedActivityEvent, ExecutionEvent, StorageEvent, ValidationEvent,
@@ -84,6 +85,7 @@ impl CorrelatedActivityStreamService {
 
     /// Follow an agent's activity for `tenant_id`: its history, then every
     /// live event that belongs on the stream (see `event_belongs_to_agent`).
+    /// Of the agent's runs it carries those `shown` names.
     ///
     /// `verbose` adds nothing to the live part: the events it once added were
     /// those that carry neither an agent nor an execution, which cannot be
@@ -92,42 +94,42 @@ impl CorrelatedActivityStreamService {
         &self,
         agent_id: AgentId,
         tenant_id: &TenantId,
+        shown: &RunsShown,
         verbose: bool,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<CorrelatedActivityEvent>> + Send>>> {
-        let history = self.agent_history(agent_id, tenant_id, verbose).await?;
+        let history = self
+            .agent_history(agent_id, tenant_id, shown, verbose)
+            .await?;
         let repository = Arc::clone(&self.execution_repository);
         let cache = Arc::new(RwLock::new(HashMap::<ExecutionId, bool>::new()));
-        let tenant = tenant_id.clone();
+        let whose = Whose {
+            agent_id,
+            tenant_id: tenant_id.clone(),
+            shown: shown.clone(),
+        };
         // ADR-152 D3: an agent's executions run on any node.
         let receiver = self.event_bus.subscribe_cluster_wide();
 
         let live = futures::stream::unfold(
-            (receiver, repository, cache, tenant),
-            move |(mut receiver, repository, cache, tenant)| async move {
+            (receiver, repository, cache, whose),
+            move |(mut receiver, repository, cache, whose)| async move {
                 loop {
                     match receiver.recv().await {
                         Ok(event) => {
-                            match event_belongs_to_agent(
-                                &event,
-                                agent_id,
-                                &tenant,
-                                &repository,
-                                &cache,
-                            )
-                            .await
+                            match event_belongs_to_agent(&event, &whose, &repository, &cache).await
                             {
                                 Ok(true) => {
                                     let normalized = normalize_domain_event(&event, Some(agent_id));
                                     return Some((
                                         Ok(normalized),
-                                        (receiver, repository, cache, tenant),
+                                        (receiver, repository, cache, whose),
                                     ));
                                 }
                                 Ok(false) => continue,
                                 Err(error) => {
                                     return Some((
                                         Err(error),
-                                        (receiver, repository, cache, tenant),
+                                        (receiver, repository, cache, whose),
                                     ));
                                 }
                             }
@@ -136,7 +138,7 @@ impl CorrelatedActivityStreamService {
                         Err(error) => {
                             return Some((
                                 Err(anyhow!("Event bus error: {error}")),
-                                (receiver, repository, cache, tenant),
+                                (receiver, repository, cache, whose),
                             ));
                         }
                     }
@@ -164,15 +166,20 @@ impl CorrelatedActivityStreamService {
         .await
     }
 
+    /// The activity of the agent's 50 newest runs in `tenant_id` among those
+    /// `shown` names.
     pub async fn agent_history(
         &self,
         agent_id: AgentId,
         tenant_id: &TenantId,
+        shown: &RunsShown,
         _verbose: bool,
     ) -> Result<Vec<CorrelatedActivityEvent>> {
+        let Some(of) = shown.of_agent(tenant_id, agent_id) else {
+            return Ok(Vec::new());
+        };
         // The history of a run is read from the run held whole, so the runs
         // are read one at a time.
-        let of = crate::domain::repository::ExecutionsOf::Agent(tenant_id.clone(), agent_id);
         let listed = self
             .execution_repository
             .list_rows(&of, false, 50, 0)
@@ -206,15 +213,6 @@ impl CorrelatedActivityStreamService {
     }
 }
 
-/// Does `event` belong on `agent_id`'s stream for `tenant_id`?
-///
-/// Only when it can be tied to both: it names an execution of `tenant_id`
-/// run by `agent_id` (and, if it names an agent too, that agent), or it is a
-/// lifecycle event of `agent_id` whose every tenant is `tenant_id`. An event
-/// that names an execution not found for the tenant, or that names neither
-/// an execution nor an agent, does not. The outcome for an execution is
-/// cached once the execution is found under any tenant; one not stored yet
-/// is looked up again next time.
 /// Reads an execution's stored history: the record and its `execution_events`.
 struct HistoryReader {
     executions: Arc<dyn ExecutionRepository>,
@@ -358,13 +356,30 @@ impl Follow {
     }
 }
 
+/// Whose activity an agent's stream carries: the agent's in the tenant, and
+/// of its runs there those `shown` names.
+struct Whose {
+    agent_id: AgentId,
+    tenant_id: TenantId,
+    shown: RunsShown,
+}
+
+/// Does `event` belong on the stream of `whose` agent, tenant and runs?
+///
+/// Only when it can be tied to them: it names an execution of the tenant run
+/// by the agent (and, if it names an agent too, that agent) that is among
+/// the runs shown, or it is a lifecycle event of the agent whose every tenant
+/// is that tenant. An event that names an execution not found for the tenant,
+/// or that names neither an execution nor an agent, does not. The outcome for
+/// an execution is cached once the execution is found under any tenant; one
+/// not stored yet is looked up again next time.
 async fn event_belongs_to_agent(
     event: &DomainEvent,
-    agent_id: AgentId,
-    tenant_id: &TenantId,
+    whose: &Whose,
     repository: &Arc<dyn ExecutionRepository>,
     cache: &Arc<RwLock<HashMap<ExecutionId, bool>>>,
 ) -> Result<bool> {
+    let (agent_id, tenant_id) = (whose.agent_id, &whose.tenant_id);
     let Some(execution_id) = event.execution_id() else {
         return Ok(match event {
             DomainEvent::AgentLifecycle(lifecycle) => {
@@ -385,7 +400,7 @@ async fn event_belongs_to_agent(
             .await?
         {
             Some(execution) => {
-                let belongs = execution.agent_id == agent_id;
+                let belongs = execution.agent_id == agent_id && whose.shown.holds(&execution);
                 cache.write().await.insert(execution_id, belongs);
                 belongs
             }
@@ -1407,7 +1422,7 @@ mod tests {
             Some(Arc::new(StoredRowsRepository::default())),
         );
         let mut stream = service
-            .stream_agent_activity(agent_a, &tenant_a, true)
+            .stream_agent_activity(agent_a, &tenant_a, &RunsShown::Every, true)
             .await
             .unwrap();
 
@@ -1553,7 +1568,7 @@ mod tests {
             Some(Arc::new(StoredRowsRepository::default())),
         );
         let mut stream = service
-            .stream_agent_activity(agent_id, &TenantId::system(), false)
+            .stream_agent_activity(agent_id, &TenantId::system(), &RunsShown::Every, false)
             .await
             .unwrap();
 
@@ -1898,7 +1913,7 @@ mod tests {
             ),
             (
                 service
-                    .agent_history(agent_id, &TenantId::system(), false)
+                    .agent_history(agent_id, &TenantId::system(), &RunsShown::Every, false)
                     .await
                     .unwrap(),
                 "agent",

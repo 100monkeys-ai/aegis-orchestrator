@@ -1606,6 +1606,7 @@ impl ToolInvocationService {
         // The envelope this call arrived in: its session's id and digest,
         // which a run it starts keeps (AEGIS ADR-167 D1; ADR-164 W6).
         let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
+            .with_recorded_kind(session.caller_identity_kind.clone())
             .with_workload(workload)
             .with_key_scopes(key_scopes)
             .with_seal_attestation(
@@ -2333,6 +2334,7 @@ impl ToolInvocationService {
                 tenant_id: tenant_id.clone(),
             });
         let tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
+            .with_recorded_kind(execution.initiating_user_kind.clone())
             .with_workload(execution.workload_initiator.clone())
             .with_key_scopes(key_scopes);
 
@@ -5410,9 +5412,10 @@ impl ToolInvocationService {
             "aegis.agent.list" => {
                 Some(apart(|| self.invoke_aegis_agent_list_tool(args, tenant_scope)).await)
             }
-            "aegis.agent.logs" => {
-                Some(apart(|| self.invoke_aegis_agent_logs_tool(args, tenant_scope)).await)
-            }
+            "aegis.agent.logs" => Some(
+                apart(|| self.invoke_aegis_agent_logs_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
             "aegis.workflow.archive" | "aegis.workflow.unarchive" => Some(
                 apart(|| self.invoke_aegis_workflow_archive_tool(tool_name, args, tenant_scope))
                     .await,

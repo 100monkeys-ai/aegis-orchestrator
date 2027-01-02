@@ -7065,7 +7065,7 @@ async fn aegis_agent_logs_rejects_cross_tenant_args() {
     });
 
     let err = service
-        .invoke_aegis_agent_logs_tool(&mut args, &scope)
+        .invoke_aegis_agent_logs_tool(&mut args, None, &scope)
         .await
         .expect_err("cross-tenant request must be rejected");
 

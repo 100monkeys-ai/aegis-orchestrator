@@ -140,25 +140,15 @@ impl RunRoutes {
         .await
     }
 
-    /// Refuses `person` unless they are a member of the team `tenant` is,
-    /// asked of the stores now ([`is_member_now`]). When that cannot be read,
-    /// the refusal says so.
+    /// [`refuse_non_member`], asked of these routes' stores.
     async fn refuse_non_member(&self, person: &str, tenant: &TenantId) -> Result<(), Refusal> {
-        let member = is_member_now(
+        refuse_non_member(
             self.teams.as_deref(),
             self.memberships.as_deref(),
             person,
             tenant,
         )
-        .await;
-        match member {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(not_a_member()),
-            Err(error) => {
-                tracing::error!(%error, %tenant, "a team membership could not be read");
-                Err(membership_not_read())
-            }
-        }
+        .await
     }
 
     /// Refuses a person whose own tenant is the team `tenant` unless they are
@@ -258,6 +248,25 @@ impl RunRoutes {
         } else {
             let unknown = format!("no file {path} in volume {}", volume_id.0);
             Err(execution_file_error(FileOperationsError::NotFound(unknown)))
+        }
+    }
+}
+
+/// Refuses `person` unless they are a member of the team `tenant` is, asked
+/// of the stores now ([`is_member_now`]). When that cannot be read, the
+/// refusal says so.
+pub(crate) async fn refuse_non_member(
+    teams: Option<&dyn TeamRepository>,
+    memberships: Option<&dyn MembershipRepository>,
+    person: &str,
+    tenant: &TenantId,
+) -> Result<(), Refusal> {
+    match is_member_now(teams, memberships, person, tenant).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(not_a_member()),
+        Err(error) => {
+            tracing::error!(%error, %tenant, "a team membership could not be read");
+            Err(membership_not_read())
         }
     }
 }

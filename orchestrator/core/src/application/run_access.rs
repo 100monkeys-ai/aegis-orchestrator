@@ -12,10 +12,16 @@
 //!
 //! The files follow AEGIS ADR-087, Update of 2026-12-25. A caller nobody can
 //! name ([`Asker::Unknown`]) is allowed none of them.
+//!
+//! What a list of an agent's runs holds for somebody is [`RunsShown`].
+
+use uuid::Uuid;
 
 use crate::application::registration_authority::holds_registration_authority;
-use crate::domain::iam::{IdentityKind, UserIdentity};
-use crate::domain::repository::RepositoryError;
+use crate::domain::agent::AgentId;
+use crate::domain::execution::Execution;
+use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity};
+use crate::domain::repository::{ExecutionsOf, RepositoryError};
 use crate::domain::team::{MembershipRepository, TeamRepository};
 use crate::domain::tenant::TenantId;
 
@@ -90,6 +96,99 @@ pub fn sees_run(asker: Asker<'_>, tenant: &TenantId, started_by: Option<&str>) -
         Asker::Person(person) => tenant.is_team() || started_by == Some(person),
         Asker::OwnWorkspace | Asker::TrustedService => true,
         Asker::Unknown => false,
+    }
+}
+
+/// Whose runs of an agent somebody is shown in a tenant. A store reads a list
+/// by it ([`Self::of_agent`]), so a run they are not shown takes no place on
+/// a page of theirs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunsShown {
+    /// Everybody's.
+    Every,
+    /// Those this person started.
+    StartedBy(String),
+    /// Those started for the workload of this binding.
+    OfWorkload(Uuid),
+    NoRun,
+}
+
+impl RunsShown {
+    /// What `identity` is shown in `tenant`, as [`sees_run`] says it. A
+    /// workload is no member of a team: it is shown the runs started for its
+    /// own binding.
+    pub fn for_caller(identity: Option<&UserIdentity>, tenant: &TenantId) -> Self {
+        if let Some(IdentityKind::Workload { binding, .. }) =
+            identity.map(|identity| &identity.identity_kind)
+        {
+            return Self::OfWorkload(*binding);
+        }
+        match who_asks(identity, tenant) {
+            Asker::Person(person) if !tenant.is_team() => Self::StartedBy(person.to_string()),
+            Asker::Person(_) | Asker::OwnWorkspace | Asker::TrustedService => Self::Every,
+            Asker::Unknown => Self::NoRun,
+        }
+    }
+
+    /// What the caller of a tool is shown in `tenant`. The dispatch rebuilds
+    /// a service account as a consumer, so the kind its session or its run
+    /// recorded decides for it.
+    ///
+    /// A run that no person started calls with no `caller`. It is shown every
+    /// run where whoever reads what it says is shown them too: in a team, in
+    /// a person's own workspace and in the system tenant.
+    pub fn for_dispatch(
+        scope: &TenantScope,
+        caller: Option<&UserIdentity>,
+        tenant: &TenantId,
+    ) -> Self {
+        if let Some((binding, _)) = scope.workload_binding() {
+            return Self::OfWorkload(binding);
+        }
+        let is_service = |kind: &IdentityKind| matches!(kind, IdentityKind::ServiceAccount { .. });
+        if scope.is_operator()
+            || is_service(&scope.identity_kind)
+            || scope.recorded_kind.as_ref().is_some_and(is_service)
+        {
+            return Self::Every;
+        }
+        let one_audience =
+            tenant.is_team() || tenant.is_system() || tenant.consumer_user_sub().is_some();
+        if caller.is_none() && one_audience {
+            return Self::Every;
+        }
+        Self::for_caller(caller, tenant)
+    }
+
+    /// The list of `agent`'s runs in `tenant` that holds these; `None` when
+    /// it is empty whatever the store holds.
+    pub fn of_agent(&self, tenant: &TenantId, agent: AgentId) -> Option<ExecutionsOf> {
+        let tenant = tenant.clone();
+        match self {
+            Self::Every => Some(ExecutionsOf::Agent(tenant, agent)),
+            Self::StartedBy(person) => Some(ExecutionsOf::StartedBy {
+                tenant,
+                person: person.clone(),
+                agent: Some(agent),
+                workflows: Vec::new(),
+            }),
+            Self::OfWorkload(binding) => Some(ExecutionsOf::OfWorkload {
+                tenant,
+                binding: *binding,
+                agent,
+            }),
+            Self::NoRun => None,
+        }
+    }
+
+    /// Whether `run`, one of the tenant asked about, is among these.
+    pub fn holds(&self, run: &Execution) -> bool {
+        match self {
+            Self::Every => true,
+            Self::StartedBy(person) => run.initiating_user_sub.as_ref() == Some(person),
+            Self::OfWorkload(binding) => run.workload_binding() == Some(*binding),
+            Self::NoRun => false,
+        }
     }
 }
 
@@ -331,6 +430,83 @@ mod tests {
                 assert_eq!(answers, NOTHING, "{tenant}, started by {started_by:?}");
                 assert!(!sees_run(Asker::Unknown, tenant, started_by), "{tenant}");
             }
+        }
+    }
+
+    /// Of an agent's runs, those a list holds for somebody are those that
+    /// [`RunsShown::holds`] says they are shown: each person's, each
+    /// binding's, everybody's or none.
+    #[tokio::test]
+    async fn a_list_holds_the_runs_its_reader_is_shown() {
+        use crate::domain::execution::ExecutionInput;
+        use crate::domain::repository::ExecutionRepository;
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::repositories::InMemoryExecutionRepository;
+
+        let (tenant, agent) = (company(), AgentId::new());
+        let (binding, another, issuer) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let initiator = |id| WorkloadInitiator {
+            binding: MachineTokenBinding { id, revision: 1 },
+            issuer,
+            src: serde_json::json!({}),
+        };
+        let by_its_kind = IdentityKind::Workload {
+            tenant_id: tenant.clone(),
+            binding,
+            issuer,
+        };
+        let repo = InMemoryExecutionRepository::new();
+        let mut runs = Vec::new();
+        for (at, (agent, started_by, workload, kind)) in [
+            (agent, Some(STARTER), None, None),
+            (agent, Some("colleague"), None, None),
+            (agent, None, None, None),
+            (agent, Some("wi"), Some(initiator(binding)), None),
+            (agent, Some("wi"), Some(initiator(another)), None),
+            (agent, Some("wi"), None, Some(by_its_kind)),
+            (AgentId::new(), Some(STARTER), None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = ExecutionInput {
+                intent: None,
+                input: serde_json::json!({}),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            };
+            let mut run = Execution::new(agent, input, 1, "zaru-free".to_string());
+            run.started_at -= chrono::Duration::minutes(at as i64);
+            run.initiating_user_sub = started_by.map(str::to_string);
+            run.workload_initiator = workload;
+            run.initiating_user_kind = kind;
+            repo.save_for_tenant(&tenant, &run).await.expect("saved");
+            runs.push(run);
+        }
+        for (shown, expected) in [
+            (RunsShown::Every, vec![0, 1, 2, 3, 4, 5]),
+            (RunsShown::StartedBy(STARTER.to_string()), vec![0]),
+            (RunsShown::OfWorkload(binding), vec![3, 5]),
+            (RunsShown::NoRun, vec![]),
+        ] {
+            let expected: Vec<_> = expected.into_iter().map(|at: usize| runs[at].id).collect();
+            let held: Vec<_> = runs
+                .iter()
+                .filter(|run| run.agent_id == agent && shown.holds(run))
+                .map(|run| run.id)
+                .collect();
+            assert_eq!(held, expected, "{shown:?}");
+            let mut listed = Vec::new();
+            if let Some(of) = shown.of_agent(&tenant, agent) {
+                for offset in 0..runs.len() {
+                    let page = repo.list_rows(&of, false, 1, offset).await.expect("a page");
+                    listed.extend(page.iter().map(|row| row.id));
+                }
+            }
+            assert_eq!(listed, expected, "{shown:?}, listed");
         }
     }
 

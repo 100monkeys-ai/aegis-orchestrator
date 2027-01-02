@@ -1410,6 +1410,18 @@ impl Execution {
         )
     }
 
+    /// The workload identity binding the execution was started for: its
+    /// workload's or, where the record names none, its caller's kind's.
+    pub fn workload_binding(&self) -> Option<uuid::Uuid> {
+        if let Some(workload) = &self.workload_initiator {
+            return Some(workload.binding.id);
+        }
+        match &self.initiating_user_kind {
+            Some(crate::domain::iam::IdentityKind::Workload { binding, .. }) => Some(*binding),
+            _ => None,
+        }
+    }
+
     /// Check if this execution can spawn a child agent (for recursive calls)
     pub fn can_spawn_child(&self) -> bool {
         self.hierarchy.can_spawn_child()

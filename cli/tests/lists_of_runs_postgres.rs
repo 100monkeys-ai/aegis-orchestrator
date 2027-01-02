@@ -20,6 +20,7 @@ use aegis_orchestrator_core::domain::agent::AgentId;
 use aegis_orchestrator_core::domain::execution::{
     Execution, ExecutionId, ExecutionInput, ExecutionStatus,
 };
+use aegis_orchestrator_core::domain::iam::IdentityKind;
 use aegis_orchestrator_core::domain::repository::{
     ExecutionRepository, ExecutionsOf, WorkflowExecutionRepository, WorkflowRepository,
     WorkflowRunsOf, LISTED_INTENT_CHARS,
@@ -27,6 +28,9 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     Blackboard, StateName, WorkflowExecution, WorkflowId,
+};
+use aegis_orchestrator_core::domain::workload_identity_exchange::{
+    machine_subject, MachineTokenBinding, WorkloadInitiator,
 };
 use aegis_orchestrator_core::infrastructure::repositories::postgres_execution::PostgresExecutionRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
@@ -330,6 +334,64 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     assert_eq!(whole.iter().map(|e| e.id).collect::<Vec<_>>(), listed);
     let elsewheres = ExecutionsOf::Workflows(elsewhere.clone(), vec![workflow]);
     assert!(each_page_of_executions(&repo, &elsewheres).await.is_empty());
+
+    db.drop().await;
+}
+
+/// The pages of a workload's executions of an agent hold those started for
+/// its binding, whether the record names the workload or its caller's kind
+/// does alone, and none of another binding of the same issuer.
+#[tokio::test]
+async fn the_pages_of_a_workloads_executions_hold_its_own_bindings() {
+    let Some(db) = Db::new().await else { return };
+    let repo = PostgresExecutionRepository::new(db.pool.clone());
+    let shared = insert_tenant(&db.pool, "listed-shared").await;
+    let agent = insert_agent(&db.pool, &shared).await;
+    let other_agent = insert_agent(&db.pool, &shared).await;
+    let issuer = Uuid::new_v4();
+    let (mine, anothers) = (Uuid::new_v4(), Uuid::new_v4());
+    let initiator = |binding: Uuid| WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: binding,
+            revision: 1,
+        },
+        issuer,
+        src: serde_json::json!({}),
+    };
+    let kind = |binding: Uuid| IdentityKind::Workload {
+        tenant_id: shared.clone(),
+        binding,
+        issuer,
+    };
+
+    let mut ids = Vec::new();
+    for (at, (agent, workload, recorded)) in [
+        (agent, Some(initiator(mine)), None),
+        (agent, Some(initiator(anothers)), None),
+        (agent, None, None),
+        (agent, None, Some(kind(mine))),
+        (other_agent, Some(initiator(mine)), None),
+        (agent, None, Some(kind(anothers))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut run = execution(&shared, agent, 20 - at as i64, "work");
+        run.initiating_user_sub = Some(machine_subject(&shared, issuer));
+        run.workload_initiator = workload;
+        run.initiating_user_kind = recorded;
+        repo.save_for_tenant(&shared, &run).await.unwrap();
+        ids.push(run.id);
+    }
+    let of_mine = ExecutionsOf::OfWorkload {
+        tenant: shared.clone(),
+        binding: mine,
+        agent,
+    };
+    assert_eq!(
+        each_page_of_executions(&repo, &of_mine).await,
+        [ids[0], ids[3]]
+    );
 
     db.drop().await;
 }

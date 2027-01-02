@@ -512,6 +512,13 @@ pub enum ExecutionsOf {
         agent: Option<AgentId>,
         workflows: Vec<WorkflowId>,
     },
+    /// Those of `agent` in one tenant that were started for the workload of
+    /// `binding` ([`Execution::workload_binding`]).
+    OfWorkload {
+        tenant: TenantId,
+        binding: uuid::Uuid,
+        agent: AgentId,
+    },
     /// Those that are pending or running: of `tenant`, or of every tenant
     /// when it is none, which only an operator may ask; those `person`
     /// started alone when one is given, and of `agent` alone when one is.
@@ -763,6 +770,38 @@ pub trait ExecutionRepository: Send + Sync {
         ))
     }
 
+    /// The executions [`ExecutionsOf::OfWorkload`] names, newest first: the
+    /// `limit` after the first `offset`. It pages every execution of the
+    /// agent; the Postgres repository answers its rows ([`Self::list_rows`])
+    /// without it.
+    async fn list_of_workload(
+        &self,
+        tenant_id: &TenantId,
+        binding: uuid::Uuid,
+        agent_id: AgentId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        const PAGE: usize = 500;
+        let mut found = Vec::new();
+        let mut from = 0;
+        loop {
+            let page = self
+                .find_by_agent_for_tenant(tenant_id, agent_id, PAGE, from)
+                .await?;
+            let read = page.len();
+            found.extend(
+                page.into_iter()
+                    .filter(|execution| execution.workload_binding() == Some(binding)),
+            );
+            if read < PAGE || found.len() >= offset.saturating_add(limit) {
+                break;
+            }
+            from += read;
+        }
+        Ok(found.into_iter().skip(offset).take(limit).collect())
+    }
+
     /// The executions that are pending or running, newest first, as
     /// [`ExecutionsOf::Active`] names them: the `limit` after the first
     /// `offset`. It pages every execution; the Postgres repository answers
@@ -857,6 +896,14 @@ pub trait ExecutionRepository: Send + Sync {
                 workflows,
             } => {
                 self.find_started_by_for_tenant(tenant, person, *agent, workflows, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::OfWorkload {
+                tenant,
+                binding,
+                agent,
+            } => {
+                self.list_of_workload(tenant, *binding, *agent, limit, offset)
                     .await?
             }
             ExecutionsOf::Active {

@@ -540,13 +540,14 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
         &self,
         tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
         agent_id: uuid::Uuid,
+        shown: &aegis_orchestrator_core::application::run_access::RunsShown,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-        let of = aegis_orchestrator_core::domain::repository::ExecutionsOf::Agent(
-            tenant_id.clone(),
-            aegis_orchestrator_core::domain::agent::AgentId(agent_id),
-        );
+        let agent_id = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
+        let Some(of) = shown.of_agent(tenant_id, agent_id) else {
+            return Ok(Vec::new());
+        };
         let executions = self
             .execution_repo
             .list_rows(&of, false, limit, offset)
@@ -1188,6 +1189,64 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .is_some());
+        }
+    }
+
+    /// The snapshot of an agent's runs holds those its reader is shown,
+    /// counted before the limit and the offset.
+    #[tokio::test]
+    async fn an_agents_snapshot_holds_the_runs_its_reader_is_shown() {
+        use aegis_orchestrator_core::application::ports::AgentActivityPort;
+        use aegis_orchestrator_core::application::run_access::RunsShown;
+        use aegis_orchestrator_core::domain::agent::AgentId;
+        use aegis_orchestrator_core::domain::execution::{Execution, ExecutionInput};
+        use aegis_orchestrator_core::domain::repository::ExecutionRepository;
+        use aegis_orchestrator_core::infrastructure::repositories::InMemoryExecutionRepository;
+
+        let company = TenantId::from_realm_slug("acme").unwrap();
+        let agent = AgentId::new();
+        let repo = Arc::new(InMemoryExecutionRepository::new());
+        let mut own = Vec::new();
+        // The reader's two runs are older than the colleague's fifty.
+        for minute in 0..52 {
+            let input = ExecutionInput {
+                intent: Some("work".to_string()),
+                input: serde_json::json!({}),
+                workspace_volume_id: None,
+                workspace_volume_mount_path: None,
+                workspace_remote_path: None,
+                workflow_execution_id: None,
+                attachments: Vec::new(),
+            };
+            let mut run = Execution::new(agent, input, 1, "zaru-free".to_string());
+            let starter = if minute < 2 { "me" } else { "colleague" };
+            run.initiating_user_sub = Some(starter.to_string());
+            run.started_at = chrono::DateTime::from_timestamp(1_760_000_000 + 60 * minute, 0)
+                .expect("an instant");
+            repo.save_for_tenant(&company, &run).await.unwrap();
+            if minute < 2 {
+                own.insert(0, run.id.0.to_string());
+            }
+        }
+        let activity = DaemonAgentActivity {
+            execution_repo: repo,
+        };
+        let started_by = |person: &str| RunsShown::StartedBy(person.to_string());
+        for (shown, limit, offset, expected) in [
+            (started_by("me"), 50, 0, own.clone()),
+            (started_by("me"), 1, 1, own[1..].to_vec()),
+            (started_by("somebody-else"), 50, 0, Vec::new()),
+            (RunsShown::Every, 2, 50, own.clone()),
+            (RunsShown::NoRun, 50, 0, Vec::new()),
+        ] {
+            let listed: Vec<String> = activity
+                .agent_logs_snapshot(&company, agent.0, &shown, limit, offset)
+                .await
+                .expect("the snapshot")
+                .iter()
+                .map(|run| run["execution_id"].as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(listed, expected, "{shown:?}, {limit} after {offset}");
         }
     }
 

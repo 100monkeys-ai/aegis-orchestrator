@@ -59,6 +59,12 @@ pub struct TenantScope {
     /// answered with a yes. `false` for every call the approval gate let
     /// through without asking, and for one of a tool that has no gate.
     pub card_answered: bool,
+    /// The kind of caller the dispatch's session or run recorded. A service
+    /// account and a company's member are rebuilt as consumers in
+    /// `identity_kind`; this tells them apart. It decides only which runs of
+    /// an agent a call is shown, and no permission. `None` where nothing was
+    /// recorded, as for a workflow's agent state.
+    pub recorded_kind: Option<IdentityKind>,
 }
 
 /// What an active operator escalation adds to a dispatch (AEGIS ADR-129
@@ -82,7 +88,14 @@ impl TenantScope {
             key_scopes: None,
             own_sign_in_at_route: false,
             card_answered: false,
+            recorded_kind: None,
         }
+    }
+
+    /// The same scope, with the kind of caller its session or run recorded.
+    pub fn with_recorded_kind(mut self, recorded_kind: Option<IdentityKind>) -> Self {
+        self.recorded_kind = recorded_kind;
+        self
     }
 
     /// The same scope, held to an API key's scopes (aa ITEM-417).

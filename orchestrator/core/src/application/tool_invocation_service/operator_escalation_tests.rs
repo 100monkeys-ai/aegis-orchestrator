@@ -9,6 +9,7 @@
 use super::*;
 use crate::application::operator_escalation_service::{OperatorEscalationService, RedeemingKey};
 use crate::application::profile_service::{ProfileAdmission, ProfileError, RunProfiles};
+use crate::application::run_access::RunsShown;
 use crate::application::tool_approval_service::ToolApprovalService;
 use crate::domain::agent::{Agent, AgentManifest};
 use crate::domain::events::{ExecutionEvent, TenantEvent};
@@ -2070,6 +2071,80 @@ async fn consumer_tenant_user_and_service_account_callers_stay_refused_with_the_
         ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An agent activity port that keeps whose runs each call asks for.
+#[derive(Default)]
+struct AskedFor(StdMutex<Vec<RunsShown>>);
+
+#[async_trait]
+impl crate::application::ports::AgentActivityPort for AskedFor {
+    async fn agent_logs_snapshot(
+        &self,
+        _: &TenantId,
+        _: uuid::Uuid,
+        shown: &RunsShown,
+        _: usize,
+        _: usize,
+    ) -> Result<Vec<Value>, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(shown.clone());
+        Ok(Vec::new())
+    }
+}
+
+/// A call carries the kind its session or its run recorded to the tool: a
+/// service account is shown every run of an agent, and a person in a
+/// workspace that is not their own the runs they started, on a session and
+/// on a run alike.
+#[tokio::test]
+async fn the_recorded_kind_reaches_an_agents_logs_from_a_session_and_from_a_run() {
+    let mut h = harness().await;
+    let asked = Arc::new(AskedFor::default());
+    h.service = h.service.with_agent_activity(asked.clone());
+    let lifecycle = crate::application::lifecycle::StandardAgentLifecycleService::new(
+        Arc::new(crate::infrastructure::repositories::InMemoryAgentRepository::new()),
+        h.event_bus.clone(),
+        Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new()),
+    );
+    let manifest = crate::infrastructure::agent_manifest_parser::AgentManifestParser::parse_yaml(
+        include_str!("../../../../../cli/templates/agents/hello-world-agent.yaml"),
+    )
+    .expect("the template parses");
+    let agent = lifecycle
+        .deploy_agent_for_tenant(
+            &TenantId::system(),
+            manifest,
+            false,
+            crate::domain::agent::AgentScope::Global,
+            None,
+        )
+        .await
+        .expect("the built-in deploys");
+    h.service.agent_lifecycle = Arc::new(lifecycle);
+    let args = json!({ "agent_id": agent.0.to_string() });
+
+    let theirs = RunsShown::StartedBy(OTHER_SUB.to_string());
+    for ((label, kind), (_, run)) in non_operator_kinds()
+        .into_iter()
+        .zip(h.recorded_non_operator_runs.clone())
+    {
+        let shown = if label == "service account" {
+            &RunsShown::Every
+        } else {
+            &theirs
+        };
+        let token = h.session_recorded_as(OTHER_SUB, Some(kind)).await;
+        let answer = h.call(&token, "aegis.agent.logs", args.clone()).await;
+        let asked_for = asked.0.lock().unwrap().pop();
+        assert_eq!(
+            asked_for.as_ref(),
+            Some(shown),
+            "{label}'s session: {answer:?}"
+        );
+        let answer = h.run_calls(run, "aegis.agent.logs", args.clone()).await;
+        let asked_for = asked.0.lock().unwrap().pop();
+        assert_eq!(asked_for.as_ref(), Some(shown), "{label}'s run: {answer:?}");
+    }
 }
 
 /// A session or a run with no kind recorded (attested or started before the

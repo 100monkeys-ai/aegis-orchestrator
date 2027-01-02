@@ -394,7 +394,7 @@ pub trait ExecutionService: Send + Sync {
                 self.list_executions_for_workflows_for_tenant(tenant, workflows, limit, offset)
                     .await?
             }
-            ExecutionsOf::StartedBy { .. } => {
+            ExecutionsOf::StartedBy { .. } | ExecutionsOf::OfWorkload { .. } => {
                 return Err(anyhow!(
                     "this service does not list by who started an execution"
                 ));

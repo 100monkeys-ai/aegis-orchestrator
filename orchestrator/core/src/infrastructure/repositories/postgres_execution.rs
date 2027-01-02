@@ -1196,6 +1196,12 @@ impl ExecutionRepository for PostgresExecutionRepository {
                  AND ($7::uuid[] IS NULL OR input->>'workflow_execution_id' IN \
                  (SELECT id::text FROM workflow_executions WHERE workflow_id = ANY($7)))"
             }
+            // As `Execution::workload_binding` reads a record.
+            ExecutionsOf::OfWorkload { .. } => {
+                "tenant_id = $4 AND agent_id = $5 \
+                 AND coalesce(workload_initiator->'binding'->>'id', \
+                 initiating_user_kind->'Workload'->>'binding') = $6"
+            }
             ExecutionsOf::Active { .. } => {
                 "status IN ('pending', 'running') \
                  AND ($4::text IS NULL OR tenant_id = $4) \
@@ -1240,6 +1246,14 @@ impl ExecutionRepository for PostgresExecutionRepository {
                     .bind(agent.map(|agent| agent.0))
                     .bind(workflows)
             }
+            ExecutionsOf::OfWorkload {
+                tenant,
+                binding,
+                agent,
+            } => query
+                .bind(tenant.as_str())
+                .bind(agent.0)
+                .bind(binding.to_string()),
             ExecutionsOf::Active {
                 tenant,
                 person,

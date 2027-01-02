@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, FromRef, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::IntoResponse;
@@ -12,17 +12,22 @@ use axum::Json;
 use futures::StreamExt;
 use uuid::Uuid;
 
+use aegis_orchestrator_core::application::active_member::acts_in_workspace_now;
 use aegis_orchestrator_core::application::agent::AgentLifecycleService;
 use aegis_orchestrator_core::application::execution::ExecutionService;
+use aegis_orchestrator_core::application::run_access::{who_asks, Asker, RunsShown};
+use aegis_orchestrator_core::application::CorrelatedActivityStreamService;
 use aegis_orchestrator_core::domain::agent::{AgentId, AgentScope};
 use aegis_orchestrator_core::domain::execution::ExecutionInput;
 use aegis_orchestrator_core::domain::global_scope::{
     append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
 };
 use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
+use crate::daemon::handlers::executions::{refuse_non_member, MEMBERSHIP_ASKED_EVERY};
 use crate::daemon::handlers::{
     is_operator, tenant_for_request, tenant_id_from_request, TENANT_DELEGATION_HEADER,
 };
@@ -570,8 +575,33 @@ fn execute_start_failure(e: &anyhow::Error) -> (StatusCode, HeaderMap, serde_jso
     )
 }
 
+/// What the route of an agent's events reads of the daemon's state. A state
+/// of its own, so that a test serves the route itself.
+#[derive(Clone)]
+pub(crate) struct AgentEventsRoute {
+    activity: Arc<CorrelatedActivityStreamService>,
+    teams: Option<Arc<dyn TeamRepository>>,
+    memberships: Option<Arc<dyn MembershipRepository>>,
+}
+
+impl FromRef<Arc<AppState>> for AgentEventsRoute {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            activity: state.correlated_activity_stream_service.clone(),
+            teams: state.team_repo.clone(),
+            memberships: state.membership_repo.clone(),
+        }
+    }
+}
+
+/// `GET /v1/agents/{agent_id}/events`: the activity of the agent's runs in
+/// the workspace the request names, of those the caller is shown
+/// ([`RunsShown`]), and with `follow` what they go on to do. A team's are
+/// opened only for somebody who is a member at that moment, and a followed
+/// stream ends once its reader may not act in the team any more or nobody can
+/// say.
 pub(crate) async fn stream_agent_events_handler(
-    State(state): State<Arc<AppState>>,
+    State(state): State<AgentEventsRoute>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
     workspace: Option<Extension<TenantId>>,
@@ -584,21 +614,66 @@ pub(crate) async fn stream_agent_events_handler(
     let follow = params.get("follow").map(|v| v != "false").unwrap_or(false);
     let verbose = params.get("verbose").map(|v| v == "true").unwrap_or(false);
     let aid = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
-    let tenant_id = tenant_for_request(
-        identity.as_ref().map(|identity| &identity.0),
-        workspace.as_ref().map(|w| &w.0),
-    );
-    let activity_service = state.correlated_activity_stream_service.clone();
+    let identity = identity.as_ref().map(|identity| &identity.0);
+    let tenant_id = tenant_for_request(identity, workspace.as_ref().map(|w| &w.0));
+    let shown = RunsShown::for_caller(identity, &tenant_id);
+    // The reader whose membership is asked for now, and again while the
+    // stream is followed.
+    let member = match who_asks(identity, &tenant_id) {
+        Asker::Person(person) if tenant_id.is_team() => Some(person.to_string()),
+        _ => None,
+    };
+    if let Some(member) = &member {
+        let asked = refuse_non_member(
+            state.teams.as_deref(),
+            state.memberships.as_deref(),
+            member,
+            &tenant_id,
+        );
+        if let Err(refusal) = asked.await {
+            return refusal.into_response();
+        }
+    }
 
     let stream = async_stream::stream! {
         if follow {
-            let mut activity_stream = activity_service.stream_agent_activity(aid, &tenant_id, verbose).await?;
-            while let Some(activity) = activity_stream.next().await {
-                let payload = serde_json::to_string(&activity?)?;
-                yield Ok::<_, anyhow::Error>(Event::default().data(payload));
+            let mut activity_stream = state.activity.stream_agent_activity(aid, &tenant_id, &shown, verbose).await?;
+            let mut ask_again = tokio::time::interval_at(
+                tokio::time::Instant::now() + MEMBERSHIP_ASKED_EVERY,
+                MEMBERSHIP_ASKED_EVERY,
+            );
+            ask_again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // `None`: it is time to ask again.
+                let next = tokio::select! {
+                    biased;
+                    _ = ask_again.tick(), if member.is_some() => None,
+                    activity = activity_stream.next() => Some(activity),
+                };
+                match (next, &member) {
+                    (Some(Some(activity)), _) => {
+                        let payload = serde_json::to_string(&activity?)?;
+                        yield Ok::<_, anyhow::Error>(Event::default().data(payload));
+                    }
+                    (Some(None), _) => break,
+                    (None, Some(member)) => {
+                        let acts = acts_in_workspace_now(
+                            state.teams.as_deref(),
+                            state.memberships.as_deref(),
+                            &tenant_id,
+                            member,
+                        )
+                        .await;
+                        if let Err(why) = acts {
+                            tracing::info!(%why, %tenant_id, "a followed stream of an agent ends");
+                            break;
+                        }
+                    }
+                    (None, None) => {}
+                }
             }
         } else {
-            for activity in activity_service.agent_history(aid, &tenant_id, verbose).await? {
+            for activity in state.activity.agent_history(aid, &tenant_id, &shown, verbose).await? {
                 let payload = serde_json::to_string(&activity)?;
                 yield Ok::<_, anyhow::Error>(Event::default().data(payload));
             }
@@ -1200,6 +1275,10 @@ pub(crate) async fn update_agent_scope_handler(
 #[cfg(test)]
 #[path = "agents_team_tests.rs"]
 mod agents_team_tests;
+
+#[cfg(test)]
+#[path = "agent_events_tests.rs"]
+mod agent_events_tests;
 
 #[cfg(test)]
 mod tests {

@@ -633,10 +633,13 @@ impl ToolInvocationService {
         }
     }
 
-    /// Handler for `aegis.agent.logs` — retrieves agent-level activity log snapshot.
+    /// Handler for `aegis.agent.logs`: a page of the agent's runs, of those
+    /// its caller is shown
+    /// ([`RunsShown`](crate::application::run_access::RunsShown)).
     pub(super) async fn invoke_aegis_agent_logs_tool(
         &self,
         args: &mut Value,
+        caller: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -695,9 +698,11 @@ impl ToolInvocationService {
             }
         };
 
+        let shown =
+            crate::application::run_access::RunsShown::for_dispatch(scope, caller, &tenant_id);
         // One event more than the page says whether another page follows.
         match port
-            .agent_logs_snapshot(&tenant_id, agent_uuid, limit + 1, offset)
+            .agent_logs_snapshot(&tenant_id, agent_uuid, &shown, limit + 1, offset)
             .await
         {
             Ok(events) => {
@@ -713,10 +718,13 @@ impl ToolInvocationService {
                     "next_offset": page.next_offset,
                 })))
             }
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.agent.logs",
-                "error": format!("Failed to fetch agent logs: {e}")
-            }))),
+            Err(error) => {
+                tracing::error!(%error, %tenant_id, agent_id = %agent_uuid, "an agent's runs could not be read");
+                Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": "aegis.agent.logs",
+                    "error": "The agent's runs could not be read. Try again in a moment."
+                })))
+            }
         }
     }
 }
@@ -1355,6 +1363,7 @@ mod refused_agent_routes {
     use super::*;
     use crate::application::discovery_service::DiscoveryService;
     use crate::application::execution::StandardExecutionService;
+    use crate::application::run_access::RunsShown;
     use crate::application::volume_manager::VolumeService;
     use crate::domain::agent::{Agent, AgentManifest, VolumeSpec};
     use crate::domain::discovery::{
@@ -3172,6 +3181,7 @@ spec:
             service
                 .invoke_aegis_agent_logs_tool(
                     &mut json!({ "agent_id": id.0.to_string() }),
+                    None,
                     &tenant_scope(),
                 )
                 .await
@@ -3182,6 +3192,204 @@ spec:
             !error.contains("not found"),
             "a built-in's logs were refused as not found: {answer}"
         );
+    }
+
+    /// An agent activity port that keeps whose runs each call asks for, and
+    /// answers none or, when it is to fail, what its store said.
+    #[derive(Default)]
+    struct AskedFor {
+        shown: std::sync::Mutex<Vec<RunsShown>>,
+        failure: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl crate::application::ports::AgentActivityPort for AskedFor {
+        async fn agent_logs_snapshot(
+            &self,
+            _: &TenantId,
+            _: uuid::Uuid,
+            shown: &RunsShown,
+            _: usize,
+            _: usize,
+        ) -> Result<Vec<Value>, Box<dyn std::error::Error + Send + Sync>> {
+            self.shown.lock().unwrap().push(shown.clone());
+            match self.failure {
+                Some(said) => Err(said.into()),
+                None => Ok(Vec::new()),
+            }
+        }
+    }
+
+    /// `aegis.agent.logs` asks for the runs its caller is shown: in a
+    /// company's own tenant a person's own; of a workload those of its
+    /// binding, wherever it is; and everybody's in a team, in a person's own
+    /// workspace, for a service account and for an operator. A dispatch
+    /// rebuilds a service account as a consumer, so its recorded kind decides.
+    #[tokio::test]
+    async fn an_agents_logs_are_the_runs_their_caller_is_shown() {
+        use crate::domain::iam::tenant_scope::EscalationScope;
+        use crate::domain::iam::{AegisRole, UserIdentity};
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+
+        const SUB: &str = "11110000-2222-4333-8444-555500001111";
+        let own = TenantId::for_consumer_user(SUB).unwrap();
+        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let company = TenantId::from_realm_slug("acme").unwrap();
+        let consumer = |tenant: &TenantId| IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Free,
+            tenant_id: tenant.clone(),
+        };
+        let operator = IdentityKind::Operator {
+            aegis_role: AegisRole::Admin,
+        };
+        let machine = IdentityKind::ServiceAccount {
+            client_id: "aegis-test".to_string(),
+        };
+        let member = IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        };
+        let (binding, issuer) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let workload = IdentityKind::Workload {
+            tenant_id: team.clone(),
+            binding,
+            issuer,
+        };
+        let initiator = WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: binding,
+                revision: 1,
+            },
+            issuer,
+            src: json!({}),
+        };
+        let scope = |tenant: &TenantId, kind: &IdentityKind, recorded: Option<&IdentityKind>| {
+            TenantScope::new(tenant.clone(), kind.clone()).with_recorded_kind(recorded.cloned())
+        };
+        let (in_team, in_company, in_own) = (consumer(&team), consumer(&company), consumer(&own));
+        let escalated =
+            scope(&company, &in_company, None).with_operator_escalation(EscalationScope {
+                aegis_role: AegisRole::Admin,
+            });
+        let for_a_workload = scope(&company, &in_company, None).with_workload(Some(initiator));
+        let theirs = || RunsShown::StartedBy(SUB.to_string());
+
+        let asked = Arc::new(AskedFor::default());
+        let service = service_over_the_lifecycle_service().with_agent_activity(asked.clone());
+        let id = with_the_hello_world_built_in(&service).await;
+        for (what, scope, is_somebody, shown) in [
+            (
+                "a team's member",
+                scope(&team, &in_team, Some(&in_own)),
+                true,
+                RunsShown::Every,
+            ),
+            (
+                "a company's member",
+                scope(&company, &in_company, Some(&member)),
+                true,
+                theirs(),
+            ),
+            (
+                "a workflow's agent in a company's tenant",
+                scope(&company, &in_company, None),
+                true,
+                theirs(),
+            ),
+            (
+                "a person in their own workspace",
+                scope(&own, &in_own, Some(&in_own)),
+                true,
+                RunsShown::Every,
+            ),
+            (
+                "a service account in a company's tenant",
+                scope(&company, &in_company, Some(&machine)),
+                true,
+                RunsShown::Every,
+            ),
+            (
+                "an operator",
+                scope(&company, &operator, Some(&operator)),
+                true,
+                RunsShown::Every,
+            ),
+            ("an escalated key", escalated, true, RunsShown::Every),
+            (
+                "a workload in a team",
+                scope(&team, &workload, Some(&workload)),
+                true,
+                RunsShown::OfWorkload(binding),
+            ),
+            (
+                "a run started for a workload",
+                for_a_workload,
+                true,
+                RunsShown::OfWorkload(binding),
+            ),
+            (
+                "a run of a team that no person started",
+                scope(&team, &in_team, None),
+                false,
+                RunsShown::Every,
+            ),
+            (
+                "a run of a person's workspace that no person started",
+                scope(&own, &in_own, None),
+                false,
+                RunsShown::Every,
+            ),
+            (
+                "a run of a company that no person started",
+                scope(&company, &in_company, None),
+                false,
+                RunsShown::NoRun,
+            ),
+        ] {
+            let caller = UserIdentity {
+                sub: SUB.to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: scope.identity_kind.clone(),
+            };
+            service
+                .invoke_aegis_agent_logs_tool(
+                    &mut json!({ "agent_id": id.0.to_string() }),
+                    is_somebody.then_some(&caller),
+                    &scope,
+                )
+                .await
+                .expect("aegis.agent.logs answers");
+            assert_eq!(asked.shown.lock().unwrap().pop(), Some(shown), "{what}");
+        }
+    }
+
+    /// What the store said when it failed is for the log; the caller is told
+    /// that the runs could not be read.
+    #[tokio::test]
+    async fn an_agents_logs_that_cannot_be_read_say_so_without_the_stores_words() {
+        let port = AskedFor {
+            failure: Some("relation executions of host db-1"),
+            ..Default::default()
+        };
+        let service = service_over_the_lifecycle_service().with_agent_activity(Arc::new(port));
+        let id = with_the_hello_world_built_in(&service).await;
+        let answer = direct(
+            service
+                .invoke_aegis_agent_logs_tool(
+                    &mut json!({ "agent_id": id.0.to_string() }),
+                    None,
+                    &tenant_scope(),
+                )
+                .await
+                .expect("aegis.agent.logs answers"),
+        );
+        assert_eq!(
+            answer["error"],
+            "The agent's runs could not be read. Try again in a moment."
+        );
+        assert!(!answer.to_string().contains("db-1"), "{answer}");
     }
 
     /// AEGIS ADR-141, Update of 2026-10-21, Trigger (n): `aegis.agent.create`
