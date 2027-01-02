@@ -637,7 +637,9 @@ impl ConfigWizard {
                 .default(defaults.cpu_cores)
                 .interact_text()?,
             memory_gb: Input::new()
-                .with_prompt("Memory in GB to lend to workflow steps (0: what this machine can spare)")
+                .with_prompt(
+                    "Memory in GB to lend to workflow steps (0: what this machine can spare)",
+                )
                 .default(defaults.memory_gb)
                 .interact_text()?,
             disk_gb: Input::new()

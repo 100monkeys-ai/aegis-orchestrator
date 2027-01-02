@@ -2304,8 +2304,14 @@ mod tests {
 
         assert_eq!(leave_texts_out(&mut told, 500), 2);
         assert_eq!(told[0], as_told[0]);
-        assert_eq!(told[1], json!({ "id": "b", "status": "ok", "diff": NOT_TOLD }));
-        assert_eq!(told[2], json!({ "id": "c", "status": "changed", "diff": NOT_TOLD }));
+        assert_eq!(
+            told[1],
+            json!({ "id": "b", "status": "ok", "diff": NOT_TOLD })
+        );
+        assert_eq!(
+            told[2],
+            json!({ "id": "c", "status": "changed", "diff": NOT_TOLD })
+        );
     }
 
     /// A list is never read in part, and how the program ended is still known.

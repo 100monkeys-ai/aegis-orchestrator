@@ -24,7 +24,9 @@ use crate::infrastructure::aegis_node_config_proto::{
     node_config_client::NodeConfigClient, node_config_server::NodeConfig, LocalConfigFile,
     ReadLocalConfigInner, ReadLocalConfigRequest, ReadLocalConfigResponse,
 };
-use crate::infrastructure::cluster::node_envelope::{EnvelopeError, NodeEnvelopeVerifier, NodeKeys};
+use crate::infrastructure::cluster::node_envelope::{
+    EnvelopeError, NodeEnvelopeVerifier, NodeKeys,
+};
 use crate::infrastructure::cluster::peer_transport::GrpcPeerTransport;
 
 /// Answers the other members for this node.

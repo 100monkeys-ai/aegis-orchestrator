@@ -1433,7 +1433,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ScheduledRunPort for ScopedRuns {
-        async fn start(&self, schedule: &Schedule, _: &UserIdentity) -> Result<ExecutionId, String> {
+        async fn start(
+            &self,
+            schedule: &Schedule,
+            _: &UserIdentity,
+        ) -> Result<ExecutionId, String> {
             self.0.lock().unwrap().push(schedule.key_scopes.clone());
             Ok(ExecutionId::new())
         }
@@ -1488,13 +1492,7 @@ mod tests {
         let asks_now = names(&["agent:execute", "agent:deploy"]);
         for held in [None, Some(&asks_now)] {
             h.service
-                .schedule_tool_answer(
-                    "aegis.schedule.run_now",
-                    &id,
-                    Some(&owner),
-                    &h.tenant,
-                    held,
-                )
+                .schedule_tool_answer("aegis.schedule.run_now", &id, Some(&owner), &h.tenant, held)
                 .await
                 .expect("the schedule runs");
         }

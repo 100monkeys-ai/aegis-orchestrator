@@ -4131,9 +4131,8 @@ async fn refusal_of_a_call_by(
     agent.manifest.metadata.name = name.to_string();
     let agent_id = agent.id;
     let exec_id = ExecutionId::new();
-    let security_context_repo = Arc::new(
-        crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
-    );
+    let security_context_repo =
+        Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new());
     security_context_repo
         .save(SecurityContext {
             name: "zaru-pro".to_string(),
@@ -8015,10 +8014,8 @@ impl crate::domain::run_archive::RunArchive for OneEndedRun {
     async fn set(
         &self,
         change: &crate::domain::run_archive::ArchiveChange,
-    ) -> Result<
-        crate::domain::run_archive::SetArchived,
-        crate::domain::repository::RepositoryError,
-    > {
+    ) -> Result<crate::domain::run_archive::SetArchived, crate::domain::repository::RepositoryError>
+    {
         self.archived_by.lock().unwrap().push(change.by.clone());
         Ok(crate::domain::run_archive::SetArchived::Done)
     }

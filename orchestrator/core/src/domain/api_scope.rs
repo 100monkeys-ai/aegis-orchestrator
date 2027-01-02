@@ -810,10 +810,7 @@ mod tests {
         use super::narrower_scopes;
         let a = Some(names(&["agent:read", "agent:list"]));
         let b = Some(names(&["agent:list", "agent:deploy"]));
-        assert_eq!(
-            narrower_scopes(a.clone(), b),
-            Some(names(&["agent:list"]))
-        );
+        assert_eq!(narrower_scopes(a.clone(), b), Some(names(&["agent:list"])));
         assert_eq!(narrower_scopes(a.clone(), None), a);
         assert_eq!(narrower_scopes(None, a.clone()), a);
         assert_eq!(narrower_scopes(a, Some(Vec::new())), Some(Vec::new()));

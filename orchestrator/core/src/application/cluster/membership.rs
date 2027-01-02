@@ -162,9 +162,9 @@ impl NodeMembership {
         });
         match joined.renew_once().await {
             RenewOutcome::Renewed => Ok(joined),
-            outcome => anyhow::bail!(
-                "the cluster did not say whether this node is drained ({outcome:?})"
-            ),
+            outcome => {
+                anyhow::bail!("the cluster did not say whether this node is drained ({outcome:?})")
+            }
         }
     }
 
