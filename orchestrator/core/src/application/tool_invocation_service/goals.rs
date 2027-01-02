@@ -648,6 +648,14 @@ impl GoalWorld for GoalCallWorld<'_> {
         // The goal's tenant, written over any `tenant_id` already in the
         // input (ITEM-116: the run's tenant is never taken from input text).
         super::bind_input_tenant(&mut input, &goal.tenant_id);
+        // aa ITEM-417: a goal does not record whether a key made it, so its
+        // judge, whoever made the goal, holds only the read its work needs.
+        crate::domain::api_scope::stamp_key_scopes(
+            &mut input,
+            Some(&[crate::domain::api_scope::ApiScope::ExecutionRead
+                .as_str()
+                .to_string()]),
+        )?;
         if let Some(mark) = &self.started_from {
             super::context_args::put_started_from(&mut input, mark.clone());
         }
@@ -1109,6 +1117,7 @@ mod step_facts_tests {
     fn workflow_execution() -> WorkflowExecution {
         let now = Utc::now();
         WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id: ExecutionId::new(),

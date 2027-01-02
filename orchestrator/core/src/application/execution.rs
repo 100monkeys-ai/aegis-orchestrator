@@ -95,6 +95,10 @@ fn input_in_scope(
             JsonValue::String(tenant.as_str().to_string()),
         );
     }
+    // aa ITEM-417: the run carries the scopes of the key behind the call,
+    // over any its caller wrote.
+    crate::domain::api_scope::stamp_key_scopes(&mut input.input, scope.key_scopes.as_deref())
+        .map_err(ExecutionError::Refused)?;
     Ok(input)
 }
 
@@ -2039,6 +2043,39 @@ impl StandardExecutionService {
             .await
             .context("reading the workflow execution an agent state runs in")?;
         Ok(workflow_execution.and_then(|w| w.workload_initiator))
+    }
+
+    /// The key scopes an agent state of a workflow run carries (aa
+    /// ITEM-417): those recorded on the workflow execution named by
+    /// `workflow_execution_id` in the same tenant, when the start is not a
+    /// person's own. A run with no record cannot say who started it, so its
+    /// states hold no scope, never all of them.
+    async fn workflow_key_scopes(
+        &self,
+        identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<Option<Vec<String>>> {
+        let Some(workflow_execution_id) = workflow_execution_id else {
+            return Ok(None);
+        };
+        if person_sub(identity).is_some() {
+            return Ok(None);
+        }
+        let run = match &self.workflow_executions {
+            Some(workflow_executions) => workflow_executions
+                .find_by_id_for_tenant(
+                    tenant_id,
+                    crate::domain::execution::ExecutionId(workflow_execution_id),
+                )
+                .await
+                .context("reading the workflow execution an agent state runs in")?,
+            None => None,
+        };
+        Ok(match run {
+            Some(run) => run.key_scopes,
+            None => Some(Vec::new()),
+        })
     }
 
     /// The person an agent execution acts for (AEGIS ADR-132's Update, G2;
@@ -5199,6 +5236,7 @@ mod tests {
             repository.as_ref(),
             tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(id),
@@ -9248,6 +9286,7 @@ mod tests {
             workflows.as_ref(),
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -9446,6 +9485,7 @@ mod tests {
             workflows.as_ref(),
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -10549,6 +10589,7 @@ mod tests {
             workflows,
             tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -11494,6 +11535,7 @@ mod tests {
             workflows.as_ref(),
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -11661,6 +11703,7 @@ mod tests {
             workflows.as_ref(),
             &tenant_id,
             &crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -14461,6 +14504,10 @@ impl StandardExecutionService {
         charge: &mut StartCharge,
     ) -> Result<ExecutionId> {
         let execution_id = imported_id.unwrap_or_default();
+        // The scopes its start was stamped with (aa ITEM-417), taken out
+        // before the input is read or recorded.
+        let mut input = input;
+        let stamped_scopes = crate::domain::api_scope::take_key_scopes(&mut input.input);
         // A judge is part of work this node has begun, as a child run is.
         let judge = crate::application::dispatch_capability::starting_a_judge();
         let draining = || !judge && self.takes_no_new_work();
@@ -14927,6 +14974,13 @@ impl StandardExecutionService {
                     .await?
             }
         };
+        // aa ITEM-417: the scopes of the key behind the start, its workflow
+        // run's among them.
+        execution.key_scopes = crate::domain::api_scope::narrower_scopes(
+            stamped_scopes,
+            self.workflow_key_scopes(identity, &tenant_id, persisted_input.workflow_execution_id)
+                .await?,
+        );
         // AEGIS ADR-132 Update (13) S11f: every chosen binding is the
         // person's own active one before anything is recorded.
         self.refuse_unusable_contexts(
@@ -16433,6 +16487,9 @@ impl ExecutionService for StandardExecutionService {
         }
         .ok_or_else(|| anyhow!("Parent execution {parent_execution_id} not found"))?;
         let parent_tenant_id = Self::resolve_tenant_from_input(&parent.input)?;
+        // A child carries its parent's key scopes (`Execution::new_child`),
+        // never its own input's (aa ITEM-417).
+        let _ = crate::domain::api_scope::take_key_scopes(&mut input.input);
 
         // The parent was read in the child's tenant; an input naming another
         // tenant than its record's is still refused, naming only the child's.

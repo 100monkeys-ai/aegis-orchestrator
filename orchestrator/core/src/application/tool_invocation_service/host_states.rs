@@ -1500,8 +1500,10 @@ impl ToolInvocationService {
                     Ok(workload) => workload,
                     Err(sentence) => return HostActionAnswer::refused(sentence),
                 };
+                let key_scopes = self.key_scopes_of_run(tenant, execution).await;
                 match approvals
                     .gate(GatedCall {
+                        key_scopes: key_scopes.as_deref(),
                         workload: workload.as_ref(),
                         tenant_id: tenant,
                         user_sub: Some(person).filter(|p| !p.is_empty()),
@@ -3350,6 +3352,12 @@ impl ToolInvocationService {
             Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
             Err(e) => return HostActionAnswer::refused(e.to_string()),
         };
+        // aa ITEM-417: the step is held to the scopes the run carries.
+        if let Some(held) = execution.key_scopes.as_deref() {
+            if let Err(sentence) = crate::domain::api_scope::ApiScope::run_may_call(held, tool) {
+                return HostActionAnswer::refused(sentence);
+            }
+        }
         let person = execution.initiating_user_sub.clone().unwrap_or_default();
         let contexts = self
             .remote_tool_former_names
@@ -3466,12 +3474,12 @@ impl ToolInvocationService {
         };
         // The run's person, whom a consent card asks: from the run's own
         // record, never from the request it carries.
-        let person = match self.workflow_execution_repo.as_ref() {
+        let (person, key_scopes) = match self.workflow_execution_repo.as_ref() {
             Some(executions) => match executions
                 .find_by_id_for_tenant(tenant, crate::domain::execution::ExecutionId(run))
                 .await
             {
-                Ok(Some(execution)) => execution.initiating_user_sub.clone(),
+                Ok(Some(execution)) => (execution.initiating_user_sub, execution.key_scopes),
                 Ok(None) => return HostActionAnswer::refused(format!("no workflow run {run}")),
                 Err(e) => return HostActionAnswer::refused(e.to_string()),
             },
@@ -3479,8 +3487,18 @@ impl ToolInvocationService {
                 return HostActionAnswer::refused("the workflow execution store is not configured")
             }
         };
+        // aa ITEM-417: the step is held to the scopes the run carries, and a
+        // generate run's workflow is stored only as a new one.
+        let only_new = match crate::domain::api_scope::ApiScope::stores_only_new(
+            key_scopes.as_deref(),
+            "aegis.workflow.create",
+            &[crate::domain::api_scope::STORES_GENERATED_WORKFLOW],
+        ) {
+            Ok(only_new) => only_new,
+            Err(sentence) => return HostActionAnswer::refused(sentence),
+        };
         match self
-            .judge_and_register_workflow(tenant, run, person.as_deref(), &request)
+            .judge_and_register_workflow(tenant, run, person.as_deref(), &request, only_new)
             .await
         {
             Ok(answer) => workflow_create_answer(answer),
@@ -3740,6 +3758,15 @@ impl ToolInvocationService {
             return HostActionAnswer::refused(refused);
         }
         let person = execution.initiating_user_sub.clone().unwrap_or_default();
+        let key_scopes = execution.key_scopes.clone();
+        // aa ITEM-417: the step is held to the scopes the run carries.
+        if let Some(held) = key_scopes.as_deref() {
+            if let Err(sentence) =
+                crate::domain::api_scope::ApiScope::run_may_call(held, "aegis.agent.create")
+            {
+                return HostActionAnswer::refused(sentence);
+            }
+        }
         let arguments = json!({ "manifest_yaml": manifest });
         let register = || async {
             let scope = TenantScope::new(
@@ -3747,7 +3774,8 @@ impl ToolInvocationService {
                 crate::domain::iam::IdentityKind::ServiceAccount {
                     client_id: format!("workflow_run:{run}"),
                 },
-            );
+            )
+            .with_key_scopes(key_scopes.clone());
             let mut call = arguments.clone();
             match self
                 .invoke_aegis_agent_create_tool(&mut call, &scope, None)

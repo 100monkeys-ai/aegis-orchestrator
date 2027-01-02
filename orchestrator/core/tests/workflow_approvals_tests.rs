@@ -296,6 +296,7 @@ async fn standing(repo: &InMemoryToolApprovalRepository, effect: ToolApprovalPol
 async fn gate(service: &ToolApprovalService, run_approval: Option<RunApproval>) -> GateOutcome {
     service
         .gate(GatedCall {
+            key_scopes: None,
             tenant_id: &tenant(),
             user_sub: Some("owner-sub"),
             execution_id: ExecutionId::new(),
@@ -421,6 +422,7 @@ async fn workload_run_gate(
     let subject = workload.subject(&tenant());
     service
         .gate(GatedCall {
+            key_scopes: None,
             tenant_id: &tenant(),
             user_sub: Some(&subject),
             execution_id: ExecutionId::new(),

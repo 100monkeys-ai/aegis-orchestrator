@@ -1112,6 +1112,7 @@ fn start_request(
     input: Value,
 ) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
+        key_scopes: None,
         workflow_id: name.to_string(),
         input,
         blackboard: None,

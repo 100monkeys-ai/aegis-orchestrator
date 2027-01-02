@@ -814,6 +814,19 @@ impl TestStartWorkflowExecutionUseCase {
         run: ExecutionId,
         person: Option<&str>,
     ) {
+        self.record_run_holding(tenant, workflow, run, person, None)
+            .await;
+    }
+
+    /// [`Self::record_run`], started by a key holding `key_scopes`.
+    async fn record_run_holding(
+        &self,
+        tenant: &TenantId,
+        workflow: &crate::domain::workflow::Workflow,
+        run: ExecutionId,
+        person: Option<&str>,
+        key_scopes: Option<Vec<String>>,
+    ) {
         let runs = self.runs.as_ref().expect("the use case records runs");
         let mut execution = crate::domain::workflow::WorkflowExecution::new(
             workflow,
@@ -823,6 +836,7 @@ impl TestStartWorkflowExecutionUseCase {
         );
         execution.tenant_id = tenant.clone();
         execution.initiating_user_sub = person.map(str::to_string);
+        execution.key_scopes = key_scopes;
         runs.executions
             .save_for_tenant(tenant, &execution)
             .await
@@ -869,8 +883,14 @@ impl StartWorkflowExecutionUseCase for TestStartWorkflowExecutionUseCase {
         let run = ExecutionId::new();
         if self.runs.is_some() && request.workflow_id == WORKFLOW_CREATE_RUN {
             let builtin = self.the_builtin_create_run().await;
-            self.record_run(tenant_id, &builtin, run, identity.map(|id| id.sub.as_str()))
-                .await;
+            self.record_run_holding(
+                tenant_id,
+                &builtin,
+                run,
+                identity.map(|id| id.sub.as_str()),
+                request.key_scopes.clone(),
+            )
+            .await;
         }
         let started = crate::application::start_workflow_execution::StartedWorkflowExecution {
             execution_id: run.to_string(),
@@ -1753,6 +1773,194 @@ async fn a_workflow_create_step_is_judged_only_by_judges_its_tenant_sees() {
             .is_none(),
         "nothing is registered"
     );
+}
+
+/// aa ITEM-417: a workflow a key's generate run makes is stored only as a new
+/// one: never over a name that exists, never with `force`, and by no run that
+/// was not started to generate it.
+#[tokio::test]
+async fn a_generate_run_stores_its_workflow_only_as_a_new_one() {
+    use crate::domain::api_scope::{with_mark, GENERATES_WORKFLOW, STORES_GENERATED_WORKFLOW};
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let (service, starts) = workflow_creating_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        None,
+    );
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let caller = calling_person("alice-sub");
+    let held = vec!["workflow:generate".to_string()];
+    let marked = with_mark(Some(&held), GENERATES_WORKFLOW);
+    let mut answers = Vec::new();
+    for (name, force, key_scopes) in [
+        ("made-by-the-run", false, marked.clone()),
+        ("made-by-the-run", false, marked.clone()),
+        ("forced-by-the-run", true, marked),
+        ("made-by-another-run", false, Some(held.clone())),
+    ] {
+        let answer = service
+            .create_through_its_run(
+                &starts,
+                &mut serde_json::json!({
+                    "manifest_yaml": test_workflow_manifest_yaml(name),
+                    "judge_agents": ["test-agent"],
+                    "min_score": 0.6,
+                    "force": force,
+                }),
+                ExecutionId::new(),
+                AgentId::new(),
+                1,
+                &[],
+                Some(&caller),
+                "zaru-pro",
+                None,
+                &consumer_tenant_scope(alice.clone()).with_key_scopes(key_scopes),
+            )
+            .await;
+        answers.push(match answer {
+            Ok(ToolInvocationResult::Direct(answer)) => answer,
+            other => panic!("expected a direct answer, got {other:?}"),
+        });
+    }
+    let error = |n: usize| answers[n]["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(answers[0]["deployed"], true, "{answers:#?}");
+    assert!(error(1).contains("exists already"), "{answers:#?}");
+    assert!(error(2).contains("force"), "{answers:#?}");
+    assert!(error(3).contains("workflow:deploy"), "{answers:#?}");
+    // The run that judged and stored it may store that, and generates nothing.
+    let started = starts.last_request.lock().await.clone().unwrap();
+    assert_eq!(
+        started.key_scopes,
+        with_mark(Some(&held), STORES_GENERATED_WORKFLOW)
+    );
+    for name in ["forced-by-the-run", "made-by-another-run"] {
+        let stored = repository.find_by_name_for_tenant(&alice, name).await;
+        assert!(stored.unwrap().is_none(), "{name} was stored");
+    }
+
+    // The step holds to the same, whatever its run was started with.
+    let builtin = starts.the_builtin_create_run().await;
+    for (name, key_scopes, sentence) in [
+        (
+            "made-by-the-run",
+            with_mark(Some(&held), STORES_GENERATED_WORKFLOW),
+            "exists already",
+        ),
+        ("a-new-one", Some(held.clone()), "workflow:deploy"),
+    ] {
+        let run = ExecutionId::new();
+        starts
+            .record_run_holding(&alice, &builtin, run, Some("alice-sub"), key_scopes)
+            .await;
+        let request = serde_json::json!({
+            "manifest_yaml": test_workflow_manifest_yaml(name),
+            "judge_agents": ["test-agent"],
+        })
+        .to_string();
+        let step = service
+            .run_host_action(
+                &alice,
+                run.0,
+                None,
+                "workflow_create",
+                &serde_json::json!({ "request": request }).to_string(),
+            )
+            .await;
+        assert!(!step.ok, "{:?}", step.result);
+        let said = step.sentence.unwrap_or_default();
+        assert!(said.contains(sentence), "{name}: {said}");
+    }
+}
+
+/// aa ITEM-417: a workflow's `agent_create` step is held to the scopes of the
+/// key that started the run; a generate run's leave does not reach it.
+#[tokio::test]
+async fn an_agent_create_step_is_held_to_the_scopes_of_its_run() {
+    use crate::domain::api_scope::{with_mark, GENERATES_WORKFLOW};
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let (service, starts) = workflow_creating_service_judged_by(
+        Arc::new(InMemoryWorkflowRepository::new()),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        None,
+    );
+    let builtin = starts.the_builtin_create_run().await;
+    let held = vec!["workflow:run".to_string()];
+    for key_scopes in [
+        Some(held.clone()),
+        with_mark(Some(&held), GENERATES_WORKFLOW),
+    ] {
+        let run = ExecutionId::new();
+        starts
+            .record_run_holding(&alice, &builtin, run, Some("alice-sub"), key_scopes)
+            .await;
+        let step = service
+            .run_host_action(
+                &alice,
+                run.0,
+                None,
+                "agent_create",
+                &serde_json::json!({ "manifest": "name: made" }).to_string(),
+            )
+            .await;
+        assert!(!step.ok, "{:?}", step.result);
+        let said = step.sentence.unwrap_or_default();
+        assert!(said.contains("agent:deploy"), "{said}");
+    }
+}
+
+/// aa ITEM-417: a key holding only the generate scope starts its generate
+/// run, which carries the key's scopes and leave to store what it makes.
+#[tokio::test]
+async fn a_generate_run_starts_with_leave_to_store_what_it_makes() {
+    use crate::domain::api_scope::{
+        with_mark, GENERATES_AGENT, GENERATES_WORKFLOW, KEY_SCOPES_INPUT_KEY,
+    };
+    let held = vec!["agent:generate".to_string()];
+    let (service, captured) =
+        build_attachments_capturing_service("agent-creator-agent", AgentId::new());
+    service
+        .invoke_aegis_agent_generate_tool(
+            &mut serde_json::json!({ "input": "build me a bot" }),
+            &empty_security_context(),
+            None,
+            &test_tenant_scope().with_key_scopes(Some(held.clone())),
+        )
+        .await
+        .expect("aegis.agent.generate answers");
+    let started = captured.lock().unwrap().clone().expect("a run started");
+    assert_eq!(
+        started.input[KEY_SCOPES_INPUT_KEY],
+        serde_json::json!(with_mark(Some(&held), GENERATES_AGENT))
+    );
+
+    let held = vec!["workflow:generate".to_string()];
+    let (service, starts) = workflow_creating_service_judged_by(
+        Arc::new(InMemoryWorkflowRepository::new()),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        None,
+    );
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    for (key_scopes, carried) in [
+        (
+            Some(held.clone()),
+            with_mark(Some(&held), GENERATES_WORKFLOW),
+        ),
+        (None, None),
+    ] {
+        service
+            .invoke_aegis_workflow_generate_tool(
+                &mut serde_json::json!({ "input": "a workflow that greets" }),
+                Some(&calling_person("alice-sub")),
+                &consumer_tenant_scope(alice.clone()).with_key_scopes(key_scopes),
+            )
+            .await
+            .expect("aegis.workflow.generate answers");
+        let started = starts.last_request.lock().await.clone().unwrap();
+        assert_eq!(started.key_scopes, carried);
+    }
 }
 
 /// `workflow_create` registers a workflow only as the step of the
@@ -3901,6 +4109,173 @@ async fn invoke_tool_internal_blocks_destructive_workflow_tools_for_low_trust_ti
             crate::domain::mcp::PolicyViolation::ToolExplicitlyDenied { .. }
         ))
     ));
+}
+
+/// The refusal, or nothing, of a call of `tool` the platform's agent `name`
+/// makes in a run that carries `key_scopes`.
+async fn refusal_of_a_runs_call(name: &str, key_scopes: Option<Vec<String>>, tool: &str) -> String {
+    use crate::domain::agent::AgentScope;
+    refusal_of_a_call_by(name, AgentScope::Global, key_scopes, tool).await
+}
+
+/// [`refusal_of_a_runs_call`] of an agent of `scope`.
+async fn refusal_of_a_call_by(
+    name: &str,
+    scope: crate::domain::agent::AgentScope,
+    key_scopes: Option<Vec<String>>,
+    tool: &str,
+) -> String {
+    let mut agent = test_agent_with_tools(&[tool]);
+    agent.scope = scope;
+    agent.name = name.to_string();
+    agent.manifest.metadata.name = name.to_string();
+    let agent_id = agent.id;
+    let exec_id = ExecutionId::new();
+    let security_context_repo = Arc::new(
+        crate::infrastructure::security_context::InMemorySecurityContextRepository::new(),
+    );
+    security_context_repo
+        .save(SecurityContext {
+            name: "zaru-pro".to_string(),
+            description: "A plan".to_string(),
+            capabilities: vec![crate::domain::security_context::Capability {
+                tool_pattern: "aegis.*".to_string(),
+                path_allowlist: None,
+                command_allowlist: None,
+                subcommand_allowlist: None,
+                domain_allowlist: None,
+                max_response_size: None,
+                rate_limit: None,
+                max_concurrent: None,
+            }],
+            deny_list: vec![],
+            metadata: crate::domain::security_context::SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        })
+        .await
+        .unwrap();
+    let mut execution = Execution::new_with_id(
+        exec_id,
+        agent_id,
+        in_scope_input(serde_json::json!({})),
+        5,
+        "zaru-pro".to_string(),
+    );
+    execution.key_scopes = key_scopes;
+    let (fsal, volume_registry, _storage_root) = test_fsal_deps();
+    let service = ToolInvocationService::new(
+        Arc::new(InMemorySealSessionRepository::new()),
+        security_context_repo,
+        Arc::new(SealMiddleware::new()),
+        Arc::new(ToolRouter::new(vec![])),
+        fsal,
+        volume_registry,
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
+        Arc::new(LogsTestExecutionService { execution }),
+        Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
+        Arc::new(crate::infrastructure::event_bus::EventBus::new(1024)),
+        None,
+    );
+    let answer = service
+        .invoke_tool_internal(
+            &agent_id,
+            exec_id,
+            crate::domain::tenant::TenantId::consumer(),
+            1,
+            vec![],
+            tool.to_string(),
+            serde_json::json!({ "name": "cleanup-me", "manifest_yaml": "name: [" }),
+        )
+        .await;
+    match answer {
+        Ok(_) => String::new(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+/// aa ITEM-417: a call a run's agent makes is held to the scopes the run
+/// carries; a run that carries none stored is a person's and is not.
+#[tokio::test]
+async fn invoke_tool_internal_holds_a_run_to_the_scopes_it_carries() {
+    let archive = "aegis.workflow.archive";
+    let held = Some(vec!["workflow:run".to_string()]);
+    let answer = refusal_of_a_runs_call("test-agent", held, archive).await;
+    assert!(
+        answer.contains("does not hold the scope workflow:delete"),
+        "{answer}"
+    );
+    let answer = refusal_of_a_runs_call("test-agent", None, archive).await;
+    assert!(!answer.contains("does not hold the scope"), "{answer}");
+}
+
+/// aa ITEM-417: storing what it makes is the generator's own, in a generate
+/// run only: no other agent's, no other tool's, and no unmarked run's.
+#[tokio::test]
+async fn only_the_generator_of_a_generate_run_stores_without_the_deploy_scope() {
+    use crate::domain::api_scope::{with_mark, GENERATES_AGENT, GENERATES_WORKFLOW};
+    const AGENTS: &str = "agent-creator-agent";
+    const WORKFLOWS: &str = "workflow-creator-validator-agent";
+    let held = vec![
+        "agent:generate".to_string(),
+        "workflow:generate".to_string(),
+    ];
+    let makes_agent = with_mark(Some(&held), GENERATES_AGENT);
+    let makes_workflow = with_mark(Some(&held), GENERATES_WORKFLOW);
+    let unmarked = Some(held.clone());
+    for (agent, scopes, tool, stores) in [
+        (AGENTS, &makes_agent, "aegis.agent.create", true),
+        (AGENTS, &makes_workflow, "aegis.agent.create", true),
+        (WORKFLOWS, &makes_workflow, "aegis.workflow.create", true),
+        (AGENTS, &unmarked, "aegis.agent.create", false),
+        (WORKFLOWS, &unmarked, "aegis.workflow.create", false),
+        ("test-agent", &makes_agent, "aegis.agent.create", false),
+        (
+            "test-agent",
+            &makes_workflow,
+            "aegis.workflow.create",
+            false,
+        ),
+        (WORKFLOWS, &makes_agent, "aegis.workflow.create", false),
+        (AGENTS, &makes_agent, "aegis.workflow.create", false),
+        (AGENTS, &makes_agent, "aegis.agent.update", false),
+        (AGENTS, &makes_agent, "aegis.agent.archive", false),
+        (AGENTS, &makes_agent, "aegis.task.execute", false),
+        (WORKFLOWS, &makes_workflow, "aegis.workflow.update", false),
+        (WORKFLOWS, &makes_workflow, "aegis.workflow.archive", false),
+        (WORKFLOWS, &makes_workflow, "aegis.workflow.run", false),
+    ] {
+        let answer = refusal_of_a_runs_call(agent, scopes.clone(), tool).await;
+        assert_eq!(
+            !answer.contains("does not hold the scope"),
+            stores,
+            "{agent} calling {tool} with {scopes:?}: {answer}"
+        );
+    }
+}
+
+/// aa ITEM-417: a workspace's own agent of a generator's name is not the
+/// platform's generator, and stores nothing its run's scopes do not allow.
+#[tokio::test]
+async fn a_workspaces_agent_of_the_generators_name_is_not_the_generator() {
+    use crate::domain::agent::AgentScope;
+    use crate::domain::api_scope::{with_mark, GENERATES_WORKFLOW};
+    let held = vec!["workflow:generate".to_string()];
+    let marked = with_mark(Some(&held), GENERATES_WORKFLOW);
+    for (agent, tool) in [
+        ("agent-creator-agent", "aegis.agent.create"),
+        ("workflow-creator-validator-agent", "aegis.workflow.create"),
+    ] {
+        let own = refusal_of_a_call_by(agent, AgentScope::Tenant, marked.clone(), tool).await;
+        assert!(own.contains("does not hold the scope"), "{agent}: {own}");
+        let built_in = refusal_of_a_call_by(agent, AgentScope::Global, marked.clone(), tool).await;
+        assert!(
+            !built_in.contains("does not hold the scope"),
+            "{agent}: {built_in}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -6161,6 +6536,44 @@ async fn start_execution_in_scope_fills_the_scopes_tenant_when_the_input_names_n
         started_tenant(&captured),
         Value::String(tenant_a.to_string())
     );
+}
+
+/// aa ITEM-417: the run is stamped with the scope's key scopes, over any the
+/// caller wrote; a person's scope leaves none.
+#[tokio::test]
+async fn start_execution_in_scope_stamps_the_scopes_of_the_key() {
+    let tenant = TenantId::for_consumer_user("user-a-sub").unwrap();
+    for (held, stamped) in [
+        (
+            Some(vec!["agent:execute".to_string()]),
+            Some(serde_json::json!(["agent:execute"])),
+        ),
+        (Some(Vec::new()), Some(serde_json::json!([]))),
+        (None, None),
+    ] {
+        let (executions, captured) = in_scope_service();
+        executions
+            .start_execution_in_scope(
+                AgentId::new(),
+                in_scope_input(serde_json::json!({
+                    "topic": "units",
+                    crate::domain::api_scope::KEY_SCOPES_INPUT_KEY: ["agent:deploy"],
+                })),
+                "aegis-system-agent-runtime".to_string(),
+                None,
+                &consumer_tenant_scope(tenant.clone()).with_key_scopes(held),
+            )
+            .await
+            .expect("a run in the caller's own tenant starts");
+        let started = captured.lock().unwrap().clone().expect("the run started");
+        assert_eq!(
+            started
+                .input
+                .get(crate::domain::api_scope::KEY_SCOPES_INPUT_KEY)
+                .cloned(),
+            stamped
+        );
+    }
 }
 
 #[tokio::test]

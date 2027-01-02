@@ -1189,9 +1189,10 @@ impl AegisRuntime for AegisRuntimeService {
             realm: crate::domain::iam::RealmKind::System,
             task_summary: None,
             // Zaru ADR-0071 D1 (c): no person's own session token attests
-            // here; an agent's session is a run, and with no profile it
-            // reaches no connection.
-            attested_by: crate::domain::seal_session::AttestingCredential::ApiKey { profile: None },
+            // here; an agent's session is a run's own, and it reaches no
+            // connection. Its calls are held to its run's scopes, and to
+            // none when the run cannot be read (aa ITEM-417).
+            attested_by: crate::domain::seal_session::AttestingCredential::Issued,
             sign_in_client: None,
             // An agent's container presents no API key.
             key_scopes: None,
@@ -4083,6 +4084,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let agent_id = AgentId::new();
         let persisted_execution = Execution {
+            key_scopes: None,
             workload_initiator: None,
             id: execution_id,
             agent_id,
@@ -4853,6 +4855,61 @@ mod tests {
         assert!(
             !has_field(&config),
             "output_handler_service should be None when not provided"
+        );
+    }
+
+    /// aa ITEM-417: an agent's container that attests here gets a run's own
+    /// session, so its calls hold no scope when its run cannot be read.
+    #[tokio::test]
+    async fn attest_agent_stores_a_runs_own_session() {
+        use crate::domain::seal_session::{AttestingCredential, SealOperatorEscalation};
+        use crate::infrastructure::seal::attestation::{
+            AttestationRequest, AttestationResponse, AttestationService,
+        };
+
+        struct Attests(Mutex<Vec<AttestingCredential>>);
+        #[async_trait]
+        impl AttestationService for Attests {
+            async fn attest_with_escalation(
+                &self,
+                request: AttestationRequest,
+                _: Option<SealOperatorEscalation>,
+            ) -> Result<AttestationResponse> {
+                self.0.lock().unwrap().push(request.attested_by);
+                Ok(AttestationResponse {
+                    status: "success".to_string(),
+                    security_token: "a-token".into(),
+                    expires_at: "2026-12-25T00:00:00Z".to_string(),
+                    session_id: None,
+                })
+            }
+        }
+
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let attests = Arc::new(Attests(Mutex::new(Vec::new())));
+        let mut service = AegisRuntimeService::new(execution_service, validation_service);
+        service.attestation_service = Some(attests.clone());
+
+        service
+            .attest_agent(Request::new(AttestAgentRequest {
+                agent_id: AgentId::new().0.to_string(),
+                execution_id: ExecutionId::new().0.to_string(),
+                container_id: "container-1".to_string(),
+                public_key_pem: "a-key".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect("the agent attests");
+
+        assert_eq!(
+            *attests.0.lock().unwrap(),
+            vec![AttestingCredential::Issued]
         );
     }
 

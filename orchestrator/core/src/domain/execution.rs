@@ -204,6 +204,12 @@ pub struct Execution {
     /// workload did not start.
     #[serde(default)]
     pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// The scopes of the API key that started it (aa ITEM-417), which
+    /// everything it does is held to; empty for a key that holds none. `None`
+    /// when a signed-in person, a workload or the platform started it, or
+    /// when it was recorded before the column was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scopes: Option<Vec<String>>,
 
     /// The supervisor's bound on the whole execution, in seconds: the agent's
     /// `spec.security.resources.timeout`, or the supervisor's default when the
@@ -1339,6 +1345,7 @@ impl Execution {
     ) -> Self {
         Self {
             workload_initiator: None,
+            key_scopes: None,
             id,
             agent_id,
             tenant_id: TenantId::default(),
@@ -1388,6 +1395,7 @@ impl Execution {
             initiating_user_sub: parent.initiating_user_sub.clone(),
             initiating_user_kind: parent.initiating_user_kind.clone(),
             workload_initiator: parent.workload_initiator.clone(),
+            key_scopes: crate::domain::api_scope::without_marks(parent.key_scopes.clone()),
             timeout_seconds: None,
         })
     }

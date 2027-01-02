@@ -56,6 +56,7 @@ spec:
 fn run_of(workflow: &Workflow) -> WorkflowExecution {
     let now = Utc::now();
     WorkflowExecution {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         id: ExecutionId::new(),

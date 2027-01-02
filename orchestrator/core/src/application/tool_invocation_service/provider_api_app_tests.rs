@@ -1469,6 +1469,7 @@ async fn an_always_is_kept_for_the_app_and_installation_of_its_card() {
             .await
             .unwrap();
         let request = ToolApprovalRequest {
+            key_scopes: None,
             id: ToolApprovalId::new(),
             tenant_id: t.h.tenant.clone(),
             user_sub: USER.to_string(),

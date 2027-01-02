@@ -373,6 +373,8 @@ pub(super) struct Harness {
     /// An execution of `USER`'s whose record carries `RUN_PROFILE` bounded
     /// by `BOUND_PROFILE`.
     pub(super) chained_execution: ExecutionId,
+    /// A run a key holding only `agent:execute` started (aa ITEM-417).
+    pub(super) keyed_execution: ExecutionId,
     /// An execution a workload's run started (AEGIS ADR-164 W9): its
     /// subject, its kind and [`harness_workload`]'s initiator recorded.
     pub(super) workload_execution: ExecutionId,
@@ -584,6 +586,11 @@ async fn harness_built(
             e.workload_initiator = Some(workload);
             e
         },
+        {
+            let mut e = execution_for(Some(USER));
+            e.key_scopes = Some(vec!["agent:execute".to_string()]);
+            e
+        },
     ];
     let (execution, other_users_execution, userless_execution) =
         (executions[0].id, executions[1].id, executions[2].id);
@@ -592,6 +599,7 @@ async fn harness_built(
     let profiled_execution = executions[5].id;
     let chained_execution = executions[6].id;
     let workload_execution = executions[7].id;
+    let keyed_execution = executions[8].id;
     let mut of_a_run = execution_for(Some(USER));
     of_a_run.input.workflow_execution_id = Some(STEP_RUN);
     let mut under_it = execution_for(Some(USER));
@@ -707,6 +715,7 @@ async fn harness_built(
         garbled_conversation_execution,
         profiled_execution,
         chained_execution,
+        keyed_execution,
         workload_execution,
         step_execution,
         step_child_execution,
@@ -1573,6 +1582,87 @@ impl Harness {
             )
             .await
     }
+}
+
+/// aa ITEM-417: a run's own session is held to the scopes its run's record
+/// carries, and is refused whole when there is no record to read; a person's
+/// run and a person's connection, which no key's scopes bound, are held to
+/// none of it.
+#[tokio::test]
+async fn a_runs_session_is_held_to_the_scopes_of_its_record_and_refused_without_one() {
+    use crate::domain::seal_session::AttestingCredential;
+    let h = harness().await;
+    let connection = AttestingCredential::ApiKey { profile: None };
+    for (what, credential, run, held_back) in [
+        (
+            "a key's run",
+            AttestingCredential::Issued,
+            h.keyed_execution,
+            true,
+        ),
+        (
+            "a person's run",
+            AttestingCredential::Issued,
+            h.execution,
+            false,
+        ),
+        ("a connection", connection, ExecutionId::new(), false),
+    ] {
+        let token = h.session_by(run, credential).await;
+        let answer = h
+            .route_tool(
+                &token,
+                "aegis.workflow.archive",
+                json!({ "name": "cleanup-me" }),
+                None,
+            )
+            .await;
+        let refused = matches!(&answer, Err(e) if e.refusal().code == "KEY_SCOPE_MISSING");
+        assert_eq!(refused, held_back, "{what}: {answer:?}");
+    }
+
+    let unrecorded = h
+        .session_by(ExecutionId::new(), AttestingCredential::Issued)
+        .await;
+    let answer = h
+        .route_tool(
+            &unrecorded,
+            "aegis.workflow.archive",
+            json!({ "name": "cleanup-me" }),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(answer, Err(SealSessionError::SessionInactive(_))),
+        "a run with no record: {answer:?}"
+    );
+}
+
+/// aa ITEM-417: what a person's connection starts carries no key's scopes,
+/// and what a key's run asks for starts, once approved, with the run's.
+#[tokio::test]
+async fn an_approved_call_starts_with_the_scopes_of_the_run_that_asked() {
+    use crate::domain::api_scope::KEY_SCOPES_INPUT_KEY;
+    let h = harness().await;
+    let token = h.session_for(ExecutionId::new()).await;
+    h.route(&token, None).await.expect("the gated call answers");
+    assert_eq!(h.rows().await[0].key_scopes, None);
+
+    let h = harness().await;
+    let id = pending_id(
+        h.call_as(h.keyed_execution, GATED_TOOL, h.args("b-1"))
+            .await,
+    );
+    assert_eq!(
+        h.rows().await[0].key_scopes,
+        Some(vec!["agent:execute".to_string()])
+    );
+    h.decide(id, ToolApprovalDecision::Once)
+        .await
+        .expect("approved");
+    let started = h.started();
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(started[0].1[KEY_SCOPES_INPUT_KEY], json!(["agent:execute"]));
 }
 
 /// Clause 2: a conversation's gated call (its session has no execution

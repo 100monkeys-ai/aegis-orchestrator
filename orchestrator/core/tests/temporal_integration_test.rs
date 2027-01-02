@@ -757,6 +757,7 @@ states:
 
     let reg = register_result.expect("Failed to register workflow in temporal integration test");
     let req = StartWorkflowExecutionRequest {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         workflow_id: reg.workflow_id.clone(),
@@ -797,6 +798,7 @@ async fn start_execution_surfaces_repository_save_failure_before_temporal_start(
 
     let err = service
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),

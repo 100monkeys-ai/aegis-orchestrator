@@ -82,6 +82,7 @@ async fn settled<R: ApprovedCallRunner + 'static>(
 
 fn request(at: DateTime<Utc>, status: ToolApprovalStatus) -> ToolApprovalRequest {
     ToolApprovalRequest {
+        key_scopes: None,
         id: ToolApprovalId::new(),
         tenant_id: tenant(),
         user_sub: USER.into(),

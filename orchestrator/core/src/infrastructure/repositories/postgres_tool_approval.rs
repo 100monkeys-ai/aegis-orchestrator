@@ -69,7 +69,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 const REQUEST_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     workload_initiator, sealed, profile_bounds, admitted_by, precondition";
+     workload_initiator, sealed, profile_bounds, admitted_by, precondition, key_scopes";
 
 /// Whose a request is: `$1` the tenant, `$2` the person
 /// ([`ToolApprovalRequest::belongs_to`]). The person's list and their read
@@ -82,7 +82,7 @@ const OWNED_BY_USER: &str = "tenant_id = $1 AND user_sub = $2";
 const READ_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     workload_initiator, sealed, profile_bounds, admitted_by, precondition, \
+     workload_initiator, sealed, profile_bounds, admitted_by, precondition, key_scopes, \
      (SELECT s.name FROM schedules s WHERE s.id = tool_approval_requests.schedule_id) \
      AS schedule_name";
 
@@ -645,6 +645,7 @@ fn hydrate_request(row: &PgRow) -> Result<StoredRequest, RepositoryError> {
     let policy_id: Option<Uuid> = column(row, "policy_id")?;
     let workload_initiator: Option<Value> = column(row, "workload_initiator")?;
     let request = ToolApprovalRequest {
+        key_scopes: column(row, "key_scopes")?,
         // AEGIS ADR-164 W9 (migration 095): the workload whose call waits;
         // not sealed, it holds no argument and no value.
         workload_initiator: workload_initiator
@@ -731,7 +732,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         };
         sqlx::query(&format!(
             "INSERT INTO tool_approval_requests ({REQUEST_COLUMNS}) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, TRUE, $23, $24, $25)"
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, TRUE, $23, $24, $25, $26)"
         ))
         .bind(request.id.0)
         .bind(request.tenant_id.as_str())
@@ -770,6 +771,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
                 .map(|admitted| serde_json::json!(admitted)),
         )
         .bind(&precondition)
+        .bind(&request.key_scopes)
         .execute(&self.pool)
         .await?;
         Ok(())

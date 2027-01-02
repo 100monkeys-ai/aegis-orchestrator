@@ -2137,6 +2137,29 @@ impl ToolInvocationService {
             .and_then(|execution| execution.workload_initiator))
     }
 
+    /// The scopes of the API key that started a run (aa ITEM-417): a
+    /// workflow run's record's, else an agent execution's. A run whose record
+    /// cannot be read holds none.
+    pub(super) async fn key_scopes_of_run(
+        &self,
+        tenant_id: &crate::domain::tenant::TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+    ) -> Option<Vec<String>> {
+        if let Some(runs) = self.workflow_execution_repo.as_ref() {
+            if let Ok(Some(run)) = runs.find_by_id_for_tenant(tenant_id, execution_id).await {
+                return run.key_scopes;
+            }
+        }
+        match self
+            .execution_service
+            .get_execution_unscoped(execution_id)
+            .await
+        {
+            Ok(execution) => execution.key_scopes,
+            Err(_) => Some(Vec::new()),
+        }
+    }
+
     pub(super) async fn land_at_gate<F, Fut>(
         &self,
         tenant_id: &crate::domain::tenant::TenantId,
@@ -2186,6 +2209,7 @@ impl ToolInvocationService {
             .workload_of_run(tenant_id, execution_id)
             .await
             .map_err(RepositoryActionError::Failed)?;
+        let key_scopes = self.key_scopes_of_run(tenant_id, execution_id).await;
         let outcome = match &self.tool_approval_service {
             // A gated landing with no approval store has no one to ask: it
             // is refused, never run (security-audits/017).
@@ -2198,6 +2222,7 @@ impl ToolInvocationService {
             Some(approvals) if self.tool_router.requires_approval(tool) => Some(
                 approvals
                     .gate(GatedCall {
+                        key_scopes: key_scopes.as_deref(),
                         workload: workload.as_ref(),
                         tenant_id,
                         user_sub: Some(person).filter(|p| !p.is_empty()),

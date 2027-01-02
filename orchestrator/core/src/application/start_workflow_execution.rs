@@ -109,6 +109,13 @@ pub struct StartWorkflowExecutionRequest {
     /// run's start record.
     #[serde(skip)]
     pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
+
+    /// The scopes of the API key that starts the run (aa ITEM-417), from the
+    /// call's own scope; never read from a request body. Kept on the run's
+    /// record and carried to everything it starts. `None` for a run no key
+    /// starts.
+    #[serde(skip)]
+    pub key_scopes: Option<Vec<String>>,
 }
 
 /// Started workflow execution response
@@ -840,6 +847,9 @@ impl StandardStartWorkflowExecutionUseCase {
         // The SEAL envelope that started the run, from the verified call
         // only, never from the input (AEGIS ADR-167 D1; ADR-164 W6).
         run.seal_attestation = request.seal_attestation.clone();
+        // The scopes of the key that started it, from the call only (aa
+        // ITEM-417).
+        run.key_scopes = request.key_scopes.clone();
         run
     }
 
@@ -2840,6 +2850,7 @@ mod tests {
             .start_execution_for_tenant(
                 &TenantId::consumer(),
                 StartWorkflowExecutionRequest {
+                    key_scopes: None,
                     workload_initiator: workload,
                     seal_attestation: seal,
                     workflow_id: workflow.metadata.name.clone(),
@@ -2896,6 +2907,7 @@ mod tests {
                 .start_execution_for_tenant(
                     &acme,
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: None,
                         seal_attestation: None,
                         workflow_id: workflow.metadata.name.clone(),
@@ -2973,6 +2985,7 @@ mod tests {
                 .start_held_for_tenant(
                     &TenantId::consumer(),
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: None,
                         seal_attestation: None,
                         workflow_id: workflow.metadata.name.clone(),
@@ -3032,6 +3045,7 @@ mod tests {
             .start_execution_for_tenant(
                 &TenantId::consumer(),
                 StartWorkflowExecutionRequest {
+                    key_scopes: None,
                     workload_initiator: workload,
                     seal_attestation: None,
                     workflow_id: workflow.metadata.name.clone(),
@@ -3269,6 +3283,7 @@ mod tests {
             profile,
         }));
         let request = |input: serde_json::Value| StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: Some(initiator.clone()),
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
@@ -3382,6 +3397,7 @@ mod tests {
                 .start_execution_for_tenant(
                     &TenantId::consumer(),
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: Some(initiator),
                         seal_attestation: None,
                         workflow_id: workflow.metadata.name.clone(),
@@ -3503,6 +3519,7 @@ mod tests {
                     .start_execution_for_tenant(
                         &TenantId::consumer(),
                         StartWorkflowExecutionRequest {
+                            key_scopes: None,
                             workload_initiator: Some(initiator),
                             seal_attestation: None,
                             workflow_id: workflow.metadata.name.clone(),
@@ -3604,6 +3621,7 @@ mod tests {
                 .start_execution_for_tenant(
                     &TenantId::consumer(),
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: by_workload.then(|| initiator.clone()),
                         seal_attestation: None,
                         workflow_id: workflow.metadata.name.clone(),
@@ -3766,6 +3784,7 @@ mod tests {
             .start_execution_for_tenant(
                 &TenantId::consumer(),
                 StartWorkflowExecutionRequest {
+                    key_scopes: None,
                     workload_initiator: None,
                     seal_attestation: None,
                     workflow_id: workflow.metadata.name.clone(),
@@ -3839,6 +3858,7 @@ mod tests {
                 .start_execution_for_tenant(
                     &TenantId::consumer(),
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: None,
                         seal_attestation: None,
                         workflow_id: workflow.metadata.name.clone(),
@@ -3892,6 +3912,7 @@ mod tests {
 
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -3974,6 +3995,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4025,6 +4047,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4065,6 +4088,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4130,6 +4154,7 @@ mod tests {
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.id.to_string(),
@@ -4172,6 +4197,7 @@ mod tests {
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4310,6 +4336,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: "does-not-exist".to_string(),
@@ -4436,6 +4463,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4498,6 +4526,7 @@ mod tests {
 
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4554,6 +4583,7 @@ mod tests {
         service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
@@ -4653,6 +4683,7 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 workflow_id: "anything".to_string(),

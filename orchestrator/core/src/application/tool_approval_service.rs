@@ -196,6 +196,10 @@ pub struct GatedCall<'a> {
     /// run's call still follows its manifest version. `None` for a person's
     /// call.
     pub workload: Option<&'a crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// The scopes of the API key behind the call, its session's or its run's
+    /// (aa ITEM-417): recorded on the request, whose approved re-run carries
+    /// them. `None` when no key is behind it.
+    pub key_scopes: Option<&'a [String]>,
 }
 
 /// How a workflow run's registered manifest version decides its call.
@@ -489,6 +493,7 @@ impl ToolApprovalService {
         // run's record, as the conversation is.
         let schedule_id = self.repo.schedule_of_run(call.execution_id).await?;
         let mut request = ToolApprovalRequest {
+            key_scopes: call.key_scopes.map(<[String]>::to_vec),
             id: ToolApprovalId::new(),
             tenant_id: call.tenant_id.clone(),
             user_sub: user_sub.to_string(),

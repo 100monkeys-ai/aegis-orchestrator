@@ -244,6 +244,9 @@ impl ToolInvocationService {
         ];
         let outcome = approvals
             .gate(GatedCall {
+                // The card's answer stores a person's yes and starts nothing
+                // that could carry a key's scopes.
+                key_scopes: None,
                 tenant_id: tenant,
                 user_sub: Some(person),
                 execution_id,

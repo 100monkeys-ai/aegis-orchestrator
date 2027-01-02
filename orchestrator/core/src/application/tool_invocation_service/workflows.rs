@@ -138,6 +138,8 @@ impl ToolInvocationService {
         });
         let outcome = approvals
             .gate(GatedCall {
+                // The registration is its approver's own, not the key's.
+                key_scopes: None,
                 tenant_id,
                 user_sub,
                 execution_id,
@@ -632,6 +634,7 @@ impl ToolInvocationService {
         };
 
         let request = crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+            key_scopes: _scope.key_scopes.clone(),
             // AEGIS ADR-164 W9: a run a workload starts records it.
             workload_initiator: _scope.workload.clone(),
             seal_attestation: _scope.seal_attestation.clone(),
@@ -1163,6 +1166,11 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    // aa ITEM-417: the run may store what it makes, as new.
+                    key_scopes: crate::domain::api_scope::with_mark(
+                        _scope.key_scopes.as_deref(),
+                        crate::domain::api_scope::GENERATES_WORKFLOW,
+                    ),
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: _scope.workload.clone(),
                     seal_attestation: _scope.seal_attestation.clone(),
@@ -2190,6 +2198,36 @@ impl ToolInvocationService {
             Err(refused) => return Ok(ToolInvocationResult::Direct(refused)),
         };
 
+        // aa ITEM-417: held to the key's scopes here too. A generate run's
+        // workflow is stored only as a new one, by a run that may do that and
+        // nothing else a generate run may.
+        let refused = |error: String| {
+            Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "deterministic_validation": {"passed": true},
+                "deployed": false,
+                "error": error,
+            })))
+        };
+        let key_scopes = match crate::domain::api_scope::ApiScope::stores_only_new(
+            scope.key_scopes.as_deref(),
+            "aegis.workflow.create",
+            &[crate::domain::api_scope::GENERATES_WORKFLOW],
+        ) {
+            Ok(false) => scope.key_scopes.clone(),
+            Ok(true) => {
+                let name = &workflow.metadata.name;
+                if let Some(error) = self.not_new(&tenant_id, name, request.force).await {
+                    return refused(error);
+                }
+                crate::domain::api_scope::with_mark(
+                    scope.key_scopes.as_deref(),
+                    crate::domain::api_scope::STORES_GENERATED_WORKFLOW,
+                )
+            }
+            Err(sentence) => return refused(sentence),
+        };
+
         let Some(start_use_case) = &self.start_workflow_execution_use_case else {
             return Ok(ToolInvocationResult::Direct(serde_json::json!({
                 "tool": "aegis.workflow.create",
@@ -2203,6 +2241,7 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    key_scopes,
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: scope.workload.clone(),
                     seal_attestation: scope.seal_attestation.clone(),
@@ -2231,6 +2270,23 @@ impl ToolInvocationService {
                 "tool": "aegis.workflow.create",
                 "error": format!("Failed to start the workflow's creation: {e}")
             }))),
+        }
+    }
+
+    /// Why a workflow that may only be stored as a new one is not: `force`
+    /// was asked, or the tenant sees a workflow of its name (aa ITEM-417).
+    async fn not_new(&self, tenant_id: &TenantId, name: &str, force: bool) -> Option<String> {
+        let Some(workflows) = self.workflow_repository.as_ref() else {
+            return Some("the workflow registry is not configured".to_string());
+        };
+        match workflows.find_by_name_visible(tenant_id, name).await {
+            Ok(None) if !force => None,
+            Ok(_) => Some(super::agents::only_new_refusal(
+                "workflow:deploy",
+                name,
+                force,
+            )),
+            Err(e) => Some(format!("whether '{name}' exists could not be read: {e}")),
         }
     }
 
@@ -2350,11 +2406,27 @@ impl ToolInvocationService {
         run: uuid::Uuid,
         person: Option<&str>,
         request: &WorkflowCreateRequest,
+        // The run may store the workflow only as a new one (aa ITEM-417).
+        only_new: bool,
     ) -> Result<Value, SealSessionError> {
         let (workflow, judges) = match self.workflow_create_checks(request, tenant_id).await? {
             Ok(checked) => checked,
             Err(refused) => return Ok(refused),
         };
+        let not_new = |error: String| {
+            serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "deterministic_validation": {"passed": true},
+                "deployed": false,
+                "error": error,
+            })
+        };
+        let name = &workflow.metadata.name;
+        if only_new {
+            if let Some(error) = self.not_new(tenant_id, name, request.force).await {
+                return Ok(not_new(error));
+            }
+        }
         let manifest_yaml = request.manifest_yaml.as_str();
         let task_context = request.task_context.as_str();
         let min_score = request.min_score;
@@ -2477,6 +2549,13 @@ impl ToolInvocationService {
                 },
                 "deployed": false
             }));
+        }
+
+        // Judging takes minutes: the name may have been taken meanwhile.
+        if only_new {
+            if let Some(error) = self.not_new(tenant_id, name, force).await {
+                return Ok(not_new(error));
+            }
         }
 
         if let Some(card) = self

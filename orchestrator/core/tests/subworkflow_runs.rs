@@ -513,6 +513,35 @@ async fn a_child_says_who_chose_its_input_only_when_its_parent_does() {
     }
 }
 
+/// A child is held to the key scopes its parent is, on every level, and is not
+/// handed the leave to store what its parent was started to generate (aa
+/// ITEM-417).
+#[tokio::test]
+async fn a_child_carries_its_parents_key_scopes_and_no_leave_to_store() {
+    use aegis_orchestrator_core::domain::api_scope::{with_mark, GENERATES_WORKFLOW};
+    for held in [
+        Some(vec!["workflow:generate".to_string()]),
+        Some(vec![]),
+        None,
+    ] {
+        let f = Fixture::new().await;
+        let mut root = f.run(f.root).await.unwrap();
+        root.key_scopes = with_mark(held.as_deref(), GENERATES_WORKFLOW);
+        f.runs
+            .save_for_tenant(&tenant(TENANT), &root)
+            .await
+            .unwrap();
+        let mut parent = f.root;
+        for _ in 0..2 {
+            let child = ExecutionId::new();
+            f.starts(parent, 1, child, &f.child).await.unwrap();
+            let run = f.run(child).await.expect("the child is recorded");
+            assert_eq!(run.key_scopes, held);
+            parent = child;
+        }
+    }
+}
+
 /// The definition's own profile bounds the child too.
 #[tokio::test]
 async fn a_child_is_bounded_by_its_workflows_profile_as_well() {

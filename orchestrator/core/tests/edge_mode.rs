@@ -565,6 +565,7 @@ spec:
             let saved = self.workflows.save_for_tenant(&self.mine, &workflow).await;
             saved.unwrap();
             let request = StartWorkflowExecutionRequest {
+                key_scopes: None,
                 workflow_id: workflow.id.0.to_string(),
                 input,
                 blackboard: None,
@@ -1162,6 +1163,7 @@ spec:
             },
         };
         let request = StartWorkflowExecutionRequest {
+            key_scopes: None,
             workflow_id: waits.id.0.to_string(),
             input: serde_json::json!({}),
             blackboard: None,

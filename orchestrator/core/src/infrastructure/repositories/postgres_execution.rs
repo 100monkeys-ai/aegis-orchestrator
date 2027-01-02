@@ -92,7 +92,8 @@ impl PostgresExecutionRepository {
 }
 
 /// The columns and values every save writes; the owner columns follow as
-/// $21 and $22 when this process claims its executions.
+/// $21 and $22 when this process claims its executions, and the key scopes
+/// come last.
 const SAVE_INSERT: &str = r#"
             INSERT INTO executions (
                 id, tenant_id, agent_id, input, status, iterations,
@@ -123,13 +124,14 @@ const SAVE_UPDATE: &str = r#"
                 initiating_user_sub = EXCLUDED.initiating_user_sub,
                 timeout_seconds = EXCLUDED.timeout_seconds,
                 initiating_user_kind = EXCLUDED.initiating_user_kind,
-                workload_initiator = EXCLUDED.workload_initiator"#;
+                workload_initiator = EXCLUDED.workload_initiator,
+                key_scopes = COALESCE(executions.key_scopes, EXCLUDED.key_scopes)"#;
 
 /// A save by a process outside a cluster: no owner. Its update applies only
 /// to the saving tenant's own row (ADR-056; aegis-architecture ITEM-315).
 pub fn unowned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT}\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20){SAVE_UPDATE}\n            WHERE executions.tenant_id = EXCLUDED.tenant_id"
+        "{SAVE_INSERT},\n                key_scopes\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21){SAVE_UPDATE}\n            WHERE executions.tenant_id = EXCLUDED.tenant_id"
     )
 }
 
@@ -141,7 +143,7 @@ pub fn unowned_save_sql() -> String {
 /// zero rows.
 pub fn owned_save_sql() -> String {
     format!(
-        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0\n              AND executions.tenant_id = EXCLUDED.tenant_id"
+        "{SAVE_INSERT},\n                owner_node_id, owner_incarnation, key_scopes\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23){SAVE_UPDATE}\n            WHERE executions.owner_node_id = $21\n              AND executions.owner_incarnation = $22\n              AND executions.owner_epoch = 0\n              AND executions.tenant_id = EXCLUDED.tenant_id"
     )
 }
 
@@ -404,6 +406,7 @@ impl PostgresExecutionRepository {
         if let Some(owner) = owner {
             query = query.bind(owner.node_id.0).bind(owner.incarnation.0);
         }
+        query = query.bind(&execution.key_scopes);
         let result = query
             .execute(&self.pool)
             .await
@@ -488,6 +491,13 @@ impl PostgresExecutionRepository {
     }
 }
 
+/// The key scopes a row records (aa ITEM-417). A query that does not select
+/// them answers none held, never none stored.
+fn recorded_key_scopes(row: &sqlx::postgres::PgRow) -> Option<Vec<String>> {
+    row.try_get::<Option<Vec<String>>, _>("key_scopes")
+        .unwrap_or_else(|_| Some(Vec::new()))
+}
+
 #[async_trait]
 impl ExecutionRepository for PostgresExecutionRepository {
     async fn save_for_tenant(
@@ -537,7 +547,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 container_uid, container_gid,
                 started_at, completed_at, error_message,
                 parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds,
-                initiating_user_kind, workload_initiator
+                initiating_user_kind, workload_initiator, key_scopes
             FROM executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -645,6 +655,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             Ok(Some(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
@@ -683,7 +694,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
                 security_context_name, initiating_user_sub, timeout_seconds,
-                initiating_user_kind, workload_initiator
+                initiating_user_kind, workload_initiator, key_scopes
             FROM executions
             WHERE tenant_id = $1 AND agent_id = $2
               AND archived_at IS NULL
@@ -769,6 +780,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
@@ -808,7 +820,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 e.container_uid, e.container_gid,
                 e.started_at, e.completed_at, e.error_message, e.parent_execution_id,
                 e.security_context_name, e.initiating_user_sub, e.timeout_seconds,
-                e.initiating_user_kind, e.workload_initiator
+                e.initiating_user_kind, e.workload_initiator, e.key_scopes
             FROM executions e
             INNER JOIN workflow_executions we
                 ON e.input->>'workflow_execution_id' = we.id::text
@@ -895,6 +907,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
@@ -1047,7 +1060,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
                 security_context_name, initiating_user_sub, timeout_seconds,
-                initiating_user_kind, workload_initiator
+                initiating_user_kind, workload_initiator, key_scopes
             FROM executions
             WHERE tenant_id = $1 AND archived_at IS NULL
             ORDER BY started_at DESC
@@ -1130,6 +1143,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
@@ -1292,7 +1306,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 container_uid, container_gid,
                 started_at, completed_at, error_message, parent_execution_id,
                 security_context_name, initiating_user_sub, timeout_seconds,
-                initiating_user_kind, workload_initiator
+                initiating_user_kind, workload_initiator, key_scopes
             FROM executions
             WHERE archived_at IS NULL
             ORDER BY started_at DESC
@@ -1379,6 +1393,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             executions.push(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),
@@ -1489,7 +1504,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 container_uid, container_gid,
                 started_at, completed_at, error_message,
                 parent_execution_id, security_context_name, initiating_user_sub, timeout_seconds,
-                initiating_user_kind, workload_initiator
+                initiating_user_kind, workload_initiator, key_scopes
             FROM executions
             WHERE id = $1
             "#,
@@ -1571,6 +1586,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             })?;
 
             Ok(Some(Execution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(row.get("workload_initiator")),
                 id: ExecutionId(id),
                 agent_id: AgentId(agent_id),

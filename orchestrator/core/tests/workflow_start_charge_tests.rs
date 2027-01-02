@@ -261,6 +261,7 @@ impl World {
             },
         };
         let request = StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.to_string(),

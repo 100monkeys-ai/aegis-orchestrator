@@ -354,7 +354,7 @@ pub(crate) async fn run_schedule_now_handler(
     scope_guard.require("schedule:write")?;
     let (owner, _) = person(identity.as_deref(), tenant.as_deref())?;
     let run = service(&state)?
-        .run_now(owner, parse_id(&id)?)
+        .run_now(owner, parse_id(&id)?, None)
         .await
         .map_err(from_service_error)?;
     Ok(Json(json!({ "run": run_view(&run) })))

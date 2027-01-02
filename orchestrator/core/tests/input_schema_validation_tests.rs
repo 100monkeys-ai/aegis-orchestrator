@@ -176,6 +176,7 @@ async fn workflow_dispatch_rejects_input_missing_required_field() {
     let svc = make_service(repo);
     let err = svc
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
@@ -209,6 +210,7 @@ async fn workflow_dispatch_names_the_place_of_a_refused_value() {
         .unwrap();
     let err = make_service(repo)
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
@@ -245,6 +247,7 @@ async fn workflow_dispatch_accepts_valid_input() {
     let svc = make_service(repo);
     let result = svc
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),

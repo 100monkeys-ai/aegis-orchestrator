@@ -511,6 +511,7 @@ fn workflow_run(
     input: serde_json::Value,
 ) -> WorkflowExecution {
     WorkflowExecution {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         id: ExecutionId::new(),

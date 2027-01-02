@@ -204,7 +204,13 @@ impl ToolInvocationService {
             }
         }
         let answer = self
-            .schedule_tool_answer(tool_name, args, caller_identity, &tenant)
+            .schedule_tool_answer(
+                tool_name,
+                args,
+                caller_identity,
+                &tenant,
+                scope.key_scopes.as_ref(),
+            )
             .await;
         Ok(ToolInvocationResult::Direct(match answer {
             Ok(body) => body,
@@ -218,12 +224,16 @@ impl ToolInvocationService {
         args: &Value,
         caller_identity: Option<&UserIdentity>,
         tenant: &TenantId,
+        // The scopes of the key behind the call, which the schedule's runs
+        // carry (aa ITEM-417).
+        key_scopes: Option<&Vec<String>>,
     ) -> Result<Value, String> {
         let service = self.schedules()?;
         match tool_name {
             "aegis.schedule.create" => {
                 let owner = person(caller_identity)?;
-                let draft: ScheduleDraft = arguments(tool_name, args)?;
+                let mut draft: ScheduleDraft = arguments(tool_name, args)?;
+                draft.key_scopes = key_scopes.cloned();
                 let view = service
                     .create(owner, tenant, draft)
                     .await
@@ -250,6 +260,7 @@ impl ToolInvocationService {
                 let owner = person(caller_identity)?;
                 let id = schedule_id(args)?;
                 let mut patch: SchedulePatch = arguments(tool_name, args)?;
+                patch.key_scopes = key_scopes.cloned();
                 // Written by `say_started_from`, never by the caller.
                 patch.started_from = args
                     .get(crate::domain::execution::STARTED_FROM_INPUT_KEY)
@@ -276,7 +287,7 @@ impl ToolInvocationService {
             "aegis.schedule.run_now" => {
                 let owner = person(caller_identity)?;
                 let run = service
-                    .run_now(owner, schedule_id(args)?)
+                    .run_now(owner, schedule_id(args)?, key_scopes.cloned())
                     .await
                     .map_err(sentence)?;
                 Ok(json!({ "run": schedule_run_view(&run) }))
@@ -1413,6 +1424,83 @@ mod tests {
                 vec![USER.to_string()],
             ),
             "aegis.schedule.run_now did not start the caller's schedule and answer its run"
+        );
+    }
+
+    /// Starts every run, and keeps the scopes each was started with.
+    #[derive(Default)]
+    struct ScopedRuns(StdMutex<Vec<Option<Vec<String>>>>);
+
+    #[async_trait::async_trait]
+    impl ScheduledRunPort for ScopedRuns {
+        async fn start(&self, schedule: &Schedule, _: &UserIdentity) -> Result<ExecutionId, String> {
+            self.0.lock().unwrap().push(schedule.key_scopes.clone());
+            Ok(ExecutionId::new())
+        }
+        async fn run_status(
+            &self,
+            _: TargetKind,
+            _: &TenantId,
+            _: ExecutionId,
+        ) -> anyhow::Result<Option<ExecutionStatus>> {
+            Ok(Some(ExecutionStatus::Completed))
+        }
+    }
+
+    /// aa ITEM-417: a schedule's run carries the scopes of the key that made
+    /// the schedule, and one another key asks for now what both hold.
+    #[tokio::test]
+    async fn a_schedules_run_carries_the_scopes_of_the_key_that_made_it() {
+        let mut h = harness().await;
+        let runs = Arc::new(ScopedRuns::default());
+        h.service = h
+            .service
+            .with_schedule_service(Arc::new(ScheduleService::new(
+                Arc::new(InMemoryScheduleRepository::new()),
+                Arc::new(HeldSchedules::default()),
+                runs.clone(),
+            )));
+        let owner = UserIdentity {
+            sub: USER.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: h.tenant.clone(),
+            },
+        };
+        let names = |held: &[&str]| held.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let made_with = names(&["schedule:write", "agent:execute", "workflow:run"]);
+        let made = h
+            .service
+            .schedule_tool_answer(
+                "aegis.schedule.create",
+                &draft(json!({})),
+                Some(&owner),
+                &h.tenant,
+                Some(&made_with),
+            )
+            .await
+            .expect("the schedule is made");
+        let id = json!({ "schedule_id": made["schedule"]["id"] });
+        let asks_now = names(&["agent:execute", "agent:deploy"]);
+        for held in [None, Some(&asks_now)] {
+            h.service
+                .schedule_tool_answer(
+                    "aegis.schedule.run_now",
+                    &id,
+                    Some(&owner),
+                    &h.tenant,
+                    held,
+                )
+                .await
+                .expect("the schedule runs");
+        }
+        assert_eq!(
+            *runs.0.lock().unwrap(),
+            vec![Some(made_with), Some(names(&["agent:execute"]))]
         );
     }
 

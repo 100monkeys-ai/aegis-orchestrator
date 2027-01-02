@@ -4250,6 +4250,12 @@ pub struct WorkflowExecution {
     /// workload did not start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// The scopes of the API key that started it (aa ITEM-417), which
+    /// everything it does is held to; empty for a key that holds none. `None`
+    /// when a signed-in person, a workload or the platform started it, or
+    /// when it was recorded before the column was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scopes: Option<Vec<String>>,
 
     /// The SEAL envelope that started the run (AEGIS ADR-167 D1; migration
     /// 100): its attested session's id and the envelope's digest. Set only
@@ -4283,6 +4289,7 @@ impl WorkflowExecution {
         Self {
             workload_initiator: None,
             seal_attestation: None,
+            key_scopes: None,
             id,
             workflow_id: workflow.id,
             tenant_id: TenantId::default(),

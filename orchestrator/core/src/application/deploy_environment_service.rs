@@ -418,6 +418,8 @@ impl EnvironmentGate {
         let outcome = self
             .approvals
             .gate(GatedCall {
+                // The card's answer starts nothing.
+                key_scopes: None,
                 tenant_id: &entry.tenant_id,
                 user_sub: execution.initiating_user_sub.as_deref(),
                 execution_id: ExecutionId(entry.execution_id),

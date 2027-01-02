@@ -597,6 +597,11 @@ pub struct Schedule {
     /// governing the call that made or last re-chose it.
     #[serde(default)]
     pub profile_bounds: Vec<Uuid>,
+    /// The scopes of the API key that made it, or of the keys that changed
+    /// it (aa ITEM-417), which its runs carry. `None` for a schedule only a
+    /// person made and changed, or one from before the column was added.
+    #[serde(default)]
+    pub key_scopes: Option<Vec<String>>,
     /// Whether a run that does not say who chose its input made or changed
     /// it: its own runs do not say it either (AEGIS ADR-164, zaru Q-127). It
     /// stays for as long as the schedule does.
@@ -637,6 +642,10 @@ pub struct ScheduleDraft {
     pub input_chooser_unknown: bool,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
+    /// The scopes of the API key that sends it (aa ITEM-417), written by the
+    /// platform and never read from a request.
+    #[serde(skip)]
+    pub key_scopes: Option<Vec<String>>,
 }
 
 /// A field that was sent, `null` included: `Some(Value::Null)` for `null`,
@@ -677,6 +686,10 @@ pub struct SchedulePatch {
     pub started_from: Option<Value>,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
+    /// The scopes of the API key that sends it (aa ITEM-417), written by the
+    /// platform and never read from a request.
+    #[serde(skip)]
+    pub key_scopes: Option<Vec<String>>,
 }
 
 fn check_name(name: &str) -> Result<String, String> {
@@ -809,6 +822,7 @@ impl Schedule {
             state: ScheduleState::Active,
             paused_reason: None,
             temporal_schedule_id: id.temporal_schedule_id(),
+            key_scopes: draft.key_scopes,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -878,6 +892,10 @@ impl Schedule {
                 next.state = ScheduleState::Active;
             }
         }
+        // A key's change narrows what the schedule's runs may do and never
+        // widens it; a person's change leaves it (aa ITEM-417).
+        next.key_scopes =
+            crate::domain::api_scope::narrower_scopes(next.key_scopes, patch.key_scopes);
         next.updated_at = now;
         *self = next;
         Ok(())

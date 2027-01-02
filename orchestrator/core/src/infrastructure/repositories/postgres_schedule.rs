@@ -35,7 +35,7 @@ const SCHEDULE_COLUMNS: &str = "id, tenant_id, owner_sub, owner_realm, owner_kin
      name, target_kind, target, target_version, intent, input, attachments, \
      repositories, contexts, run_at, cron, timezone, jitter_seconds, state, paused_reason, \
      temporal_schedule_id, created_at, updated_at, deleted_at, profile_id, profile_bounds, \
-     input_chooser_unknown";
+     input_chooser_unknown, key_scopes";
 
 const FIRE_COLUMNS: &str =
     "id, schedule_id, scheduled_time, fired_at, outcome, execution_id, detail";
@@ -156,6 +156,7 @@ fn hydrate_schedule(row: &PgRow) -> Result<Schedule, RepositoryError> {
         profile_bounds: column::<Option<Vec<uuid::Uuid>>>(row, "profile_bounds")?
             .unwrap_or_default(),
         input_chooser_unknown: column(row, "input_chooser_unknown")?,
+        key_scopes: column(row, "key_scopes")?,
         timing,
         state: ScheduleState::parse(&state).ok_or_else(|| unknown("state", &state))?,
         paused_reason: column(row, "paused_reason")?,
@@ -211,7 +212,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
         sqlx::query(&format!(
             "INSERT INTO schedules ({SCHEDULE_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
              $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, \
-             $27)"
+             $27, $28)"
         ))
         .bind(s.id.0)
         .bind(s.tenant_id.as_str())
@@ -240,6 +241,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
         .bind(s.profile_id)
         .bind(&s.profile_bounds)
         .bind(s.input_chooser_unknown)
+        .bind(&s.key_scopes)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -253,7 +255,8 @@ impl ScheduleRepository for PostgresScheduleRepository {
              intent = $9, input = $10, attachments = $11, repositories = $12, contexts = $13, \
              run_at = $14, cron = $15, timezone = $16, jitter_seconds = $17, state = $18, \
              paused_reason = $19, updated_at = $20, deleted_at = $21, profile_id = $22, \
-             profile_bounds = $23, input_chooser_unknown = $24 WHERE id = $1",
+             profile_bounds = $23, input_chooser_unknown = $24, key_scopes = $25 \
+             WHERE id = $1",
         )
         .bind(s.id.0)
         .bind(&s.owner.sub)
@@ -279,6 +282,7 @@ impl ScheduleRepository for PostgresScheduleRepository {
         .bind(s.profile_id)
         .bind(&s.profile_bounds)
         .bind(s.input_chooser_unknown)
+        .bind(&s.key_scopes)
         .execute(&self.pool)
         .await?;
         if done.rows_affected() == 0 {

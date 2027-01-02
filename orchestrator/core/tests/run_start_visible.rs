@@ -276,6 +276,7 @@ async fn start(input: Value) -> (anyhow::Result<String>, Arc<Stores>, Arc<Engine
     use_case.set_run_starts(stores.starts.clone());
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: "ci".to_string(),

@@ -2025,6 +2025,7 @@ async fn start_with(
 
 fn request(input: Value) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         workflow_id: "the-forge".to_string(),

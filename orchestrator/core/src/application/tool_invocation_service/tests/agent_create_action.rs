@@ -180,6 +180,7 @@ async fn run_of(w: &World, sub: &str) -> uuid::Uuid {
     let id = ExecutionId::new();
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
+        key_scopes: None,
         id,
         workflow_id: WorkflowId::new(),
         tenant_id: tenant(sub),

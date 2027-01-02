@@ -720,12 +720,19 @@ impl ScheduleService {
     /// a run asked for now
     /// never pauses the schedule after refusals and never completes a
     /// one-time schedule.
+    ///
+    /// Asked for by an API key, the run is held to what both the key and the
+    /// schedule may do, `key_scopes` being the key's (aa ITEM-417); the
+    /// schedule's own record is unchanged.
     pub async fn run_now(
         &self,
         owner: &UserIdentity,
         id: ScheduleId,
+        key_scopes: Option<Vec<String>>,
     ) -> Result<ScheduleRunView, ScheduleError> {
-        let schedule = self.owned(owner, id).await?;
+        let mut schedule = self.owned(owner, id).await?;
+        schedule.key_scopes =
+            crate::domain::api_scope::narrower_scopes(schedule.key_scopes, key_scopes);
         let suspension = self.suspension(&schedule).await?;
         let mut fire = match self.repo.claim_fire(id, None, Utc::now()).await? {
             FireClaim::Claimed(fire) | FireClaim::Repeated(fire) => fire,
@@ -932,7 +939,8 @@ impl ServiceRunStarter {
         let scope = crate::domain::iam::TenantScope::new(
             schedule.tenant_id.clone(),
             owner.identity_kind.clone(),
-        );
+        )
+        .with_key_scopes(schedule.key_scopes.clone());
         self.execution_service
             .start_execution_in_scope(
                 agent_id,
@@ -969,6 +977,7 @@ impl ServiceRunStarter {
             .start_execution_for_tenant(
                 &schedule.tenant_id,
                 StartWorkflowExecutionRequest {
+                    key_scopes: schedule.key_scopes.clone(),
                     workload_initiator: None,
                     seal_attestation: None,
                     workflow_id: schedule.target.clone(),

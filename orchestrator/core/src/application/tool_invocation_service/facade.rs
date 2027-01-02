@@ -1275,12 +1275,14 @@ impl ToolInvocationService {
         // workload the run is recorded as, as its inner loop's calls do.
         // Another person's session on the run stays that person's.
         let run_workload = run
+            .as_ref()
             .filter(|run| session.workload.is_none() && run.tenant_id == session.tenant_id)
             .filter(|run| session.user_id.is_none() || session.user_id == run.initiating_user_sub)
             .and_then(|run| {
-                let workload = run.workload_initiator?;
+                let workload = run.workload_initiator.clone()?;
                 let sub = run
                     .initiating_user_sub
+                    .clone()
                     .unwrap_or_else(|| workload.subject(&run.tenant_id));
                 Some((sub, workload))
             });
@@ -1424,6 +1426,25 @@ impl ToolInvocationService {
                 .answered(CallerAnswer::KeyScopeMissing(sentence)));
             }
         }
+
+        // 2g. aa ITEM-417: a call a run makes is held to the scopes of the key
+        // that started the run too, read from the run's record (1a). A run's
+        // own session with no record to read was refused there. Every other
+        // session was attested by its caller's own credential: a key's holds
+        // its list (2f), and a person's session or connection, or a
+        // workload's, has none to hold.
+        let run_scopes = run.as_ref().and_then(|run| run.key_scopes.clone());
+        let stores = self
+            .held_to_its_scopes(run_scopes.as_deref(), &tool_name, run.as_ref())
+            .await?;
+        // What this call starts carries what both hold.
+        let key_scopes =
+            crate::domain::api_scope::narrower_scopes(session.key_scopes.clone(), run_scopes);
+        let key_scopes = if stores {
+            key_scopes
+        } else {
+            crate::domain::api_scope::without_marks(key_scopes)
+        };
 
         // 3. Get security context and tenant_id from the session.
         let security_context = session.security_context;
@@ -1586,6 +1607,7 @@ impl ToolInvocationService {
         // which a run it starts keeps (AEGIS ADR-167 D1; ADR-164 W6).
         let mut tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
             .with_workload(workload)
+            .with_key_scopes(key_scopes)
             .with_seal_attestation(
                 crate::domain::seal_session::SealStartAttestation::of_envelope(
                     envelope.security_token().expose(),
@@ -2206,6 +2228,21 @@ impl ToolInvocationService {
                 ))
             })?;
 
+        // 1b. aa ITEM-417: the run's call is held to the scopes of the key
+        // that started the run.
+        let stores = self
+            .held_to_its_scopes(
+                execution.key_scopes.as_deref(),
+                &tool_name,
+                Some(&execution),
+            )
+            .await?;
+        let key_scopes = if stores {
+            execution.key_scopes.clone()
+        } else {
+            crate::domain::api_scope::without_marks(execution.key_scopes.clone())
+        };
+
         // Extract the caller identity from the parent execution's initiating_user_sub:
         // the person the execution acts for, or none. It is never a service
         // account's subject: a workflow-started agent state records the
@@ -2296,7 +2333,8 @@ impl ToolInvocationService {
                 tenant_id: tenant_id.clone(),
             });
         let tenant_scope = TenantScope::new(tenant_id.clone(), scope_identity_kind)
-            .with_workload(execution.workload_initiator.clone());
+            .with_workload(execution.workload_initiator.clone())
+            .with_key_scopes(key_scopes);
 
         // 2. Delegate to unified dispatch core.
         apart(|| {
@@ -3145,6 +3183,7 @@ impl ToolInvocationService {
                     }
                 }
                 let call = GatedCall {
+                    key_scopes: tenant_scope.key_scopes.as_deref(),
                     workload: tenant_scope.workload.as_ref(),
                     tenant_id,
                     user_sub: caller_identity.map(|id| id.sub.as_str()),

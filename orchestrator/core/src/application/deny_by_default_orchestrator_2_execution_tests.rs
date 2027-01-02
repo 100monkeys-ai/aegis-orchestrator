@@ -137,6 +137,7 @@ async fn an_agent_state_cannot_choose_a_binding_its_workflow_did_not() {
         workflows.as_ref(),
         &tenant_id,
         &crate::domain::workflow::WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id: crate::domain::execution::ExecutionId(workflow_execution_id),
@@ -254,4 +255,176 @@ async fn a_root_start_resolves_a_url_through_the_github_binding_it_named() {
         github_choices_for(None).await,
         vec![crate::domain::execution::ServerChoice::NotGiven]
     );
+}
+
+// ── aa ITEM-417: a run carries the scopes of the key that started it ─────────
+
+fn scopes_of(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+/// A child carries exactly its parent's scopes, whatever its own input says,
+/// and its record's input does not keep the reserved key. What its parent may
+/// store of its own making is not the child's.
+#[tokio::test]
+async fn a_child_carries_its_parents_key_scopes() {
+    let tenant = CoreTenantId::from_string("u-abc123").unwrap();
+    let parent_agent = make_agent("parent-worker", None, None);
+    let child_agent = make_agent("child-worker", None, None);
+    for held in [scopes_of(&["agent:read"]), scopes_of(&[]), None] {
+        let mut parent_execution = make_parent_execution_with_tenant(parent_agent.id, "u-abc123");
+        parent_execution.key_scopes = crate::domain::api_scope::with_mark(
+            held.as_deref(),
+            crate::domain::api_scope::GENERATES_AGENT,
+        );
+        let (service, execution_repo) =
+            build_child_spawn_service(&tenant, &parent_agent, &child_agent, &parent_execution)
+                .await;
+        let id = service
+            .start_child_execution(
+                child_agent.id,
+                input_with(serde_json::json!({
+                    "task": "read",
+                    crate::domain::api_scope::KEY_SCOPES_INPUT_KEY: ["agent:deploy"],
+                })),
+                parent_execution.id,
+            )
+            .await
+            .unwrap();
+        let child = execution_repo
+            .find_by_id_for_tenant(&tenant, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.key_scopes, held);
+        assert!(child
+            .input
+            .input
+            .get(crate::domain::api_scope::KEY_SCOPES_INPUT_KEY)
+            .is_none());
+    }
+}
+
+/// The scopes recorded on an agent state of a workflow run holding `run`, or
+/// of one on a node that keeps no workflow runs (`None`). The state's own
+/// input names a wider list.
+async fn agent_state_scopes(run: Option<Option<Vec<String>>>) -> Option<Vec<String>> {
+    let tenant_id = CoreTenantId::consumer();
+    let agent = make_agent("executor", None, None);
+    let workflow_execution_id = uuid::Uuid::new_v4();
+    let workflows =
+        Arc::new(crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new());
+    let keeps_runs = run.is_some();
+    if let Some(key_scopes) = run {
+        let now = Utc::now();
+        crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
+            workflows.as_ref(),
+            &tenant_id,
+            &crate::domain::workflow::WorkflowExecution {
+                key_scopes,
+                workload_initiator: None,
+                seal_attestation: None,
+                id: crate::domain::execution::ExecutionId(workflow_execution_id),
+                workflow_id: crate::domain::workflow::WorkflowId::new(),
+                tenant_id: tenant_id.clone(),
+                status: crate::domain::execution::ExecutionStatus::Running,
+                current_state: crate::domain::workflow::StateName::new("START").unwrap(),
+                blackboard: crate::domain::workflow::Blackboard::new(),
+                input: serde_json::json!({ "topic": "units" }),
+                state_outputs: HashMap::new(),
+                final_output: None,
+                started_at: now,
+                last_transition_at: now,
+                initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
+                security_context_name: "aegis-system-operator".to_string(),
+                parent_execution_id: None,
+                running_states: Vec::new(),
+                edge_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let (service, _runtime, _gw) =
+        workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+    let service = if keeps_runs {
+        service.with_workflow_executions(workflows)
+    } else {
+        service
+    };
+    let id = service
+        .start_execution(
+            agent.id,
+            workflow_step_input(VolumeId::new(), workflow_execution_id),
+            "test-ctx".to_string(),
+            Some(&temporal_worker()),
+        )
+        .await
+        .unwrap();
+    service
+        .get_execution_for_tenant(&tenant_id, id)
+        .await
+        .unwrap()
+        .key_scopes
+}
+
+#[tokio::test]
+async fn an_agent_state_carries_its_workflow_runs_key_scopes() {
+    let held = scopes_of(&["workflow:run"]);
+    assert_eq!(agent_state_scopes(Some(held.clone())).await, held);
+    assert_eq!(
+        agent_state_scopes(Some(None)).await,
+        None,
+        "a signed-in person's run is held to no key"
+    );
+}
+
+/// A node that keeps no workflow runs cannot say who started one: its agent
+/// states hold no scope, and never all of them. Where runs are kept, a state
+/// of one with no record is not started at all.
+#[tokio::test]
+async fn an_agent_state_on_a_node_that_keeps_no_runs_holds_no_scope() {
+    assert_eq!(agent_state_scopes(None).await, scopes_of(&[]));
+}
+
+/// A root start records the scopes its input was stamped with and takes the
+/// reserved key out; a value that is not a list of names is no scope at all.
+#[tokio::test]
+async fn a_root_start_records_the_scopes_it_was_stamped_with() {
+    let tenant_id = CoreTenantId::consumer();
+    let agent = make_agent("executor", None, None);
+    for (stamped, recorded) in [
+        (
+            serde_json::json!(["agent:execute"]),
+            scopes_of(&["agent:execute"]),
+        ),
+        (serde_json::json!("agent:execute"), scopes_of(&[])),
+    ] {
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let id = service
+            .start_execution(
+                agent.id,
+                input_with(serde_json::json!({
+                    "tenant_id": "zaru-consumer",
+                    "task": "read",
+                    crate::domain::api_scope::KEY_SCOPES_INPUT_KEY: stamped,
+                })),
+                "test-ctx".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let run = service
+            .get_execution_for_tenant(&tenant_id, id)
+            .await
+            .unwrap();
+        assert_eq!(run.key_scopes, recorded);
+        assert!(run
+            .input
+            .input
+            .get(crate::domain::api_scope::KEY_SCOPES_INPUT_KEY)
+            .is_none());
+    }
 }

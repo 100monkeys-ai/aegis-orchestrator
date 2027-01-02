@@ -205,6 +205,7 @@ async fn a_start_with_prepared_repositories_puts_the_filled_entries_in_the_tempo
     use_case.set_repositories(Arc::new(Filling));
     use_case
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: "the-forge".to_string(),

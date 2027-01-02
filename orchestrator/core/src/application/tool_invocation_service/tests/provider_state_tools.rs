@@ -680,6 +680,7 @@ async fn a_workflows_plan_calls_no_tool_of_a_version_not_approved() {
         let id = ExecutionId::new();
         let now = chrono::Utc::now();
         let run = WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id,
@@ -1129,6 +1130,7 @@ async fn a_provider_state_apply_step_in_a_team_is_its_owners_or_an_admins() {
     ] {
         let now = chrono::Utc::now();
         let run = WorkflowExecution {
+            key_scopes: None,
             workload_initiator: machine,
             seal_attestation: None,
             id: ExecutionId::new(),

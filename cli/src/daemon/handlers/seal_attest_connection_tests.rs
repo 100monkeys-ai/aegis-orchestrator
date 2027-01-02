@@ -207,6 +207,26 @@ async fn a_connection_token_attests_only_on_a_session_keycloak_holds() {
     ));
 }
 
+/// A connection whose record cannot be read attests nothing: it is not taken
+/// for one that no key's scopes bound.
+#[tokio::test]
+async fn a_connection_whose_record_cannot_be_read_does_not_attest() {
+    let store = Connections::default();
+    store
+        .unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        connection_attest(
+            Some(&store),
+            None,
+            &consumer(MEMBER),
+            &claims(Utc::now().timestamp())
+        )
+        .await,
+        ConnectionAttest::Refused
+    ));
+}
+
 #[tokio::test]
 async fn zaru_webs_token_is_no_connection() {
     let store = Connections::default();

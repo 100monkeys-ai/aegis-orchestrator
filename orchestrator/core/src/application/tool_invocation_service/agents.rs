@@ -86,6 +86,42 @@ impl ToolInvocationService {
             }
         };
 
+        // aa ITEM-417: held to the key's scopes here too, and a generate
+        // run's agent is stored only under a name nothing visible holds.
+        let refusal = match crate::domain::api_scope::ApiScope::stores_only_new(
+            _scope.key_scopes.as_deref(),
+            "aegis.agent.create",
+            &[
+                crate::domain::api_scope::GENERATES_AGENT,
+                crate::domain::api_scope::GENERATES_WORKFLOW,
+            ],
+        ) {
+            Ok(false) => None,
+            Ok(true) => {
+                let name = &manifest.metadata.name;
+                let exists = self
+                    .agent_lifecycle
+                    .lookup_agent_visible_for_tenant(&tenant_id, name)
+                    .await;
+                match exists {
+                    Ok(None) if !force => None,
+                    Ok(_) => Some(only_new_refusal("agent:deploy", name, force)),
+                    Err(e) => Some(format!("whether '{name}' exists could not be read: {e}")),
+                }
+            }
+            Err(sentence) => Some(sentence),
+        };
+        if let Some(sentence) = refusal {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.agent.create",
+                "validated": true,
+                "deployed": false,
+                "name": manifest.metadata.name,
+                "version": manifest.metadata.version,
+                "errors": [sentence]
+            })));
+        }
+
         // ITEM-1472 (AEGIS ADR-102 D3): the lifecycle judges the manifest's
         // security context against the dispatch's identity.
         match self
@@ -297,6 +333,13 @@ impl ToolInvocationService {
             }
         };
 
+        // aa ITEM-417: the run may store the agent it makes, as a new one.
+        let scope = _scope
+            .clone()
+            .with_key_scopes(crate::domain::api_scope::with_mark(
+                _scope.key_scopes.as_deref(),
+                crate::domain::api_scope::GENERATES_AGENT,
+            ));
         match self
             .execution_service
             .start_execution_in_scope(
@@ -312,7 +355,7 @@ impl ToolInvocationService {
                 },
                 "aegis-system-agent-runtime".to_string(),
                 caller_identity,
-                _scope,
+                &scope,
             )
             .await
         {
@@ -746,6 +789,23 @@ pub(crate) fn undeclared_context_sentence(name: &str, server: &str) -> String {
 /// The built-in agent that generates agents (AEGIS ADR-005 O7d).
 pub(crate) const AGENT_GENERATOR_NAME: &str = "agent-creator-agent";
 
+/// The agent of the built-in workflow generator that creates the workflow.
+const WORKFLOW_GENERATOR_AGENT_NAME: &str = "workflow-creator-validator-agent";
+
+/// Why a run that may store only what it makes, as something new, may not
+/// store this: `force` was asked, or `name` exists (aa ITEM-417).
+pub(super) fn only_new_refusal(scope: &str, name: &str, force: bool) -> String {
+    let why = if force {
+        "it may not use `force`".to_string()
+    } else {
+        format!("'{name}' exists already")
+    };
+    format!(
+        "The API key that started this run may store only what the run makes, as something new: \
+         {why}. Changing what exists needs the scope {scope}."
+    )
+}
+
 /// The bound on one run of an agent's program on its sample input (O7c).
 pub(crate) const PROGRAM_CHECK_TIMEOUT_SECS: u64 = 120;
 
@@ -886,6 +946,57 @@ impl ToolInvocationService {
         Ok(crate::domain::agent::ToolCallRequirement::of(
             &agent.manifest,
         ))
+    }
+
+    /// Refuse a call of `tool` that `held`, the scopes `run` carries, do not
+    /// allow (aa ITEM-417). `true` when they do not and the call is let
+    /// through all the same: `run` was started to generate, and its generator
+    /// stores what it made (AEGIS DEC-93 clause 8). The tool then stores only
+    /// something new.
+    pub(super) async fn held_to_its_scopes(
+        &self,
+        held: Option<&[String]>,
+        tool: &str,
+        run: Option<&crate::domain::execution::Execution>,
+    ) -> Result<bool, SealSessionError> {
+        use crate::domain::api_scope::{ApiScope, GENERATES_AGENT, GENERATES_WORKFLOW};
+        let Some(held) = held else {
+            return Ok(false);
+        };
+        let Err(sentence) = ApiScope::run_may_call(held, tool) else {
+            return Ok(false);
+        };
+        let marked = |mark: &str| held.iter().any(|scope| scope == mark);
+        let generator = match tool {
+            "aegis.agent.create" if marked(GENERATES_AGENT) || marked(GENERATES_WORKFLOW) => {
+                Some(AGENT_GENERATOR_NAME)
+            }
+            "aegis.workflow.create" if marked(GENERATES_WORKFLOW) => {
+                Some(WORKFLOW_GENERATOR_AGENT_NAME)
+            }
+            _ => None,
+        };
+        if let (Some(generator), Some(run)) = (generator, run) {
+            let agent = self
+                .agent_lifecycle
+                .get_agent_visible(&run.tenant_id, run.agent_id)
+                .await;
+            // The platform's own: a workspace may hold an agent of that name.
+            if agent.is_ok_and(|agent| {
+                matches!(agent.scope, crate::domain::agent::AgentScope::Global)
+                    && agent.manifest.metadata.name == generator
+            }) {
+                return Ok(true);
+            }
+        }
+        Err(SealSessionError::PolicyViolation(
+            crate::domain::mcp::PolicyViolation::ToolExplicitlyDenied {
+                tool_name: tool.to_string(),
+            },
+        )
+        .answered(crate::domain::seal_session::CallerAnswer::KeyScopeMissing(
+            sentence,
+        )))
     }
 
     /// The calling agent's name, when the call comes from an execution
@@ -2676,6 +2787,43 @@ spec:
                 answer.get("deployed") == Some(&Value::Bool(true)) && is_deployed(&service, name).await,
                 "another caller's manifest naming a remote tool with no context was refused: {answer}"
             );
+        }
+
+        /// aa ITEM-417: an agent a key's generate run makes is stored only as
+        /// a new one: never over a name that exists, never with `force`, and
+        /// by no run that was not started to generate it.
+        #[tokio::test]
+        async fn a_generate_run_stores_its_agent_only_as_a_new_one() {
+            use crate::domain::api_scope::{with_mark, GENERATES_AGENT};
+            let service = service_with(&["nuclear-notes"]).await;
+            let held = vec!["agent:generate".to_string()];
+            let marked = with_mark(Some(&held), GENERATES_AGENT);
+            let mut answers = Vec::new();
+            for (name, version, force, key_scopes) in [
+                ("made-by-the-run", "1.0.0", false, marked.clone()),
+                ("made-by-the-run", "1.0.1", false, marked.clone()),
+                ("forced-by-the-run", "1.0.0", true, marked),
+                ("made-by-another-run", "1.0.0", false, Some(held)),
+            ] {
+                let yaml = notes_yaml(name, version, &[NOTES_READ], true);
+                answers.push(direct(
+                    service
+                        .invoke_aegis_agent_create_tool(
+                            &mut json!({ "manifest_yaml": yaml, "force": force }),
+                            &tenant_scope().with_key_scopes(key_scopes),
+                            Some(AGENT_GENERATOR_NAME),
+                        )
+                        .await
+                        .expect("aegis.agent.create answers"),
+                ));
+            }
+            let said = |n: usize| answers[n]["errors"].to_string();
+            assert_eq!(answers[0]["deployed"], true, "{answers:#?}");
+            assert!(said(1).contains("exists already"), "{answers:#?}");
+            assert!(said(2).contains("force"), "{answers:#?}");
+            assert!(said(3).contains("agent:deploy"), "{answers:#?}");
+            assert!(!is_deployed(&service, "forced-by-the-run").await);
+            assert!(!is_deployed(&service, "made-by-another-run").await);
         }
 
         /// R5: the catalog's refusal names the node's remote servers and the

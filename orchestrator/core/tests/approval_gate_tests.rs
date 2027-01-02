@@ -53,6 +53,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
         let router = &router;
         async move {
             gate.gate(GatedCall {
+                key_scopes: None,
                 workload: None,
                 tenant_id: tenant,
                 user_sub: Some(USER),
@@ -325,6 +326,7 @@ mod postgres {
 
     fn request(contexts: Option<Value>) -> ToolApprovalRequest {
         ToolApprovalRequest {
+            key_scopes: None,
             workload_initiator: None,
             id: ToolApprovalId::new(),
             tenant_id: TenantId::for_consumer_user(USER).unwrap(),

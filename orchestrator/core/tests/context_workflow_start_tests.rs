@@ -152,6 +152,7 @@ async fn the_contexts_reach_the_persisted_execution_and_never_the_schema_or_temp
     let contexts = json!({ "nuclear-notes": BINDING });
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
@@ -212,6 +213,7 @@ async fn the_conversation_reaches_the_persisted_execution_and_never_the_schema_o
 
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
@@ -329,6 +331,7 @@ async fn a_workflow_on_a_profile_keeps_it_and_its_bindings_for_its_agent_states(
                 .start_execution_for_tenant(
                     &tenant,
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workload_initiator: None,
                         seal_attestation: None,
                         workflow_id: name,
@@ -507,6 +510,7 @@ async fn a_workflow_definitions_profile_narrows_its_starters() {
                 .start_execution_for_tenant(
                     &tenant,
                     StartWorkflowExecutionRequest {
+                        key_scopes: None,
                         workflow_id: name,
                         input: json!({ "topic": "units", "profile": wide.to_string() }),
                         blackboard: None,

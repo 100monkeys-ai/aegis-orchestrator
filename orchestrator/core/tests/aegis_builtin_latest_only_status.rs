@@ -183,6 +183,7 @@ fn start_request(
     version: Option<&str>,
 ) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         workflow_id: workflow_id.to_string(),

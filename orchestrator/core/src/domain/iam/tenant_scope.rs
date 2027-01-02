@@ -46,6 +46,10 @@ pub struct TenantScope {
     /// run this call starts keeps it on its start record. `None` for a call
     /// no envelope carried, a run's own agents' calls among them.
     pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
+    /// The scopes of the API key the dispatch acts on (aa ITEM-417): its SEAL
+    /// session's, or those the run that makes the call carries. What it
+    /// starts carries them. `None` when no key is behind it.
+    pub key_scopes: Option<Vec<String>>,
     /// Whether a person makes the call on their own sign-in to Zaru, at the
     /// action's own REST route, as a page of Zaru's does. `false` for every
     /// other call: a chat's, an API key's, a machine's, a run's and one on a
@@ -75,9 +79,16 @@ impl TenantScope {
             operator_escalation: None,
             workload: None,
             seal_attestation: None,
+            key_scopes: None,
             own_sign_in_at_route: false,
             card_answered: false,
         }
+    }
+
+    /// The same scope, held to an API key's scopes (aa ITEM-417).
+    pub fn with_key_scopes(mut self, key_scopes: Option<Vec<String>>) -> Self {
+        self.key_scopes = key_scopes;
+        self
     }
 
     /// The same scope, acting for a workload (AEGIS ADR-164 W6, W9).

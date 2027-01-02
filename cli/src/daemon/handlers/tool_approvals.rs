@@ -800,6 +800,7 @@ mod tests {
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let outcome = service
             .gate(GatedCall {
+                key_scopes: None,
                 workload: None,
                 tenant_id: &tenant,
                 user_sub: Some("owner-sub"),
@@ -840,6 +841,7 @@ mod tests {
         let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
         let outcome = service
             .gate(GatedCall {
+                key_scopes: None,
                 tenant_id: &tenant,
                 user_sub: Some("owner-sub"),
                 execution_id: ExecutionId::new(),
@@ -1032,6 +1034,7 @@ mod tests {
         let outcome = f
             .service
             .gate(GatedCall {
+                key_scopes: None,
                 tenant_id: &tenant,
                 user_sub: Some("owner-sub"),
                 execution_id: ExecutionId::new(),
@@ -1492,6 +1495,7 @@ mod tests {
         let args = json!({"mailbox": "b-1"});
         let outcome = service
             .gate(GatedCall {
+                key_scopes: None,
                 workload: Some(&workload),
                 tenant_id: &tenant,
                 user_sub: Some(&sub),
@@ -1833,6 +1837,7 @@ mod tests {
     ) -> ToolApprovalId {
         let outcome = service
             .gate(GatedCall {
+                key_scopes: None,
                 workload: None,
                 tenant_id: tenant,
                 user_sub: Some(sub),

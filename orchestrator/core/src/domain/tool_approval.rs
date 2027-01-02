@@ -461,6 +461,11 @@ pub struct ToolApprovalRequest {
     /// subject. `None` for a person's call, answered by its `user_sub`.
     #[serde(default)]
     pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    /// The scopes of the API key behind the call that waits (aa ITEM-417):
+    /// the approved re-run, and what it starts, carry them. `None` for a call
+    /// no key is behind, or one stored before the column was added.
+    #[serde(default)]
+    pub key_scopes: Option<Vec<String>>,
     /// The policy an `auto_allowed` call matched.
     pub policy_id: Option<ToolApprovalPolicyId>,
     /// The registered workflow version whose manifest declared an

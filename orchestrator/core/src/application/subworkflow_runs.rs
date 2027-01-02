@@ -346,6 +346,9 @@ fn child_of(
         last_transition_at: now,
         // No envelope started it.
         seal_attestation: None,
+        // The parent's, without the leave to store what the parent was started
+        // to generate (aa ITEM-417).
+        key_scopes: crate::domain::api_scope::without_marks(parent.key_scopes),
         ..parent
     })
 }

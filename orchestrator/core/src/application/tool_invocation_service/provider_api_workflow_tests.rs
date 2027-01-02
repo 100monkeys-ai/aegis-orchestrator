@@ -24,6 +24,7 @@ impl Run {
         let workflow = uuid::Uuid::new_v4();
         let now = chrono::Utc::now();
         let run = WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id: ExecutionId::new(),

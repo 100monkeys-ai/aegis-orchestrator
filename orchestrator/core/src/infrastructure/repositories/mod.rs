@@ -1362,6 +1362,9 @@ impl crate::domain::repository::WorkflowExecutionRepository
             if stored.workload_initiator.is_none() {
                 stored.workload_initiator = previous.workload_initiator.clone();
             }
+            if stored.key_scopes.is_none() {
+                stored.key_scopes = previous.key_scopes.clone();
+            }
             // Running states are written by add and remove alone, as the
             // Postgres repository's upsert keeps them.
             stored.running_states = previous.running_states.clone();
@@ -2364,6 +2367,7 @@ mod tests {
     ) -> crate::domain::workflow::WorkflowExecution {
         use crate::domain::workflow::{Blackboard, WorkflowExecution, WorkflowId};
         WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id: ExecutionId::new(),

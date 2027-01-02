@@ -100,6 +100,7 @@ async fn start(input: Value) -> (anyhow::Result<String>, Vec<HashMap<String, Val
     use_case.set_run_contexts(Arc::new(TenantTier));
     let started = use_case
         .start_execution(StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),

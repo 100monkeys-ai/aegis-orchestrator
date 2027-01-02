@@ -148,6 +148,7 @@ impl World {
     /// A run of `USER`'s with `input`.
     async fn run(&self, input: Value) -> uuid::Uuid {
         let run = crate::domain::workflow::WorkflowExecution {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             id: ExecutionId::new(),

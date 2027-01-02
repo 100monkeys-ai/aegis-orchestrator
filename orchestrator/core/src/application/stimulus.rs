@@ -657,6 +657,7 @@ impl StimulusService for StandardStimulusService {
 
         // ── 4. Start workflow execution ───────────────────────────────────────
         let workflow_request = StartWorkflowExecutionRequest {
+            key_scopes: None,
             workload_initiator: None,
             seal_attestation: None,
             workflow_id: decision.workflow_id.0.to_string(),

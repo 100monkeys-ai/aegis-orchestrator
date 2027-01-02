@@ -62,6 +62,8 @@ impl ConnectionKeycloak for HeldSessions {
 pub(crate) struct Connections {
     pub(crate) rows: Mutex<Vec<McpConnectionRow>>,
     pub(crate) seen: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+    /// The connections cannot be read.
+    pub(crate) unreadable: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -81,6 +83,9 @@ impl McpConnectionStore for Connections {
         user_id: &str,
         client_id: &str,
     ) -> Result<Option<McpConnectionRow>, String> {
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the connections cannot be read".to_string());
+        }
         Ok(self
             .rows
             .lock()

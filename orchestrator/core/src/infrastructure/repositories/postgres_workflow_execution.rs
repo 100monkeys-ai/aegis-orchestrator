@@ -106,6 +106,13 @@ fn recorded_running_states(row: &sqlx::postgres::PgRow) -> Vec<StateName> {
         .collect()
 }
 
+/// The key scopes a row records (aa ITEM-417). A query that does not select
+/// them answers none held, never none stored.
+fn recorded_key_scopes(row: &sqlx::postgres::PgRow) -> Option<Vec<String>> {
+    row.try_get::<Option<Vec<String>>, _>("key_scopes")
+        .unwrap_or_else(|_| Some(Vec::new()))
+}
+
 /// The edge host a row records (migration 158). A query that does not select
 /// the column reads none.
 fn recorded_edge(row: &sqlx::postgres::PgRow) -> Option<uuid::Uuid> {
@@ -147,6 +154,7 @@ fn workflow_execution_from_row(
         })
         .unwrap_or_default();
     WorkflowExecution {
+        key_scopes: recorded_key_scopes(row),
         workload_initiator: recorded_workload(row),
         seal_attestation: recorded_seal_attestation(row),
         parent_execution_id: recorded_parent(row),
@@ -289,7 +297,7 @@ impl PostgresWorkflowExecutionRepository {
                 started_at, last_transition_at, completed_at,
                 initiating_user_sub, initiating_identity_kind, workload_initiator, seal_attestation,
                 security_context_name, acknowledged_open_secrets, edge_id,
-                parent_execution_id
+                parent_execution_id, key_scopes
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -301,7 +309,7 @@ impl PostgresWorkflowExecutionRepository {
                 $15, $16, $17, $18,
                 $19,
                 COALESCE((SELECT w.acknowledged_open_secrets FROM workflows w WHERE w.id = $3), '{}'),
-                $20, $21
+                $20, $21, $23
             )
             ON CONFLICT (id) DO UPDATE SET
                 workflow_id = EXCLUDED.workflow_id,
@@ -331,6 +339,10 @@ impl PostgresWorkflowExecutionRepository {
                 seal_attestation = COALESCE(
                     workflow_executions.seal_attestation,
                     EXCLUDED.seal_attestation
+                ),
+                key_scopes = COALESCE(
+                    workflow_executions.key_scopes,
+                    EXCLUDED.key_scopes
                 ),
                 -- A run stays on the edge host it was placed on.
                 edge_id = COALESCE(workflow_executions.edge_id, EXCLUDED.edge_id),
@@ -388,6 +400,7 @@ impl PostgresWorkflowExecutionRepository {
         .bind(execution.edge_id)
         .bind(execution.parent_execution_id.map(|parent| parent.0))
         .bind(only_over)
+        .bind(&execution.key_scopes)
         .execute(executor)
         .await
         .map_err(|e| {
@@ -616,7 +629,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation,
+                initiating_identity_kind, workload_initiator, seal_attestation, key_scopes,
                 running_states, edge_id,
                 security_context_name, parent_execution_id
             FROM workflow_executions
@@ -688,6 +701,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             Ok(Some(WorkflowExecution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
                 parent_execution_id: recorded_parent(&row),
@@ -750,7 +764,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation,
+                initiating_identity_kind, workload_initiator, seal_attestation, key_scopes,
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
@@ -799,6 +813,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
                 parent_execution_id: recorded_parent(&row),
@@ -838,7 +853,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation,
+                initiating_identity_kind, workload_initiator, seal_attestation, key_scopes,
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
@@ -897,6 +912,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
                 parent_execution_id: recorded_parent(&row),
@@ -1158,7 +1174,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 w.current_state, '{}'::jsonb AS blackboard,
                 '{}'::jsonb AS state_outputs, NULL::jsonb AS final_output,
                 w.started_at, w.last_transition_at, w.initiating_user_sub,
-                w.initiating_identity_kind, w.workload_initiator, w.seal_attestation,
+                w.initiating_identity_kind, w.workload_initiator, w.seal_attestation, w.key_scopes,
                 w.security_context_name, w.edge_id,
                 p.newest_gate_at,
                 (SELECT CASE WHEN f.ephemeral THEN f.name || '@' || f.version ELSE f.name END
@@ -1338,7 +1354,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation,
+                initiating_identity_kind, workload_initiator, seal_attestation, key_scopes,
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
@@ -1395,6 +1411,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
                 parent_execution_id: recorded_parent(&row),
@@ -1571,7 +1588,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_identity_kind, workload_initiator, seal_attestation,
+                initiating_identity_kind, workload_initiator, seal_attestation, key_scopes,
                 running_states, edge_id,
                 security_context_name
             FROM workflow_executions
@@ -1632,6 +1649,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                key_scopes: recorded_key_scopes(&row),
                 workload_initiator: recorded_workload(&row),
                 seal_attestation: recorded_seal_attestation(&row),
                 parent_execution_id: recorded_parent(&row),

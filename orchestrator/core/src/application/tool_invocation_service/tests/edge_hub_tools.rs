@@ -1035,6 +1035,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
     let id = ExecutionId::new();
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         id,
@@ -1577,6 +1578,7 @@ async fn a_members_step_in_a_run_their_schedule_started_is_theirs_to_answer() {
     let person = owner.to_identity(&team, ZaruTier::Pro).unwrap();
     let now = chrono::Utc::now();
     let schedule = Schedule {
+        key_scopes: None,
         id: ScheduleId::new(),
         tenant_id: team.clone(),
         owner,
@@ -2295,6 +2297,7 @@ async fn a_registration_a_manifest_declares_unattended_still_asks() {
     ] {
         let outcome = gate
             .gate(GatedCall {
+                key_scopes: None,
                 tenant_id: &a,
                 user_sub: Some(ALICE),
                 execution_id: ExecutionId::new(),
@@ -5134,6 +5137,7 @@ async fn unattended_world_answered_by(
 fn started_by(tenant: &TenantId, workflow: WorkflowId, person: &str) -> WorkflowExecution {
     let now = chrono::Utc::now();
     WorkflowExecution {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         id: ExecutionId::new(),

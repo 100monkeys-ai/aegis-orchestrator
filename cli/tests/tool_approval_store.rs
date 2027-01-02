@@ -346,6 +346,7 @@ async fn gate_declaring(
     contract: ApprovalContract,
 ) -> GateOutcome {
     svc.gate(GatedCall {
+        key_scopes: None,
         workload: None,
         tenant_id: &tenant(),
         user_sub: Some(user),
@@ -678,6 +679,7 @@ const CONVERSATION: &str = "6c1f0b52-8a3e-4d7b-9f21-0e5d4c3b2a19";
 /// gate builds one.
 fn request_in(conversation: Option<&str>) -> ToolApprovalRequest {
     ToolApprovalRequest {
+        key_scopes: Some(vec!["agent:execute".to_string()]),
         workload_initiator: None,
         id: ToolApprovalId::new(),
         tenant_id: tenant(),
@@ -930,6 +932,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
     for execution_id in [agent_run, state_run, unscheduled] {
         let outcome = svc
             .gate(GatedCall {
+                key_scopes: None,
                 workload: None,
                 tenant_id: &tenant(),
                 user_sub: Some(USER),
@@ -1033,6 +1036,7 @@ impl ApprovedCallRunner for RefusingRunner {
 
 async fn gate_for(svc: &ToolApprovalService, sub: &str, args: &Value) -> GateOutcome {
     svc.gate(GatedCall {
+        key_scopes: None,
         workload: None,
         tenant_id: &TenantId::for_consumer_user(sub).unwrap(),
         user_sub: Some(sub),
@@ -1727,6 +1731,7 @@ async fn a_refused_seal_stores_nothing() {
     let svc = service_with(&db.pool, &transit);
     let outcome = svc
         .gate(GatedCall {
+            key_scopes: None,
             workload: None,
             tenant_id: &tenant(),
             user_sub: Some(USER),
@@ -1886,6 +1891,7 @@ async fn a_call_matching_a_deny_policy_is_stored_auto_denied() {
     let mut wrong = Vec::new();
     match svc
         .gate(GatedCall {
+            key_scopes: None,
             workload: None,
             tenant_id: &tenant(),
             user_sub: Some(USER),

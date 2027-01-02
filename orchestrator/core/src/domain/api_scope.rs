@@ -53,6 +53,92 @@ const LEFT_OUT: &[&str] = &[
     "aegis.system.*",
 ];
 
+/// The reserved key of a run's input that carries the scopes of the API key
+/// that starts it (aa ITEM-417), as `tenant_id` carries its tenant: written
+/// at the dispatch boundary over anything the caller put there, and taken out
+/// at the start, before the input is recorded. It only ever narrows a run.
+pub const KEY_SCOPES_INPUT_KEY: &str = "aegis_key_scopes";
+
+/// What a run that generates an agent, or a workflow with the agents it
+/// needs, carries beside its key's scopes (AEGIS DEC-93 clause 8): leave for
+/// its generator to store what it makes, as something new. No key holds a
+/// mark, since none is a scope [`ApiScope::parse`] knows, and only the
+/// orchestrator writes one, at the start.
+pub const GENERATES_AGENT: &str = "run:generates-agent";
+pub const GENERATES_WORKFLOW: &str = "run:generates-workflow";
+/// The same leave on the run that judges and stores one generated workflow.
+pub const STORES_GENERATED_WORKFLOW: &str = "run:stores-generated-workflow";
+
+/// `held` with no mark: what a run hands to its children and to what it
+/// starts.
+pub fn without_marks(held: Option<Vec<String>>) -> Option<Vec<String>> {
+    let marks = [
+        GENERATES_AGENT,
+        GENERATES_WORKFLOW,
+        STORES_GENERATED_WORKFLOW,
+    ];
+    held.map(|held| {
+        held.into_iter()
+            .filter(|scope| !marks.contains(&scope.as_str()))
+            .collect()
+    })
+}
+
+/// `held` with `mark` and no other; no key's list stays none.
+pub fn with_mark(held: Option<&[String]>, mark: &str) -> Option<Vec<String>> {
+    without_marks(held.map(<[String]>::to_vec)).map(|mut held| {
+        held.push(mark.to_string());
+        held
+    })
+}
+
+/// Of two lists of key scopes, what both hold. `None` is no key's list, which
+/// narrows nothing.
+pub fn narrower_scopes(
+    one: Option<Vec<String>>,
+    other: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(
+            one.into_iter()
+                .filter(|scope| other.contains(scope))
+                .collect(),
+        ),
+        (one, other) => one.or(other),
+    }
+}
+
+/// Write `held` on a run's input over any list already there, or take that
+/// list away when no key starts the run. An input that is no object cannot
+/// carry them, and is refused for a key.
+pub fn stamp_key_scopes(
+    input: &mut serde_json::Value,
+    held: Option<&[String]>,
+) -> Result<(), String> {
+    match (input.as_object_mut(), held) {
+        (Some(map), Some(held)) => {
+            map.insert(KEY_SCOPES_INPUT_KEY.to_string(), serde_json::json!(held));
+        }
+        (Some(map), None) => {
+            map.remove(KEY_SCOPES_INPUT_KEY);
+        }
+        (None, Some(_)) => {
+            return Err("a run an API key starts takes a JSON object as its input".to_string())
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Take the scopes [`stamp_key_scopes`] wrote out of a run's input. A value
+/// that is not a list of names is a key that holds nothing.
+pub fn take_key_scopes(input: &mut serde_json::Value) -> Option<Vec<String>> {
+    input
+        .as_object_mut()?
+        .remove(KEY_SCOPES_INPUT_KEY)
+        .map(|value| serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Fine-grained resource:action scopes for API key authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ApiScope {
@@ -466,6 +552,34 @@ impl ApiScope {
     /// holder reads. A tool of ours that nothing maps is refused for every
     /// key; another server's tool is its connection's to govern.
     pub fn key_may_call(held: &[String], tool: &str) -> Result<(), String> {
+        Self::holder_may_call("This API key", held, tool)
+    }
+
+    /// [`Self::key_may_call`] for a call a run makes, which carries the
+    /// scopes `held` of the key that started it (aa ITEM-417).
+    pub fn run_may_call(held: &[String], tool: &str) -> Result<(), String> {
+        Self::holder_may_call("The API key that started this run", held, tool)
+    }
+
+    /// Whether what `tool` stores for a holder of `held` may only be new:
+    /// not when no key bounds it or the key may call `tool`, and so when only
+    /// one of `marks` lets it. Neither is the refusal.
+    pub fn stores_only_new(
+        held: Option<&[String]>,
+        tool: &str,
+        marks: &[&str],
+    ) -> Result<bool, String> {
+        let Some(held) = held else {
+            return Ok(false);
+        };
+        match Self::run_may_call(held, tool) {
+            Ok(()) => Ok(false),
+            Err(_) if held.iter().any(|scope| marks.contains(&scope.as_str())) => Ok(true),
+            Err(sentence) => Err(sentence),
+        }
+    }
+
+    fn holder_may_call(holder: &str, held: &[String], tool: &str) -> Result<(), String> {
         let missing: Vec<&str> = match Self::of_tool(tool) {
             ToolScope::Needs(needs) => needs
                 .iter()
@@ -488,7 +602,7 @@ impl ApiScope {
             return Ok(());
         }
         Err(format!(
-            "This API key does not hold the scope {}, which {tool} needs. You can make a new key that holds it on the API keys page.",
+            "{holder} does not hold the scope {}, which {tool} needs. You can make a new key that holds it on the API keys page.",
             missing.join(" and "),
         ))
     }
@@ -683,6 +797,43 @@ mod tests {
 
     fn held(preset: Vec<ApiScope>) -> Vec<String> {
         preset.iter().map(|s| s.as_str().to_string()).collect()
+    }
+
+    fn names(scopes: &[&str]) -> Vec<String> {
+        scopes.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// aa ITEM-417: of two lists the narrower is what both hold; an absent
+    /// one is a person's and narrows nothing.
+    #[test]
+    fn the_narrower_of_two_lists_is_what_both_hold() {
+        use super::narrower_scopes;
+        let a = Some(names(&["agent:read", "agent:list"]));
+        let b = Some(names(&["agent:list", "agent:deploy"]));
+        assert_eq!(
+            narrower_scopes(a.clone(), b),
+            Some(names(&["agent:list"]))
+        );
+        assert_eq!(narrower_scopes(a.clone(), None), a);
+        assert_eq!(narrower_scopes(None, a.clone()), a);
+        assert_eq!(narrower_scopes(a, Some(Vec::new())), Some(Vec::new()));
+        assert_eq!(narrower_scopes(None, None), None);
+    }
+
+    /// aa ITEM-417: an input that cannot carry a key's scopes is refused, so
+    /// a run a key started is never recorded as a person's.
+    #[test]
+    fn an_input_that_cannot_carry_the_scopes_is_refused() {
+        use super::{stamp_key_scopes, take_key_scopes};
+        let held = names(&["agent:execute"]);
+        let mut plain = serde_json::json!("do it");
+        assert!(stamp_key_scopes(&mut plain, Some(&held)).is_err());
+        assert!(stamp_key_scopes(&mut plain, None).is_ok());
+        let mut object = serde_json::json!({ "task": "do it" });
+        stamp_key_scopes(&mut object, Some(&held)).unwrap();
+        assert_eq!(take_key_scopes(&mut object), Some(held));
+        assert_eq!(object, serde_json::json!({ "task": "do it" }));
+        assert_eq!(take_key_scopes(&mut object), None);
     }
 
     /// AEGIS DEC-93 clause 7: what each preset's key may and may not call.

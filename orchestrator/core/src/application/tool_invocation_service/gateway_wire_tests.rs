@@ -840,6 +840,7 @@ async fn harness(setup: Setup) -> Harness {
     let workflow_run = match setup.workflow_id {
         Some(workflow_id) => {
             let run = crate::domain::workflow::WorkflowExecution {
+                key_scopes: None,
                 workload_initiator: None,
                 seal_attestation: None,
                 id: ExecutionId::new(),
@@ -1887,6 +1888,7 @@ async fn a_step_of_a_proposed_or_shadow_run_uses_no_connection_of_its_person() {
         }]);
         let now = chrono::Utc::now();
         let run = crate::domain::workflow::WorkflowExecution {
+            key_scopes: None,
             workload_initiator: workload,
             seal_attestation: None,
             id: ExecutionId::new(),
@@ -2460,6 +2462,7 @@ spec:
 
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
+        key_scopes: None,
         workload_initiator: None,
         seal_attestation: None,
         id: ExecutionId::new(),
