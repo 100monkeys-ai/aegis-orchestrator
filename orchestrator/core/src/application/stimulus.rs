@@ -908,14 +908,6 @@ mod tests {
             anyhow::bail!("list_executions_for_tenant not used in stimulus tests")
         }
 
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: ExecutionId,
-        ) -> Result<()> {
-            anyhow::bail!("delete_execution_for_tenant not used in stimulus tests")
-        }
-
         async fn record_llm_interaction(
             &self,
             _execution_id: ExecutionId,

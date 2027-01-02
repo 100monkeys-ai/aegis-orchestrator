@@ -215,13 +215,6 @@ pub enum WorkflowCommand {
         execution_id: Uuid,
     },
 
-    /// Remove a workflow execution
-    Remove {
-        /// Execution ID
-        #[arg(value_name = "EXECUTION_ID")]
-        execution_id: Uuid,
-    },
-
     /// Promote a workflow's visibility scope
     Promote {
         /// Workflow name or ID
@@ -418,9 +411,6 @@ pub async fn handle_command(
         } => signal_workflow_execution(execution_id, response, host, port, output_format).await,
         WorkflowCommand::Cancel { execution_id } => {
             cancel_workflow_execution(execution_id, host, port, output_format).await
-        }
-        WorkflowCommand::Remove { execution_id } => {
-            remove_workflow_execution(execution_id, host, port, output_format).await
         }
     }
 }
@@ -1424,35 +1414,6 @@ async fn cancel_workflow_execution(
     Ok(())
 }
 
-async fn remove_workflow_execution(
-    execution_id: Uuid,
-    host: &str,
-    port: u16,
-    output_format: OutputFormat,
-) -> Result<()> {
-    let client = crate::auth::api_client(host, port).await?;
-    client
-        .remove_workflow_execution(execution_id)
-        .await
-        .context("Failed to remove workflow execution")?;
-
-    if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &WorkflowExecutionMutationOutput {
-                execution_id,
-                status: "removed",
-            },
-        );
-    }
-
-    println!(
-        "{}",
-        format!("✓ Workflow execution {execution_id} removed").green()
-    );
-    Ok(())
-}
-
 /// Archive or unarchive one version of a workflow (AEGIS ADR-148): nothing
 /// is deleted.
 async fn set_workflow_status(
@@ -1564,6 +1525,8 @@ mod tests {
                 "{args:?} does not parse"
             );
         }
+        // Nothing is deleted (AEGIS ADR-148 A2).
+        assert!(WorkflowTestCli::try_parse_from(["workflow", "remove", id]).is_err());
         // The archived runs are listed for the whole workspace.
         let of_one = [
             "workflow",

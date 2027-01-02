@@ -2061,14 +2061,6 @@ mod tests {
             bail!("no judge is listed")
         }
 
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: ExecutionId,
-        ) -> Result<()> {
-            bail!("no judge is deleted")
-        }
-
         async fn record_llm_interaction(
             &self,
             _execution_id: ExecutionId,
@@ -2369,14 +2361,6 @@ mod exit_code_pipeline_tests {
             _offset: usize,
         ) -> Result<Vec<Execution>> {
             bail!("an exit-code check lists no execution")
-        }
-
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: ExecutionId,
-        ) -> Result<()> {
-            bail!("an exit-code check deletes no execution")
         }
 
         async fn record_llm_interaction(

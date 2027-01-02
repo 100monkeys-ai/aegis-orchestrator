@@ -117,9 +117,6 @@ impl ExecutionRepository for UnreadableExecutions {
     ) -> Result<Vec<Execution>, RepositoryError> {
         unreadable()
     }
-    async fn delete_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<(), RepositoryError> {
-        unreadable()
-    }
     async fn count_by_agent_for_tenant(
         &self,
         _: &TenantId,

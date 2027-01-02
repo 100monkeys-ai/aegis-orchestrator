@@ -3580,16 +3580,6 @@ mod tests {
             ))
         }
 
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: ExecutionId,
-        ) -> Result<()> {
-            Err(anyhow!(
-                "delete_execution_for_tenant not used in grpc server tests"
-            ))
-        }
-
         async fn record_llm_interaction(
             &self,
             _execution_id: ExecutionId,

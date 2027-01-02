@@ -695,11 +695,11 @@ impl ToolInputContract {
             | "aegis.workflow.executions.unarchive"
             | "aegis.task.archive"
             | "aegis.task.unarchive"
-            | "aegis.workflow.cancel"
-            | "aegis.workflow.remove" => &["execution_id"],
+            | "aegis.workflow.cancel" => &["execution_id"],
             "aegis.workflow.signal" => &["execution_id", "response"],
-            "aegis.task.status" | "aegis.task.wait" | "aegis.task.logs" | "aegis.task.cancel"
-            | "aegis.task.remove" => &["execution_id"],
+            "aegis.task.status" | "aegis.task.wait" | "aegis.task.logs" | "aegis.task.cancel" => {
+                &["execution_id"]
+            }
             "aegis.goal.cancel" => &["goal_id"],
             "aegis.schedule.create" => &["name", "target_kind", "target"],
             "aegis.host_state.create" | "aegis.host_state.validate" => &["manifest_yaml"],

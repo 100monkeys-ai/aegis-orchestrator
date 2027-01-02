@@ -222,29 +222,6 @@ impl PostgresWorkflowExecutionRepository {
         Self { pool }
     }
 
-    /// Delete the record of the run `id` of `tenant_id`, and with it the tries
-    /// of its steps and what they printed (migration 137). A step that begins
-    /// after this leaves a try that the daily sweep removes.
-    pub async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<(), RepositoryError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM workflow_executions WHERE id = $1 AND tenant_id = $2")
-            .bind(id.0)
-            .bind(tenant_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM workflow_step_tries WHERE execution_id = $1 AND tenant_id = $2")
-            .bind(id.0)
-            .bind(tenant_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Save `execution`, with `only_over` over no record but one of these
     /// statuses. Answers whether it was saved.
     async fn upsert(

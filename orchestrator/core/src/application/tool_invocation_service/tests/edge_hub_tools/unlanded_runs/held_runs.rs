@@ -101,9 +101,6 @@ impl ExecutionService for Executions {
     ) -> Result<Vec<Execution>> {
         anyhow::bail!("not exercised")
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,
@@ -509,8 +506,8 @@ async fn an_agent_of_such_a_run_saves_no_agent_and_no_workflow() {
     }
 }
 
-/// Such an agent cancels, archives and removes the executions of its own run
-/// and those that were started from it, and the runs started from it. Any
+/// Such an agent cancels and archives the executions of its own run and
+/// those that were started from it, and the runs started from it. Any
 /// other, its own run and one that does not exist are refused in the same
 /// words. It ends no goal, and it answers no gate, not even of a run that it
 /// started: a person does (AEGIS ADR-141 CLAUSE-1158).
@@ -532,7 +529,6 @@ async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
         for tool in [
             "aegis.task.archive",
             "aegis.task.cancel",
-            "aegis.task.remove",
             "aegis.task.unarchive",
         ] {
             for (id, refused) in [
@@ -564,7 +560,6 @@ async fn an_agent_of_such_a_run_ends_only_what_its_run_started() {
             "aegis.workflow.cancel",
             "aegis.workflow.executions.archive",
             "aegis.workflow.executions.unarchive",
-            "aegis.workflow.remove",
         ] {
             for (id, refused) in [
                 (started_run, false),
@@ -625,7 +620,7 @@ async fn an_agent_started_from_such_a_run_ends_only_what_that_run_started() {
     }
 }
 
-/// An agent of the trunk's run cancels and removes what its person may, and
+/// An agent of the trunk's run cancels and archives what its person may, and
 /// is not refused the end of a goal.
 #[tokio::test]
 async fn an_agent_of_the_trunks_run_ends_what_its_person_may_end() {
@@ -635,11 +630,9 @@ async fn an_agent_of_the_trunks_run_ends_what_its_person_may_end() {
     let another = run_with_input(&agent.w, ALICE, json!({})).await;
     for (tool, id) in [
         ("aegis.task.cancel", alone.id.0),
-        ("aegis.task.remove", alone.id.0),
         ("aegis.task.archive", alone.id.0),
         ("aegis.workflow.executions.archive", another),
         ("aegis.workflow.cancel", another),
-        ("aegis.workflow.remove", another),
     ] {
         let args = json!({ "execution_id": id.to_string() });
         assert!(!agent.is_refused(tool, args).await, "{tool}");

@@ -433,24 +433,6 @@ impl DaemonClient {
         stream_correlated_events(response, errors_only, verbose).await
     }
 
-    pub async fn delete_execution(&self, execution_id: Uuid) -> Result<()> {
-        let response = self
-            .request(
-                reqwest::Method::DELETE,
-                format!("{}/v1/executions/{}", self.base_url, execution_id),
-            )
-            .send()
-            .await
-            .context("Failed to delete execution")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to delete execution: {error_text}");
-        }
-
-        Ok(())
-    }
-
     pub async fn list_agents(&self) -> Result<Vec<AgentInfo>> {
         let response = self
             .request(reqwest::Method::GET, format!("{}/v1/agents", self.base_url))
@@ -1638,24 +1620,6 @@ impl DaemonClient {
         if !response.status().is_success() {
             let error_text = response.text().await.unwrap_or_default();
             anyhow::bail!("Failed to cancel workflow execution: {error_text}");
-        }
-
-        Ok(())
-    }
-
-    pub async fn remove_workflow_execution(&self, execution_id: Uuid) -> Result<()> {
-        let response = self
-            .request(
-                reqwest::Method::DELETE,
-                format!("{}/v1/workflows/executions/{}", self.base_url, execution_id),
-            )
-            .send()
-            .await
-            .context("Failed to remove workflow execution")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to remove workflow execution: {error_text}");
         }
 
         Ok(())

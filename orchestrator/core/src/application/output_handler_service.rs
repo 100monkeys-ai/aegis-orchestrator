@@ -1238,14 +1238,6 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-            _id: ExecutionId,
-        ) -> Result<()> {
-            unimplemented!("not exercised")
-        }
-
         async fn record_llm_interaction(
             &self,
             _execution_id: ExecutionId,

@@ -956,13 +956,6 @@ mod step_facts_tests {
         ) -> anyhow::Result<Vec<Execution>> {
             anyhow::bail!("not exercised")
         }
-        async fn delete_execution_for_tenant(
-            &self,
-            _: &TenantId,
-            _: ExecutionId,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("not exercised")
-        }
         async fn record_llm_interaction(
             &self,
             _: ExecutionId,
@@ -1086,13 +1079,6 @@ mod step_facts_tests {
             _: usize,
             _: usize,
         ) -> Result<Vec<Execution>, RepositoryError> {
-            not_exercised()
-        }
-        async fn delete_for_tenant(
-            &self,
-            _: &TenantId,
-            _: ExecutionId,
-        ) -> Result<(), RepositoryError> {
             not_exercised()
         }
         async fn count_by_agent_for_tenant(
@@ -1797,13 +1783,6 @@ mod cancel_path_tests {
         ) -> anyhow::Result<Vec<Execution>> {
             anyhow::bail!("not exercised")
         }
-        async fn delete_execution_for_tenant(
-            &self,
-            _: &TenantId,
-            _: ExecutionId,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("not exercised")
-        }
         async fn record_llm_interaction(
             &self,
             _: ExecutionId,
@@ -1927,13 +1906,6 @@ mod cancel_path_tests {
             _: &str,
             _: Option<&str>,
             _: Option<&str>,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            Err("not exercised".into())
-        }
-        async fn remove_workflow_execution(
-            &self,
-            _: &TenantId,
-            _: ExecutionId,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Err("not exercised".into())
         }

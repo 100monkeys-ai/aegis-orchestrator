@@ -165,14 +165,6 @@ impl ExecutionService for JudgeOutputExecutionService {
         Ok(vec![])
     }
 
-    async fn delete_execution_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: ExecutionId,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     async fn record_llm_interaction(
         &self,
         _execution_id: ExecutionId,
@@ -683,14 +675,6 @@ impl ExecutionService for SequencedJudgeExecutionService {
         _offset: usize,
     ) -> anyhow::Result<Vec<Execution>> {
         Ok(vec![])
-    }
-
-    async fn delete_execution_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: ExecutionId,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
 
     async fn record_llm_interaction(

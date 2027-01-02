@@ -23,16 +23,14 @@ use aegis_orchestrator_core::{
     domain::repository::WorkflowExecutionRepository,
     domain::tenant::TenantId,
     infrastructure::event_bus::EventBus,
-    infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository,
     infrastructure::temporal_proto::temporal::api::{
         common::v1::{Payloads, WorkflowExecution as TemporalWorkflowExecution},
         enums::v1::{HistoryEventFilterType, WorkflowExecutionStatus},
         failure::v1::Failure,
         history::v1::{history_event::Attributes, HistoryEvent},
         workflowservice::v1::{
-            DeleteWorkflowExecutionRequest, DescribeWorkflowExecutionRequest,
-            DescribeWorkflowExecutionResponse, GetWorkflowExecutionHistoryRequest,
-            RequestCancelWorkflowExecutionRequest,
+            DescribeWorkflowExecutionRequest, DescribeWorkflowExecutionResponse,
+            GetWorkflowExecutionHistoryRequest, RequestCancelWorkflowExecutionRequest,
         },
     },
 };
@@ -53,9 +51,6 @@ pub(crate) struct DaemonWorkflowExecutionControl {
     pub(crate) event_bus: Arc<EventBus>,
     /// What cancels the agents of a run that is cancelled again.
     pub(crate) run_agents: Arc<dyn RunAgentsCanceller>,
-    /// The daemon's own pool, the one its repositories use; `None` with no
-    /// database configured (ITEM-1461).
-    pub(crate) db_pool: Option<sqlx::PgPool>,
 }
 
 /// What Temporal holds for a workflow execution's run.
@@ -463,66 +458,6 @@ impl aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-        Ok(())
-    }
-
-    async fn remove_workflow_execution(
-        &self,
-        tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
-        execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // ITEM-1461 (ADR-097): the execution must be this tenant's before
-        // anything is removed. Temporal's workflow id does not encode the
-        // tenant, so the record is the only proof of ownership, and a caller
-        // that skipped its own pre-flight check no longer reaches the delete.
-        match self
-            .workflow_execution_repo
-            .find_by_id_for_tenant(tenant_id, execution_id)
-            .await
-        {
-            Ok(Some(run)) if !run.status.has_ended() => {
-                return Err(
-                    aegis_orchestrator_core::domain::execution::ExecutionError::NotEnded.into(),
-                );
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Err(format!(
-                    "workflow execution {} not found for this tenant",
-                    execution_id.0
-                )
-                .into())
-            }
-            Err(e) => return Err(e.to_string().into()),
-        }
-
-        let namespace = temporal_namespace(&self.config)
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-        let mut client = connect_temporal_workflow_client(&self.config)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-        let request = DeleteWorkflowExecutionRequest {
-            namespace,
-            workflow_execution: Some(TemporalWorkflowExecution {
-                workflow_id: execution_id.0.to_string(),
-                run_id: String::new(),
-            }),
-        };
-        client
-            .delete_workflow_execution(request)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-
-        // The row goes too, on the daemon's own pool (ITEM-1461), and only
-        // this tenant's.
-        if let Some(pool) = &self.db_pool {
-            PostgresWorkflowExecutionRepository::new(pool.clone())
-                .delete_for_tenant(tenant_id, execution_id)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    e.to_string().into()
-                })?;
-        }
         Ok(())
     }
 }
@@ -1120,78 +1055,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Regression (ITEM-1461, ADR-025/ADR-097): `remove_workflow_execution`
-    /// ignored its tenant, deleting the Temporal run and the row by id alone.
-    /// Tenant B naming tenant A's execution id is refused not-found before
-    /// anything is removed, and A's record stays.
-    #[tokio::test]
-    async fn remove_of_another_tenants_workflow_execution_is_refused_and_removes_nothing() {
-        let owner = TenantId::consumer();
-        let other = TenantId::new("t-other".to_string()).unwrap();
-        let (execution_id, repo) = record(&owner, ExecutionStatus::Completed).await;
-        let control = DaemonWorkflowExecutionControl {
-            config: NodeConfigManifest::default(),
-            temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
-            workflow_execution_repo: repo.clone(),
-            event_bus: Arc::new(EventBus::new(16)),
-            run_agents: AskedAgents::port(),
-            db_pool: None,
-        };
-
-        let err = aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort::remove_workflow_execution(
-            &control,
-            &other,
-            execution_id,
-        )
-        .await
-        .expect_err("another tenant's execution is not removable");
-        assert!(
-            err.to_string().contains("not found for this tenant"),
-            "refusal: {err}"
-        );
-        assert!(
-            repo.find_by_id_for_tenant(&owner, execution_id)
-                .await
-                .unwrap()
-                .is_some(),
-            "the owner's record is untouched"
-        );
-    }
-
-    /// The record of a run goes only after the run has ended.
-    #[tokio::test]
-    async fn remove_of_a_workflow_execution_that_has_not_ended_is_refused() {
-        let tenant_id = TenantId::consumer();
-        for status in [ExecutionStatus::Pending, ExecutionStatus::Running] {
-            let (execution_id, repo) = record(&tenant_id, status).await;
-            let control = DaemonWorkflowExecutionControl {
-                config: NodeConfigManifest::default(),
-                temporal_client_container: Arc::new(tokio::sync::RwLock::new(None)),
-                workflow_execution_repo: repo.clone(),
-                event_bus: Arc::new(EventBus::new(16)),
-                run_agents: AskedAgents::port(),
-                db_pool: None,
-            };
-
-            let refused = aegis_orchestrator_core::application::ports::WorkflowExecutionControlPort::remove_workflow_execution(
-                &control,
-                &tenant_id,
-                execution_id,
-            )
-            .await
-            .expect_err("a run that has not ended keeps its record");
-            assert_eq!(
-                refused.to_string(),
-                "The run has not ended yet. Cancel it first."
-            );
-            assert!(repo
-                .find_by_id_for_tenant(&tenant_id, execution_id)
-                .await
-                .unwrap()
-                .is_some());
-        }
-    }
-
     /// The snapshot of an agent's runs holds those its reader is shown,
     /// counted before the limit and the offset.
     #[tokio::test]
@@ -1250,12 +1113,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// ITEM-1461 (AEGIS ADR-025): removing a workflow execution's row runs on
-    /// the daemon's own pool, the one its repositories use. This module opens
-    /// no connection pool of its own: a pool per call holds a connection the
-    /// pool's limits never count and is never closed.
+    /// ITEM-1461 (AEGIS ADR-025): this module opens no connection pool of its
+    /// own. A pool per call holds a connection that the limits of the daemon's
+    /// pool never count, and is never closed.
     #[test]
-    fn the_remove_path_opens_no_pool_of_its_own() {
+    fn the_port_adapters_open_no_pool_of_their_own() {
         let source = include_str!("ports.rs");
         assert!(
             !source.contains(concat!("PgPool", "Options")),

@@ -170,13 +170,6 @@ impl ExecutionService for MockExecutionService {
     ) -> anyhow::Result<Vec<Execution>> {
         Ok(vec![])
     }
-    async fn delete_execution_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: ExecutionId,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     async fn record_llm_interaction(
         &self,
         _execution_id: ExecutionId,
@@ -586,15 +579,6 @@ impl ExecutionService for StoredExecutionsService {
     ) -> anyhow::Result<Vec<Execution>> {
         MockExecutionService
             .list_executions_for_tenant(tenant_id, agent_id, workflow_id, limit, offset)
-            .await
-    }
-    async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> anyhow::Result<()> {
-        MockExecutionService
-            .delete_execution_for_tenant(tenant_id, id)
             .await
     }
     async fn record_llm_interaction(

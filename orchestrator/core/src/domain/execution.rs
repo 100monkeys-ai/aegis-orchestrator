@@ -1291,12 +1291,6 @@ pub enum ExecutionError {
     MaxIterationsReached,
     #[error("Execution is not running")]
     NotRunning,
-    /// The record of a run stays while the run has not ended.
-    #[error("The run has not ended yet. Cancel it first.")]
-    NotEnded,
-    /// The record of a run stays while a run below it has not ended.
-    #[error("A run that this run started has not ended yet. Cancel it first.")]
-    NotEndedBelow,
     #[error("Iteration {0} not found")]
     IterationNotFound(u8),
     #[error("Maximum recursive execution depth exceeded: {0}")]

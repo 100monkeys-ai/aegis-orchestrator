@@ -270,11 +270,7 @@ pub fn is_aegis_tool(tool: &str) -> bool {
 /// admits and no other context does. A closed list, so a change to a
 /// context's configuration never adds to it; every other tool stays the
 /// profile's.
-pub const ESCALATION_TOOLS: &[&str] = &[
-    "aegis.system.config",
-    "aegis.system.info",
-    "aegis.task.remove",
-];
+pub const ESCALATION_TOOLS: &[&str] = &["aegis.system.config", "aegis.system.info"];
 
 /// Whether an active operator escalation adds `tool` beside a profile.
 pub fn added_by_escalation(tool: &str) -> bool {
@@ -417,7 +413,7 @@ mod tests {
                 let forbidden = *tool == "aegis.secret.reveal"
                     || tool.ends_with(".delete")
                     || *tool == "aegis.edge.ring.delete"
-                    || *tool == "aegis.task.remove"
+                    || tool.ends_with(".remove")
                     || *tool == "aegis.schedule.run_now"
                     || *tool == "aegis.git.land"
                     || *tool == "aegis.git.push"
@@ -580,7 +576,6 @@ mod tests {
                 || tool.ends_with(".delete")
                 || tool.ends_with(".remove")
                 || tool == "aegis.edge.ring.delete"
-                || tool == "aegis.task.remove"
                 || tool.starts_with("aegis.system.");
             for first_time in [false, true] {
                 let access = AegisAccess::new(&tool, id, None, first_time);

@@ -343,7 +343,7 @@ pub struct ContainerNotOfExecution {
     pub found: Option<String>,
 }
 
-/// Port for workflow execution control operations (cancel, signal, remove).
+/// Port for workflow execution control operations (cancel, signal).
 ///
 /// Infrastructure adapters implement this to interact with the workflow engine
 /// (e.g. Temporal) for lifecycle management of running workflow executions.
@@ -369,12 +369,6 @@ pub trait WorkflowExecutionControlPort: Send + Sync {
         response: &str,
         feedback: Option<&str>,
         answered_by: Option<&str>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
-
-    async fn remove_workflow_execution(
-        &self,
-        tenant_id: &crate::domain::tenant::TenantId,
-        execution_id: crate::domain::execution::ExecutionId,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 

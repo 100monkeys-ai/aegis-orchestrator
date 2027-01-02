@@ -406,9 +406,6 @@ impl ExecutionService for Runs {
     ) -> Result<Vec<Execution>> {
         Ok(vec![])
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        Ok(())
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,

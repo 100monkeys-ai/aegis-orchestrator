@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! Workflow execution handlers, log streaming, signal, cancel, remove, and helpers.
+//! Workflow execution handlers, log streaming, signal, cancel, and helpers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,11 +19,10 @@ use aegis_orchestrator_core::application::correlated_activity_stream::stored_rep
 use aegis_orchestrator_core::application::goal_service::{
     cancel_ending_its_goal, CancelPathError, GoalService,
 };
-use aegis_orchestrator_core::application::run_access::may_remove_run;
 use aegis_orchestrator_core::application::run_steps::{childs_group_is_told, is_told, Rendered};
 use aegis_orchestrator_core::application::tool_approval_service::ToolApprovalService;
 use aegis_orchestrator_core::domain::events::WorkflowEvent;
-use aegis_orchestrator_core::domain::execution::{ExecutionError, ExecutionId};
+use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::repository::{
     ListPage, WorkflowExecutionRepository, WorkflowRunListRow, WorkflowRunsOf,
@@ -31,10 +30,7 @@ use aegis_orchestrator_core::domain::repository::{
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{WorkflowExecutionEventRecord, WorkflowId};
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
 use aegis_orchestrator_core::infrastructure::temporal_event_listener::ENDED_BY_ENGINE_SEQUENCE;
-use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::common::v1::WorkflowExecution as TemporalWorkflowExecution;
-use aegis_orchestrator_core::infrastructure::temporal_proto::temporal::api::workflowservice::v1::DeleteWorkflowExecutionRequest;
 use aegis_orchestrator_core::infrastructure::TemporalEventPayload;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
@@ -45,7 +41,7 @@ use crate::daemon::ports::{
     cancel_workflow_run, CancelOutcome, TemporalGrpcRunControl, TemporalRunControl,
 };
 use crate::daemon::state::AppState;
-use crate::daemon::temporal_helpers::{connect_temporal_workflow_client, temporal_namespace};
+use crate::daemon::temporal_helpers::temporal_namespace;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorkflowLogEventView {
@@ -2435,132 +2431,6 @@ pub(crate) async fn cancel_workflow_execution_handler(
     }
 }
 
-/// A 500 of the removal route that says `error` and nothing of its cause,
-/// which is in the log.
-fn removal_failed(error: &'static str) -> axum::response::Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": error })),
-    )
-        .into_response()
-}
-
-/// The answer when the record of this run may not go: the tenant has no such
-/// run, the caller may not remove it, which is answered alike, or the run has
-/// not ended.
-async fn removal_refusal(
-    runs: &dyn WorkflowExecutionRepository,
-    tenant_id: &TenantId,
-    caller: Option<&UserIdentity>,
-    execution_id: ExecutionId,
-) -> Option<axum::response::Response> {
-    let run = match runs.find_by_id_for_tenant(tenant_id, execution_id).await {
-        Ok(run) => run,
-        Err(error) => {
-            tracing::error!(%error, execution = %execution_id, "a run to remove could not be read");
-            return Some(removal_failed("The run could not be read."));
-        }
-    };
-    let (status, error) = match run {
-        Some(run)
-            if may_remove_run(caller, false, tenant_id, run.initiating_user_sub.as_deref())
-                .await =>
-        {
-            if run.status.has_ended() {
-                return None;
-            }
-            (StatusCode::CONFLICT, ExecutionError::NotEnded.to_string())
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            "workflow execution not found".to_string(),
-        ),
-    };
-    Some((status, Json(serde_json::json!({ "error": error }))).into_response())
-}
-
-pub(crate) async fn remove_workflow_execution_handler(
-    State(state): State<Arc<AppState>>,
-    scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
-    workspace: Option<Extension<TenantId>>,
-    Path(execution_id): Path<Uuid>,
-) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
-    scope_guard.require("workflow:cancel")?;
-    // Audit 002 §4.6: tenant-scoped ownership check before issuing a
-    // destructive DELETE. Previously the DELETE statement carried no tenant
-    // predicate so any caller with workflow:cancel scope plus a UUID could
-    // wipe another tenant's workflow execution row. Return 404 on mismatch.
-    let identity = identity.as_ref().map(|identity| &identity.0);
-    let tenant_id = tenant_for_request(identity, workspace.as_ref().map(|w| &w.0));
-    if let Some(refusal) = removal_refusal(
-        state.workflow_execution_repo.as_ref(),
-        &tenant_id,
-        identity,
-        ExecutionId(execution_id),
-    )
-    .await
-    {
-        return Ok(refusal);
-    }
-    let namespace = match temporal_namespace(&state.config) {
-        Ok(namespace) => namespace,
-        Err(error) => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": error.to_string()})),
-            )
-                .into_response());
-        }
-    };
-
-    let temporal_result = match connect_temporal_workflow_client(&state.config).await {
-        Ok(mut client) => {
-            let request = DeleteWorkflowExecutionRequest {
-                namespace,
-                workflow_execution: Some(TemporalWorkflowExecution {
-                    workflow_id: execution_id.to_string(),
-                    run_id: String::new(),
-                }),
-            };
-            client.delete_workflow_execution(request).await.map(|_| ())
-        }
-        Err(error) => Err(tonic::Status::unavailable(error.to_string())),
-    };
-
-    if let Err(error) = temporal_result {
-        tracing::error!(%error, %execution_id, "Temporal did not delete a run");
-        return Ok(removal_failed("The run could not be deleted."));
-    }
-
-    // On the daemon's core pool, never one opened for this request
-    // (zaru ITEM-1461).
-    let db_cleanup = if let Some(pool) = state.db_pool.as_ref() {
-        PostgresWorkflowExecutionRepository::new(pool.clone())
-            .delete_for_tenant(&tenant_id, ExecutionId(execution_id))
-            .await
-    } else {
-        Ok(())
-    };
-
-    match db_cleanup {
-        Ok(()) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "removed",
-                "execution_id": execution_id
-            })),
-        )
-            .into_response()),
-        Err(error) => {
-            tracing::error!(%error, %execution_id, "a run deleted in Temporal kept its record");
-            Ok(removal_failed(
-                "The run was deleted in Temporal, but its record could not be deleted.",
-            ))
-        }
-    }
-}
-
 #[cfg(test)]
 mod cancel_ends_goal_tests {
     //! AEGIS ADR-131 U33a: `POST /v1/workflows/executions/{id}/cancel`
@@ -2732,116 +2602,6 @@ spec:
         run.input = serde_json::json!({ "edge_run_hosted_instead": why });
         let answer = run_answer(&run, None, None, Vec::new(), None);
         assert_eq!(answer["hosted_instead"], why);
-    }
-
-    fn a_run() -> WorkflowExecution {
-        let workflow = WorkflowParser::parse_yaml(
-            r#"
-apiVersion: 100monkeys.ai/v1
-kind: Workflow
-metadata:
-  name: ci
-  version: "1.0.0"
-spec:
-  initial_state: CHECK
-  states:
-    CHECK:
-      kind: Agent
-      agent: coder-v1
-      input: "check"
-      transitions: []
-"#,
-        )
-        .expect("the fixture workflow parses");
-        WorkflowExecution::new(
-            &workflow,
-            ExecutionId::new(),
-            serde_json::json!({}),
-            "aegis-system-operator".to_string(),
-        )
-    }
-
-    /// The record of a run goes only after the run has ended.
-    #[tokio::test]
-    async fn only_a_run_that_has_ended_may_be_removed() {
-        use crate::daemon::handlers::test_support::service_account;
-        use aegis_orchestrator_core::domain::execution::ExecutionStatus;
-        use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
-
-        let caller = service_account();
-        let tenant = TenantId::consumer();
-        let repo = InMemoryWorkflowExecutionRepository::new();
-        let mut run = a_run();
-        for (status, answer) in [
-            (ExecutionStatus::Pending, Some(StatusCode::CONFLICT)),
-            (ExecutionStatus::Running, Some(StatusCode::CONFLICT)),
-            (ExecutionStatus::Completed, None),
-            (ExecutionStatus::Failed, None),
-            (ExecutionStatus::Cancelled, None),
-        ] {
-            run.status = status.clone();
-            repo.save_for_tenant(&tenant, &run).await.unwrap();
-            let refusal = removal_refusal(&repo, &tenant, Some(&caller), run.id).await;
-            assert_eq!(refusal.map(|r| r.status()), answer, "{status:?}");
-        }
-        let unknown = removal_refusal(&repo, &tenant, Some(&caller), ExecutionId::new()).await;
-        assert_eq!(unknown.map(|r| r.status()), Some(StatusCode::NOT_FOUND));
-    }
-
-    /// The right to the run is asked first and whether it has ended second:
-    /// to a caller who may not remove it, a run, going or ended, is one that
-    /// does not exist.
-    #[tokio::test]
-    async fn a_running_run_is_told_only_to_those_who_may_remove_it() {
-        use crate::daemon::handlers::test_support::{
-            consumer, operator, service_account, tenant_user,
-        };
-        use aegis_orchestrator_core::domain::execution::ExecutionStatus;
-        use aegis_orchestrator_core::domain::iam::AegisRole;
-        use aegis_orchestrator_core::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
-
-        async fn read(refusal: Option<axum::response::Response>) -> Option<(StatusCode, String)> {
-            let refusal = refusal?;
-            let status = refusal.status();
-            let body = axum::body::to_bytes(refusal.into_body(), usize::MAX)
-                .await
-                .expect("a body");
-            Some((status, String::from_utf8_lossy(&body).into_owned()))
-        }
-
-        let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
-        let company = TenantId::from_realm_slug("acme").unwrap();
-        for (tenant, caller, may) in [
-            (&team, Some(consumer("starter")), true),
-            (&team, Some(consumer("colleague")), false),
-            (&team, Some(operator(AegisRole::Operator)), true),
-            (&team, Some(operator(AegisRole::Readonly)), false),
-            (&team, Some(service_account()), true),
-            (&team, None, false),
-            (&company, Some(tenant_user("starter", "acme")), true),
-            (&company, Some(tenant_user("colleague", "acme")), false),
-        ] {
-            let repo = InMemoryWorkflowExecutionRepository::new();
-            let mut run = a_run();
-            run.initiating_user_sub = Some("starter".to_string());
-            let caller = caller.as_ref();
-            let unknown = removal_refusal(&repo, tenant, caller, ExecutionId::new()).await;
-            let unknown = read(unknown).await;
-            for status in [ExecutionStatus::Running, ExecutionStatus::Completed] {
-                run.status = status.clone();
-                repo.save_for_tenant(tenant, &run).await.unwrap();
-                let refusal = read(removal_refusal(&repo, tenant, caller, run.id).await).await;
-                if !may {
-                    assert_eq!(refusal, unknown, "{status:?} {caller:?}");
-                } else if status == ExecutionStatus::Running {
-                    let (status, body) = refusal.expect("a run that goes on keeps its record");
-                    assert_eq!(status, StatusCode::CONFLICT, "{caller:?}");
-                    assert!(body.contains("Cancel it first"), "{caller:?}: {body}");
-                } else {
-                    assert_eq!(refusal, None, "{caller:?}");
-                }
-            }
-        }
     }
 }
 

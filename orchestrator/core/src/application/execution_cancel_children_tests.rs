@@ -291,14 +291,6 @@ impl ExecutionRepository for Records {
         self.inner.list_recent_all_paginated(limit, offset).await
     }
 
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<(), RepositoryError> {
-        self.inner.delete_for_tenant(tenant_id, id).await
-    }
-
     async fn count_by_agent_for_tenant(
         &self,
         tenant_id: &TenantId,

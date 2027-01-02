@@ -164,9 +164,6 @@ impl ExecutionService for TwoTenantExecutions {
             .cloned()
             .collect())
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,
@@ -1628,11 +1625,7 @@ const KEY_PROFILE: &str = "5b0c1d52-6d0f-4a53-9d0c-0c6a11510001";
 const OTHER_PROFILE: &str = "5b0c1d52-6d0f-4a53-9d0c-0c6a11510002";
 
 /// The tools the operator's context admits and no other context does.
-const OPERATOR_TOOLS: [&str; 3] = [
-    "aegis.system.config",
-    "aegis.system.info",
-    "aegis.task.remove",
-];
+const OPERATOR_TOOLS: [&str; 2] = ["aegis.system.config", "aegis.system.info"];
 
 /// The consumer's two profiles, each listing `aegis.task.list` alone.
 struct KeyProfiles;
@@ -1720,18 +1713,13 @@ async fn call_naming(
     tool: &str,
     profile: Option<&str>,
 ) -> Result<Value, SealSessionError> {
-    let args = if tool == "aegis.task.remove" {
-        json!({ "execution_id": uuid::Uuid::new_v4().to_string() })
-    } else {
-        json!({})
-    };
     let meta = profile.map(|profile| json!({ "profile": profile }));
     h.service
         .invoke_tool_with_meta(
             &Envelope {
                 token: token.to_string().into(),
                 tool: tool.to_string(),
-                args,
+                args: json!({}),
                 nonce: uuid::Uuid::new_v4().to_string(),
             },
             meta.as_ref(),
@@ -1748,8 +1736,8 @@ fn key_profile() -> uuid::Uuid {
 }
 
 /// The key on `profile` listing its tools, `narrowed_by` another; answers
-/// the names among the operator's three, one tool the profile names and one
-/// it does not.
+/// the names among the operator's own, one tool the profile names and one it
+/// does not.
 async fn listed_for(
     h: &Harness,
     escalated: bool,
@@ -1783,7 +1771,7 @@ async fn listed_for(
     names
 }
 
-/// While the key holds an escalation, its profile refuses none of the three
+/// While the key holds an escalation, its profile refuses none of the
 /// operator-only tools, nor does a profile the call names beside it.
 #[tokio::test]
 async fn an_escalated_key_calls_the_operator_only_tools_beside_its_profile() {
@@ -1811,7 +1799,7 @@ async fn an_escalated_key_calls_the_operator_only_tools_beside_its_profile() {
 }
 
 /// `GET /v1/seal/tools` lists for an escalated key what it may call: the
-/// three operator-only tools beside what its profiles admit.
+/// operator-only tools beside what its profiles admit.
 #[tokio::test]
 async fn an_escalated_key_is_listed_the_operator_only_tools_beside_its_profile() {
     let h = profiled_harness().await;
@@ -1828,7 +1816,7 @@ async fn an_escalated_key_is_listed_the_operator_only_tools_beside_its_profile()
     }
 }
 
-/// Without an escalation the key's profile governs the three tools as every
+/// Without an escalation the key's profile governs these tools as every
 /// other: none is listed and none answers.
 #[tokio::test]
 async fn a_key_without_an_escalation_keeps_only_its_profiles_tools() {
@@ -1838,15 +1826,13 @@ async fn a_key_without_an_escalation_keeps_only_its_profiles_tools() {
         vec!["aegis.task.list".to_string()]
     );
     let token = key_session(&h, ExecutionId::new(), key_profile(), None).await;
-    let removed = call_naming(&h, &token, "aegis.task.remove", None).await;
-    assert!(outside_profile(&removed), "{removed:?}");
-    for tool in ["aegis.system.config", "aegis.system.info"] {
+    for tool in OPERATOR_TOOLS {
         let answer = call_naming(&h, &token, tool, None).await;
         assert!(answer.is_err(), "{tool} answered: {answer:?}");
     }
 }
 
-/// An escalation adds the three tools and no other: a tool outside the
+/// An escalation adds these tools and no other: a tool outside the
 /// profile that another context admits too is refused as before.
 #[tokio::test]
 async fn an_escalated_key_is_refused_every_other_tool_outside_its_profile() {
@@ -1859,7 +1845,7 @@ async fn an_escalated_key_is_refused_every_other_tool_outside_its_profile() {
     assert!(outside_profile(&runtimes), "{runtimes:?}");
 }
 
-/// The three tools go with the escalation.
+/// The operator-only tools go with the escalation.
 #[tokio::test]
 async fn the_operator_only_tools_go_when_the_escalation_ends() {
     let h = profiled_harness().await;
@@ -1875,7 +1861,7 @@ async fn the_operator_only_tools_go_when_the_escalation_ends() {
     }
 }
 
-/// A key whose profile can no longer be read is given none of the three,
+/// A key whose profile can no longer be read is given none of them,
 /// escalated or not.
 #[tokio::test]
 async fn an_escalated_key_whose_profile_is_gone_is_refused_the_operator_only_tools() {
@@ -1900,7 +1886,7 @@ async fn an_escalation_does_not_widen_a_runs_profile() {
     let h = profiled_harness().await;
     let e = h.escalate(AegisRole::Operator).await;
     let token = key_session(&h, h.profiled_run_execution, key_profile(), Some(&e)).await;
-    let answer = call_naming(&h, &token, "aegis.task.remove", None).await;
+    let answer = call_naming(&h, &token, "aegis.system.config", None).await;
     assert!(outside_profile(&answer), "{answer:?}");
 }
 

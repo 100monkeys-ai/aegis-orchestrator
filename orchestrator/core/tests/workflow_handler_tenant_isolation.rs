@@ -1,14 +1,13 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! Audit 002 §4.5/§4.6/§4.7 regression tests — tenant isolation contract for
-//! the workflow cancel / remove / signal handler family.
+//! the workflow cancel / signal handler family.
 //!
-//! Before the fix, `cancel_workflow_execution_handler`,
-//! `remove_workflow_execution_handler`, and `signal_workflow_execution_handler`
-//! dispatched to Temporal (or, for `remove`, ran an unscoped DELETE) using
-//! only the path-supplied `execution_id` as the gate. Any caller with the
-//! relevant scope and a UUID could cancel / delete / signal another tenant's
-//! workflow execution.
+//! Before the fix, `cancel_workflow_execution_handler` and
+//! `signal_workflow_execution_handler` dispatched to Temporal using only the
+//! path-supplied `execution_id` as the gate. Any caller with the relevant
+//! scope and a UUID could cancel / signal another tenant's workflow
+//! execution.
 //!
 //! The fix added a tenant-scoped `find_by_id_for_tenant` lookup keyed on the
 //! caller's JWT-derived tenant before any side effect. On miss the handler
@@ -23,7 +22,7 @@
 //! 2. The same-tenant lookup returns `Some` — proving the new precondition
 //!    does not break the legitimate path.
 //!
-//! If either of these properties regresses, every cancel / remove / signal
+//! If either of these properties regresses, every cancel / signal
 //! handler in BC-3 silently re-leaks. The contract is the handler's only
 //! defense.
 
@@ -169,41 +168,6 @@ async fn cancel_handler_precondition_rejects_cross_tenant_lookup() {
     assert!(
         same_tenant.is_some(),
         "cancel handler precondition must not break same-tenant cancel"
-    );
-}
-
-/// Audit 002 §4.6: `remove_workflow_execution_handler`'s tenant-scoped
-/// precondition rejects a cross-tenant lookup, blocking the destructive
-/// DELETE. The DELETE statement is *also* now scoped on `tenant_id` for
-/// defense-in-depth — both layers must hold.
-#[tokio::test]
-async fn remove_handler_precondition_rejects_cross_tenant_lookup() {
-    let repo: Arc<InMemoryWorkflowExecutionRepository> =
-        Arc::new(InMemoryWorkflowExecutionRepository::new());
-    let tenant_a = TenantId::from_realm_slug("tenant-a").unwrap();
-    let tenant_b = TenantId::from_realm_slug("tenant-b").unwrap();
-
-    let exec_b = save_execution_for(&repo, &tenant_b).await;
-
-    // Cross-tenant precondition: must miss.
-    let res: Arc<dyn WorkflowExecutionRepository> = repo.clone();
-    assert!(
-        res.find_by_id_for_tenant(&tenant_a, exec_b)
-            .await
-            .expect("repo")
-            .is_none(),
-        "remove handler precondition: tenant-A MUST NOT delete tenant-B's execution"
-    );
-
-    // After the handler would have aborted, tenant-B's execution is still
-    // resolvable — proving the row was not (and could not be) destroyed.
-    let still_there = res
-        .find_by_id_for_tenant(&tenant_b, exec_b)
-        .await
-        .expect("repo");
-    assert!(
-        still_there.is_some(),
-        "tenant-B's execution row must remain after a blocked cross-tenant remove attempt"
     );
 }
 

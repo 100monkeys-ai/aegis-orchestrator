@@ -493,9 +493,7 @@ impl ApiScope {
             "aegis.workflow.cancel"
             | "aegis.workflow.executions.archive"
             | "aegis.workflow.executions.unarchive" => &[Self::WorkflowCancel],
-            "aegis.workflow.archive" | "aegis.workflow.unarchive" | "aegis.workflow.remove" => {
-                &[Self::WorkflowDelete]
-            }
+            "aegis.workflow.archive" | "aegis.workflow.unarchive" => &[Self::WorkflowDelete],
 
             "aegis.task.execute" | "aegis.execute.intent" => &[Self::AgentExecute],
             "aegis.agent.wait"
@@ -507,9 +505,7 @@ impl ApiScope {
             "aegis.task.list" => &[Self::ExecutionList],
             "aegis.task.logs" => &[Self::ExecutionLogs],
             "aegis.task.cancel" => &[Self::ExecutionCancel],
-            "aegis.task.remove" | "aegis.task.archive" | "aegis.task.unarchive" => {
-                &[Self::ExecutionRemove]
-            }
+            "aegis.task.archive" | "aegis.task.unarchive" => &[Self::ExecutionRemove],
 
             "aegis.schedule.list" | "aegis.schedule.get" | "aegis.schedule.runs" => {
                 &[Self::ScheduleRead]
@@ -870,7 +866,6 @@ mod tests {
             ("aegis.agent.archive", false, false, true),
             ("aegis.workflow.update", false, false, true),
             ("aegis.workflow.generate", false, false, true),
-            ("aegis.task.remove", false, false, true),
             ("aegis.task.archive", false, false, true),
             ("aegis.task.unarchive", false, false, true),
             ("aegis.workflow.executions.archive", false, true, true),

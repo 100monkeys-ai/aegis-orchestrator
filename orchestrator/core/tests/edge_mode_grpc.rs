@@ -1253,13 +1253,6 @@ mod prod_handler_stubs {
         ) -> anyhow::Result<Vec<aegis_orchestrator_core::domain::execution::Execution>> {
             unimplemented!("test stub")
         }
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &aegis_orchestrator_core::domain::shared_kernel::TenantId,
-            _id: aegis_orchestrator_core::domain::execution::ExecutionId,
-        ) -> anyhow::Result<()> {
-            unimplemented!("test stub")
-        }
         async fn record_llm_interaction(
             &self,
             _execution_id: aegis_orchestrator_core::domain::execution::ExecutionId,

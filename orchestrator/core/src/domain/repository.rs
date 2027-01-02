@@ -856,14 +856,6 @@ pub trait ExecutionRepository: Send + Sync {
         offset: usize,
     ) -> Result<Vec<Execution>, RepositoryError>;
 
-    /// Deletes the execution if it has ended. One that is pending or running
-    /// stays, and so does one the tenant does not hold; neither is an error.
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<(), RepositoryError>;
-
     /// The rows a list of `of` shows: newest first, runs of one instant by
     /// id, at most `limit` after the first `offset`; with the beginning of
     /// each intent where `with_intent` asks for it. What a list reads

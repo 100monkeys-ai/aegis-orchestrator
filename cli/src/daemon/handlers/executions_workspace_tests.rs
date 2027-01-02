@@ -6,9 +6,9 @@
 //! A person who names a team they are a member of finds the team's runs, and
 //! without it their own. Every member of a team sees its runs. Its owners and
 //! admins also stop them and read their files (AEGIS ADR-087, Update of
-//! 2026-12-25), and only its starter deletes a run. In a company's own tenant
-//! a run is its starter's. A service account and an operator are answered as
-//! before. Whoever sees a run is told who started it.
+//! 2026-12-25). In a company's own tenant a run is its starter's. A service
+//! account and an operator are answered as before. Whoever sees a run is told
+//! who started it.
 //!
 //! Each test serves the module's own handlers through the daemon's real
 //! authentication stack.
@@ -55,9 +55,8 @@ use aegis_orchestrator_core::infrastructure::storage::LocalHostStorageProvider;
 use super::list_offset_tests::StoreListed;
 use super::tests::two_state_workflow;
 use super::{
-    cancel_execution_handler, delete_execution_handler, get_execution_file_handler,
-    get_execution_handler, list_executions_handler, stream_events_handler, RunRoutes,
-    DEFAULT_MAX_EXECUTION_LIST_LIMIT,
+    cancel_execution_handler, get_execution_file_handler, get_execution_handler,
+    list_executions_handler, stream_events_handler, RunRoutes, DEFAULT_MAX_EXECUTION_LIST_LIMIT,
 };
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, operator, serve_with_teams, service_account, tenant_user,
@@ -77,13 +76,10 @@ const OF_ITS_REALM: &str = "77770000-realm-member";
 const REALM_OUTSIDER: &str = "88880000-realm-outsider";
 const COMPANY: &str = "acme";
 
-const SCOPES: &str =
-    "execution:read execution:cancel execution:stream execution:remove execution:list";
+const SCOPES: &str = "execution:read execution:cancel execution:stream execution:list";
 const REPORT: &[u8] = b"what the run wrote";
 const MAY_NOT_STOP: &str =
     "Only the person who started this run, or an owner or admin of the team, can stop it.";
-const MAY_NOT_DELETE: &str = "Only the person who started this run can delete it.";
-const READS_ONLY: &str = "An operator who may only read cannot delete a run.";
 const MEMBERSHIP_NOT_READ: &str = "Your membership in this team could not be read just now, so nothing was done. Try again in a moment.";
 
 struct NoStorageEvents;
@@ -239,10 +235,7 @@ async fn world() -> World {
     };
     let router = Router::new()
         .route("/v1/executions", get(list_executions_handler))
-        .route(
-            "/v1/executions/{execution_id}",
-            get(get_execution_handler).delete(delete_execution_handler),
-        )
+        .route("/v1/executions/{execution_id}", get(get_execution_handler))
         .route(
             "/v1/executions/{execution_id}/cancel",
             post(cancel_execution_handler),
@@ -276,7 +269,6 @@ async fn world() -> World {
             ),
             ("worker", service_account(), SCOPES),
             ("operator", operator(AegisRole::Admin), SCOPES),
-            ("reader", operator(AegisRole::Readonly), SCOPES),
             (
                 "company-starter",
                 tenant_user("company-starter", COMPANY),
@@ -532,7 +524,6 @@ async fn each_route_finds_a_run_only_in_the_workspace_the_request_names() {
             (Method::GET, format!("{}?place=true", file(run))),
             (Method::GET, file_of_volume(run)),
             (Method::POST, cancel(run)),
-            (Method::DELETE, path(run)),
         ] {
             let (status, body) = w.ask(method.clone(), &path, STARTER, wrong).await;
             assert_eq!(status, 404, "{method} {path} elsewhere: {body}");
@@ -558,9 +549,6 @@ async fn each_route_finds_a_run_only_in_the_workspace_the_request_names() {
             w.status_of(tenant, run).await,
             Some(ExecutionStatus::Cancelled)
         );
-        let (status, body) = w.ask(Method::DELETE, &path(run), STARTER, right).await;
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(w.status_of(tenant, run).await, None);
     }
 }
 
@@ -699,9 +687,9 @@ async fn whoever_sees_a_run_is_told_who_started_it() {
 }
 
 /// Another member of the team reads a run's status, its answer once it has
-/// ended, and its events. They neither stop nor delete it, and are told so.
+/// ended, and its events. They do not stop it, and are told so.
 #[tokio::test]
-async fn another_member_sees_a_run_and_neither_stops_nor_deletes_it() {
+async fn another_member_sees_a_run_and_does_not_stop_it() {
     let w = world().await;
     let team = Some(&w.team);
     for run in [w.in_team, w.nobodys, w.of_one_who_left] {
@@ -711,8 +699,6 @@ async fn another_member_sees_a_run_and_neither_stops_nor_deletes_it() {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("execution_started"), "{body}");
         w.refused(Method::POST, &cancel(run), COLLEAGUE, team, MAY_NOT_STOP)
-            .await;
-        w.refused(Method::DELETE, &path(run), COLLEAGUE, team, MAY_NOT_DELETE)
             .await;
         assert_eq!(
             w.status_of(&w.team, run).await,
@@ -739,7 +725,6 @@ async fn a_run_that_is_not_there_and_anothers_files_are_answered_404() {
         (Method::GET, path(missing)),
         (Method::GET, events(missing)),
         (Method::POST, cancel(missing)),
-        (Method::DELETE, path(missing)),
     ] {
         let (status, body) = w.ask(method.clone(), &path, COLLEAGUE, team).await;
         assert_eq!(status, 404, "{method} {path}: {body}");
@@ -768,7 +753,7 @@ async fn a_run_that_is_not_there_and_anothers_files_are_answered_404() {
 
 /// The team's owner and its admins stop another member's run and read its
 /// files, also when that person has left or no person started it. They see
-/// it as every member does, and do not delete its record.
+/// it as every member does.
 #[tokio::test]
 async fn the_teams_owner_and_admins_stop_a_members_run_and_read_its_files() {
     for manager in [OWNER, ADMIN] {
@@ -783,8 +768,6 @@ async fn the_teams_owner_and_admins_stop_a_members_run_and_read_its_files() {
                 let (status, body) = w.ask(Method::GET, &path, manager, team).await;
                 assert_eq!(status, 200, "{manager} {path}: {body}");
             }
-            w.refused(Method::DELETE, &path(run), manager, team, MAY_NOT_DELETE)
-                .await;
             let (status, body) = w.ask(Method::POST, &cancel(run), manager, team).await;
             assert_eq!(status, 200, "{manager}: {body}");
             assert_eq!(
@@ -883,7 +866,6 @@ async fn a_user_of_the_teams_own_realm_is_answered_while_they_are_a_member() {
         (Method::GET, file(run)),
         (Method::GET, file_of_volume(run)),
         (Method::POST, cancel(run)),
-        (Method::DELETE, path(run)),
     ];
     for (method, path) in &routes[..3] {
         let (status, body) = w.ask(method.clone(), path, OF_ITS_REALM, None).await;
@@ -946,7 +928,6 @@ async fn a_non_member_who_names_the_team_is_refused_on_every_route() {
         (Method::GET, file(run)),
         (Method::GET, file_of_volume(run)),
         (Method::POST, cancel(run)),
-        (Method::DELETE, path(run)),
     ] {
         let (status, body) = w.ask(method.clone(), &path, OUTSIDER, Some(&w.team)).await;
         assert_eq!(status, 403, "{method} {path}: {body}");
@@ -969,7 +950,6 @@ async fn in_a_companys_tenant_a_run_is_its_starters() {
         (Method::GET, file(run)),
         (Method::GET, file_of_volume(run)),
         (Method::POST, cancel(run)),
-        (Method::DELETE, path(run)),
     ] {
         let (status, body) = w
             .ask(method.clone(), &path, "company-colleague", None)
@@ -1102,19 +1082,4 @@ async fn an_operator_acts_where_it_did() {
         assert_eq!(status, 500, "{body}");
     }
     assert_eq!(w.listed("operator", None).await.len(), 5);
-}
-
-/// An operator who may only read deletes no run, and is told so whether or
-/// not there is one by that id.
-#[tokio::test]
-async fn an_operator_who_may_only_read_deletes_no_run() {
-    let w = world().await;
-    let missing = Run {
-        id: ExecutionId::new(),
-        volume: VolumeId::new(),
-    };
-    for run in [w.in_team, missing] {
-        w.refused(Method::DELETE, &path(run), "reader", None, READS_ONLY)
-            .await;
-    }
 }

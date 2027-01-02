@@ -375,9 +375,6 @@ impl ExecutionService for NoAgents {
     ) -> Result<Vec<Execution>> {
         anyhow::bail!("not exercised")
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,

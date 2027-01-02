@@ -1143,11 +1143,6 @@ impl ConfigWizard {
       description: "Cancels an active agent execution by UUID."
       capabilities:
         - name: "aegis.task.cancel"
-    - name: "aegis.task.remove"
-      enabled: true
-      description: "Removes a completed or failed execution record by UUID."
-      capabilities:
-        - name: "aegis.task.remove"
     - name: "aegis.task.logs"
       enabled: true
       description: "Returns paginated execution events for a task by UUID."

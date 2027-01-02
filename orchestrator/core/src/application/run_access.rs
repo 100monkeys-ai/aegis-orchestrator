@@ -8,7 +8,6 @@
 //! | see it | every member | its starter |
 //! | read its files | its starter, owners and admins | its starter |
 //! | stop it | its starter, owners and admins | its starter |
-//! | delete its record | its starter | its starter |
 //!
 //! The files follow AEGIS ADR-087, Update of 2026-12-25. A caller nobody can
 //! name ([`Asker::Unknown`]) is allowed none of them.
@@ -32,7 +31,6 @@ pub enum RunAct {
     See,
     ReadFiles,
     Stop,
-    Delete,
 }
 
 /// The answer to a [`RunAct`].
@@ -219,7 +217,6 @@ pub async fn may_act_on_run(
         RunAct::ReadFiles | RunAct::Stop => {
             holds_registration_authority(teams, memberships, person, tenant).await
         }
-        RunAct::Delete => false,
     };
     if allowed {
         return RunAnswer::Allowed;
@@ -228,32 +225,8 @@ pub async fn may_act_on_run(
         RunAct::Stop if tenant.is_team() => RunAnswer::Refused(
             "Only the person who started this run, or an owner or admin of the team, can stop it.",
         ),
-        RunAct::Delete if tenant.is_team() => {
-            RunAnswer::Refused("Only the person who started this run can delete it.")
-        }
         _ => RunAnswer::NotFound,
     }
-}
-
-/// Whether the caller may have the record of a run of `tenant` removed that
-/// `started_by` started. `operator`: the call is made with an operator's
-/// right to change something, whoever `identity` is.
-pub async fn may_remove_run(
-    identity: Option<&UserIdentity>,
-    operator: bool,
-    tenant: &TenantId,
-    started_by: Option<&str>,
-) -> bool {
-    if operator {
-        return true;
-    }
-    if let Some(IdentityKind::Operator { aegis_role }) = identity.map(|i| &i.identity_kind) {
-        return aegis_role.decides_approvals();
-    }
-    let asker = who_asks(identity, tenant);
-    // Whether a person manages the team is not asked for this act.
-    let answer = may_act_on_run(None, None, asker, tenant, started_by, RunAct::Delete).await;
-    answer == RunAnswer::Allowed
 }
 
 /// Whether `person` is an active member of the team `tenant` is, asked of the
@@ -283,9 +256,9 @@ mod tests {
     use crate::presentation::tenant_middleware::tests::{InMemoryMembershipRepo, InMemoryTeamRepo};
 
     const STARTER: &str = "starter";
-    const ACTS: [RunAct; 4] = [RunAct::See, RunAct::ReadFiles, RunAct::Stop, RunAct::Delete];
-    const EVERYTHING: [&str; 4] = ["allowed"; 4];
-    const NOTHING: [&str; 4] = ["not found"; 4];
+    const ACTS: [RunAct; 3] = [RunAct::See, RunAct::ReadFiles, RunAct::Stop];
+    const EVERYTHING: [&str; 3] = ["allowed"; 3];
+    const NOTHING: [&str; 3] = ["not found"; 3];
 
     /// A team with an owner, an admin and two members, and its stores.
     struct Shared {
@@ -323,8 +296,8 @@ mod tests {
             asker: Asker<'_>,
             tenant: &TenantId,
             started_by: Option<&str>,
-        ) -> [&'static str; 4] {
-            let mut answers = [""; 4];
+        ) -> [&'static str; 3] {
+            let mut answers = [""; 3];
             for (answer, act) in answers.iter_mut().zip(ACTS) {
                 *answer = match may_act_on_run(
                     Some(&self.teams),
@@ -372,16 +345,15 @@ mod tests {
         )
     }
 
-    /// The module's table, act by act: see, files, stop, delete.
+    /// The module's table, act by act: see, files, stop.
     #[tokio::test]
     async fn each_person_is_answered_as_the_table_says() {
         let s = shared();
-        let manager = ["allowed", "allowed", "allowed", "refused"];
         for (person, expected) in [
             (STARTER, EVERYTHING),
-            ("owner", manager),
-            ("admin", manager),
-            ("colleague", ["allowed", "not found", "refused", "refused"]),
+            ("owner", EVERYTHING),
+            ("admin", EVERYTHING),
+            ("colleague", ["allowed", "not found", "refused"]),
         ] {
             let asker = Asker::Person(person);
             let answers = s.answers(asker, &s.team, Some(STARTER)).await;
@@ -517,60 +489,6 @@ mod tests {
                 }
                 assert_eq!(listed, expected, "{shown:?}, listed of {agent:?}");
             }
-        }
-    }
-
-    /// The record of a run goes only by its starter, by a person in their own
-    /// workspace, or by a service or an operator that may change something.
-    #[tokio::test]
-    async fn a_record_is_removed_by_its_starter_and_who_may_change_it() {
-        let team = shared().team;
-        let own = TenantId::for_consumer_user(STARTER).expect("a person's own tenant");
-        let starter = consumer(STARTER, own.clone());
-        let colleague = consumer("colleague", team.clone());
-        let operator = |aegis_role| identity("operator", IdentityKind::Operator { aegis_role });
-        let service = identity(
-            "service",
-            IdentityKind::ServiceAccount {
-                client_id: "a-worker".into(),
-            },
-        );
-        let workload = identity(
-            STARTER,
-            IdentityKind::Workload {
-                tenant_id: team.clone(),
-                binding: uuid::Uuid::new_v4(),
-                issuer: uuid::Uuid::new_v4(),
-            },
-        );
-        let by_starter = Some(STARTER);
-        for (caller, as_operator, tenant, started_by, may) in [
-            (Some(starter.clone()), false, &team, by_starter, true),
-            (Some(starter.clone()), false, &team, None, false),
-            (Some(starter), false, &own, None, true),
-            (Some(colleague.clone()), false, &team, by_starter, false),
-            (Some(colleague), true, &team, by_starter, true),
-            (Some(operator(AegisRole::Admin)), false, &team, None, true),
-            (
-                Some(operator(AegisRole::Operator)),
-                false,
-                &team,
-                None,
-                true,
-            ),
-            (
-                Some(operator(AegisRole::Readonly)),
-                false,
-                &team,
-                None,
-                false,
-            ),
-            (Some(service), false, &team, by_starter, true),
-            (Some(workload), false, &team, by_starter, false),
-            (None, false, &team, by_starter, false),
-        ] {
-            let answer = may_remove_run(caller.as_ref(), as_operator, tenant, started_by).await;
-            assert_eq!(answer, may, "{caller:?}, {as_operator}, {tenant}");
         }
     }
 

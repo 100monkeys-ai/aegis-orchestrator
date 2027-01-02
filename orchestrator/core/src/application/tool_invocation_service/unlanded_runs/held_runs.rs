@@ -44,22 +44,20 @@ const SAVED_DEFINITIONS: [&str; 14] = [
     "aegis.workflow.update",
 ];
 
-/// The tools that cancel, archive or remove the execution their call names,
-/// and the one that brings it back from the archive.
-const ENDS_AN_EXECUTION: [&str; 4] = [
+/// The tools that cancel or archive the execution their call names, and the
+/// one that brings it back from the archive.
+const ENDS_AN_EXECUTION: [&str; 3] = [
     "aegis.task.archive",
     "aegis.task.cancel",
-    "aegis.task.remove",
     "aegis.task.unarchive",
 ];
 
-/// The tools that cancel, answer, archive or remove the workflow run their
-/// call names, and the one that brings it back from the archive.
-const ENDS_A_RUN: [&str; 5] = [
+/// The tools that cancel, answer or archive the workflow run their call
+/// names, and the one that brings it back from the archive.
+const ENDS_A_RUN: [&str; 4] = [
     "aegis.workflow.cancel",
     "aegis.workflow.executions.archive",
     "aegis.workflow.executions.unarchive",
-    "aegis.workflow.remove",
     "aegis.workflow.signal",
 ];
 
@@ -76,12 +74,12 @@ const SHADOW_RUN_SAVES_NONE: &str =
      changes how none stands";
 
 const PROPOSED_RUN_ENDS_ITS_OWN: &str =
-    "this run is a proposed change, and such a run cancels, answers, archives and removes only \
-     what it started itself";
+    "this run is a proposed change, and such a run cancels, answers and archives only what it \
+     started itself";
 
 const SHADOW_RUN_ENDS_ITS_OWN: &str =
-    "this run shadows its tree's old CI, and such a run cancels, answers, archives and removes \
-     only what it started itself";
+    "this run shadows its tree's old CI, and such a run cancels, answers and archives only what \
+     it started itself";
 
 const PROPOSED_RUN_ENDS_NO_GOAL: &str =
     "this run is a proposed change, and such a run ends no goal of a person";

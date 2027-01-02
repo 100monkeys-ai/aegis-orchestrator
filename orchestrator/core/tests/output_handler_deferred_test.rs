@@ -177,16 +177,6 @@ impl ExecutionService for UnusedExecutionService {
         )
     }
 
-    async fn delete_execution_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: ExecutionId,
-    ) -> anyhow::Result<()> {
-        unreachable!(
-            "delete_execution_for_tenant must not be called for deferred output handler variants"
-        )
-    }
-
     async fn record_llm_interaction(
         &self,
         _execution_id: ExecutionId,

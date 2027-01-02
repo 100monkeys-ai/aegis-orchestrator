@@ -467,13 +467,12 @@ async fn the_steps_of_a_run_go_with_it() {
             .unwrap();
     }
 
-    // Only a run that has ended is deleted.
-    sqlx::query("UPDATE executions SET status = 'completed' WHERE id = $1")
+    // As the erase of a deleted tenant takes it: no store deletes a run.
+    sqlx::query("DELETE FROM executions WHERE id = $1")
         .bind(run.id.0)
         .execute(&db.pool)
         .await
         .unwrap();
-    repo.delete_for_tenant(&tenant, run.id).await.unwrap();
     assert_eq!(rows_of(&db.pool, run.id).await, 0);
     assert_eq!(rows_of(&db.pool, kept.id).await, 1);
     db.drop().await;

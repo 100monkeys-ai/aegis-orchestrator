@@ -408,24 +408,6 @@ pub trait ExecutionService: Send + Sync {
         Ok(ExecutionListRow::of_each(executions, with_intent))
     }
 
-    /// Permanently delete an execution record and all its iterations within
-    /// a tenant scope.
-    ///
-    /// All caller-facing deletions MUST be tenant-scoped. There is no
-    /// `delete_execution(id)` convenience that defaults to a consumer tenant —
-    /// pass the caller's authenticated `TenantId` explicitly. Cross-tenant
-    /// deletion is impossible by construction.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the execution does not exist within the given
-    /// tenant or is currently running.
-    async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<()>;
-
     /// Append an LLM interaction record to an existing iteration.
     ///
     /// Called by the Supervisor during execution to preserve the full prompt/response
@@ -1944,35 +1926,6 @@ impl StandardExecutionService {
                 .find_recent_for_tenant(tenant_id, limit, offset)
                 .await?)
         }
-    }
-
-    pub async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<()> {
-        if self.goes_on(tenant_id, id).await? {
-            return Err(ExecutionError::NotEnded.into());
-        }
-        let below = self
-            .repository
-            .unfinished_below_for_tenant(tenant_id, id)
-            .await?;
-        if !below.is_empty() {
-            return Err(ExecutionError::NotEndedBelow.into());
-        }
-        self.repository.delete_for_tenant(tenant_id, id).await?;
-        // The store keeps a run whose status changed since it was read above.
-        if self.goes_on(tenant_id, id).await? {
-            return Err(ExecutionError::NotEnded.into());
-        }
-        Ok(())
-    }
-
-    /// Whether the tenant holds the execution and it has not ended.
-    async fn goes_on(&self, tenant_id: &TenantId, id: ExecutionId) -> Result<bool> {
-        let held = self.repository.find_by_id_for_tenant(tenant_id, id).await?;
-        Ok(held.is_some_and(|run| !run.status.has_ended()))
     }
 
     /// The service, ready to use: shared, and holding its own handle so a
@@ -11990,13 +11943,6 @@ mod tests {
         ) -> Result<Vec<Execution>, RepositoryError> {
             self.inner.list_recent_all_paginated(l, o).await
         }
-        async fn delete_for_tenant(
-            &self,
-            t: &CoreTenantId,
-            id: ExecutionId,
-        ) -> Result<(), RepositoryError> {
-            self.inner.delete_for_tenant(t, id).await
-        }
         async fn count_by_agent_for_tenant(
             &self,
             t: &CoreTenantId,
@@ -12093,57 +12039,6 @@ mod tests {
         e.start();
         repo.inner.save_for_tenant(tenant, &e).await.unwrap();
         e
-    }
-
-    /// The record of a run goes only after the run and every run below it
-    /// have ended.
-    #[tokio::test]
-    async fn the_record_of_a_run_that_has_not_ended_is_not_removed() {
-        let tenant = CoreTenantId::for_consumer_user("remove-ended").unwrap();
-        let repo = Arc::new(OwnedElsewhere {
-            inner: InMemoryExecutionRepository::new(),
-            owner: None,
-            requested: Default::default(),
-            completes_meanwhile: Default::default(),
-            slow_end: None,
-        });
-        let service = cluster_service(repo.clone());
-        let mut run = running_in(&repo, &tenant).await;
-        let mut below = running_in(&repo, &tenant).await;
-        below.hierarchy.parent_execution_id = Some(run.id);
-        repo.save_for_tenant(&tenant, &below).await.unwrap();
-
-        for (status, words) in [
-            (
-                ExecutionStatus::Pending,
-                "The run has not ended yet. Cancel it first.",
-            ),
-            (
-                ExecutionStatus::Running,
-                "The run has not ended yet. Cancel it first.",
-            ),
-            (
-                ExecutionStatus::Cancelled,
-                "A run that this run started has not ended yet. Cancel it first.",
-            ),
-        ] {
-            run.status = status;
-            repo.save_for_tenant(&tenant, &run).await.unwrap();
-            let refused = service
-                .delete_execution_for_tenant(&tenant, run.id)
-                .await
-                .unwrap_err();
-            assert_eq!(refused.to_string(), words);
-            assert!(repo.find_by_id_unscoped(run.id).await.unwrap().is_some());
-        }
-
-        below.status = ExecutionStatus::Cancelled;
-        repo.save_for_tenant(&tenant, &below).await.unwrap();
-        service
-            .delete_execution_for_tenant(&tenant, run.id)
-            .await
-            .unwrap();
-        assert!(repo.find_by_id_unscoped(run.id).await.unwrap().is_none());
     }
 
     /// A cancel of a run another node owns is recorded and forwarded to the
@@ -17294,14 +17189,6 @@ impl ExecutionService for StandardExecutionService {
             None => self.record_and_run(start, run).await?,
         }
         Ok(child_execution_id)
-    }
-
-    async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<()> {
-        StandardExecutionService::delete_execution_for_tenant(self, tenant_id, id).await
     }
 
     async fn record_llm_interaction(

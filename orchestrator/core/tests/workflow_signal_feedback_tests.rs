@@ -167,13 +167,6 @@ impl WorkflowExecutionControlPort for ClientPort {
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
     }
-    async fn remove_workflow_execution(
-        &self,
-        _: &TenantId,
-        _: ExecutionId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("not exercised".into())
-    }
 }
 
 // ===========================================================================
@@ -580,9 +573,6 @@ impl ExecutionService for Executions {
         _: usize,
         _: usize,
     ) -> Result<Vec<Execution>> {
-        anyhow::bail!("not exercised")
-    }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
         anyhow::bail!("not exercised")
     }
     async fn record_llm_interaction(

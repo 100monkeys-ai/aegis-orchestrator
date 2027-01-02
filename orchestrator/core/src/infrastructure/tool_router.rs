@@ -259,7 +259,6 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.workflow.wait", "Polls a workflow execution until it reaches a terminal state and returns the result.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.cancel", "Cancel one running workflow execution by its id. The person's goal stays open, so you can start the corrected run next. To end the whole request, call aegis.goal.cancel.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.signal", "Send human input response to a paused workflow execution.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.remove", "Remove a workflow execution record.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.promote", "Promotes one of your workflows to global scope, where every tenant can run it. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.demote", "Demotes a global workflow to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").read_only().skip_judge(),
@@ -275,7 +274,6 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.task.status", "Returns the current status and output of an execution by UUID.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.list", "Lists recent executions, optionally filtered by agent.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.task.cancel", "Cancel one running agent execution by its id. The person's goal stays open, so you can start the corrected execution next. To end the whole request, call aegis.goal.cancel."),
-    BuiltinToolDefinition::new("aegis.task.remove", "Removes a completed or failed execution record by UUID."),
     BuiltinToolDefinition::new("aegis.task.archive", "Archives an agent execution that has ended: it leaves the lists, and its record and log stay readable by its id. Cancel a running one first.").skip_judge(),
     BuiltinToolDefinition::new("aegis.task.unarchive", "Brings an archived agent execution back into the lists.").skip_judge(),
     BuiltinToolDefinition::new("aegis.task.logs", "Returns paginated execution events for a task by UUID.").read_only().skip_judge(),
@@ -407,6 +405,10 @@ impl ToolRouter {
         }
         if tool_name.starts_with("aegis.workflow.") || tool_name.starts_with("aegis.execute.") {
             return Self::is_supported_builtin_workflow_tool(tool_name);
+        }
+        // A node's configuration may still name one that is gone.
+        if tool_name.starts_with("aegis.task.") {
+            return BuiltinToolDefinition::lookup(tool_name).is_some();
         }
 
         true
@@ -553,7 +555,6 @@ impl ToolRouter {
             "aegis.workflow.wait" => Self::schema_aegis_workflow_wait(),
             "aegis.workflow.cancel" => Self::schema_aegis_workflow_cancel(),
             "aegis.workflow.signal" => Self::schema_aegis_workflow_signal(),
-            "aegis.workflow.remove" => Self::schema_aegis_workflow_remove(),
             "aegis.workflow.promote" => Self::schema_aegis_workflow_promote(),
             "aegis.agent.archive" | "aegis.agent.unarchive" => Self::schema_status_change("agent"),
             "aegis.workflow.archive" | "aegis.workflow.unarchive" => {
@@ -575,7 +576,6 @@ impl ToolRouter {
             "aegis.workflow.logs" => Self::schema_aegis_workflow_logs(),
             "aegis.task.list" => Self::schema_aegis_task_list(),
             "aegis.task.cancel" => Self::schema_aegis_task_cancel(),
-            "aegis.task.remove" => Self::schema_aegis_task_remove(),
             "aegis.schedule.create" => Self::schema_aegis_schedule_write(true),
             "aegis.schedule.update" => Self::schema_aegis_schedule_write(false),
             "aegis.schedule.list" => json!({ "type": "object", "properties": {} }),
@@ -2359,20 +2359,6 @@ impl ToolRouter {
         })
     }
 
-    /// JSON schema for the `aegis.workflow.remove` builtin tool.
-    fn schema_aegis_workflow_remove() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "execution_id": {
-                    "type": "string",
-                    "description": "UUID of the workflow execution to remove."
-                }
-            },
-            "required": ["execution_id"]
-        })
-    }
-
     /// JSON schema for `aegis.{kind}.archive` and `unarchive` (AEGIS ADR-148
     /// A4): the name, and the version when the name has several.
     fn schema_status_change(kind: &str) -> Value {
@@ -3043,20 +3029,6 @@ impl ToolRouter {
         })
     }
 
-    /// JSON schema for the `aegis.task.remove` builtin tool.
-    fn schema_aegis_task_remove() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "execution_id": {
-                    "type": "string",
-                    "description": "UUID of the execution to remove."
-                }
-            },
-            "required": ["execution_id"]
-        })
-    }
-
     /// JSON schema for the `aegis.system.info` builtin tool.
     fn schema_aegis_system_info() -> Value {
         json!({
@@ -3660,6 +3632,24 @@ mod tests {
         }
     }
 
+    /// Nothing is deleted (AEGIS ADR-148 A2): no tool removes the record of a
+    /// run, and a node whose configuration still names one lists none.
+    #[tokio::test]
+    async fn no_tool_that_removes_a_run_is_listed() {
+        let removed = ["aegis.task.remove", "aegis.workflow.remove"];
+        let mut builtins = ToolRouter::builtin_dispatchers();
+        for name in removed {
+            let mut named = builtins[0].clone();
+            named.name = name.to_string();
+            named.capabilities[0].name = name.to_string();
+            builtins.push(named);
+        }
+        let tools = ToolRouter::new(builtins).list_tools().await.unwrap();
+        for name in removed {
+            assert!(!tools.iter().any(|tool| tool.name == name), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn test_list_tools_advertises_implemented_workflow_builtins() {
         let builtins = vec![
@@ -3683,20 +3673,6 @@ mod tests {
                 enabled: true,
                 capabilities: vec![CapabilityConfig {
                     name: "aegis.workflow.signal".to_string(),
-                    skip_judge: false,
-                    requires_approval: false,
-                    binding_argument: None,
-                    version_argument: None,
-                    approval_summary: None,
-                }],
-                api_key: None,
-            },
-            BuiltinDispatcherConfig {
-                name: "aegis.workflow.remove".to_string(),
-                description: "Remove workflow executions".to_string(),
-                enabled: true,
-                capabilities: vec![CapabilityConfig {
-                    name: "aegis.workflow.remove".to_string(),
                     skip_judge: false,
                     requires_approval: false,
                     binding_argument: None,
@@ -3733,9 +3709,6 @@ mod tests {
         assert!(tools
             .iter()
             .any(|tool| tool.name == "aegis.workflow.signal"));
-        assert!(tools
-            .iter()
-            .any(|tool| tool.name == "aegis.workflow.remove"));
     }
 
     /// Regression: the three attachment-capable MCP tools must declare
@@ -3924,7 +3897,6 @@ mod tests {
         "aegis.workflow.wait",
         "aegis.workflow.cancel",
         "aegis.workflow.signal",
-        "aegis.workflow.remove",
         "aegis.workflow.search",
         "aegis.agent.list",
         "aegis.agent.export",

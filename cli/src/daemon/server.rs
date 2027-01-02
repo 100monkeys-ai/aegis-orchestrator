@@ -3758,7 +3758,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             workflow_execution_repo: workflow_execution_repo.clone(),
             event_bus: event_bus.clone(),
             run_agents: cancelled_run_agents.clone(),
-            db_pool: db_pool.clone(),
         }))
         .with_agent_activity(Arc::new(DaemonAgentActivity {
             execution_repo: execution_repo.clone(),
@@ -7970,14 +7969,6 @@ mod tests {
             _limit: usize,
             _offset: usize,
         ) -> anyhow::Result<Vec<aegis_orchestrator_core::domain::execution::Execution>> {
-            anyhow::bail!("not exercised")
-        }
-
-        async fn delete_execution_for_tenant(
-            &self,
-            _tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
-            _id: aegis_orchestrator_core::domain::execution::ExecutionId,
-        ) -> anyhow::Result<()> {
             anyhow::bail!("not exercised")
         }
 

@@ -668,15 +668,6 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn delete_for_tenant(
-            &self,
-            tenant_id: &TenantId,
-            id: ExecutionId,
-        ) -> std::result::Result<(), RepositoryError> {
-            self.inner.lock().await.remove(&(tenant_id.clone(), id));
-            Ok(())
-        }
-
         async fn count_by_agent_for_tenant(
             &self,
             _tenant_id: &TenantId,

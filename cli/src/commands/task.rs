@@ -106,13 +106,6 @@ pub enum TaskCommand {
         force: bool,
     },
 
-    /// Remove an execution
-    Remove {
-        /// Execution ID
-        #[arg(value_name = "EXECUTION_ID")]
-        execution_id: Uuid,
-    },
-
     /// Archive an execution that ended: it leaves the lists and stays
     /// readable by its id
     Archive {
@@ -227,9 +220,6 @@ async fn handle_command_daemon(
             execution_id,
             force,
         } => cancel_daemon(execution_id, force, client, output_format).await,
-        TaskCommand::Remove { execution_id } => {
-            remove_daemon(execution_id, client, output_format).await
-        }
         TaskCommand::Archive { execution_id } => {
             set_archived(&client, RunKind::Agent, execution_id, true, output_format).await
         }
@@ -551,25 +541,6 @@ fn format_status(status: &str) -> colored::ColoredString {
     }
 }
 
-async fn remove_daemon(
-    execution_id: Uuid,
-    client: DaemonClient,
-    output_format: OutputFormat,
-) -> Result<()> {
-    client.delete_execution(execution_id).await?;
-    if output_format.is_structured() {
-        return render_serialized(
-            output_format,
-            &TaskMutationOutput {
-                execution_id,
-                status: "removed",
-            },
-        );
-    }
-    println!("{}", format!("✓ Execution {execution_id} removed").green());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +565,8 @@ mod tests {
                 "{args:?} does not parse"
             );
         }
+        // Nothing is deleted (AEGIS ADR-148 A2).
+        assert!(TaskTestCli::try_parse_from(["task", "remove", id]).is_err());
         // The archived runs are listed for the whole workspace.
         let of_one = ["task", "list", "--archived", "--agent-id", id];
         assert!(TaskTestCli::try_parse_from(of_one).is_err());

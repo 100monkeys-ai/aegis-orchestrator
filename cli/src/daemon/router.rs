@@ -57,8 +57,8 @@ use crate::daemon::handlers::credentials::{
 use crate::daemon::handlers::daemon_release::daemon_release_router;
 use crate::daemon::handlers::dispatch::dispatch_gateway_handler;
 use crate::daemon::handlers::executions::{
-    cancel_execution_handler, delete_execution_handler, get_execution_file_handler,
-    get_execution_handler, list_executions_handler, stream_events_handler,
+    cancel_execution_handler, get_execution_file_handler, get_execution_handler,
+    list_executions_handler, stream_events_handler,
 };
 use crate::daemon::handlers::git_repo::{
     git_repos_router, git_webhook_router, GitReposState, GitWebhookReceiver, GitWebhookState,
@@ -95,8 +95,8 @@ use crate::daemon::handlers::volumes::{volumes_router, VolumesState};
 use crate::daemon::handlers::workflow_executions::{
     cancel_workflow_execution_handler, download_run_artifact_handler,
     get_workflow_execution_handler, get_workflow_logs_handler, list_run_artifacts_handler,
-    list_workflow_executions_handler, remove_workflow_execution_handler, run_steps_router,
-    signal_workflow_execution_handler, stream_workflow_logs_handler, RunStepsState,
+    list_workflow_executions_handler, run_steps_router, signal_workflow_execution_handler,
+    stream_workflow_logs_handler, RunStepsState,
 };
 use crate::daemon::handlers::workflow_gates::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::workflows::{
@@ -142,10 +142,6 @@ pub(crate) fn create_router(
         )
         .route("/v1/executions", get(list_executions_handler))
         .route(
-            "/v1/executions/{execution_id}",
-            delete(delete_execution_handler),
-        )
-        .route(
             "/v1/agents",
             post(deploy_agent_handler).get(list_agents_handler),
         )
@@ -189,7 +185,7 @@ pub(crate) fn create_router(
         )
         .route(
             "/v1/workflows/executions/{execution_id}",
-            get(get_workflow_execution_handler).delete(remove_workflow_execution_handler),
+            get(get_workflow_execution_handler),
         )
         .route(
             "/v1/workflows/executions/{execution_id}/logs",
@@ -1177,6 +1173,26 @@ mod tests {
             let path = format!("\"/v1/admin/tenants/{{slug}}/{route}\"");
             assert!(routes.contains(&path), "{path} is not routed");
         }
+    }
+
+    /// Nothing is deleted (AEGIS ADR-148 A2): a run that has ended is
+    /// archived, and no route deletes its record.
+    #[test]
+    fn no_route_deletes_a_run() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let mut of_runs = 0;
+        for call in src.split(".route(").skip(1) {
+            let path = call.trim_start();
+            if !path.starts_with("\"/v1/executions")
+                && !path.starts_with("\"/v1/workflows/executions")
+            {
+                continue;
+            }
+            of_runs += 1;
+            assert!(!call.contains("delete("), "a run is deleted by {call}");
+        }
+        assert!(of_runs > 0, "no route of a run was read");
     }
 
     /// The repository routes are served by the daemon, once:

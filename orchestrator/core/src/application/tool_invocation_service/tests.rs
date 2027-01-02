@@ -479,9 +479,6 @@ impl ExecutionService for TestExecutionService {
     ) -> Result<Vec<Execution>> {
         anyhow::bail!("TestExecutionService::list_executions_for_tenant not exercised in this test")
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("TestExecutionService::delete_execution not exercised in this test")
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,
@@ -591,10 +588,6 @@ impl ExecutionService for LogsTestExecutionService {
         anyhow::bail!(
             "LogsTestExecutionService::list_executions_for_tenant not exercised in this test"
         )
-    }
-
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("LogsTestExecutionService::delete_execution not exercised in this test")
     }
 
     async fn record_llm_interaction(
@@ -1420,9 +1413,6 @@ impl ExecutionService for PassingJudgeExecutionService {
         anyhow::bail!(
             "PassingJudgeExecutionService::list_executions_for_tenant not exercised in this test"
         )
-    }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("PassingJudgeExecutionService::delete_execution not exercised in this test")
     }
     async fn record_llm_interaction(
         &self,
@@ -2407,15 +2397,6 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
     ) -> Result<Vec<Execution>> {
         PassingJudgeExecutionService
             .list_executions_for_tenant(tenant_id, agent_id, workflow_id, limit, offset)
-            .await
-    }
-    async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<()> {
-        PassingJudgeExecutionService
-            .delete_execution_for_tenant(tenant_id, id)
             .await
     }
     async fn record_llm_interaction(
@@ -5200,10 +5181,6 @@ async fn tool_invocation_propagates_initiating_user_sub_to_child_execution() {
             anyhow::bail!("not exercised")
         }
 
-        async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-            anyhow::bail!("not exercised")
-        }
-
         async fn record_llm_interaction(
             &self,
             _: ExecutionId,
@@ -6029,9 +6006,6 @@ impl ExecutionService for AttachmentsCapturingExecutionService {
         _: usize,
         _: usize,
     ) -> Result<Vec<Execution>> {
-        anyhow::bail!("not exercised")
-    }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
         anyhow::bail!("not exercised")
     }
     async fn record_llm_interaction(
@@ -7150,13 +7124,6 @@ impl crate::application::ports::WorkflowExecutionControlPort for RecordedSignals
         ));
         Ok(())
     }
-    async fn remove_workflow_execution(
-        &self,
-        _: &TenantId,
-        _: ExecutionId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("not exercised".into())
-    }
 }
 
 /// A gate answered through `aegis.workflow.signal` names who answered: the
@@ -7242,13 +7209,6 @@ impl crate::application::ports::WorkflowExecutionControlPort for RecordedCancels
         _: &str,
         _: Option<&str>,
         _: Option<&str>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("not exercised".into())
-    }
-    async fn remove_workflow_execution(
-        &self,
-        _: &TenantId,
-        _: ExecutionId,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Err("not exercised".into())
     }
@@ -7612,9 +7572,6 @@ impl ExecutionService for CallingExecution {
     ) -> Result<Vec<Execution>> {
         anyhow::bail!("not exercised")
     }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
     async fn record_llm_interaction(
         &self,
         _: ExecutionId,
@@ -7781,70 +7738,14 @@ async fn aegis_workflow_signal_made_in_a_persons_session_answers_the_gate() {
     assert_eq!(sent, 1);
 }
 
-#[tokio::test]
-async fn aegis_workflow_remove_rejects_cross_tenant_args() {
-    let service = build_minimal_tool_invocation_service();
-    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
-    let scope = consumer_tenant_scope(tenant_a);
-    let mut args = serde_json::json!({
-        "execution_id": uuid::Uuid::new_v4().to_string(),
-        "tenant_id": "u-other-user-sub",
-    });
-
-    let err = service
-        .invoke_aegis_workflow_remove_tool(&mut args, None, &scope)
-        .await
-        .expect_err("cross-tenant request must be rejected");
-
-    assert!(
-        matches!(err, SealSessionError::TenantMismatch { .. }),
-        "expected TenantMismatch, got {err:?}"
-    );
-}
-
-/// The daemon's removal, of runs that have not ended: it records each run it
-/// is asked to remove, and refuses.
-#[derive(Default)]
-struct RunningRuns(std::sync::Mutex<Vec<ExecutionId>>);
-
-#[async_trait]
-impl crate::application::ports::WorkflowExecutionControlPort for RunningRuns {
-    async fn cancel_workflow_execution(
-        &self,
-        _: &TenantId,
-        _: ExecutionId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("not exercised".into())
-    }
-    async fn signal_workflow_execution(
-        &self,
-        _: &TenantId,
-        _: ExecutionId,
-        _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("not exercised".into())
-    }
-    async fn remove_workflow_execution(
-        &self,
-        _: &TenantId,
-        execution_id: ExecutionId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.0.lock().unwrap().push(execution_id);
-        Err(crate::domain::execution::ExecutionError::NotEnded.into())
-    }
-}
-
-/// Who asks a tool to remove a run `starter` started in the team `team`, the
-/// scope they ask in, and whether they may.
-fn removal_callers(
+/// Who asks a tool about a run `starter` started in the team `team`, and the
+/// scope they ask in.
+fn callers_in(
     team: &TenantId,
 ) -> Vec<(
     &'static str,
     Option<crate::domain::iam::UserIdentity>,
     crate::domain::iam::TenantScope,
-    bool,
 )> {
     use crate::domain::iam::tenant_scope::EscalationScope;
     use crate::domain::iam::{AegisRole, IdentityKind, TenantScope, UserIdentity, ZaruTier};
@@ -7888,104 +7789,43 @@ fn removal_callers(
     let (service, as_service) = caller("service", &service);
     let (workload, as_workload) = caller("starter", &workload);
     vec![
-        ("the starter", starter, in_team.clone(), true),
-        ("another member", colleague.clone(), in_team.clone(), false),
-        ("nobody", None, in_team, false),
-        ("an escalated member", colleague, escalated, true),
-        ("an operator", operator, as_operator, true),
-        ("a read-only operator", reader, as_reader, false),
-        ("a service account", service, as_service, true),
-        ("a workload", workload, as_workload, false),
+        ("the starter", starter, in_team.clone()),
+        ("another member", colleague.clone(), in_team.clone()),
+        ("nobody", None, in_team),
+        ("an escalated member", colleague, escalated),
+        ("an operator", operator, as_operator),
+        ("a read-only operator", reader, as_reader),
+        ("a service account", service, as_service),
+        ("a workload", workload, as_workload),
     ]
 }
 
-/// `aegis.workflow.remove` asks the right to the run first and whether it
-/// has ended second: to a caller who may not remove it, a running run is one
-/// that does not exist.
+/// Nothing is deleted (AEGIS ADR-148 A2): no tool removes the record of a
+/// run.
 #[tokio::test]
-async fn aegis_workflow_remove_tells_nobody_else_of_a_running_run() {
-    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
-    for (who, identity, scope, may) in removal_callers(&team) {
-        let mut run = crate::domain::workflow::WorkflowExecution::new(
-            &build_test_workflow("ci"),
-            ExecutionId::new(),
-            serde_json::json!({}),
-            "zaru-business".to_string(),
-        );
-        run.initiating_user_sub = Some("starter".to_string());
-        run.status = ExecutionStatus::Running;
-        let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
-        runs.save_for_tenant(&team, &run).await.expect("saved");
-        let removals = Arc::new(RunningRuns::default());
-        let service = build_minimal_tool_invocation_service()
-            .with_workflow_execution_repo(runs)
-            .with_workflow_execution_control(removals.clone());
-        let mut answers = Vec::new();
-        for id in [run.id, ExecutionId::new()] {
-            let mut args = serde_json::json!({ "execution_id": id.to_string() });
-            let answer = service
-                .invoke_aegis_workflow_remove_tool(&mut args, identity.as_ref(), &scope)
-                .await
-                .expect("answered");
-            let ToolInvocationResult::Direct(answer) = answer else {
-                panic!("{who}: expected a direct answer, got {answer:?}");
-            };
-            assert_eq!(answer["removed"], false, "{who}: {answer}");
-            answers.push(answer.to_string().replace(&id.to_string(), "<id>"));
-        }
-
-        let reached = removals.0.lock().unwrap().clone();
-        // `answers[1]` is for a run that does not exist.
-        if may {
-            assert_eq!(reached, vec![run.id], "{who}: {answers:?}");
-            assert!(
-                answers[0].contains("The run has not ended yet. Cancel it first."),
-                "{who}: {answers:?}"
-            );
-        } else {
-            assert!(reached.is_empty(), "{who}: {answers:?}");
-            assert_eq!(answers[0], answers[1], "{who}");
-        }
-    }
-}
-
-/// `aegis.task.remove` too asks the right to the run first: a caller who may
-/// not remove it never reaches the removal, and is answered as for a run
-/// that does not exist.
-#[tokio::test]
-async fn aegis_task_remove_tells_nobody_else_of_a_running_run() {
-    let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
-    for (who, identity, scope, may) in removal_callers(&team) {
-        let mut run = make_execution_with_tenant(team.clone());
-        run.initiating_user_sub = Some("starter".to_string());
-        run.start();
-        let id = run.id;
-        let runs = Arc::new(TenantScopedTaskExecutionService::new(team.clone(), run));
-        let service = build_task_service_with(runs.clone());
-        let mut answers = Vec::new();
-        for id in [ExecutionId::new(), id] {
-            *runs.delete_called.lock().unwrap() = None;
-            let mut args = serde_json::json!({ "execution_id": id.to_string() });
-            let answer = service
-                .invoke_aegis_task_remove_tool(&mut args, identity.as_ref(), &scope)
-                .await
-                .expect("answered");
-            let ToolInvocationResult::Direct(answer) = answer else {
-                panic!("{who}: expected a direct answer, got {answer:?}");
-            };
-            answers.push(answer);
-        }
-
-        let reached = runs.delete_called.lock().unwrap().clone();
-        // `answers[0]` is for a run that does not exist.
-        assert_eq!(answers[0]["removed"], false, "{who}: {answers:?}");
-        if may {
-            assert_eq!(reached, Some((team.clone(), id)), "{who}: {answers:?}");
-            assert_eq!(answers[1]["removed"], true, "{who}: {answers:?}");
-        } else {
-            assert_eq!(reached, None, "{who}: {answers:?}");
-            assert_eq!(answers[1], answers[0], "{who}");
-        }
+async fn no_tool_removes_the_record_of_a_run() {
+    let service = build_minimal_tool_invocation_service();
+    let scope = consumer_tenant_scope(TenantId::for_consumer_user("user-a-sub").unwrap());
+    for tool in ["aegis.task.remove", "aegis.workflow.remove"] {
+        let mut args = serde_json::json!({ "execution_id": uuid::Uuid::new_v4().to_string() });
+        let answer = service
+            .try_dispatch_aegis_tool(
+                tool,
+                &mut args,
+                ExecutionId::new(),
+                AgentId::new(),
+                0,
+                &[],
+                &make_security_context("zaru-free"),
+                None,
+                &scope,
+                None,
+                None,
+                &crate::domain::execution::ProfileChain::default(),
+                None,
+            )
+            .await;
+        assert!(answer.is_none(), "{tool}: {answer:?}");
     }
 }
 
@@ -8058,7 +7898,7 @@ impl crate::domain::workspace_secrets::TeamRoles for NobodyManages {
 #[tokio::test]
 async fn aegis_task_archive_is_the_starters_and_others_are_told_what_they_may_know() {
     let team = TenantId::from_realm_slug(format!("t-{}", uuid::Uuid::new_v4())).unwrap();
-    for (who, identity, scope, _) in removal_callers(&team) {
+    for (who, identity, scope) in callers_in(&team) {
         let runs = Arc::new(OneEndedRun {
             team: team.clone(),
             id: uuid::Uuid::new_v4(),
@@ -8196,9 +8036,6 @@ impl ExecutionService for CannedListExecutionService {
         _: usize,
     ) -> Result<Vec<Execution>> {
         Ok(self.executions.clone())
-    }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
     }
     async fn record_llm_interaction(
         &self,
@@ -8698,17 +8535,17 @@ async fn aegis_workflow_execution_list_emits_null_summary_when_input_has_no_inte
 //     `list_executions_for_tenant(&TenantId::consumer(), ...)` — leaking
 //     every consumer-tier execution across all callers.
 //
-//  2. `aegis.task.status / wait / logs / cancel / remove` had no tenant
-//     gate at all and called the unscoped `*_unscoped` repository
-//     methods directly. Any caller could read, cancel, or delete any
-//     tenant's execution by guessing its UUID.
+//  2. `aegis.task.status / wait / logs / cancel` had no tenant gate at
+//     all and called the unscoped `*_unscoped` repository methods
+//     directly. Any caller could read or cancel any tenant's execution
+//     by guessing its UUID.
 //
 // The mocks below assert that the handlers now thread the caller's
 // tenant into every repository call. The `_for_tenant` repository
 // methods enforce ownership and return an `anyhow::Error` (surfaced as
-// "Failed to fetch execution" / "Failed to cancel execution" /
-// "Failed to remove execution" payload errors) when a foreign-tenant
-// UUID is presented — these tests document the chosen semantics.
+// "Failed to fetch execution" / "Failed to cancel execution" payload
+// errors) when a foreign-tenant UUID is presented — these tests
+// document the chosen semantics.
 // =============================================================================
 
 /// `ExecutionService` stub that owns a single seeded execution stamped
@@ -8722,7 +8559,6 @@ struct TenantScopedTaskExecutionService {
     /// Further executions of the same tenant, for its reads and its lists.
     others: Vec<Execution>,
     cancel_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
-    delete_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
     list_called_with: std::sync::Mutex<Option<TenantId>>,
     /// The runs below the execution that a cancel of it leaves going.
     left_below: std::sync::Mutex<Vec<ExecutionId>>,
@@ -8735,7 +8571,6 @@ impl TenantScopedTaskExecutionService {
             execution,
             others: Vec::new(),
             cancel_called: std::sync::Mutex::new(None),
-            delete_called: std::sync::Mutex::new(None),
             list_called_with: std::sync::Mutex::new(None),
             left_below: std::sync::Mutex::default(),
         }
@@ -8856,18 +8691,6 @@ impl ExecutionService for TenantScopedTaskExecutionService {
             Ok(vec![self.execution.clone()])
         } else {
             Ok(vec![])
-        }
-    }
-    async fn delete_execution_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: ExecutionId,
-    ) -> Result<()> {
-        *self.delete_called.lock().unwrap() = Some((tenant_id.clone(), id));
-        if *tenant_id == self.stored_tenant && self.execution.id == id {
-            Ok(())
-        } else {
-            anyhow::bail!("execution not found")
         }
     }
     async fn record_llm_interaction(
@@ -9639,49 +9462,6 @@ async fn aegis_task_cancel_names_the_runs_it_left_below_a_cancelled_execution() 
             .as_str()
             .is_some_and(|e| e.contains("has stopped") && e.contains(&left.to_string())),
         "payload: {payload}"
-    );
-}
-
-/// Bug 2 — `aegis.task.remove` regression: a caller in tenant A must not
-/// be able to delete an execution owned by tenant B by guessing its
-/// UUID. Asserts both that the removal is never reached for a run the
-/// caller's tenant does not hold and that the foreign execution is reported
-/// as not-removed.
-#[tokio::test]
-async fn aegis_task_remove_rejects_cross_tenant_execution_id() {
-    let tenant_a = TenantId::for_consumer_user("user-a-sub").unwrap();
-    let tenant_b = TenantId::for_consumer_user("user-b-sub").unwrap();
-    let exec_b = make_execution_with_tenant(tenant_b.clone());
-    let exec_b_id = exec_b.id;
-    let svc = Arc::new(TenantScopedTaskExecutionService::new(
-        tenant_b.clone(),
-        exec_b,
-    ));
-    let service = build_task_service_with(svc.clone());
-
-    let scope = consumer_tenant_scope(tenant_a.clone());
-    let mut args = serde_json::json!({ "execution_id": exec_b_id.0.to_string() });
-    let result = service
-        .invoke_aegis_task_remove_tool(&mut args, None, &scope)
-        .await
-        .expect("remove tool returns a Direct payload");
-
-    assert_eq!(*svc.delete_called.lock().unwrap(), None);
-
-    let ToolInvocationResult::Direct(payload) = result else {
-        panic!("expected direct payload");
-    };
-    assert_eq!(payload["tool"], "aegis.task.remove");
-    assert_eq!(
-        payload["removed"], false,
-        "cross-tenant remove must not succeed"
-    );
-    let err = payload["error"]
-        .as_str()
-        .expect("cross-tenant remove must surface a payload error");
-    assert!(
-        err.contains("Failed to remove execution"),
-        "expected NotFound surfaced as 'Failed to remove execution', got {err}"
     );
 }
 
@@ -10688,9 +10468,6 @@ impl ExecutionService for RenderExecutionService {
         _: usize,
     ) -> Result<Vec<Execution>> {
         Ok(vec![])
-    }
-    async fn delete_execution_for_tenant(&self, _: &TenantId, _: ExecutionId) -> Result<()> {
-        anyhow::bail!("not exercised")
     }
     async fn record_llm_interaction(
         &self,
