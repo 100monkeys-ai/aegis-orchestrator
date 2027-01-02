@@ -707,6 +707,44 @@ async fn take_secret(
         })
 }
 
+/// Delete what `user_id` kept for themselves alone in the workspace of the
+/// team `team_id`, on the connection that ends their membership, and owe each
+/// secret's delete there (Zaru ADR-0085 S10; migration 077). What is shared
+/// with the team stays, as does what lies in any other workspace. How many
+/// went.
+pub(super) async fn end_for_member(
+    conn: &mut PgConnection,
+    team_id: Uuid,
+    user_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let gone = sqlx::query(
+        "DELETE FROM credential_bindings b USING teams t \
+         WHERE t.id = $1 AND b.tenant_id = t.tenant_id \
+           AND b.owner_user_id = $2 AND b.scope = $3 \
+         RETURNING b.tenant_id, b.secret_path",
+    )
+    .bind(team_id)
+    .bind(user_id)
+    .bind(scope_to_db(&CredentialScope::Personal).0)
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in &gone {
+        let tenant: String = row.try_get("tenant_id")?;
+        let path: String = row.try_get("secret_path")?;
+        let tenant = TenantId::from_string(&tenant)
+            .map_err(|e| sqlx::Error::Decode(format!("tenant {tenant}: {e}").into()))?;
+        let at = SecretPath::for_tenant(tenant, "kv", path);
+        super::postgres_vault_delete_queue::enqueue_late(
+            &mut *conn,
+            &at.effective_mount(),
+            at.path(),
+            false,
+        )
+        .await?;
+    }
+    Ok(gone.len() as u64)
+}
+
 // ============================================================================
 // Repository implementation
 // ============================================================================

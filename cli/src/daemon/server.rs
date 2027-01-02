@@ -5350,7 +5350,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     effective_tier_service.clone(),
                     team_memberships_sync,
                 )
-                .with_invitation_mailer(invitation_mailer),
+                .with_invitation_mailer(invitation_mailer)
+                .with_run_tokens(
+                    workflow_execution_repo.clone(),
+                    tool_invocation_service.clone(),
+                ),
             )
                 as Arc<
                     dyn aegis_orchestrator_core::application::team_service::TeamService,
@@ -8352,6 +8356,27 @@ models:
         ) {
             listener.set_execution_tokens(service);
         }
+    }
+
+    /// Zaru ADR-0085 S10 (aegis-architecture ITEM-619): the daemon gives the
+    /// team service the runs and the tool invocation service, so the end of a
+    /// membership gives back the tokens of that member's runs. Read from its
+    /// own source, as the listener's wiring above is; what it does is proved
+    /// in core.
+    #[test]
+    fn execution_token_the_daemon_gives_the_team_service_the_runs_and_their_tokens() {
+        let source = include_str!("server.rs");
+        let wiring = concat!(".with_run_", "tokens(");
+        assert_eq!(source.matches(wiring).count(), 1);
+        let given: String = source[source.find(wiring).expect("wired")..]
+            .chars()
+            .take(200)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            given.contains("workflow_execution_repo.clone(),tool_invocation_service.clone()"),
+            "{given}"
+        );
     }
 
     /// ADR-111; ADR-081, Update of 2026-12-13 (aegis-architecture ITEM-346):

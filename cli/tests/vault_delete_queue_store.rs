@@ -32,12 +32,14 @@ use aegis_orchestrator_core::domain::own_mcp::{
 };
 use aegis_orchestrator_core::domain::repository::TenantRepository;
 use aegis_orchestrator_core::domain::secrets::{SecretPath, SecretStore, SensitiveString};
-use aegis_orchestrator_core::domain::team::{TeamId, TeamRepository};
+use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamId, TeamRepository};
 use aegis_orchestrator_core::domain::tenancy::TenantStatus;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::webhook_source::WebhookSourceRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_credential::PostgresCredentialBindingRepository;
-use aegis_orchestrator_core::infrastructure::repositories::postgres_team::PgTeamRepository;
+use aegis_orchestrator_core::infrastructure::repositories::postgres_team::{
+    PgMembershipRepository, PgTeamRepository,
+};
 use aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_delete_queue::PgVaultDeleteQueue;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_webhook_source::PgWebhookSourceRepository;
@@ -998,6 +1000,121 @@ async fn what_names_a_connection_is_found_in_its_workspace() {
             schedules: vec![thing(schedules[0], "Every morning")],
         }
     );
+    db.remove().await;
+}
+
+/// `from` again under a new id, as `owner`'s own in `tenant`, stored.
+async fn an_own_one(
+    repo: &PostgresCredentialBindingRepository,
+    from: &UserCredentialBinding,
+    owner: &str,
+    tenant: &str,
+) -> UserCredentialBinding {
+    let tenant = TenantId::from_string(tenant).unwrap();
+    let id = Uuid::new_v4();
+    let mut binding = from.clone();
+    binding.id = CredentialBindingId(id);
+    binding.owner_user_id = owner.to_string();
+    binding.secret_path = SecretPath::for_tenant(
+        tenant.clone(),
+        "kv",
+        format!("users/{}/{owner}/credentials/{id}", tenant.as_str()),
+    );
+    binding.tenant_id = tenant;
+    binding.scope = CredentialScope::Personal;
+    binding.provider = CredentialProvider::new(format!("own-{}", id.simple()));
+    binding.grants.clear();
+    repo.save(&binding).await.expect("store the binding");
+    binding
+}
+
+/// Zaru ADR-0085 S10 (aegis-architecture ITEM-619): what a member kept for
+/// themselves alone in a team goes with their membership, and each secret's
+/// delete is owed in that transaction. What they shared with the team, another
+/// member's own and what lies in their own workspace stay.
+#[tokio::test]
+async fn the_end_of_a_membership_takes_what_was_that_members_alone_in_the_team() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
+    let team = Uuid::parse_str(TEAM_TENANT.trim_start_matches("t-")).unwrap();
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
+    )
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .expect("insert the team's tenant");
+    sqlx::query(
+        "INSERT INTO teams (id, slug, display_name, owner_user_id, tier, tenant_id) \
+         VALUES ($1, $2, 'Infra', 'owner-sub', 'business', $2)",
+    )
+    .bind(team)
+    .bind(TEAM_TENANT)
+    .execute(&db.pool)
+    .await
+    .expect("insert the team");
+    sqlx::query(
+        "INSERT INTO team_memberships (team_id, user_id, role, status) \
+         VALUES ($1, 'sub-1', 'member', 'active'), ($1, 'sub-2', 'member', 'active')",
+    )
+    .bind(team)
+    .execute(&db.pool)
+    .await
+    .expect("insert the memberships");
+
+    let shared = a_teams_server(&repo).await;
+    let own = an_own_one(&repo, &shared, "sub-1", TEAM_TENANT).await;
+    let second = an_own_one(&repo, &shared, "sub-1", TEAM_TENANT).await;
+    let anothers = an_own_one(&repo, &shared, "sub-2", TEAM_TENANT).await;
+    let at_home = an_own_one(&repo, &shared, "sub-1", PERSON).await;
+
+    let members = PgMembershipRepository::new(db.pool.clone());
+    members
+        .revoke(&TeamId(team), "sub-1")
+        .await
+        .expect("end the membership");
+
+    for gone in [&own, &second] {
+        assert!(
+            repo.find_by_id(&gone.id).await.unwrap().is_none(),
+            "what was the member's alone in the team is still stored"
+        );
+    }
+    for (kept, which) in [
+        (&shared, "what the member shared with the team"),
+        (&anothers, "another member's own"),
+        (&at_home, "what lies in the member's own workspace"),
+    ] {
+        assert!(
+            repo.find_by_id(&kept.id).await.unwrap().is_some(),
+            "{which} is gone"
+        );
+    }
+    let mut expected = vec![
+        (REALM.to_string(), own.secret_path.path().to_string(), false),
+        (
+            REALM.to_string(),
+            second.secret_path.path().to_string(),
+            false,
+        ),
+    ];
+    expected.sort();
+    let mut owed = db.owed().await;
+    owed.sort();
+    assert_eq!(owed, expected);
+    // A replacement of either secret may have been under way.
+    assert_eq!(db.late().await, 2);
+
+    // Ended again, it owes nothing more and takes nothing more.
+    members
+        .revoke(&TeamId(team), "sub-1")
+        .await
+        .expect("end it again");
+    assert_eq!(db.owed().await.len(), 2);
+    assert!(repo.find_by_id(&shared.id).await.unwrap().is_some());
     db.remove().await;
 }
 

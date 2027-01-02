@@ -468,6 +468,12 @@ impl MembershipRepository for PgMembershipRepository {
         super::postgres_provider_read_confirmation::end_for_member(&mut tx, team_id.0, user_id)
             .await
             .map_err(db)?;
+        // What the person kept for themselves alone in the team goes with
+        // their membership, each secret's delete owed here; what they shared
+        // with the team stays (Zaru ADR-0085 S10).
+        super::postgres_credential::end_for_member(&mut tx, team_id.0, user_id)
+            .await
+            .map_err(db)?;
         super::postgres_team_bill_queue::store_seats(&mut tx, team_id)
             .await
             .map_err(db)?;

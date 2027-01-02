@@ -399,6 +399,12 @@ pub struct StandardTeamService {
     /// [`TeamServiceError::InvitationsNotConfigured`], so that no invitation
     /// is stored whose invitee cannot be told of it.
     invitation_mailer: Option<Arc<dyn InvitationMailer>>,
+    /// The workflow runs and where their execution tokens are given back,
+    /// for a member whose membership ends. `None` on a node that runs none.
+    run_tokens: Option<(
+        Arc<dyn crate::domain::repository::WorkflowExecutionRepository>,
+        Arc<dyn crate::domain::execution_token::ExecutionTokens>,
+    )>,
 }
 
 impl StandardTeamService {
@@ -425,7 +431,19 @@ impl StandardTeamService {
             effective_tier_service,
             team_memberships_sync,
             invitation_mailer: None,
+            run_tokens: None,
         }
+    }
+
+    /// Give back through `tokens` the execution tokens of a member's runs in
+    /// the team, read from `runs`, before their membership ends.
+    pub fn with_run_tokens(
+        mut self,
+        runs: Arc<dyn crate::domain::repository::WorkflowExecutionRepository>,
+        tokens: Arc<dyn crate::domain::execution_token::ExecutionTokens>,
+    ) -> Self {
+        self.run_tokens = Some((runs, tokens));
+        self
     }
 
     /// Mail invitations through `mailer`; with `None` the service invites
@@ -433,6 +451,62 @@ impl StandardTeamService {
     pub fn with_invitation_mailer(mut self, mailer: Option<Arc<dyn InvitationMailer>>) -> Self {
         self.invitation_mailer = mailer;
         self
+    }
+
+    /// Give back the execution token of each unfinished run `user_id` has in
+    /// the team's workspace: a token is given back with the connection it was
+    /// minted with, which goes with the membership (Zaru ADR-0085 S10). A run
+    /// goes on without it. What cannot be read or given back never keeps
+    /// somebody in the team: the token's own expiry ends it.
+    async fn give_back_run_tokens(&self, team_id: &TeamId, user_id: &str) {
+        use futures::StreamExt;
+        /// How many tokens are given back at a time.
+        const AT_ONCE: usize = 8;
+        let Some((runs, tokens)) = &self.run_tokens else {
+            return;
+        };
+        let tenant_id = match self.team_repo.find_by_id(team_id).await {
+            Ok(Some(team)) => team.tenant_id,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, team_id = %team_id, user_id, "The team of a membership that ends could not be read; the tokens of that person's runs there end by their expiry");
+                return;
+            }
+        };
+        let active = match runs
+            .list_active(Some(&tenant_id), None, i32::MAX as usize, 0)
+            .await
+        {
+            Ok(active) => active,
+            Err(e) => {
+                tracing::warn!(error = %e, team_id = %team_id, user_id, "The runs of a person whose membership ends could not be read; their tokens end by their expiry");
+                return;
+            }
+        };
+        let mut releases = Vec::new();
+        for run in active {
+            if run.initiating_user_sub.as_deref() != Some(user_id)
+                || run
+                    .input
+                    .get(crate::domain::run_tree::TREES_INPUT_KEY)
+                    .is_none()
+            {
+                continue;
+            }
+            let contexts = crate::domain::execution::ExecutionContexts::from_value(
+                run.input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+            );
+            let (tenant_id, tokens) = (&tenant_id, tokens.as_ref());
+            releases.push(async move {
+                tokens
+                    .release_for_run(tenant_id, Some(user_id), run.id.0, &contexts)
+                    .await;
+            });
+        }
+        futures::stream::iter(releases)
+            .buffer_unordered(AT_ONCE)
+            .collect::<Vec<()>>()
+            .await;
     }
 
     /// Recompute the user's active team-tenant list from the membership
@@ -950,6 +1024,9 @@ impl TeamService for StandardTeamService {
         if target.role == MembershipRole::Owner {
             return Err(TeamServiceError::OwnerRoleImmutable);
         }
+
+        // First, while the connections they were minted with are still there.
+        self.give_back_run_tokens(&team_id, &user_id).await;
 
         let previous = self.membership_repo.count_active(&team_id).await?;
         self.membership_repo.revoke(&team_id, &user_id).await?;
@@ -2014,6 +2091,163 @@ mod tests {
             .await
             .expect("the member is removed");
         assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// Records each release of a run's execution token: the tenant, the
+    /// person, the run, whether the run's own choice of connection came with
+    /// it, and whether the person was still a member then.
+    struct TokensGivenBack {
+        members: Arc<MemMembershipRepo>,
+        released: Mutex<Vec<(String, String, uuid::Uuid, bool, bool)>>,
+    }
+
+    #[async_trait]
+    impl crate::domain::execution_token::ExecutionTokens for TokensGivenBack {
+        async fn mint_for_run(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: Option<&str>,
+            _: uuid::Uuid,
+            _: &crate::domain::execution_token::RunWorkflow,
+            _: &crate::domain::execution::ExecutionContexts,
+            _: &crate::domain::run_tree::RunTree,
+            _: Option<&str>,
+            _: &[&str],
+        ) -> Result<(), crate::domain::run_tree::RunTreeError> {
+            Ok(())
+        }
+
+        async fn release_for_run(
+            &self,
+            tenant_id: &crate::domain::tenant::TenantId,
+            person: Option<&str>,
+            run: uuid::Uuid,
+            contexts: &crate::domain::execution::ExecutionContexts,
+        ) {
+            let person = person.unwrap_or_default().to_string();
+            let still_a_member =
+                self.members.items.lock().unwrap().iter().any(|m| {
+                    m.user_id == person && m.status == MembershipStatus::Active
+                });
+            let chosen = format!("{:?}", contexts.server("notes")).contains("4f6b1c1e");
+            self.released.lock().unwrap().push((
+                tenant_id.as_str().to_string(),
+                person,
+                run,
+                chosen,
+                still_a_member,
+            ));
+        }
+    }
+
+    /// Zaru ADR-0085 S10 (aegis-architecture ITEM-619): before a membership
+    /// ends, the execution tokens of that person's unfinished runs in the
+    /// team are given back, while the connection each was minted with is
+    /// still there. Another member's run, a run that has ended, one that
+    /// names no tree and one in another workspace are left alone.
+    #[tokio::test]
+    async fn the_tokens_of_a_members_going_runs_are_given_back_before_the_membership_ends() {
+        use crate::domain::execution::{ExecutionId, ExecutionStatus};
+        use crate::domain::repository::WorkflowExecutionRepository;
+        use crate::domain::tenant::TenantId;
+        use crate::domain::workflow::WorkflowExecution;
+        use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+
+        let workflow = crate::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+            r#"apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: checks
+  version: "1.0.0"
+spec:
+  initial_state: CHECK
+  states:
+    CHECK:
+      kind: ContainerRun
+      name: check
+      image: "alpine:3.20"
+      command: ["true"]
+      transitions: []
+"#,
+        )
+        .expect("the workflow parses");
+        let team_repo = Arc::new(MemTeamRepo::default());
+        let members = Arc::new(MemMembershipRepo::default());
+        let mut team =
+            Team::provision("Team".into(), "user-1".into(), TenantTier::Business).expect("a team");
+        team.take_events();
+        team_repo.save(&team).await.unwrap();
+        for (user, role) in [
+            ("user-1", MembershipRole::Owner),
+            ("user-2", MembershipRole::Member),
+        ] {
+            members
+                .save(&Membership::new_active(team.id, user.into(), role))
+                .await
+                .unwrap();
+        }
+
+        let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+        let elsewhere = TenantId::for_consumer_user("user-2").unwrap();
+        let mut expected = Vec::new();
+        for (tenant, person, status, names_a_tree, given_back) in [
+            (&team.tenant_id, "user-2", ExecutionStatus::Running, true, true),
+            (&team.tenant_id, "user-2", ExecutionStatus::Pending, true, true),
+            (&team.tenant_id, "user-2", ExecutionStatus::Completed, true, false),
+            (&team.tenant_id, "user-2", ExecutionStatus::Running, false, false),
+            (&team.tenant_id, "user-1", ExecutionStatus::Running, true, false),
+            (&elsewhere, "user-2", ExecutionStatus::Running, true, false),
+        ] {
+            let mut input = serde_json::json!({
+                "contexts": { "notes": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" }
+            });
+            if names_a_tree {
+                input["trees"] =
+                    serde_json::json!([{ "workspace": "w", "path": "code/x", "revision": 1 }]);
+            }
+            let id = ExecutionId::new();
+            let mut run =
+                WorkflowExecution::new(&workflow, id, input, "aegis-system-operator".to_string());
+            run.tenant_id = tenant.clone();
+            run.status = status;
+            run.initiating_user_sub = Some(person.to_string());
+            runs.save_for_tenant(tenant, &run).await.unwrap();
+            if given_back {
+                expected.push((
+                    tenant.as_str().to_string(),
+                    person.to_string(),
+                    id.0,
+                    true,
+                    true,
+                ));
+            }
+        }
+
+        let tokens = Arc::new(TokensGivenBack {
+            members: members.clone(),
+            released: Mutex::new(Vec::new()),
+        });
+        let service = StandardTeamService::new(
+            team_repo,
+            members,
+            Arc::new(MemInvitationRepo),
+            Arc::new(MemTenantRepo::default()),
+            Arc::new(NoopBilling),
+            Arc::new(EventBus::with_default_capacity()),
+            None,
+            None,
+            None,
+        )
+        .with_run_tokens(runs, tokens.clone());
+        service
+            .revoke_membership(team.id, "user-2".to_string(), "user-1".to_string())
+            .await
+            .expect("the member is removed");
+
+        let mut released = tokens.released.lock().unwrap().clone();
+        released.sort();
+        expected.sort();
+        assert_eq!(released, expected);
     }
 
     /// zaru ITEM-1500: a claim write that fails is retried, so a revoked
