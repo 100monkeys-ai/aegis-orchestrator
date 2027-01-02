@@ -398,6 +398,13 @@ pub(crate) fn build_relay_cluster(
         envelope_verifier.clone(),
     );
 
+    // ADR-061: a member no operator has approved calls no edge through here.
+    handler = handler.with_admission(Arc::new(
+        aegis_orchestrator_core::infrastructure::cluster::PgNodeAdmissionRepository::new(
+            pool.clone(),
+        ),
+    ));
+
     // ── Edge services + IssueEnrollmentToken (ADR-117) ──────────────────
     use aegis_orchestrator_core::application::edge::connect_edge::ConnectEdgeService;
     use aegis_orchestrator_core::application::edge::issue_enrollment_token::{

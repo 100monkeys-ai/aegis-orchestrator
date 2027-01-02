@@ -52,8 +52,9 @@ WHERE node_id = $1
 /// that node alone: a node outside a cluster has no row in `cluster_nodes`.
 /// A node whose lease ran out less than ten minutes ago still counts, as one
 /// that takes no step now, and so does one that cannot run a container. A
-/// node an operator drains takes none, and keeps those it has. A live worker that has not said what it lends is
-/// answered with no amounts. A controller and the relay run no steps.
+/// node an operator drains takes none, and keeps those it has. One that no
+/// operator has approved takes none. A live worker that has not said what it
+/// lends is answered with no amounts. A controller and the relay run no steps.
 pub const MEMBERS_SQL: &str = r#"
 WITH nodes AS (
     SELECT $1::uuid AS node_id, true AS takes_steps,
@@ -61,7 +62,10 @@ WITH nodes AS (
     WHERE $1::uuid IS NOT NULL
     UNION ALL
     SELECT n.node_id,
-           n.status = 'active' AND n.lease_expires_at > now() AS takes_steps,
+           n.status = 'active' AND n.lease_expires_at > now() AND EXISTS (
+               SELECT 1 FROM registered_nodes r
+               WHERE r.node_id = n.node_id AND r.registry_status = 'active'
+           ) AS takes_steps,
            n.status = 'draining' AND n.lease_expires_at > now() AS drained
     FROM cluster_nodes n
     WHERE $1::uuid IS NULL

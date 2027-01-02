@@ -94,9 +94,18 @@ fn capabilities() -> NodeCapabilityAdvertisement {
     }
 }
 
-/// A node as `ChallengeNode` leaves it: attested, its key pinned, `Active`.
+/// An approved node as `ChallengeNode` leaves it: attested, its key pinned,
+/// `Active`.
 async fn attested(pool: &PgPool) -> NodeId {
     let node_id = NodeId(Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO registered_nodes (node_id, role, registry_status) \
+         VALUES ($1, 'worker', 'active')",
+    )
+    .bind(node_id.0)
+    .execute(pool)
+    .await
+    .expect("the approved node is recorded");
     PgNodeClusterRepository::new(pool.clone())
         .upsert_peer(&NodePeer {
             node_id,

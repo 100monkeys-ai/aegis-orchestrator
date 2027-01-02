@@ -6324,6 +6324,13 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 cluster_repo.clone(),
                 envelope_verifier.clone(),
             );
+            // ADR-061: a node no operator has approved is answered nothing
+            // that gives it a part in the cluster's work.
+            handler = handler.with_admission(Arc::new(
+                aegis_orchestrator_core::infrastructure::cluster::PgNodeAdmissionRepository::new(
+                    pool.clone(),
+                ),
+            ));
             // ADR-152 D1.3, D6: a joined node answers Probe and takes Fence.
             if let Some(joined) = joined_cluster.as_ref() {
                 handler = handler

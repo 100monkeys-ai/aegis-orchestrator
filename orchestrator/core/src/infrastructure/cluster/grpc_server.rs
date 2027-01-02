@@ -117,6 +117,9 @@ pub struct NodeClusterServiceHandler {
     controller_keys: Option<Arc<dyn crate::infrastructure::edge::ControllerKeys>>,
     /// The fleet commands a peer's CancelFleetCommand cancels (ADR-152 D4.7).
     fleet_cancel: Option<Arc<crate::application::edge::fleet::CancelFleetService>>,
+    /// Which nodes an operator approved (ADR-061, Update of 2027-01-01);
+    /// every process with a database has it.
+    admission: Option<Arc<dyn crate::domain::cluster_membership::NodeAdmissionRepository>>,
 }
 
 /// How far a forward's issue time may be from this node's clock (ADR-152
@@ -165,6 +168,7 @@ impl NodeClusterServiceHandler {
             edge_dispatch: None,
             controller_keys: None,
             fleet_cancel: None,
+            admission: None,
         }
     }
 
@@ -333,6 +337,31 @@ impl NodeClusterServiceHandler {
     pub fn with_secret_store(mut self, answers: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.secret_store = Some(answers);
         self
+    }
+
+    /// Answer a node's requests to run, call, follow or configure something
+    /// only once an operator has approved it.
+    pub fn with_admission(
+        mut self,
+        admission: Arc<dyn crate::domain::cluster_membership::NodeAdmissionRepository>,
+    ) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Refuse a caller that no operator has approved. A registry that cannot
+    /// be read approves nobody.
+    async fn admitted(&self, caller: &NodeId) -> Result<(), Status> {
+        let Some(admission) = self.admission.as_ref() else {
+            return Ok(());
+        };
+        match admission.is_admitted(caller).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Status::permission_denied(
+                "this node is not approved: an operator has to approve it first",
+            )),
+            Err(e) => Err(Status::unavailable(told("reading the node registry", &e))),
+        }
     }
 
     fn membership(&self) -> Result<&Arc<NodeMembership>, Status> {
@@ -510,7 +539,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .map_err(|e| {
                 let msg = e.to_string();
                 if msg.starts_with("Cluster admission denied")
-                    || msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL)
+                    || crate::application::cluster::is_registry_refusal(&msg)
                 {
                     Status::permission_denied(msg)
                 } else if msg.starts_with(crate::application::cluster::CHALLENGE_CAP_REFUSAL) {
@@ -560,7 +589,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
                     return Status::failed_precondition(e.to_string());
                 }
                 let msg = e.to_string();
-                if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
+                if crate::application::cluster::is_registry_refusal(&msg) {
                     Status::permission_denied(msg)
                 } else {
                     Status::unauthenticated(told("a node's challenge", &e))
@@ -614,7 +643,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .await
             .map_err(|e| {
                 let msg = e.to_string();
-                if msg.starts_with(crate::application::cluster::DECOMMISSIONED_REFUSAL) {
+                if crate::application::cluster::is_registry_refusal(&msg) {
                     Status::permission_denied(msg)
                 } else {
                     Status::internal(told("registering a node", &e))
@@ -710,9 +739,10 @@ impl NodeClusterService for NodeClusterServiceHandler {
         &self,
         request: Request<RouteExecutionRequest>,
     ) -> Result<Response<RouteExecutionResponse>, Status> {
-        let (_node_id, inner): (NodeId, RouteExecutionInner) = self
+        let (node_id, inner): (NodeId, RouteExecutionInner) = self
             .authenticate_node(request.into_inner().envelope)
             .await?;
+        self.admitted(&node_id).await?;
 
         let app_req = AppRouteExecutionRequest {
             execution_id: ExecutionId::from_string(&inner.execution_id)
@@ -773,6 +803,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .authenticate_node(request.into_inner().envelope)
             .await?;
         self.membership()?;
+        self.admitted(&caller).await?;
         let Some(bus) = self.event_bus.as_ref() else {
             return Err(Status::failed_precondition("this node relays no events"));
         };
@@ -879,6 +910,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
         ) = self
             .authenticate_node(request.into_inner().envelope)
             .await?;
+        self.admitted(&from).await?;
         let Some(dispatch) = self.edge_dispatch.as_ref() else {
             return Err(Status::failed_precondition(
                 "this node dispatches to no edge",
@@ -937,6 +969,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .authenticate_node(request.into_inner().envelope)
             .await?;
         let me = self.membership()?.process().node_id;
+        self.admitted(&from).await?;
         let Some(leases) = self.forward_leases.as_ref() else {
             return Err(Status::failed_precondition(
                 "this node takes no forwarded executions",
@@ -1007,6 +1040,7 @@ impl NodeClusterService for NodeClusterServiceHandler {
             .authenticate_node(request.into_inner().envelope)
             .await?;
 
+        self.admitted(&node_id).await?;
         // `inner.tenant_id` chooses nothing: a version holds the layers the
         // registry assigns to the node, whatever the node asks for.
         let result = self
@@ -1042,9 +1076,10 @@ impl NodeClusterService for NodeClusterServiceHandler {
         // ADR-059 §2.3: a config layer is pushed by a controller or hybrid
         // node.
         let keys = call_attestation::OrchestratorNodeKeys(self.cluster_repo.clone());
-        let (_node_id, inner): (NodeId, PushConfigInner) = self
+        let (node_id, inner): (NodeId, PushConfigInner) = self
             .authenticate_with(request.into_inner().envelope, &keys)
             .await?;
+        self.admitted(&node_id).await?;
 
         let target_node_id = NodeId::from_string(&inner.target_node_id)
             .map_err(|_| Status::invalid_argument("Invalid target_node_id"))?;

@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use std::fmt;
 use std::time::Duration;
 
-use crate::domain::cluster::NodeId;
+use crate::domain::cluster::{NodeId, RegisteredNode, RegistryStatus};
 
 /// The counter a node increments at each process start; identifies one
 /// process of one node. Not the node id, not a boot time.
@@ -138,6 +138,8 @@ pub struct LeaseRenewal {
     pub renewed_at: DateTime<Utc>,
     /// Whether an operator's drain of this node stands.
     pub drain_ordered: bool,
+    /// Whether the registry holds this node as `Active`.
+    pub admitted: bool,
 }
 
 /// An operator's drain of a node (ADR-152, Update `node-drain-2027-01-01`):
@@ -190,12 +192,51 @@ pub trait NodeDrainRepository: Send + Sync {
     async fn view(&self, node: NodeId) -> anyhow::Result<Option<DrainView>>;
 }
 
+/// A node that waits for an operator's approval (ADR-061, Update of
+/// 2027-01-01), with what the cluster knows of it.
+#[derive(Debug, Clone)]
+pub struct WaitingNode {
+    pub node: RegisteredNode,
+    /// `None`, as the next two, for a node that has left the cluster.
+    pub display_name: Option<String>,
+    pub grpc_address: Option<String>,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+}
+
+/// What an approval or a rejection did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionAct {
+    Changed,
+    /// It was so already: nothing is written.
+    Unchanged,
+    /// The node does not wait: it has this status.
+    NotWaiting(RegistryStatus),
+    UnknownNode,
+}
+
+/// Which controllers, workers and hybrids may be given work. Each act that
+/// changes something writes its `admin_audit_log` row in the same
+/// transaction.
+#[async_trait::async_trait]
+pub trait NodeAdmissionRepository: Send + Sync {
+    /// The nodes that wait, the first that asked first.
+    async fn waiting(&self) -> anyhow::Result<Vec<WaitingNode>>;
+    /// The node is given work from now on, without a restart.
+    async fn approve(&self, node_id: &NodeId, operator: &str) -> anyhow::Result<AdmissionAct>;
+    /// The node may not join, and its unused enrolment tokens admit nobody.
+    async fn reject(&self, node_id: &NodeId, operator: &str) -> anyhow::Result<AdmissionAct>;
+    /// Whether what this node asks of its peers is answered.
+    async fn is_admitted(&self, node_id: &NodeId) -> anyhow::Result<bool>;
+}
+
 /// Membership leases in `cluster_nodes` (ADR-152 D1).
 #[async_trait::async_trait]
 pub trait NodeLeaseRepository: Send + Sync {
     /// Insert this node's row if absent, otherwise increment its
     /// incarnation; either way grant a lease of `join.lease_ttl` and return
-    /// the incarnation that identifies this process.
+    /// the incarnation that identifies this process. A node the registry does
+    /// not know is recorded there and waits; one an operator rejected or
+    /// decommissioned is refused.
     async fn join(&self, join: &NodeJoin) -> anyhow::Result<NodeIncarnation>;
 
     /// Extend this process's lease to `now() + ttl` by the database clock.

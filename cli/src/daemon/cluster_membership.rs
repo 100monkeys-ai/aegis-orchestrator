@@ -89,8 +89,8 @@ pub(crate) async fn read_signing_key(cluster: &ClusterConfig) -> Result<ed25519_
 }
 
 /// This node as the node registry records it (AEGIS ADR-061): the region,
-/// hardware and tags its own configuration names. A node the registry knows
-/// keeps its status there.
+/// hardware and tags its own configuration names. It keeps the status the
+/// registry holds it at.
 fn own_record(config: &NodeConfigManifest, node_id: NodeId, role: NodeRole) -> RegisteredNode {
     let node = &config.spec.node;
     RegisteredNode {
@@ -164,8 +164,9 @@ pub(crate) async fn join_cluster(
     .await
     .context("joining the cluster (cluster_nodes)")?;
     membership.clone().spawn_renewal();
-    // A node is a member whatever the registry holds of it, so a record that
-    // cannot be written is reported, and the next start writes it.
+    // The join recorded the node and its status. What the node says of itself
+    // is added here; if that cannot be written it is reported, and the next
+    // start writes it.
     if let Err(e) = PgNodeRegistryRepository::new(pool.clone())
         .upsert_registered_node(&own_record(config, node_id, cluster.role))
         .await

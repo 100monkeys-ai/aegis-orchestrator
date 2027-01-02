@@ -75,7 +75,11 @@ impl NodeClusterRepository for PgNodeClusterRepository {
                 supported_runtimes, tags, registered_at, last_heartbeat_at
             ) VALUES (
                 $1, $2, $3, $4,
-                CASE WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
+                CASE WHEN $2 IN ('controller', 'worker', 'hybrid') AND NOT EXISTS (
+                         SELECT 1 FROM registered_nodes r
+                         WHERE r.node_id = $1 AND r.registry_status = 'active'
+                     ) THEN 'unhealthy'
+                     WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
                      THEN 'draining' ELSE $5 END,
                 $6, $7, $8, $9, $10, $11, $12, $13
             )
@@ -140,7 +144,16 @@ impl NodeClusterRepository for PgNodeClusterRepository {
               AND NOT EXISTS (
                   SELECT 1 FROM registered_nodes r
                   WHERE r.node_id = cluster_nodes.node_id
-                    AND r.registry_status = 'decommissioned'
+                    AND r.registry_status IN ('rejected', 'decommissioned')
+              )
+              AND (
+                  status <> 'active'
+                  OR role NOT IN ('controller', 'worker', 'hybrid')
+                  OR EXISTS (
+                      SELECT 1 FROM registered_nodes r
+                      WHERE r.node_id = cluster_nodes.node_id
+                        AND r.registry_status = 'active'
+                  )
               )
             "#,
         )
@@ -164,6 +177,10 @@ impl NodeClusterRepository for PgNodeClusterRepository {
                 gpu_utilization_percent = $3,
                 active_executions = $4,
                 status = CASE
+                    WHEN role IN ('controller', 'worker', 'hybrid') AND NOT EXISTS (
+                        SELECT 1 FROM registered_nodes r
+                        WHERE r.node_id = $1 AND r.registry_status = 'active'
+                    ) THEN 'unhealthy'
                     WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) THEN 'draining'
                     WHEN status = 'draining' THEN 'active'
                     ELSE status

@@ -423,6 +423,16 @@ pub(crate) fn create_router(
     // over its own narrow state.
     let router = router.merge(crate::daemon::handlers::admin_nodes::admin_nodes_router(
         crate::daemon::handlers::admin_nodes::AdminNodesState {
+            admission: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgNodeAdmissionRepository::new(
+                        pool,
+                    ),
+                )
+                    as Arc<
+                        dyn aegis_orchestrator_core::domain::cluster_membership::NodeAdmissionRepository,
+                    >
+            }),
             registry: app_state.db_pool.clone().map(|pool| {
                 Arc::new(
                     aegis_orchestrator_core::infrastructure::cluster::PgNodeRegistryRepository::new(

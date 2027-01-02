@@ -19,7 +19,8 @@
 //!   been unreachable for a whole lease; a renewal that succeeds again
 //!   inside the grace makes it active again). A fenced node holds no duty.
 //! - **Draining** once the node has begun to stop, and while an operator's
-//!   drain of it stands, which each renewal answers.
+//!   drain of it stands or the registry does not hold it as active (ADR-061,
+//!   Update of 2027-01-01), which each renewal answers.
 //! - **Active** otherwise.
 //!
 //! Fenced by a peer or superseded are final for the incarnation: it stops
@@ -96,6 +97,8 @@ struct Inner {
     superseded: bool,
     /// The process is stopping.
     draining: bool,
+    /// What the registry last said, to log a change of it.
+    admitted: bool,
 }
 
 impl Inner {
@@ -117,14 +120,16 @@ pub struct NodeMembership {
     timing: LeaseTiming,
     inner: Mutex<Inner>,
     state: watch::Sender<MemberState>,
-    /// Whether an operator's drain of this node stands, as last heard.
+    /// Whether an operator holds new work off this node, as last heard: its
+    /// drain stands, or it is not approved.
     drain_orders: Arc<watch::Sender<bool>>,
 }
 
 impl NodeMembership {
     /// Join the cluster: one statement gives this process its incarnation
     /// and its first lease. The first renewal follows at once, so that the
-    /// node knows of an operator's drain before it takes any work.
+    /// node knows of an operator's drain, and whether it is approved, before
+    /// it takes any work.
     pub async fn join(
         repo: Arc<dyn NodeLeaseRepository>,
         join: NodeJoin,
@@ -156,6 +161,7 @@ impl NodeMembership {
                 fenced_by_peer: false,
                 superseded: false,
                 draining: false,
+                admitted: true,
             }),
             state,
             drain_orders: Arc::new(watch::channel(false).0),
@@ -168,8 +174,9 @@ impl NodeMembership {
         }
     }
 
-    /// Whether an operator's drain of this node stands. What follows it
-    /// starts nothing new while it does.
+    /// Whether an operator holds new work off this node, by a drain or for
+    /// want of an approval. What follows it starts nothing new while that is
+    /// so.
     pub fn drain_orders(&self) -> Arc<watch::Sender<bool>> {
         self.drain_orders.clone()
     }
@@ -179,7 +186,10 @@ impl NodeMembership {
             if *standing == ordered {
                 return false;
             }
-            tracing::info!(ordered, "An operator's drain of this node changed");
+            tracing::info!(
+                held_back = ordered,
+                "Whether an operator holds new work off this node changed"
+            );
             *standing = ordered;
             true
         });
@@ -263,8 +273,15 @@ impl NodeMembership {
                     let mut inner = self.lock();
                     inner.lease_deadline = sent + self.timing.ttl;
                     inner.last_renewed_at = Some(renewal.renewed_at);
+                    if inner.admitted != renewal.admitted {
+                        inner.admitted = renewal.admitted;
+                        tracing::info!(
+                            admitted = renewal.admitted,
+                            "What the node registry says of this node changed"
+                        );
+                    }
                 }
-                self.hear_drain(renewal.drain_ordered);
+                self.hear_drain(renewal.drain_ordered || !renewal.admitted);
                 metrics::histogram!("aegis_cluster_lease_renewal_seconds")
                     .record(sent.elapsed().as_secs_f64());
                 RenewOutcome::Renewed
@@ -347,6 +364,8 @@ pub(crate) mod tests {
         pub(crate) incarnation: AtomicI64,
         pub(crate) unreachable: AtomicBool,
         pub(crate) drain_ordered: AtomicBool,
+        /// The registry does not admit the node.
+        pub(crate) waits: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -373,6 +392,7 @@ pub(crate) mod tests {
             Ok(Ok(LeaseRenewal {
                 renewed_at: Utc::now(),
                 drain_ordered: self.drain_ordered.load(Ordering::SeqCst),
+                admitted: !self.waits.load(Ordering::SeqCst),
             }))
         }
         async fn leases(&self) -> anyhow::Result<Vec<NodeLease>> {
@@ -488,6 +508,31 @@ pub(crate) mod tests {
         me.start_drain();
         me.renew_once().await;
         assert_eq!(me.state(), MemberState::Draining, "it is stopping");
+        assert!(!*orders.borrow());
+    }
+
+    /// ADR-061, Update of 2027-01-01: a node that waits for an operator's
+    /// approval takes no work from its start on, and takes it once a renewal
+    /// says that it is approved. An ordered drain still holds it then.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_registry_does_not_admit_takes_no_work() {
+        let leases = Arc::new(FakeLeases::default());
+        leases.waits.store(true, Ordering::SeqCst);
+        let me = NodeMembership::join(leases.clone(), join_request(NodeId::new()), timing())
+            .await
+            .unwrap();
+        let orders = me.drain_orders();
+        assert_eq!(me.state(), MemberState::Draining, "before it is approved");
+        assert!(*orders.borrow(), "nothing new starts on it");
+
+        leases.drain_ordered.store(true, Ordering::SeqCst);
+        leases.waits.store(false, Ordering::SeqCst);
+        me.renew_once().await;
+        assert_eq!(me.state(), MemberState::Draining, "an operator drains it");
+
+        leases.drain_ordered.store(false, Ordering::SeqCst);
+        me.renew_once().await;
+        assert_eq!(me.state(), MemberState::Active);
         assert!(!*orders.borrow());
     }
 

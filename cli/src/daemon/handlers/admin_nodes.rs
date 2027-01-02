@@ -33,6 +33,16 @@
 //!   ([`set_decommissioned`]). `aegis:admin` and `aegis:operator` may. The
 //!   registry keeps the node, which joins again only once an operator has
 //!   recommissioned it (`handlers::cluster`).
+//! - `GET /v1/admin/nodes/pending` answers the nodes that wait for an
+//!   approval, the first that asked first: each as in the list, with its
+//!   `display_name`, `grpc_address` and `last_heartbeat_at`, `null` for one
+//!   that has left the cluster. Every operator role reads it.
+//! - `POST /v1/admin/nodes/{node_id}/approve` and `DELETE
+//!   /v1/admin/nodes/{node_id}/reject` decide on one: `aegis:admin` and
+//!   `aegis:operator` may. Each answers `node_id` and `registry_status`; 409
+//!   `not_waiting` for a node that does not wait, 404 for one that is not a
+//!   registered controller, worker or hybrid. An approved node is given work
+//!   at once, a rejected one may not join until it is recommissioned.
 
 use std::sync::Arc;
 
@@ -40,13 +50,14 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
 use aegis_orchestrator_core::domain::cluster::{
-    NodeId, NodeRegistryRepository, NodeRole, RegisteredNode,
+    NodeId, NodeRegistryRepository, NodeRole, RegisteredNode, RegistryStatus,
 };
+use aegis_orchestrator_core::domain::cluster_membership::{AdmissionAct, NodeAdmissionRepository};
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::node_config_versions::NodeConfigVersions;
 use aegis_orchestrator_core::infrastructure::cluster::overview::{NodeRun, PgClusterOverview};
@@ -78,11 +89,21 @@ pub(crate) struct AdminNodesState {
     pub(crate) registry: Option<Arc<dyn NodeRegistryRepository>>,
     pub(crate) runs: Option<Arc<dyn NodeRuns>>,
     pub(crate) versions: Option<Arc<dyn NodeConfigVersions>>,
+    pub(crate) admission: Option<Arc<dyn NodeAdmissionRepository>>,
 }
 
 pub(crate) fn admin_nodes_router(state: AdminNodesState) -> Router {
     Router::new()
         .route("/v1/admin/nodes", get(list_nodes_handler))
+        .route("/v1/admin/nodes/pending", get(waiting_nodes_handler))
+        .route(
+            "/v1/admin/nodes/{node_id}/approve",
+            post(approve_node_handler),
+        )
+        .route(
+            "/v1/admin/nodes/{node_id}/reject",
+            delete(reject_node_handler),
+        )
         .route(
             "/v1/admin/nodes/{node_id}",
             get(read_node_handler).delete(decommission_node_handler),
@@ -244,6 +265,111 @@ pub(crate) async fn runs_on_node_handler(
                 Json(json!({"error": "The runs on the node could not be read."})),
             )
                 .into_response()
+        }
+    }
+}
+
+async fn waiting_nodes_handler(
+    State(state): State<AdminNodesState>,
+    identity: Option<Extension<UserIdentity>>,
+) -> Response {
+    let role = match operator_role(identity.as_deref()) {
+        Ok(role) => role,
+        Err(refusal) => return refusal,
+    };
+    let Some(admission) = &state.admission else {
+        return no_database();
+    };
+    let waiting = match admission.waiting().await {
+        Ok(waiting) => waiting,
+        Err(e) => return registry_failed(e),
+    };
+    let nodes = waiting.iter().map(|waits| {
+        let mut node = shown(role, &waits.node);
+        node["display_name"] = json!(waits.display_name);
+        node["grpc_address"] = json!(waits.grpc_address);
+        node["last_heartbeat_at"] = json!(waits.last_heartbeat_at);
+        node
+    });
+    no_store(Value::Array(nodes.collect()))
+}
+
+async fn approve_node_handler(
+    State(state): State<AdminNodesState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let becomes = RegistryStatus::Active;
+    decide(&state, identity.as_deref(), &node_id, becomes).await
+}
+
+async fn reject_node_handler(
+    State(state): State<AdminNodesState>,
+    identity: Option<Extension<UserIdentity>>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let becomes = RegistryStatus::Rejected;
+    decide(&state, identity.as_deref(), &node_id, becomes).await
+}
+
+/// Approve a node that waits, or reject it.
+async fn decide(
+    state: &AdminNodesState,
+    identity: Option<&UserIdentity>,
+    node_id: &str,
+    becomes: RegistryStatus,
+) -> Response {
+    match operator_role(identity) {
+        Ok(role) if role.changes_scope() => {}
+        Ok(_) => {
+            return refusal(
+                StatusCode::FORBIDDEN,
+                "operator_required",
+                "Only an operator who may write approves or rejects a node.",
+            )
+        }
+        Err(refusal) => return refusal,
+    }
+    let operator = identity
+        .map(|person| person.sub.as_str())
+        .unwrap_or_default();
+    let Ok(node) = NodeId::from_string(node_id) else {
+        return bad_request("node_id must be a node's id, a UUID".to_string());
+    };
+    let Some(admission) = &state.admission else {
+        return no_database();
+    };
+    let act = if becomes == RegistryStatus::Active {
+        admission.approve(&node, operator).await
+    } else {
+        admission.reject(&node, operator).await
+    };
+    match act {
+        Ok(AdmissionAct::Changed | AdmissionAct::Unchanged) => no_store(json!({
+            "node_id": node.to_string(),
+            "registry_status": becomes,
+        })),
+        Ok(AdmissionAct::NotWaiting(status)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "not_waiting",
+                "message": "This node does not wait for an approval.",
+                "registry_status": status,
+            })),
+        )
+            .into_response(),
+        Ok(AdmissionAct::UnknownNode) => refusal(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "No such node is registered.",
+        ),
+        Err(error) => {
+            tracing::error!(node_id = %node, error = %error, "A node could not be approved or rejected");
+            refusal(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "registry_failed",
+                "The node registry could not be changed.",
+            )
         }
     }
 }

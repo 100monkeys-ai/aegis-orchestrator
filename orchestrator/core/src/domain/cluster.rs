@@ -545,9 +545,10 @@ pub trait NodeRegistryRepository: Send + Sync {
     async fn upsert_registered_node(&self, node: &RegisteredNode) -> anyhow::Result<()>;
     /// Decommission `node_id`, or recommission it, as `operator` (ADR-061,
     /// Update of 2026-12-23), and answer its record; `None` when the registry
-    /// does not know it. In one transaction with the record, the node leaves
-    /// routing until it registers again and the act is audited. A node that
-    /// already is as asked is left as it is, and nothing is audited.
+    /// does not know it. Recommissioning also undoes a rejection. In one
+    /// transaction with the record, the node leaves routing until an operator
+    /// approves it and the act is audited. A node that already is as asked is
+    /// left as it is, and nothing is audited.
     async fn set_decommissioned(
         &self,
         node_id: &NodeId,
@@ -814,12 +815,16 @@ pub trait ConfigLayerRepository: Send + Sync {
 ///
 /// Distinct from [`NodePeerStatus`] which tracks transient runtime health.
 /// `RegistryStatus` tracks the operator-managed lifecycle of a node in the
-/// durable registry.
+/// durable registry. Only an `Active` controller, worker or hybrid is given
+/// work (ADR-061, Update of 2027-01-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RegistryStatus {
+    /// It waits for an operator's approval.
     Pending,
     Active,
+    /// An operator refused it.
+    Rejected,
     Decommissioned,
 }
 
@@ -829,6 +834,10 @@ pub enum NodeRegistryEvent {
     NodeActivated {
         node_id: NodeId,
         activated_at: DateTime<Utc>,
+    },
+    NodeRejected {
+        node_id: NodeId,
+        rejected_at: DateTime<Utc>,
     },
     NodeDecommissioned {
         node_id: NodeId,
@@ -918,6 +927,22 @@ impl RegisteredNode {
         }
     }
 
+    /// Transition from Pending → Rejected. A node that was approved is
+    /// decommissioned instead.
+    pub fn reject(&mut self) -> Result<NodeRegistryEvent, anyhow::Error> {
+        if self.registry_status != RegistryStatus::Pending {
+            return Err(anyhow::anyhow!(
+                "Cannot reject node in {:?} state",
+                self.registry_status
+            ));
+        }
+        self.registry_status = RegistryStatus::Rejected;
+        Ok(NodeRegistryEvent::NodeRejected {
+            node_id: self.node_id,
+            rejected_at: Utc::now(),
+        })
+    }
+
     /// Transition from Pending → Active.
     pub fn activate(&mut self) -> Result<NodeRegistryEvent, anyhow::Error> {
         if self.registry_status != RegistryStatus::Pending {
@@ -946,12 +971,14 @@ impl RegisteredNode {
         })
     }
 
-    /// Transition from Decommissioned back to Pending (ADR-061, Update of
-    /// 2026-12-23). What the registry knows of the node is kept; it attests
-    /// and registers as any other before it is given work.
+    /// Transition from Decommissioned or Rejected back to Pending (ADR-061,
+    /// Updates of 2026-12-23 and 2027-01-01). What the registry knows of the
+    /// node is kept; it waits for an approval as any other.
     pub fn recommission(&mut self) -> Result<NodeRegistryEvent, anyhow::Error> {
-        if self.registry_status != RegistryStatus::Decommissioned {
-            return Err(anyhow::anyhow!("Node is not decommissioned"));
+        if !self.is_out() {
+            return Err(anyhow::anyhow!(
+                "Node is neither decommissioned nor rejected"
+            ));
         }
         self.registry_status = RegistryStatus::Pending;
         self.decommissioned_at = None;
@@ -959,6 +986,14 @@ impl RegisteredNode {
             node_id: self.node_id,
             recommissioned_at: Utc::now(),
         })
+    }
+
+    /// An operator rejected or decommissioned the node.
+    pub fn is_out(&self) -> bool {
+        matches!(
+            self.registry_status,
+            RegistryStatus::Rejected | RegistryStatus::Decommissioned
+        )
     }
 
     /// Check if node is active in the registry and eligible for work routing
@@ -1158,6 +1193,21 @@ mod tests {
             event,
             NodeRegistryEvent::NodeDecommissioned { .. }
         ));
+    }
+
+    /// ADR-061, Update of 2027-01-01: only a node that waits is rejected, and
+    /// an operator undoes it as a decommission.
+    #[test]
+    fn a_waiting_node_is_rejected_and_waits_again_once_that_is_undone() {
+        let mut node = make_pending_node();
+        node.reject().expect("a waiting node is rejected");
+        assert_eq!(node.registry_status, RegistryStatus::Rejected);
+        assert!(!node.is_active());
+        assert!(node.activate().is_err(), "its rejection is undone first");
+        node.recommission().expect("an operator undoes it");
+        assert_eq!(node.registry_status, RegistryStatus::Pending);
+        node.activate().unwrap();
+        assert!(node.reject().is_err(), "it is decommissioned instead");
     }
 
     #[test]

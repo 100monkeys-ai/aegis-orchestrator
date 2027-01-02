@@ -22,7 +22,7 @@ pub const KNOWN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM cluster_nodes WHERE no
 
 pub const STANDS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM node_drains WHERE node_id = $1)";
 
-/// Whether another live, active node that runs work remains. A worker that
+/// Whether another live, active, approved node that runs work remains. A worker that
 /// joined through a controller holds no lease; the health sweep takes it out
 /// of `active` when its heartbeats stop.
 pub const ANOTHER_RUNS_WORK_SQL: &str = r#"
@@ -33,9 +33,9 @@ SELECT EXISTS (
       AND n.role IN ('worker', 'hybrid')
       AND (n.lease_expires_at IS NULL OR n.lease_expires_at > now())
       AND NOT EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = n.node_id)
-      AND NOT EXISTS (
+      AND EXISTS (
           SELECT 1 FROM registered_nodes r
-          WHERE r.node_id = n.node_id AND r.registry_status = 'decommissioned'
+          WHERE r.node_id = n.node_id AND r.registry_status = 'active'
       )
 )
 "#;

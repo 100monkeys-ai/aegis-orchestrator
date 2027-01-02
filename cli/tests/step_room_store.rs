@@ -134,6 +134,14 @@ impl Db {
     /// A live member; it lends `lends`, or has not said what it lends.
     async fn member(&self, lends: Option<Room>) -> NodeId {
         let node_id = NodeId::new();
+        sqlx::query(
+            "INSERT INTO registered_nodes (node_id, role, registry_status) \
+             VALUES ($1, 'hybrid', 'active')",
+        )
+        .bind(node_id.0)
+        .execute(&self.pool)
+        .await
+        .unwrap();
         PgNodeLeaseRepository::new(self.pool.clone())
             .join(&NodeJoin {
                 node_id,

@@ -175,8 +175,17 @@ const TTL: Duration = Duration::from_secs(15);
 /// A lease short enough for a test to watch run out by the database clock.
 const SHORT: Duration = Duration::from_millis(400);
 
-async fn process(leases: &PgNodeLeaseRepository) -> NodeProcess {
+/// A node an operator approved, as a process that starts now.
+async fn process(db: &Db, leases: &PgNodeLeaseRepository) -> NodeProcess {
     let node_id = NodeId::new();
+    sqlx::query(
+        "INSERT INTO registered_nodes (node_id, role, registry_status) \
+         VALUES ($1, 'hybrid', 'active')",
+    )
+    .bind(node_id.0)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let incarnation = leases.join(&join(node_id, TTL)).await.unwrap();
     NodeProcess {
         node_id,
@@ -277,7 +286,7 @@ async fn two_nodes_racing_for_a_duty_get_exactly_one_holder_per_epoch() {
     let Some(db) = Db::new().await else { return };
     let leases = PgNodeLeaseRepository::new(db.pool.clone());
     let duties = Arc::new(PgClusterDutyRepository::new(db.pool.clone()));
-    let (a, b) = (process(&leases).await, process(&leases).await);
+    let (a, b) = (process(&db, &leases).await, process(&db, &leases).await);
     let duty = ClusterDutyName::custom("race-duty");
     duties.ensure(duty).await.unwrap();
     duties.ensure(duty).await.unwrap(); // a second ensure changes nothing
@@ -318,7 +327,7 @@ async fn a_round_that_outlasts_the_lease_has_one_holder_per_epoch() {
     let Some(db) = Db::new().await else { return };
     let leases = PgNodeLeaseRepository::new(db.pool.clone());
     let duties = PgClusterDutyRepository::new(db.pool.clone());
-    let (a, b) = (process(&leases).await, process(&leases).await);
+    let (a, b) = (process(&db, &leases).await, process(&db, &leases).await);
     let duty = ClusterDutyName::custom("slow-round-duty");
     duties.ensure(duty).await.unwrap();
 
@@ -346,8 +355,8 @@ async fn a_stalled_holders_fenced_write_affects_zero_rows() {
     let nodes = PgNodeClusterRepository::new(db.pool.clone());
     let duty = ClusterDutyName::CLUSTER_HEALTH_SWEEP;
     duties.ensure(duty).await.unwrap();
-    let (a, b) = (process(&leases).await, process(&leases).await);
-    let stale = process(&leases).await.node_id;
+    let (a, b) = (process(&db, &leases).await, process(&db, &leases).await);
+    let stale = process(&db, &leases).await.node_id;
 
     let first = duties.try_acquire(duty, a, SHORT).await.unwrap().unwrap();
     assert_eq!(
@@ -410,7 +419,7 @@ async fn a_released_duty_is_handed_over_at_once() {
     let duties = PgClusterDutyRepository::new(db.pool.clone());
     let duty = ClusterDutyName::GOAL_EXPIRY;
     duties.ensure(duty).await.unwrap();
-    let (a, b) = (process(&leases).await, process(&leases).await);
+    let (a, b) = (process(&db, &leases).await, process(&db, &leases).await);
 
     let held = duties.try_acquire(duty, a, TTL).await.unwrap().unwrap();
     assert!(!duties

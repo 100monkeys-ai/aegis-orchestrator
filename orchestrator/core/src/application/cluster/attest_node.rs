@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
-use crate::application::cluster::decommission::refuse_decommissioned;
+use crate::application::cluster::decommission::refuse_if_out;
 use crate::domain::cluster::{
     ClusterEnrolmentTokenError, ClusterEnrolmentTokenRepository, NodeCapabilityAdvertisement,
     NodeChallenge, NodeChallengeRepository, NodeClusterRepository, NodeId, NodeRegistryRepository,
@@ -106,7 +106,7 @@ impl AttestNodeUseCase {
         check_field_limits(&req)?;
 
         // Before the enrolment token is redeemed, so it is not used up.
-        refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await?;
+        refuse_if_out(self.registry_repo.as_ref(), &req.node_id).await?;
 
         // ITEM-76 (ADR-059 §2.2, §8): a node `ChallengeNode` already admitted
         // re-attests to refresh its `NodeSecurityToken`. The enrolment token

@@ -47,13 +47,15 @@ impl HeartbeatUseCase {
             .await?;
 
         // 2. There is no command queue: a node is told of an operator's drain,
-        // and of its end, for as long as it reports that it has not obeyed.
+        // and of its end, for as long as it reports that it has not obeyed. A
+        // node that is given no work, because it waits for an approval or is
+        // out of routing, is told to start none of its own either.
         let mut pending_commands = Vec::new();
 
         if let Some(peer) = self.cluster_repo.find_peer(&req.node_id).await? {
             let obeys = req.status == NodePeerStatus::Draining;
             match peer.status {
-                NodePeerStatus::Draining if !obeys => {
+                NodePeerStatus::Draining | NodePeerStatus::Unhealthy if !obeys => {
                     pending_commands.push(NodeCommand::Drain(true));
                 }
                 NodePeerStatus::Active if obeys => {

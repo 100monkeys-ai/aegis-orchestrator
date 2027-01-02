@@ -92,8 +92,21 @@ impl Db {
         PgNodeDrainRepository::new(self.pool.clone())
     }
 
-    /// `node` as a process that starts now.
+    /// An operator approved `node` before it starts.
+    async fn approved(&self, node: NodeId) {
+        sqlx::query(
+            "INSERT INTO registered_nodes (node_id, role, registry_status) \
+             VALUES ($1, 'hybrid', 'active') ON CONFLICT (node_id) DO NOTHING",
+        )
+        .bind(node.0)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// `node`, which is approved, as a process that starts now.
     async fn start(&self, node_id: NodeId) -> Arc<NodeMembership> {
+        self.approved(node_id).await;
         NodeMembership::join(
             Arc::new(PgNodeLeaseRepository::new(self.pool.clone())),
             NodeJoin {
@@ -254,6 +267,7 @@ async fn a_separate_worker_hears_of_the_drain_and_of_its_end_at_its_heartbeat() 
         registered_at: Utc::now(),
     };
     let node = worker.node_id;
+    db.approved(node).await;
     peers.upsert_peer(&worker).await.unwrap();
     let heartbeats = HeartbeatUseCase::new(peers.clone());
     let beat = |status| {

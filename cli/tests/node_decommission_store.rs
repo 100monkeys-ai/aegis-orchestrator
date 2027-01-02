@@ -7,7 +7,7 @@
 //! - the node gets no work from that moment, and neither a heartbeat nor a
 //!   renewed lease nor registering again brings it back;
 //! - recommissioning returns it to `Pending` with what the registry knew, and
-//!   it is given work once it registers;
+//!   it is given work once an operator approves it again;
 //! - each act is one row of `admin_audit_log`, naming the operator.
 //!
 //! CI sets `AEGIS_TEST_POSTGRES_URL`; elsewhere the tests say they were
@@ -21,8 +21,9 @@ use aegis_orchestrator_core::domain::cluster::{
     NodeCapabilityAdvertisement, NodeClusterRepository, NodeId, NodePeer, NodePeerStatus,
     NodeRegistryRepository, NodeRole, RegisteredNode, RegistryStatus, ResourceSnapshot,
 };
+use aegis_orchestrator_core::domain::cluster_membership::NodeAdmissionRepository;
 use aegis_orchestrator_core::infrastructure::cluster::{
-    PgNodeClusterRepository, PgNodeRegistryRepository,
+    PgNodeAdmissionRepository, PgNodeClusterRepository, PgNodeRegistryRepository,
 };
 use chrono::Utc;
 use sqlx::migrate::Migrator;
@@ -121,6 +122,11 @@ async fn a_decommissioned_node_gets_no_work_until_it_is_recommissioned_and_regis
         ))
         .await
         .expect("the node is recorded");
+    assert!(!is_routable(&peers, &node_id).await, "nobody approved it");
+    PgNodeAdmissionRepository::new(db.pool.clone())
+        .approve(&node_id, "op-ada")
+        .await
+        .expect("the node is approved");
     assert!(is_routable(&peers, &node_id).await);
 
     let out = registry
@@ -178,7 +184,7 @@ async fn a_decommissioned_node_gets_no_work_until_it_is_recommissioned_and_regis
     assert_eq!(back.config_version.as_deref(), Some("cfg-9"));
     assert!(
         !is_routable(&peers, &node_id).await,
-        "recommissioned, and not registered yet"
+        "recommissioned, and not approved yet"
     );
 
     let acts: Vec<(String, String, String)> = sqlx::query_as(
@@ -192,6 +198,7 @@ async fn a_decommissioned_node_gets_no_work_until_it_is_recommissioned_and_regis
     assert_eq!(
         acts,
         vec![
+            act("cluster.node.approve"),
             act("cluster.node.decommission"),
             act("cluster.node.recommission")
         ]

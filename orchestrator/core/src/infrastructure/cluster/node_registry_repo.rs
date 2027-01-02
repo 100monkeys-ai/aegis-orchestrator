@@ -74,11 +74,6 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             .as_ref()
             .map(serde_json::to_value)
             .transpose()?;
-        let status_str = match node.registry_status {
-            RegistryStatus::Pending => "pending",
-            RegistryStatus::Active => "active",
-            RegistryStatus::Decommissioned => "decommissioned",
-        };
         sqlx::query(
             r#"
             INSERT INTO registered_nodes (
@@ -109,7 +104,7 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
         .bind(format!("{:?}", node.role).to_lowercase())
         .bind(&node.software_version)
         .bind(metadata_json)
-        .bind(status_str)
+        .bind(status_str(node.registry_status))
         .bind(&node.config_version)
         .bind(node.registered_at)
         .bind(node.decommissioned_at)
@@ -145,7 +140,12 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             return Ok(None);
         };
         let before = row_to_registered_node(&row)?;
-        if (before.registry_status == RegistryStatus::Decommissioned) == decommissioned {
+        let already = if decommissioned {
+            before.registry_status == RegistryStatus::Decommissioned
+        } else {
+            !before.is_out()
+        };
+        if already {
             return Ok(Some(before));
         }
         let mut after = before.clone();
@@ -170,15 +170,11 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
             "#,
         )
         .bind(node_id.0)
-        .bind(if decommissioned {
-            "decommissioned"
-        } else {
-            "pending"
-        })
+        .bind(status_str(after.registry_status))
         .bind(after.decommissioned_at)
         .execute(&mut *tx)
         .await?;
-        // Either way the node is given work again only by registering.
+        // Either way the node is given work again only once it is approved.
         sqlx::query("UPDATE cluster_nodes SET status = 'unhealthy' WHERE node_id = $1")
             .bind(node_id.0)
             .execute(&mut *tx)
@@ -308,9 +304,33 @@ impl NodeRegistryRepository for PgNodeRegistryRepository {
     }
 }
 
-fn row_to_registered_node(r: &sqlx::postgres::PgRow) -> anyhow::Result<RegisteredNode> {
+/// A status as `registered_nodes` stores it.
+pub(super) fn status_str(status: RegistryStatus) -> &'static str {
+    match status {
+        RegistryStatus::Pending => "pending",
+        RegistryStatus::Active => "active",
+        RegistryStatus::Rejected => "rejected",
+        RegistryStatus::Decommissioned => "decommissioned",
+    }
+}
+
+/// A status that is none of these is an error, never an approval.
+pub(super) fn parse_status(stored: &str) -> anyhow::Result<RegistryStatus> {
+    match stored {
+        "pending" => Ok(RegistryStatus::Pending),
+        "active" => Ok(RegistryStatus::Active),
+        "rejected" => Ok(RegistryStatus::Rejected),
+        "decommissioned" => Ok(RegistryStatus::Decommissioned),
+        other => Err(anyhow::anyhow!(
+            "unknown RegistryStatus serialization in database: {other:?} \
+             (expected one of: pending, active, rejected, decommissioned)"
+        )),
+    }
+}
+
+pub(super) fn row_to_registered_node(r: &sqlx::postgres::PgRow) -> anyhow::Result<RegisteredNode> {
     let role_str: String = r.get("role");
-    let status_str: String = r.get("registry_status");
+    let stored_status: String = r.get("registry_status");
     let hostname: String = r.get("hostname");
     let software_version: String = r.get("software_version");
     let metadata_json: serde_json::Value = r.get("metadata");
@@ -330,17 +350,7 @@ fn row_to_registered_node(r: &sqlx::postgres::PgRow) -> anyhow::Result<Registere
         })
         .unwrap_or_default();
 
-    let registry_status = match status_str.as_str() {
-        "pending" => RegistryStatus::Pending,
-        "active" => RegistryStatus::Active,
-        "decommissioned" => RegistryStatus::Decommissioned,
-        other => {
-            return Err(anyhow::anyhow!(
-                "unknown RegistryStatus serialization in database: {other:?} \
-                 (expected one of: pending, active, decommissioned)"
-            ));
-        }
-    };
+    let registry_status = parse_status(&stored_status)?;
 
     Ok(RegisteredNode {
         node_id: NodeId(r.get("node_id")),

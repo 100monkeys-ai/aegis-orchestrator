@@ -527,9 +527,23 @@ fn the_adoption_statements_pass_pg_strict() {
     }
 }
 
+/// The id of a node an operator approved.
+async fn approved_node(pool: &PgPool) -> NodeId {
+    let node_id = NodeId::new();
+    sqlx::query(
+        "INSERT INTO registered_nodes (node_id, role, registry_status) \
+         VALUES ($1, 'hybrid', 'active')",
+    )
+    .bind(node_id.0)
+    .execute(pool)
+    .await
+    .unwrap();
+    node_id
+}
+
 async fn joined(pool: &PgPool) -> NodeProcess {
     let leases = PgNodeLeaseRepository::new(pool.clone());
-    let node_id = NodeId::new();
+    let node_id = approved_node(pool).await;
     let incarnation = leases
         .join(&NodeJoin {
             node_id,
@@ -777,7 +791,7 @@ fn the_placement_statements_and_migration_060_pass_pg_strict() {
 /// A node joined with `capacity`, owning `unfinished` unfinished executions.
 async fn node_with(pool: &PgPool, capacity: Option<u32>, unfinished: usize) -> NodeProcess {
     let leases = PgNodeLeaseRepository::new(pool.clone());
-    let node_id = NodeId::new();
+    let node_id = approved_node(pool).await;
     let incarnation = leases
         .join(&NodeJoin {
             node_id,

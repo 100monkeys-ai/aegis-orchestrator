@@ -20,6 +20,9 @@ use aegis_orchestrator_core::domain::cluster::{
     ConfigScope, ConfigType, NodeConfigAssignment, NodeHardware, NodeId, NodeRegistryRepository,
     NodeRole, RegisteredNode, RegistryStatus, RuntimeRegistryAssignment,
 };
+use aegis_orchestrator_core::domain::cluster_membership::{
+    AdmissionAct, NodeAdmissionRepository, WaitingNode,
+};
 use aegis_orchestrator_core::domain::iam::AegisRole;
 use aegis_orchestrator_core::domain::node_config_versions::{
     ConfigVersion, NodeConfigSnapshot, NodeConfigStanding, NodeConfigVersions,
@@ -134,9 +137,54 @@ struct Registry {
     nodes: Vec<RegisteredNode>,
     reads: Mutex<usize>,
     decommissioned: Mutex<Vec<(NodeId, String)>>,
+    /// Each approval and rejection that was asked for, and by whom.
+    decided: Mutex<Vec<(&'static str, NodeId, String)>>,
 }
 
+/// The worker waits for an approval; [`REJECTED`] was rejected.
+#[async_trait::async_trait]
+impl NodeAdmissionRepository for Registry {
+    async fn waiting(&self) -> anyhow::Result<Vec<WaitingNode>> {
+        Ok(vec![WaitingNode {
+            node: RegisteredNode {
+                registry_status: RegistryStatus::Pending,
+                ..node(WORKER, "worker-7", NodeRole::Worker)
+            },
+            display_name: Some("Worker seven".to_string()),
+            grpc_address: Some("10.0.0.7:50056".to_string()),
+            last_heartbeat_at: None,
+        }])
+    }
+    async fn approve(&self, node_id: &NodeId, operator: &str) -> anyhow::Result<AdmissionAct> {
+        self.decide("approve", node_id, operator)
+    }
+    async fn reject(&self, node_id: &NodeId, operator: &str) -> anyhow::Result<AdmissionAct> {
+        self.decide("reject", node_id, operator)
+    }
+    async fn is_admitted(&self, _: &NodeId) -> anyhow::Result<bool> {
+        unreachable!("not asked by these routes")
+    }
+}
+
+const REJECTED: &str = "5c1f0b9e-7a3d-4e2c-9b8a-6d5e4f3a2b1c";
+
 impl Registry {
+    fn decide(
+        &self,
+        act: &'static str,
+        node_id: &NodeId,
+        operator: &str,
+    ) -> anyhow::Result<AdmissionAct> {
+        self.decided
+            .lock()
+            .push((act, *node_id, operator.to_string()));
+        Ok(match node_id.to_string().as_str() {
+            WORKER => AdmissionAct::Changed,
+            REJECTED => AdmissionAct::NotWaiting(RegistryStatus::Rejected),
+            _ => AdmissionAct::UnknownNode,
+        })
+    }
+
     fn of_two() -> Arc<Self> {
         Arc::new(Self {
             nodes: vec![
@@ -145,6 +193,7 @@ impl Registry {
             ],
             reads: Mutex::new(0),
             decommissioned: Mutex::new(Vec::new()),
+            decided: Mutex::new(Vec::new()),
         })
     }
 }
@@ -223,6 +272,9 @@ async fn served_with_versions(
 ) -> String {
     serve(
         admin_nodes_router(AdminNodesState {
+            admission: registry
+                .clone()
+                .map(|registry| registry as Arc<dyn NodeAdmissionRepository>),
             registry: registry.map(|registry| registry as Arc<dyn NodeRegistryRepository>),
             runs: runs.map(|runs| runs as Arc<dyn NodeRuns>),
             versions: versions.map(|versions| Arc::new(versions) as Arc<dyn NodeConfigVersions>),
@@ -480,6 +532,84 @@ async fn an_operator_who_may_write_decommissions_a_node() {
     let bad = format!("{NODES}/worker-7");
     let (status, body) = send(&base, &Method::DELETE, &bad, &None, Some("admin")).await;
     assert_eq!(status, 400, "{body}");
+}
+
+/// DEC-61 clause 6: every operator role sees the nodes that wait, and only
+/// one that may write approves or rejects one.
+#[tokio::test]
+async fn an_operator_who_may_write_approves_or_rejects_a_waiting_node() {
+    let registry = Registry::of_two();
+    let base = served(Some(registry.clone())).await;
+    let pending = format!("{NODES}/pending");
+    for (role, token) in [
+        ("admin", "jt-1"),
+        ("operator", "jt-1"),
+        ("readonly", "[REDACTED]"),
+    ] {
+        let (status, headers, body) =
+            send_with_headers(&base, &Method::GET, &pending, &None, Some(role)).await;
+        assert_eq!(status, 200, "{role}: {body}");
+        assert_eq!(headers["cache-control"], "no-store", "{role}");
+        let mut node = answered(WORKER, "worker-7", "worker", token);
+        node["registry_status"] = json!("pending");
+        node["display_name"] = json!("Worker seven");
+        node["grpc_address"] = json!("10.0.0.7:50056");
+        node["last_heartbeat_at"] = Value::Null;
+        assert_eq!(body, json!([node]), "{role}");
+    }
+    for caller in ["consumer", "tenant", "service"] {
+        let (status, body) = send(&base, &Method::GET, &pending, &None, Some(caller)).await;
+        assert_eq!(status, 403, "{caller}: {body}");
+    }
+
+    let acts = [
+        (Method::POST, "approve", "active"),
+        (Method::DELETE, "reject", "rejected"),
+    ];
+    for (method, act, _) in &acts {
+        let path = format!("{NODES}/{WORKER}/{act}");
+        for caller in ["readonly", "consumer", "tenant", "service"] {
+            let (status, body) = send(&base, method, &path, &None, Some(caller)).await;
+            assert_eq!(status, 403, "{act} as {caller}: {body}");
+        }
+        let (status, _) = send(&base, method, &path, &None, None).await;
+        assert_eq!(status, 401, "{act}");
+    }
+    assert!(
+        registry.decided.lock().is_empty(),
+        "a refused caller decided"
+    );
+
+    for (method, act, becomes) in &acts {
+        let path = format!("{NODES}/{WORKER}/{act}");
+        let (status, body) = send(&base, method, &path, &None, Some("operator")).await;
+        assert_eq!(status, 200, "{act}: {body}");
+        assert_eq!(
+            body,
+            json!({ "node_id": WORKER, "registry_status": becomes }),
+            "{act}"
+        );
+        let path = format!("{NODES}/{REJECTED}/{act}");
+        let (status, body) = send(&base, method, &path, &None, Some("admin")).await;
+        assert_eq!(status, 409, "{act}: {body}");
+        assert_eq!(body["error"], "not_waiting", "{act}: {body}");
+        assert_eq!(body["registry_status"], "rejected", "{act}: {body}");
+        let path = format!("{NODES}/{EDGE}/{act}");
+        let (status, body) = send(&base, method, &path, &None, Some("admin")).await;
+        assert_eq!(status, 404, "{act}: {body}");
+        let path = format!("{NODES}/worker-7/{act}");
+        let (status, body) = send(&base, method, &path, &None, Some("admin")).await;
+        assert_eq!(status, 400, "{act}: {body}");
+    }
+    let worker = NodeId::from_string(WORKER).unwrap();
+    let by = operator(AegisRole::Operator).sub;
+    let decided = registry.decided.lock().clone();
+    assert_eq!(decided[0], ("approve", worker, by.clone()));
+    assert_eq!(decided[3], ("reject", worker, by));
+
+    let base = served(None).await;
+    let (status, _) = send(&base, &Method::GET, &pending, &None, Some("admin")).await;
+    assert_eq!(status, 503);
 }
 
 #[tokio::test]

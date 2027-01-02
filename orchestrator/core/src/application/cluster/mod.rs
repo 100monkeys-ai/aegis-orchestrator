@@ -24,7 +24,7 @@ pub mod sync_config;
 pub use attest_node::*;
 pub use cancel::{CancelForwarder, LeftBelow, OwnedExecutionCanceller, OwnerCouldNotEnd};
 pub use challenge_node::*;
-pub use decommission::DECOMMISSIONED_REFUSAL;
+pub use decommission::{is_registry_refusal, registry_refusal};
 pub use duty_runner::{ClusterDutyRunner, DutyLeasing, DutyRunnerHandle, DutySchedule};
 pub use execution_adoption::ExecutionAdoption;
 pub use forward_execution::*;

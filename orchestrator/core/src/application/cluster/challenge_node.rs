@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
-use crate::application::cluster::decommission::refuse_decommissioned;
+use crate::application::cluster::decommission::refuse_if_out;
 use crate::application::cluster::node_token::{NodeTokenIssuer, NODE_TOKEN_TTL};
 use crate::application::cluster::refusal::refused;
 use crate::application::edge::enroll_edge::{EnrollEdgeError, EnrollEdgeService};
@@ -115,7 +115,7 @@ impl ChallengeNodeUseCase {
             .map_err(|e| refused(format!("Signature verification failed: {e}")))?;
 
         // Again here: the node may have been decommissioned since it attested.
-        refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await?;
+        refuse_if_out(self.registry_repo.as_ref(), &req.node_id).await?;
 
         // 3. ADR-117: for edge daemons, validate the enrollment JWT and
         //    persist the EdgeDaemon row before minting the NodeSecurityToken

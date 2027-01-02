@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 
-use crate::application::cluster::decommission::refuse_decommissioned;
+use crate::application::cluster::decommission::refuse_if_out;
 use crate::application::cluster::refusal::refused;
 use crate::domain::cluster::{
     ClusterId, ConfigScope, ConfigType, NodeCapabilityAdvertisement, NodeClusterRepository,
@@ -49,7 +49,7 @@ impl RegisterNodeUseCase {
         // A node token issued before the node was decommissioned is still
         // valid, and does not bring the node back. A registry that cannot be
         // read refuses the node too, and either way it is given no work.
-        if let Err(e) = refuse_decommissioned(self.registry_repo.as_ref(), &req.node_id).await {
+        if let Err(e) = refuse_if_out(self.registry_repo.as_ref(), &req.node_id).await {
             self.stop_routing_to(&req.node_id).await;
             return Err(e);
         }
@@ -79,7 +79,9 @@ impl RegisterNodeUseCase {
         };
 
         // 3. Create registered node record (ADR-061), before the peer: a node
-        //    the registry cannot record is refused, and is given no work.
+        //    the registry cannot record is refused, and is given no work. One
+        //    it did not know waits for an operator's approval, and the store
+        //    keeps its peer out of routing until then.
         let registered_node = RegisteredNode::from_peer(
             &peer,
             String::new(), // hostname populated by node on first heartbeat

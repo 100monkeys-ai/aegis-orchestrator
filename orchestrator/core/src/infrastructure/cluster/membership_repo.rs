@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! # Membership leases and duty leases in PostgreSQL (ADR-152 D1, D2)
 //!
-//! Every statement here is one statement, so none needs a session: all of
-//! them run through PgBouncer in transaction pooling mode. Every `UPDATE`
+//! No statement here needs a session: each stands alone or, for a join, in
+//! one transaction, so all of them run through PgBouncer in transaction
+//! pooling mode. Every `UPDATE`
 //! carries a `WHERE` clause, so `pg_strict` accepts them. All lease
 //! arithmetic is the database's (`now()`); no node clock is compared with
 //! another. The statements are public so the regression tests can check
@@ -20,10 +21,12 @@ use crate::domain::cluster_membership::{
     ClusterDutyName, ClusterDutyRepository, DutyEpoch, LeaseRenewal, LeaseSuperseded,
     NodeIncarnation, NodeJoin, NodeLease, NodeLeaseRepository, NodeProcess,
 };
+use crate::infrastructure::cluster::node_admission_repo::admit;
 
 /// Insert this node's row, or increment the incarnation of the row it has;
-/// either way grant the first lease. A process starting is active, and
-/// draining while an operator's drain of its node stands.
+/// either way grant the first lease. A process starting is active, draining
+/// while an operator's drain of its node stands, and out of routing while the
+/// registry does not hold it as active.
 pub const JOIN_SQL: &str = r#"
 INSERT INTO cluster_nodes (
     node_id, role, public_key, grpc_address, status, vrack_address,
@@ -31,7 +34,11 @@ INSERT INTO cluster_nodes (
     max_executions, display_name
 ) VALUES (
     $1, $2, $3, $4,
-    CASE WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
+    CASE WHEN NOT EXISTS (
+             SELECT 1 FROM registered_nodes r
+             WHERE r.node_id = $1 AND r.registry_status = 'active'
+         ) THEN 'unhealthy'
+         WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
          THEN 'draining' ELSE 'active' END,
     $5,
     1, now() + make_interval(secs => $6), now(), now(),
@@ -53,21 +60,30 @@ RETURNING incarnation
 "#;
 
 /// Extend this process's lease. A renewal is proof the node reaches the
-/// database, so a node the health sweep marked unhealthy is active again;
-/// a node is draining exactly while an operator's drain of it stands.
+/// database, so a node the health sweep marked unhealthy is active again, but
+/// for one the registry does not hold as active; a node is draining exactly
+/// while an operator's drain of it stands.
 pub const RENEW_SQL: &str = r#"
 UPDATE cluster_nodes SET
     lease_expires_at  = now() + make_interval(secs => $3),
     last_renewed_at   = now(),
     last_heartbeat_at = now(),
     status            = CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM registered_nodes r
+            WHERE r.node_id = $1 AND r.registry_status = 'active'
+        ) THEN 'unhealthy'
         WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) THEN 'draining'
         WHEN status IN ('unhealthy', 'draining') THEN 'active'
         ELSE status
     END
 WHERE node_id = $1 AND incarnation = $2
 RETURNING last_renewed_at,
-          EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) AS drain_ordered
+          EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) AS drain_ordered,
+          EXISTS (
+              SELECT 1 FROM registered_nodes r
+              WHERE r.node_id = $1 AND r.registry_status = 'active'
+          ) AS admitted
 "#;
 
 /// Every node's lease, judged by the database clock. Edge daemons live in
@@ -88,7 +104,8 @@ INSERT INTO cluster_duties (duty) VALUES ($1) ON CONFLICT (duty) DO NOTHING
 /// when its lease has run out, or when it is held by an older incarnation of
 /// this same node (a process that has already been replaced). The epoch
 /// moves on every change of holder and never on a renewal; `SET`
-/// expressions read the row as it was.
+/// expressions read the row as it was. A node the registry does not hold as
+/// active takes and renews none.
 pub const ACQUIRE_DUTY_SQL: &str = r#"
 UPDATE cluster_duties SET
     epoch = CASE
@@ -104,6 +121,10 @@ WHERE duty = $1
      OR lease_expires_at IS NULL
      OR lease_expires_at < now()
      OR (holder_node_id = $2 AND holder_incarnation <= $3)
+  )
+  AND EXISTS (
+      SELECT 1 FROM registered_nodes r
+      WHERE r.node_id = $2 AND r.registry_status = 'active'
   )
 RETURNING epoch
 "#;
@@ -151,6 +172,8 @@ impl PgNodeLeaseRepository {
 #[async_trait]
 impl NodeLeaseRepository for PgNodeLeaseRepository {
     async fn join(&self, join: &NodeJoin) -> anyhow::Result<NodeIncarnation> {
+        let mut tx = self.pool.begin().await?;
+        admit(&mut tx, join.node_id, &join.role).await?;
         let incarnation: i64 = sqlx::query_scalar(JOIN_SQL)
             .bind(join.node_id.0)
             .bind(&join.role)
@@ -160,8 +183,9 @@ impl NodeLeaseRepository for PgNodeLeaseRepository {
             .bind(seconds(join.lease_ttl))
             .bind(join.max_executions.map(|n| n as i32))
             .bind(&join.display_name)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(NodeIncarnation(incarnation))
     }
 
@@ -185,6 +209,7 @@ impl NodeLeaseRepository for PgNodeLeaseRepository {
         Ok(Ok(LeaseRenewal {
             renewed_at: row.try_get("last_renewed_at")?,
             drain_ordered: row.try_get("drain_ordered")?,
+            admitted: row.try_get("admitted")?,
         }))
     }
 
@@ -265,8 +290,8 @@ SELECT count(*) FROM executions
 WHERE owner_node_id = $1 AND status IN ('pending', 'running')
 "#;
 
-/// The live, active peers with headroom, most first (ADR-152 D5.3): a lease
-/// valid by the database clock, an advertised capacity, and fewer
+/// The live, active, approved peers with headroom, most first (ADR-152 D5.3):
+/// a lease valid by the database clock, an advertised capacity, and fewer
 /// unfinished owned executions than that capacity.
 pub const PLACEMENT_CANDIDATES_SQL: &str = r#"
 SELECT n.node_id, n.grpc_address,
@@ -276,6 +301,10 @@ LEFT JOIN executions e
   ON e.owner_node_id = n.node_id AND e.status IN ('pending', 'running')
 WHERE n.node_id <> $1
   AND n.status = 'active'
+  AND EXISTS (
+      SELECT 1 FROM registered_nodes r
+      WHERE r.node_id = n.node_id AND r.registry_status = 'active'
+  )
   AND n.lease_expires_at > now()
   AND n.max_executions IS NOT NULL
 GROUP BY n.node_id, n.grpc_address, n.max_executions
