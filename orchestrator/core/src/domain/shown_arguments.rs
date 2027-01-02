@@ -60,7 +60,11 @@ const BUILT_IN: &[(&str, &str, Mark)] = &[
     ("aegis.task.execute", "repositories[].url", Mark::Address),
     ("aegis.agent.generate", "repositories[].url", Mark::Address),
     ("aegis.execute.intent", "repositories[].url", Mark::Address),
-    ("aegis.workflow.generate", "repositories[].url", Mark::Address),
+    (
+        "aegis.workflow.generate",
+        "repositories[].url",
+        Mark::Address,
+    ),
     ("aegis.workflow.run", "repositories[].url", Mark::Address),
 ];
 
@@ -302,7 +306,10 @@ mod tests {
         assert!(marks.is_empty());
         let written = json!({"path": "a.txt", "content": "https://name:word@host.example/x"});
         assert_eq!(marks.shown(&written), written);
-        assert_eq!(ArgumentMarks::built_in("cmd.run").shown(&json!("a line")), json!("a line"));
+        assert_eq!(
+            ArgumentMarks::built_in("cmd.run").shown(&json!("a line")),
+            json!("a line")
+        );
     }
 
     /// U40b: a listed schema marks a secret by `writeOnly: true` or `format:
@@ -374,7 +381,10 @@ mod tests {
         let read: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(read, json!({"url": 22, "depth": 2, "deep": 9}));
         assert!(!line.contains("host.example"), "{line}");
-        assert_eq!(argument_sizes(&json!("four")), json!({"arguments": 4}).to_string());
+        assert_eq!(
+            argument_sizes(&json!("four")),
+            json!({"arguments": 4}).to_string()
+        );
         let many: Map<String, Value> = (0..(MAX_LOGGED_NAMES + 3))
             .map(|n| (format!("a{n:03}"), json!(n)))
             .collect();

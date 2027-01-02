@@ -367,7 +367,11 @@ async fn an_operators_session_in_a_team_is_not_read() {
         .await;
     let answer = call(&h, &token).await;
     assert!(!refused_by_the_team(&answer), "{answer:?}");
-    assert!(standing.status_asked().is_empty(), "{:?}", standing.status_asked());
+    assert!(
+        standing.status_asked().is_empty(),
+        "{:?}",
+        standing.status_asked()
+    );
     assert!(standing.asked().is_empty(), "{:?}", standing.asked());
 }
 

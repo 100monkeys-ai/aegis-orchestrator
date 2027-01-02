@@ -790,9 +790,8 @@ pub trait ExecutionRepository: Send + Sync {
                     crate::domain::execution::ExecutionStatus::Pending
                         | crate::domain::execution::ExecutionStatus::Running
                 ) && agent_id.is_none_or(|id| id == execution.agent_id)
-                    && person.is_none_or(|sub| {
-                        execution.initiating_user_sub.as_deref() == Some(sub)
-                    })
+                    && person
+                        .is_none_or(|sub| execution.initiating_user_sub.as_deref() == Some(sub))
             }));
             if read < PAGE || active.len() >= offset.saturating_add(limit) {
                 break;

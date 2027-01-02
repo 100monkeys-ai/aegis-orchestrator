@@ -1643,7 +1643,8 @@ impl ToolInvocationService {
                 Err(error) => {
                     tracing::error!(%error, execution = %exec_id, "a run to remove could not be read");
                     return not_removed(
-                        "Failed to remove workflow execution: the run could not be read".to_string(),
+                        "Failed to remove workflow execution: the run could not be read"
+                            .to_string(),
                     );
                 }
             },

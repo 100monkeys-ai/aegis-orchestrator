@@ -3991,7 +3991,10 @@ const ADDRESS_SHOWN: &str = "https://git.example.invalid/o/r.git";
 
 /// The model clones a repository by [`ADDRESS_WRITTEN`].
 fn clone_by_address() -> Turn {
-    call_tool("aegis.git.clone", json!({"repo_url": ADDRESS_WRITTEN, "label": "r"}))
+    call_tool(
+        "aegis.git.clone",
+        json!({"repo_url": ADDRESS_WRITTEN, "label": "r"}),
+    )
 }
 
 impl World {
@@ -4077,7 +4080,9 @@ async fn a_commands_stdin_is_not_kept_on_the_stored_step_and_the_command_reads_i
         .and_then(|result| serde_json::from_str::<Value>(result).ok())
         .and_then(|result| result["stdout"].as_str().map(|out| out.trim().to_string()));
     if counted.as_deref() != Some("16") {
-        complaints.push(format!("the command counted {counted:?} bytes of input, not 16"));
+        complaints.push(format!(
+            "the command counted {counted:?} bytes of input, not 16"
+        ));
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
 }

@@ -2093,12 +2093,15 @@ mod tests {
         assert_eq!(ended.load(Ordering::SeqCst), 1);
     }
 
-    /// Records each release of a run's execution token: the tenant, the
-    /// person, the run, whether the run's own choice of connection came with
-    /// it, and whether the person was still a member then.
+    /// One release: the tenant, the person, the run, whether the run's own
+    /// choice of connection came with it, and whether the person was still a
+    /// member then.
+    type Release = (String, String, uuid::Uuid, bool, bool);
+
+    /// Records each release of a run's execution token.
     struct TokensGivenBack {
         members: Arc<MemMembershipRepo>,
-        released: Mutex<Vec<(String, String, uuid::Uuid, bool, bool)>>,
+        released: Mutex<Vec<Release>>,
     }
 
     #[async_trait]
@@ -2125,10 +2128,13 @@ mod tests {
             contexts: &crate::domain::execution::ExecutionContexts,
         ) {
             let person = person.unwrap_or_default().to_string();
-            let still_a_member =
-                self.members.items.lock().unwrap().iter().any(|m| {
-                    m.user_id == person && m.status == MembershipStatus::Active
-                });
+            let still_a_member = self
+                .members
+                .items
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.user_id == person && m.status == MembershipStatus::Active);
             let chosen = format!("{:?}", contexts.server("notes")).contains("4f6b1c1e");
             self.released.lock().unwrap().push((
                 tenant_id.as_str().to_string(),
@@ -2191,11 +2197,41 @@ spec:
         let elsewhere = TenantId::for_consumer_user("user-2").unwrap();
         let mut expected = Vec::new();
         for (tenant, person, status, names_a_tree, given_back) in [
-            (&team.tenant_id, "user-2", ExecutionStatus::Running, true, true),
-            (&team.tenant_id, "user-2", ExecutionStatus::Pending, true, true),
-            (&team.tenant_id, "user-2", ExecutionStatus::Completed, true, false),
-            (&team.tenant_id, "user-2", ExecutionStatus::Running, false, false),
-            (&team.tenant_id, "user-1", ExecutionStatus::Running, true, false),
+            (
+                &team.tenant_id,
+                "user-2",
+                ExecutionStatus::Running,
+                true,
+                true,
+            ),
+            (
+                &team.tenant_id,
+                "user-2",
+                ExecutionStatus::Pending,
+                true,
+                true,
+            ),
+            (
+                &team.tenant_id,
+                "user-2",
+                ExecutionStatus::Completed,
+                true,
+                false,
+            ),
+            (
+                &team.tenant_id,
+                "user-2",
+                ExecutionStatus::Running,
+                false,
+                false,
+            ),
+            (
+                &team.tenant_id,
+                "user-1",
+                ExecutionStatus::Running,
+                true,
+                false,
+            ),
             (&elsewhere, "user-2", ExecutionStatus::Running, true, false),
         ] {
             let mut input = serde_json::json!({

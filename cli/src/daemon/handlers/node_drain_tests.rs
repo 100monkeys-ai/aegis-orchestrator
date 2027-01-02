@@ -101,7 +101,10 @@ async fn an_operator_who_may_write_orders_a_drain_and_ends_it() {
     }
     assert!(drains.by.lock().is_empty(), "a refused caller did it");
 
-    for (who, role) in [("admin", AegisRole::Admin), ("operator", AegisRole::Operator)] {
+    for (who, role) in [
+        ("admin", AegisRole::Admin),
+        ("operator", AegisRole::Operator),
+    ] {
         let sub = operator(role).sub;
         let (status, body) = send(&base, &Method::POST, &path(NODE), &None, Some(who)).await;
         assert_eq!(status, 200, "{who}: {body}");

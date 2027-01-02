@@ -613,9 +613,7 @@ impl ApprovalContract {
         } else {
             arguments.get(name)
         };
-        value
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        value.and_then(Value::as_str).map(str::to_string)
     }
 
     /// The version a held call acts on (AEGIS ADR-151 P2): the declared

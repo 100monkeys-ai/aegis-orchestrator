@@ -3719,11 +3719,18 @@ async fn a_tool_sent_to_a_named_host_waits_for_its_person() {
             json!({ "edge_node_id": node.to_string() })
         };
         let id = pending_id(h.call_as(h.execution, "cmd.run", run_on(target)).await);
-        assert!(w.inner.lock().is_empty(), "the host was sent an unasked call");
+        assert!(
+            w.inner.lock().is_empty(),
+            "the host was sent an unasked call"
+        );
 
         let card = h.rows().await.remove(0);
         assert!(card.summary.contains(&node.to_string()), "{}", card.summary);
-        assert!(card.summary.contains("\"host\":\"edge\""), "{}", card.summary);
+        assert!(
+            card.summary.contains("\"host\":\"edge\""),
+            "{}",
+            card.summary
+        );
         assert!(card.summary.contains("uptime"), "{}", card.summary);
         assert_eq!(
             card.arguments["target"],
@@ -3847,7 +3854,10 @@ async fn a_standing_refusal_ends_a_call_to_a_host_and_a_standing_allow_still_ask
         (vec![(FLEET, "", Effect::Deny)], "auto_denied"),
         (vec![("cmd.run", "here", Effect::Deny)], "auto_denied"),
         (
-            vec![("cmd.run", "here", Effect::Allow), (FLEET, "", Effect::Deny)],
+            vec![
+                ("cmd.run", "here", Effect::Allow),
+                (FLEET, "", Effect::Deny),
+            ],
             "auto_denied",
         ),
         (
@@ -3892,7 +3902,10 @@ async fn a_standing_refusal_ends_a_call_to_a_host_and_a_standing_allow_still_ask
             panic!("{choices:?}: {answered:?}");
         };
         assert_eq!(said["status"], answer, "{choices:?}");
-        assert!(w.inner.lock().is_empty(), "{choices:?}: the host was reached");
+        assert!(
+            w.inner.lock().is_empty(),
+            "{choices:?}: the host was reached"
+        );
     }
 }
 

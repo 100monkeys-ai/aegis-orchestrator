@@ -680,15 +680,13 @@ impl ToolInvocationService {
                 "removed": true,
                 "execution_id": exec_id_str
             }))),
-            Err(error) => {
-                match error.downcast_ref::<crate::domain::execution::ExecutionError>() {
-                    Some(refusal) => not_removed(&refusal.to_string()),
-                    None => {
-                        tracing::error!(%error, execution = %exec_id, "a run could not be removed");
-                        not_removed("the run could not be deleted")
-                    }
+            Err(error) => match error.downcast_ref::<crate::domain::execution::ExecutionError>() {
+                Some(refusal) => not_removed(&refusal.to_string()),
+                None => {
+                    tracing::error!(%error, execution = %exec_id, "a run could not be removed");
+                    not_removed("the run could not be deleted")
                 }
-            }
+            },
         }
     }
 }

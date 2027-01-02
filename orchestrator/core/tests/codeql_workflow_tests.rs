@@ -16,10 +16,9 @@ const CODEQL: &str = concat!(
 /// file fails here, so the scan cannot end unnoticed.
 #[test]
 fn codeql_stays_on_github_in_a_workflow_that_needs_no_other() {
-    let workflow: Value = serde_yaml::from_str(
-        &std::fs::read_to_string(CODEQL).expect("codeql.yml is readable"),
-    )
-    .expect("codeql.yml is YAML");
+    let workflow: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(CODEQL).expect("codeql.yml is readable"))
+            .expect("codeql.yml is YAML");
     let keys = |v: &Value| -> Vec<String> {
         let mut keys: Vec<String> = v
             .as_mapping()

@@ -200,7 +200,11 @@ impl WorkerLifecycle {
 
                     let cpu = self.host_cpu.used_percent().unwrap_or(f64::NAN);
                     let draining = *self.drain_orders.borrow();
-                    match self.client.heartbeat(cpu, (self.runs_here)(), draining).await {
+                    match self
+                        .client
+                        .heartbeat(cpu, (self.runs_here)(), draining)
+                        .await
+                    {
                         Ok(commands) => {
                             for cmd in commands {
                                 self.process_command(cmd).await;

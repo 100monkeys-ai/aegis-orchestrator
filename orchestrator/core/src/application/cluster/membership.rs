@@ -468,7 +468,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let orders = me.drain_orders();
-        assert_eq!(me.state(), MemberState::Draining, "before its first renewal");
+        assert_eq!(
+            me.state(),
+            MemberState::Draining,
+            "before its first renewal"
+        );
         assert!(*orders.borrow());
 
         leases.unreachable.store(true, Ordering::SeqCst);

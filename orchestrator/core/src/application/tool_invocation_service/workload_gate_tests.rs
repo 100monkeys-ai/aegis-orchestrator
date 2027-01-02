@@ -520,7 +520,7 @@ async fn a_workloads_call_in_a_suspended_colony_is_refused_402() {
     use crate::application::request_context_cache::TeamSessionRefusal;
     for (status, refused) in [(Some(TeamSessionRefusal::Suspended), true), (None, false)] {
         let mut h = harness().await;
-        h.tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        h.tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let (h, w) = on_workload(h, &[PLAN]).await;
         h.service.set_team_session_access(Arc::new(Colony(status)));
         let token = h.workload_session(&w).await;

@@ -52,7 +52,9 @@ impl TestDb {
             .execute(&server)
             .await
             .expect("create the test database");
-        let (address, _) = server_url.rsplit_once('/').expect("the URL names a database");
+        let (address, _) = server_url
+            .rsplit_once('/')
+            .expect("the URL names a database");
         let url = format!("{address}/{name}");
         let pool = PgPoolOptions::new()
             .max_connections(2)

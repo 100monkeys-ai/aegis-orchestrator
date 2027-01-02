@@ -1443,7 +1443,10 @@ fn refused_before_any_mint(started: &Started) -> String {
     let Err(refusal) = &started.answer else {
         panic!("the run was started");
     };
-    assert!(started.temporal.is_empty(), "a refused run reached Temporal");
+    assert!(
+        started.temporal.is_empty(),
+        "a refused run reached Temporal"
+    );
     assert!(
         calls_of(&started.calls)
             .iter()
@@ -1505,7 +1508,10 @@ async fn a_run_naming_a_workspace_and_no_tree_is_minted_for_it_and_its_manifests
         !started.temporal[0].contains_key("carbon_forge"),
         "Temporal was handed the platform's `carbon_forge`"
     );
-    assert!(started.binding.holds_child(run), "X3: the secret was not kept");
+    assert!(
+        started.binding.holds_child(run),
+        "X3: the secret was not kept"
+    );
     complete(&started, run).await;
     assert!(
         !started.binding.holds_child(run),

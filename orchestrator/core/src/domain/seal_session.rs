@@ -1714,7 +1714,7 @@ mod tests {
     fn a_session_in_a_team_with_no_switch_has_the_colonys_status_read_at_each_call() {
         use crate::domain::iam::{AegisRole, IdentityKind, ZaruTier};
         use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
-        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        const TEAM: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
         let team = TenantId::new(TEAM).unwrap();
         let session = |tenant: &TenantId, kind: Option<IdentityKind>| {
             SealSession::new(

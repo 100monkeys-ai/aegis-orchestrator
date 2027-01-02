@@ -4322,13 +4322,9 @@ impl NodeConfigManifest {
             }
         }
 
-        for path in Self::discovery_search_paths() {
-            if path.exists() {
-                return Some(path);
-            }
-        }
-
-        None
+        Self::discovery_search_paths()
+            .into_iter()
+            .find(|path| path.exists())
     }
 
     /// Load configuration with discovery, fallback to default

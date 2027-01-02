@@ -1166,7 +1166,7 @@ impl CfObject {
                         "does not take {field}: only name and max_instances"
                     ));
                 }
-                if !body["max_instances"].as_u64().is_some_and(|n| n >= 1) {
+                if body["max_instances"].as_u64().is_none_or(|n| n < 1) {
                     return Err(
                         "needs max_instances, a whole number of instances of at least 1".into(),
                     );

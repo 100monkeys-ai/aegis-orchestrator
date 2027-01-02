@@ -129,7 +129,9 @@ async fn answer(
             "Only an operator who may write drains a node or ends its drain.",
         );
     }
-    let operator = identity.map(|person| person.sub.as_str()).unwrap_or_default();
+    let operator = identity
+        .map(|person| person.sub.as_str())
+        .unwrap_or_default();
     let Ok(node) = NodeId::from_string(node_id) else {
         return bad_request("node_id must be a node's id, a UUID".to_string());
     };
@@ -153,7 +155,7 @@ async fn answer(
                 StatusCode::CONFLICT,
                 "last_node",
                 "No other live node that runs work would remain, so all new work would be refused.",
-            )
+            );
         }
         Err(e) => return failed(node, e),
     }

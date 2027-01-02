@@ -1909,7 +1909,10 @@ async fn without_a_tree(fx: &Fixture, workspace: Option<&str>) {
     let input = execution.input.as_object_mut().unwrap();
     input.remove("trees");
     if let Some(workspace) = workspace {
-        input.insert("carbon_forge".to_string(), json!({ "workspace": workspace }));
+        input.insert(
+            "carbon_forge".to_string(),
+            json!({ "workspace": workspace }),
+        );
     }
     fx.executions
         .save_for_tenant(&fx.tenant, &execution)

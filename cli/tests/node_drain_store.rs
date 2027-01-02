@@ -100,7 +100,7 @@ impl Db {
                 node_id,
                 role: "hybrid".to_string(),
                 public_key: vec![9; 32],
-                grpc_address: "10.121.0.11:50056".to_string(),
+                grpc_address: "10.0.0.11:50056".to_string(),
                 vrack_address: None,
                 lease_ttl: Duration::ZERO,
                 max_executions: Some(4),

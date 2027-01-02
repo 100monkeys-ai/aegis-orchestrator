@@ -1160,8 +1160,7 @@ async fn attest_session(
     }
     // ADR-111: no session is attested in a team colony that is suspended or
     // whose status cannot be read, an operator's excepted.
-    if let Some(refusal) = attest_colony_refusal(&state.tenant_middleware_state(), &binding).await
-    {
+    if let Some(refusal) = attest_colony_refusal(&state.tenant_middleware_state(), &binding).await {
         return refusal.into_response();
     }
 
