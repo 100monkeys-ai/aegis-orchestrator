@@ -607,6 +607,29 @@ async fn team_tenant(
 /// outside the recovery allowlist.
 const SESSION_CALL_PATH: &str = "/v1/seal/invoke";
 
+/// Why a SEAL session may not be attested in, or act in, the team colony
+/// `tenant_id` now (ADR-111): the suspension gate's own answer for a route
+/// outside the recovery allowlist, remembered and forgotten as the request
+/// path's is. `None` for an active team and for a tenant that is no team.
+///
+/// Asked for every session in a team's tenant, with or without a person's
+/// switch into it. An operator's session is the one exception, and its
+/// callers make it: operators are who puts a suspended team right.
+pub async fn session_colony_refusal(
+    state: &TenantMiddlewareState,
+    tenant_id: &TenantId,
+) -> Option<ColonyRefusal> {
+    colony_refusal(state, &Method::POST, SESSION_CALL_PATH, tenant_id).await
+}
+
+/// A colony's refusal as a session's call is answered it.
+fn as_session_refusal(refusal: ColonyRefusal) -> TeamSessionRefusal {
+    match refusal {
+        ColonyRefusal::Suspended(_) => TeamSessionRefusal::Suspended,
+        ColonyRefusal::Unread => TeamSessionRefusal::Unavailable,
+    }
+}
+
 /// A call of a SEAL session attested into a team, read as the request path
 /// reads the team switch (ADR-111; ADR-081, Update of 2026-12-13): the
 /// person's active membership, then the colony suspension gate, each
@@ -665,12 +688,15 @@ impl TeamSessionAccess for TenantMiddlewareState {
                 }
             }
         }
-        colony_refusal(self, &Method::POST, SESSION_CALL_PATH, tenant_id)
+        session_colony_refusal(self, tenant_id)
             .await
-            .map(|refusal| match refusal {
-                ColonyRefusal::Suspended(_) => TeamSessionRefusal::Suspended,
-                ColonyRefusal::Unread => TeamSessionRefusal::Unavailable,
-            })
+            .map(as_session_refusal)
+    }
+
+    async fn status_refusal(&self, tenant_id: &TenantId) -> Option<TeamSessionRefusal> {
+        session_colony_refusal(self, tenant_id)
+            .await
+            .map(as_session_refusal)
     }
 }
 
@@ -1973,6 +1999,33 @@ pub(crate) mod tests {
         ] {
             assert!(!brings_a_run_to_its_end(&method, path), "{method} {path}");
         }
+    }
+
+    /// A session's call in a team with no person's switch into it reads the
+    /// colony's status alone: let through while the team is active, refused
+    /// as suspended once it is, and as unavailable while the status cannot
+    /// be read. A tenant that is no team is not read.
+    #[tokio::test]
+    async fn a_sessions_call_with_no_switch_reads_the_colonys_status_alone() {
+        let (team_repo, _, state, mut team) = member_of_a_team();
+        assert_eq!(state.status_refusal(&team.tenant_id).await, None);
+
+        team.suspend().unwrap();
+        team_repo.insert(team.clone());
+        state.team_access.forget_team(&team.id);
+        assert_eq!(
+            state.status_refusal(&team.tenant_id).await,
+            Some(TeamSessionRefusal::Suspended)
+        );
+
+        team_repo
+            .tenant_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            state.status_refusal(&team.tenant_id).await,
+            Some(TeamSessionRefusal::Unavailable)
+        );
+        assert_eq!(state.status_refusal(&TenantId::consumer()).await, None);
     }
 
     #[tokio::test]

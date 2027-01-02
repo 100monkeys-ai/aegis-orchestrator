@@ -1381,8 +1381,11 @@ impl ToolInvocationService {
         // 2d2. ADR-111; ADR-081, Update of 2026-12-13: a session acting in
         // a team its person switched to runs a call only while that person
         // is an active member of the team and the colony is not suspended,
-        // each read here as the request path reads and remembers them.
-        self.switched_team_stands(&session).await?;
+        // each read here as the request path reads and remembers them. A
+        // session in a team with no person's switch into it (a user of the
+        // team's own realm, a service account, a workload) has the colony's
+        // status read the same way. An operator's session is not read.
+        self.team_stands(&session).await?;
 
         // 2d3. ADR-073 §6: nothing is called in a suspended tenant.
         self.tenant_stands(&session).await?;
@@ -1961,14 +1964,21 @@ impl ToolInvocationService {
     /// `NOT_A_TEAM_MEMBER`) or the colony is suspended (402
     /// `COLONY_SUSPENDED`). The session's record is unchanged: its next
     /// call reads the team again. A node that cannot read the team refuses
-    /// the call; a session that did not switch into a team is not read.
-    async fn switched_team_stands(
+    /// the call.
+    ///
+    /// A session that acts in a team with no person's switch into it (a
+    /// user of the team's own realm, a service account, a workload) has no
+    /// membership to read: the colony's status alone is read, and answered
+    /// the same way. An operator's session, one bound to an operator
+    /// escalation, and a session outside a team are not read.
+    async fn team_stands(
         &self,
         session: &crate::domain::seal_session::SealSession,
     ) -> Result<(), SealSessionError> {
         use crate::application::request_context_cache::TeamSessionRefusal;
         use crate::domain::seal_session::SessionStatus;
-        if !session.acts_in_switched_team() {
+        let switched = session.acts_in_switched_team();
+        if !switched && !session.acts_in_team_with_no_switch() {
             return Ok(());
         }
         let Some(access) = self.team_session_access.get() else {
@@ -1976,15 +1986,20 @@ impl ToolInvocationService {
                 "team access is not configured on this node".to_string(),
             ));
         };
-        // A session with no person is no one's membership: refused.
-        let user_sub = session.user_id.as_deref().unwrap_or_default();
         let refused = |reason: &str, answer: CallerAnswer| {
             SealSessionError::SessionInactive(SessionStatus::Revoked {
                 reason: reason.to_string(),
             })
             .answered(answer)
         };
-        match access.session_refusal(user_sub, &session.tenant_id).await {
+        let refusal = if switched {
+            // A session with no person is no one's membership: refused.
+            let user_sub = session.user_id.as_deref().unwrap_or_default();
+            access.session_refusal(user_sub, &session.tenant_id).await
+        } else {
+            access.status_refusal(&session.tenant_id).await
+        };
+        match refusal {
             None => Ok(()),
             Some(TeamSessionRefusal::Suspended) => {
                 Err(refused("colony_suspended", CallerAnswer::ColonySuspended))

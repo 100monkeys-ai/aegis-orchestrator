@@ -17,8 +17,8 @@ use aegis_orchestrator_core::domain::repository::{ExecutionRepository, OperatorR
 use aegis_orchestrator_core::domain::shared_kernel::ExecutionId;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::tenant_middleware::{
-    consumer_team_tenant, key_workspace_tenant, tenant_refusal, TeamTenantRefusal,
-    TenantMiddlewareState,
+    consumer_team_tenant, key_workspace_tenant, session_colony_refusal, tenant_refusal,
+    ColonyRefusal, TeamTenantRefusal, TenantMiddlewareState,
 };
 
 use aegis_orchestrator_core::domain::operator_escalation::OperatorEscalation;
@@ -975,6 +975,17 @@ where
     })
 }
 
+/// Whether `binding` is an operator's, or a key's under an operator
+/// escalation: operators open a suspended tenant or team again, so neither
+/// suspension refuses them.
+fn is_operators(binding: &AttestBinding) -> bool {
+    binding.escalation.is_some()
+        || matches!(
+            binding.caller_identity_kind,
+            Some(IdentityKind::Operator { .. })
+        )
+}
+
 /// The refusal of a session in a tenant that an operator suspended (AEGIS
 /// ADR-073 §6), as the tenant middleware answers it, since the SEAL routes
 /// are exempt from it. `None` for an active tenant, and for an operator and
@@ -983,17 +994,29 @@ pub(crate) async fn suspended_tenant_refusal(
     tenants: &TenantMiddlewareState,
     binding: &AttestBinding,
 ) -> Option<axum::response::Response> {
-    if binding.escalation.is_some()
-        || matches!(
-            binding.caller_identity_kind,
-            Some(IdentityKind::Operator { .. })
-        )
-    {
+    if is_operators(binding) {
         return None;
     }
     tenant_refusal(tenants, &binding.tenant_id)
         .await
         .map(IntoResponse::into_response)
+}
+
+/// Why no session is attested as `binding` now (ADR-111): the tenant it
+/// would act in is a team colony that is suspended, or one whose status
+/// cannot be read. Asked of every caller, with or without a switch into the
+/// team: a member who named it, a user of the team's own realm, a key
+/// stored in it, and a service account. Answered as the suspension gate
+/// answers a request. An operator, and a key bound to an operator
+/// escalation, are not asked.
+pub(crate) async fn attest_colony_refusal(
+    switch: &TenantMiddlewareState,
+    binding: &AttestBinding,
+) -> Option<ColonyRefusal> {
+    if is_operators(binding) {
+        return None;
+    }
+    session_colony_refusal(switch, &binding.tenant_id).await
 }
 
 /// The attestation service's request for one call of `/v1/seal/attest`:
@@ -1135,6 +1158,12 @@ async fn attest_session(
     {
         return refused;
     }
+    // ADR-111: no session is attested in a team colony that is suspended or
+    // whose status cannot be read, an operator's excepted.
+    if let Some(refusal) = attest_colony_refusal(&state.tenant_middleware_state(), &binding).await
+    {
+        return refusal.into_response();
+    }
 
     // The realm is derived from the authenticated identity rather than
     // defaulting to Consumer (`attest_binding`); this preserves the
@@ -1238,6 +1267,13 @@ async fn attest_workload(
     };
     let tenant_for_log = admitted.tenant.as_str().to_string();
     if let Some(refusal) = tenant_refusal(&state.tenant_middleware_state(), &admitted.tenant).await
+    {
+        return refusal.into_response();
+    }
+    // ADR-111: a workload is attested in its binding's workspace only while
+    // that team's colony is not suspended and its status can be read.
+    if let Some(refusal) =
+        session_colony_refusal(&state.tenant_middleware_state(), &admitted.tenant).await
     {
         return refusal.into_response();
     }

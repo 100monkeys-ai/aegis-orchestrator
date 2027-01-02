@@ -1129,6 +1129,30 @@ impl SealSession {
         }
     }
 
+    /// True when the session acts in a team tenant with no person's switch
+    /// into it (ADR-111): a user of the team's own realm, a service account
+    /// or a workload, in a `t-` tenant. Such a session has no membership to
+    /// read; the colony's status is read again at each call.
+    ///
+    /// An operator's session, and one bound to an operator escalation, are
+    /// not read: operators are who puts a suspended team right.
+    pub fn acts_in_team_with_no_switch(&self) -> bool {
+        use crate::domain::iam::IdentityKind;
+        if !self.tenant_id.is_team() || self.operator_escalation.is_some() {
+            return false;
+        }
+        if self.workload.is_some() {
+            return true;
+        }
+        match &self.caller_identity_kind {
+            Some(IdentityKind::TenantUser { tenant_slug }) => {
+                tenant_slug.as_str() == self.tenant_id.as_str()
+            }
+            Some(IdentityKind::ServiceAccount { .. } | IdentityKind::Workload { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// Attach optional upstream identity metadata captured during attestation.
     pub fn with_principal_metadata(
         mut self,
@@ -1680,6 +1704,114 @@ mod tests {
         assert!(
             !session(&own, consumer()).acts_in_switched_team(),
             "a consumer in their own workspace"
+        );
+    }
+
+    /// ADR-111: a session that acts in a team with no person's switch into
+    /// it has the colony's status read again at each call. An operator's
+    /// session is not read.
+    #[test]
+    fn a_session_in_a_team_with_no_switch_has_the_colonys_status_read_at_each_call() {
+        use crate::domain::iam::{AegisRole, IdentityKind, ZaruTier};
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        let team = TenantId::new(TEAM).unwrap();
+        let session = |tenant: &TenantId, kind: Option<IdentityKind>| {
+            SealSession::new(
+                AgentId::new(),
+                ExecutionId::new(),
+                vec![],
+                "token".to_string(),
+                SecurityContext {
+                    name: "ctx".to_string(),
+                    description: "ctx".to_string(),
+                    capabilities: vec![],
+                    deny_list: vec![],
+                    metadata: SecurityContextMetadata {
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        version: 1,
+                    },
+                },
+                tenant.clone(),
+            )
+            .with_caller_identity_kind(kind)
+        };
+        let of_the_teams_realm = || {
+            Some(IdentityKind::TenantUser {
+                tenant_slug: TEAM.to_string(),
+            })
+        };
+        let service_account = || {
+            Some(IdentityKind::ServiceAccount {
+                client_id: "svc".to_string(),
+            })
+        };
+        let workload = WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: Uuid::from_u128(0x5eed_0001),
+                revision: 3,
+            },
+            issuer: Uuid::from_u128(0x5eed_0002),
+            src: serde_json::json!({ "repository": "acme/app" }),
+        };
+        let workload_kind = workload
+            .identity(&workload.subject(&team), &team)
+            .identity_kind;
+
+        let own = session(&team, of_the_teams_realm());
+        assert!(
+            own.acts_in_team_with_no_switch(),
+            "a user of the team's own realm"
+        );
+        assert!(
+            !own.acts_in_switched_team(),
+            "a user of the team's own realm has no membership to read"
+        );
+        assert!(
+            session(&team, service_account()).acts_in_team_with_no_switch(),
+            "a service account"
+        );
+        assert!(
+            session(&team, Some(workload_kind))
+                .with_workload(workload)
+                .acts_in_team_with_no_switch(),
+            "a workload"
+        );
+        assert!(
+            !session(
+                &team,
+                Some(IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Pro,
+                    tenant_id: TenantId::for_consumer_user("4c1d0000-team-member").unwrap(),
+                })
+            )
+            .acts_in_team_with_no_switch(),
+            "a consumer who switched is read as a member"
+        );
+        assert!(
+            !session(
+                &team,
+                Some(IdentityKind::Operator {
+                    aegis_role: AegisRole::Admin
+                })
+            )
+            .acts_in_team_with_no_switch(),
+            "an operator"
+        );
+        assert!(
+            !session(&team, service_account())
+                .with_operator_escalation(SealOperatorEscalation {
+                    escalation_id: Uuid::new_v4(),
+                    aegis_role: AegisRole::Operator,
+                    left_workspace: None,
+                })
+                .acts_in_team_with_no_switch(),
+            "a session bound to an operator escalation"
+        );
+        assert!(
+            !session(&TenantId::system(), service_account()).acts_in_team_with_no_switch(),
+            "a service account outside a team"
         );
     }
 

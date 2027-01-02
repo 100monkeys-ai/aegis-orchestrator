@@ -490,6 +490,51 @@ async fn a_teams_workload_is_answered_by_its_managers() {
     assert!(!approvers.may_answer(&h.tenant, "user-2").await);
 }
 
+/// What a node reads of a team's status, as a test sets it. A workload has
+/// no membership to read.
+struct Colony(Option<crate::application::request_context_cache::TeamSessionRefusal>);
+
+#[async_trait]
+impl crate::application::request_context_cache::TeamSessionAccess for Colony {
+    async fn session_refusal(
+        &self,
+        _: &str,
+        _: &TenantId,
+    ) -> Option<crate::application::request_context_cache::TeamSessionRefusal> {
+        panic!("a workload's session had a membership read")
+    }
+
+    async fn status_refusal(
+        &self,
+        _: &TenantId,
+    ) -> Option<crate::application::request_context_cache::TeamSessionRefusal> {
+        self.0
+    }
+}
+
+/// A workload of a team's workspace (ADR-111): its session's call is
+/// refused 402 `COLONY_SUSPENDED` while the colony is suspended, and goes
+/// on while the team is active.
+#[tokio::test]
+async fn a_workloads_call_in_a_suspended_colony_is_refused_402() {
+    use crate::application::request_context_cache::TeamSessionRefusal;
+    for (status, refused) in [(Some(TeamSessionRefusal::Suspended), true), (None, false)] {
+        let mut h = harness().await;
+        h.tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let (h, w) = on_workload(h, &[PLAN]).await;
+        h.service.set_team_session_access(Arc::new(Colony(status)));
+        let token = h.workload_session(&w).await;
+
+        let answer = h.route_tool(&token, PLAN, state_args(), None).await;
+        assert!(!withdrawn(&answer), "{answer:?}");
+        let refusal = answer.as_ref().err().map(|e| e.refusal());
+        let suspended = refusal
+            .as_ref()
+            .is_some_and(|r| (r.http_status, r.code) == (402, "COLONY_SUSPENDED"));
+        assert_eq!(suspended, refused, "{answer:?}");
+    }
+}
+
 /// A gated call inside a run a workload started (an agent state of its
 /// workflow, here) is held with the workload's card, and no standing allow,
 /// the run's subject's or its person's, passes it.

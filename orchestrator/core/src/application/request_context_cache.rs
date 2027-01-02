@@ -366,6 +366,13 @@ pub trait TeamSessionAccess: Send + Sync {
         user_sub: &str,
         tenant_id: &TenantId,
     ) -> Option<TeamSessionRefusal>;
+
+    /// `None` when a session with no person's switch into the team tenant
+    /// `tenant_id` may act there now: a user of the team's own realm, a
+    /// service account, a workload. It has no membership to read, so the
+    /// colony's status is the whole answer, and
+    /// [`TeamSessionRefusal::NotAMember`] is never one.
+    async fn status_refusal(&self, tenant_id: &TenantId) -> Option<TeamSessionRefusal>;
 }
 
 #[cfg(test)]

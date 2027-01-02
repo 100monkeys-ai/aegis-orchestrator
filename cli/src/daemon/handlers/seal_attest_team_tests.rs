@@ -19,7 +19,9 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
 
-use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+use aegis_orchestrator_core::domain::iam::{
+    AegisRole, IdentityKind, RealmKind, UserIdentity, ZaruTier,
+};
 use aegis_orchestrator_core::domain::repository::RepositoryError;
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, Team, TeamEvent, TeamId, TeamRepository,
@@ -30,7 +32,10 @@ use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus};
 use aegis_orchestrator_core::presentation::tenant_middleware::TenantMiddlewareState;
 
-use super::{attest_binding, attest_team_tenant, AttestCaller, HttpAttestationRequest};
+use super::{
+    attest_binding, attest_colony_refusal, attest_team_tenant, AttestBinding, AttestCaller,
+    HttpAttestationRequest,
+};
 use crate::daemon::handlers::test_support::{
     identity_provider, serve_with_teams, Memberships, Teams,
 };
@@ -121,12 +126,32 @@ fn no_lookup() -> impl FnOnce(
     |_| Box::pin(async { panic!("no execution_id is sent, so no lookup runs") })
 }
 
-/// The route's steps in its order: the team switch, then the binding. A
-/// refusal is answered as the route answers it: status and JSON body.
+/// A response as its caller reads it: status and JSON body.
+async fn answered(response: axum::response::Response) -> (u16, Value) {
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// [`attested_in`] for the turn's body.
 async fn attested_tenant(
     world: &World,
     caller: &AttestCaller,
     headers: &HeaderMap,
+) -> Result<TenantId, (u16, Value)> {
+    attested_in(world, caller, headers, &turn_body()).await
+}
+
+/// The route's steps in its order: the team switch, the binding, then the
+/// status of the team the session would act in. A refusal is answered as
+/// the route answers it: status and JSON body.
+async fn attested_in(
+    world: &World,
+    caller: &AttestCaller,
+    headers: &HeaderMap,
+    body: &HttpAttestationRequest,
 ) -> Result<TenantId, (u16, Value)> {
     let acting = match attest_team_tenant(
         &world.switch,
@@ -138,18 +163,14 @@ async fn attested_tenant(
     .await
     {
         Ok(acting) => acting,
-        Err(refusal) => {
-            let response = refusal.into_response();
-            let status = response.status().as_u16();
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            return Err((status, serde_json::from_slice(&bytes).unwrap()));
-        }
+        Err(refusal) => return Err(answered(refusal.into_response()).await),
     };
-    let binding = attest_binding(no_lookup(), Some(caller), acting.as_ref(), &turn_body())
+    let binding = attest_binding(no_lookup(), Some(caller), acting.as_ref(), body)
         .await
         .expect("the binding resolves");
+    if let Some(refusal) = attest_colony_refusal(&world.switch, &binding).await {
+        return Err(answered(refusal.into_response()).await);
+    }
     Ok(binding.tenant_id)
 }
 
@@ -561,4 +582,187 @@ async fn without_the_header_the_session_is_the_persons_own_tenant() {
         .await
         .unwrap_or_else(|(status, body)| panic!("refused {status}: {body}"));
     assert_eq!(tenant, TenantId::for_consumer_user(MEMBER).unwrap());
+}
+
+/// `sub` as a user of `team`'s own realm.
+fn of_the_teams_realm(sub: &str, team: &Team) -> UserIdentity {
+    UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: team.slug.as_str().to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: IdentityKind::TenantUser {
+            tenant_slug: team.slug.as_str().to_string(),
+        },
+    }
+}
+
+fn of_the_system_realm(sub: &str, identity_kind: IdentityKind) -> UserIdentity {
+    UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind,
+    }
+}
+
+fn service_account() -> UserIdentity {
+    of_the_system_realm(
+        "svc-1",
+        IdentityKind::ServiceAccount {
+            client_id: "aegis-temporal-worker".to_string(),
+        },
+    )
+}
+
+fn operator() -> UserIdentity {
+    of_the_system_realm(
+        "op-1",
+        IdentityKind::Operator {
+            aegis_role: AegisRole::Admin,
+        },
+    )
+}
+
+fn as_caller(identity: UserIdentity) -> AttestCaller {
+    AttestCaller {
+        identity,
+        escalation: None,
+        key_workspace: None,
+    }
+}
+
+/// The attest body naming `tenant`, as a caller who may delegate sends it.
+fn body_naming(tenant: &str) -> HttpAttestationRequest {
+    serde_json::from_value(json!({
+        "security_context": "aegis-system-operator",
+        "public_key": "k",
+        "tenant_id": tenant,
+    }))
+    .expect("the body parses")
+}
+
+/// The callers whose session acts in `team` with no person's switch into
+/// it, each with the body it sends: a user of the team's own realm, a key
+/// of that user stored in the team, and a service account naming the team.
+fn with_no_switch(team: &Team) -> Vec<(&'static str, AttestCaller, HttpAttestationRequest)> {
+    let slug = team.slug.as_str();
+    vec![
+        (
+            "a user of the team's own realm",
+            as_caller(of_the_teams_realm(MEMBER, team)),
+            turn_body(),
+        ),
+        (
+            "a key of that user stored in the team",
+            AttestCaller {
+                key_workspace: Some(slug.to_string()),
+                ..as_caller(of_the_teams_realm(MEMBER, team))
+            },
+            turn_body(),
+        ),
+        (
+            "a service account naming the team",
+            as_caller(service_account()),
+            body_naming(slug),
+        ),
+    ]
+}
+
+/// ADR-111: a suspended colony attests no session of a caller no switch
+/// brought into it: 402 `colony_suspended`, the suspension gate's own
+/// answer.
+#[tokio::test]
+async fn a_suspended_team_attests_no_session_with_no_switch() {
+    let world = world();
+    for (who, caller, body) in with_no_switch(&world.suspended) {
+        match attested_in(&world, &caller, &HeaderMap::new(), &body).await {
+            Err((status, answer)) => {
+                assert_eq!(status, 402, "{who}: {answer}");
+                assert_eq!(answer["error"], "colony_suspended", "{who}");
+                assert_eq!(
+                    answer["tenant_id"],
+                    world.suspended.tenant_id.as_str(),
+                    "{who}"
+                );
+            }
+            Ok(tenant) => panic!("{who} was attested in {tenant}"),
+        }
+    }
+}
+
+/// An active team attests each of them in its tenant, as before.
+#[tokio::test]
+async fn an_active_team_attests_a_session_with_no_switch() {
+    let world = world();
+    for (who, caller, body) in with_no_switch(&world.team) {
+        let tenant = attested_in(&world, &caller, &HeaderMap::new(), &body)
+            .await
+            .unwrap_or_else(|(status, answer)| panic!("{who} was refused {status}: {answer}"));
+        assert_eq!(tenant, world.team.tenant_id, "{who}");
+    }
+}
+
+/// While a team's status cannot be read, none of them is attested in it:
+/// 500, as the middleware answers.
+#[tokio::test]
+async fn a_team_whose_status_cannot_be_read_attests_no_session_with_no_switch() {
+    let world = world();
+    let teams: Arc<dyn TeamRepository> = Arc::new(UnreadTeams(Teams(vec![world.team.clone()])));
+    let world = World {
+        switch: TenantMiddlewareState {
+            team_repo: Some(teams.clone()),
+            ..world.switch.clone()
+        },
+        teams,
+        ..world
+    };
+    for (who, caller, body) in with_no_switch(&world.team) {
+        match attested_in(&world, &caller, &HeaderMap::new(), &body).await {
+            Err(answer) => assert_eq!(answer, (500, json!({ "error": "internal" })), "{who}"),
+            Ok(tenant) => panic!("{who} was attested in {tenant}"),
+        }
+    }
+}
+
+/// ADR-111: an operator is attested in a suspended team, and so is a key
+/// bound to an operator escalation: operators are who puts a suspended
+/// team right.
+#[tokio::test]
+async fn an_operator_is_attested_in_a_suspended_team() {
+    let world = world();
+    let slug = world.suspended.slug.as_str().to_string();
+    let tenant = attested_in(
+        &world,
+        &as_caller(operator()),
+        &HeaderMap::new(),
+        &body_naming(&slug),
+    )
+    .await
+    .unwrap_or_else(|(status, answer)| panic!("an operator was refused {status}: {answer}"));
+    assert_eq!(tenant, world.suspended.tenant_id);
+
+    let escalated = AttestBinding {
+        tenant_id: world.suspended.tenant_id.clone(),
+        realm: RealmKind::System,
+        user_id: Some(MEMBER.to_string()),
+        zaru_tier: None,
+        escalation: Some(
+            aegis_orchestrator_core::domain::seal_session::SealOperatorEscalation {
+                escalation_id: uuid::Uuid::nil(),
+                aegis_role: AegisRole::Operator,
+                left_workspace: None,
+            },
+        ),
+        caller_identity_kind: None,
+    };
+    assert!(
+        attest_colony_refusal(&world.switch, &escalated)
+            .await
+            .is_none(),
+        "a key bound to an operator escalation was refused"
+    );
 }
