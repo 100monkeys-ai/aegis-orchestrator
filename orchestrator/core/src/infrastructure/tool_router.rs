@@ -3905,6 +3905,13 @@ mod tests {
         "aegis.workflow.archive",
         "aegis.workflow.unarchive",
         "aegis.workflow.versions",
+        // AEGIS ADR-148 A2: a run that ended leaves the lists and comes back,
+        // and nothing is deleted, as for an agent and a workflow; added
+        // deliberately.
+        "aegis.workflow.executions.archive",
+        "aegis.workflow.executions.unarchive",
+        "aegis.task.archive",
+        "aegis.task.unarchive",
         "aegis.workflow.create",
         "aegis.workflow.update",
         "aegis.workflow.list",
