@@ -5,8 +5,8 @@
 //!
 //! `.carbon/pipelines/ci.yaml` is `.github/workflows/pipeline.yml`'s checks
 //! translated onto AEGIS: one inline manifest that Carbon Forge dispatches
-//! on every cut's candidate, and on a lane or the trunk only when asked
-//! (`on: manual`). These tests read it as the two readers that will run it
+//! on every cut's and every release's candidate, and on a lane or the trunk
+//! only when asked (`on: manual`). These tests read it as the two readers that will run it
 //! read it:
 //!
 //! - the envelope (`name`, `on`, `concurrency`, `spec`) as Carbon Forge's
@@ -46,6 +46,11 @@ const NOT_YET: &[(&str, &str, &str)] = &[
         "pipeline.yml",
         "deploy",
         "becomes a Subworkflow of the registered aegis-deploy workflow at the cutover",
+    ),
+    (
+        "pipeline.yml",
+        "record-production",
+        "records a deploy GitHub made, with the GitHub run's own identity",
     ),
     ("codeql.yml", "codeql", CODEQL),
     ("crates-publish.yml", "verify", ON_A_TAG),
@@ -318,18 +323,18 @@ fn the_concurrency_group_begins_with_the_pipelines_own_name() {
     );
 }
 
-/// A cut's candidate starts a run, so what is cut has been tested. A lane's
-/// patch, a landing and the cut itself start none: a lane is run when asked
-/// (zaru ITEM-1341). No trigger has a filter.
+/// A cut's candidate and a release's start a run, so what is cut or released
+/// has been tested. A lane's patch, a landing and the cut itself start none: a
+/// lane is run when asked (zaru ITEM-1341). No trigger has a filter.
 #[test]
-fn only_a_cuts_candidate_starts_a_run_by_itself() {
+fn only_a_candidate_starts_a_run_by_itself() {
     let on = match key(&ci(), "on") {
         Some(Value::Mapping(m)) => m.clone(),
         other => panic!("ci.yaml's on is not a mapping: {other:?}"),
     };
     let mut events: Vec<&str> = on.keys().map(|k| k.as_str().unwrap()).collect();
     events.sort();
-    assert_eq!(events, ["cut.prepared", "manual"]);
+    assert_eq!(events, ["cut.prepared", "manual", "release.prepared"]);
     for (event, filters) in &on {
         let filters = filters.as_mapping().cloned().unwrap_or_default();
         assert!(
@@ -768,6 +773,82 @@ fn githubs_audit_needs_only_to_read_the_tree() {
     );
     assert!(audit.get("continue-on-error").is_none());
     assert!(job.get("continue-on-error").is_none());
+}
+
+/// A deploy is recorded once it ran, whether or not it then passed, and not
+/// when the gate skipped it: a skipped step's outcome is neither. The job that
+/// records it is the only one that can speak as this repository, it holds no
+/// secret, and it can fail neither the run nor another job.
+#[test]
+fn a_deploy_is_recorded_by_a_job_of_its_own() {
+    let workflow: Value = serde_yaml::from_str(&read(".github/workflows/pipeline.yml")).unwrap();
+    let jobs = workflow["jobs"].as_mapping().expect("jobs");
+
+    let deploy = &workflow["jobs"]["deploy"];
+    let dispatch = deploy["steps"]
+        .as_sequence()
+        .expect("deploy has steps")
+        .iter()
+        .find(|s| s["id"].as_str() == Some("dispatch"))
+        .expect("deploy has a step dispatch");
+    assert_eq!(
+        dispatch["if"].as_str(),
+        Some("steps.gate.outputs.deploy == 'true'")
+    );
+    assert_eq!(
+        deploy["outputs"]["deploy"].as_str(),
+        Some("${{ steps.dispatch.outcome }}")
+    );
+
+    let record = &workflow["jobs"]["record-production"];
+    let needs: Vec<&str> = record["needs"]
+        .as_sequence()
+        .expect("record-production needs the deploy")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(needs, ["deploy"]);
+    let when = record["if"].as_str().expect("a condition");
+    for part in [
+        "!cancelled()",
+        "needs.deploy.outputs.deploy == 'success'",
+        "needs.deploy.outputs.deploy == 'failure'",
+    ] {
+        assert!(when.contains(part), "{when} lacks {part}");
+    }
+    assert_eq!(record["continue-on-error"].as_bool(), Some(true));
+    for (name, value) in [
+        ("ENVIRONMENT", "production"),
+        ("RESULT", "${{ needs.deploy.result }}"),
+        ("SHA", "${{ github.sha }}"),
+    ] {
+        assert_eq!(record["env"][name].as_str(), Some(value), "{name}");
+    }
+    let steps = record["steps"].as_sequence().expect("steps");
+    let last = steps.last().expect("a last step");
+    assert_eq!(last["run"].as_str(), Some("scripts/ci/record-deploy.sh"));
+    let text = serde_yaml::to_string(record).unwrap();
+    assert!(!text.contains("secrets."), "{text}");
+
+    assert!(workflow["permissions"].get("id-token").is_none());
+    for (id, job) in jobs {
+        let id = id.as_str().expect("a job id");
+        let speaks = job
+            .get("permissions")
+            .is_some_and(|p| p.get("id-token").is_some());
+        assert_eq!(speaks, id == "record-production", "{id}");
+        let waits = match job.get("needs") {
+            Some(Value::Sequence(needs)) => needs.clone(),
+            Some(one) => vec![one.clone()],
+            None => Vec::new(),
+        };
+        assert!(
+            !waits
+                .iter()
+                .any(|n| n.as_str() == Some("record-production")),
+            "{id} waits for the record"
+        );
+    }
 }
 
 /// TEST's PgBouncer opens connections to its Postgres, so it names it as a

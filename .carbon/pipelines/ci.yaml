@@ -41,14 +41,17 @@ name: ci
 # itself, which names the state its candidate held (zaru ITEM-1341, 2026-12-25).
 # A lane runs this only when asked, once it is ready to land (pipelines.run
 # naming the lane, on: manual). The definition is always the trunk's (ADR-0217
-# D2.3).
+# D2.3). A release's candidate runs this too (release.prepared), again for each
+# fix on its lane, so what is released has been tested first.
 on:
   cut.prepared: {}
+  release.prepared: {}
   manual: {}
 
 # A candidate's group is its snapshot and a trunk run's its revision, so neither
 # cancels the other: cancel_in_progress cancels only a run of the same lane or
-# revision (ADR-0217 D3.10). A group's name counts for all trees together and one
+# revision (ADR-0217 D3.10). A release's candidate is a lane, so a fix on it
+# cancels the run of what it replaced. A group's name counts for all trees together and one
 # candidate starts the ci of each, so the group begins with this pipeline's name.
 concurrency:
   group: 'aegis-orchestrator-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}{{#if input.carbon_pipeline.snapshot_id}}cut-{{input.carbon_pipeline.snapshot_id}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}{{/if}}'
@@ -224,7 +227,8 @@ spec:
             # deb.debian.org over https: the apt-debian preset admits 443 alone.
             sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
             apt-get update
-            apt-get install -y --no-install-recommends shellcheck bats
+            # jq: scripts/ci/record-deploy.sh runs it, and GitHub's runner has it.
+            apt-get install -y --no-install-recommends shellcheck bats jq
             shellcheck --version
             bats --version
             cp -a /workspace/. /src/

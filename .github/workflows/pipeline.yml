@@ -740,6 +740,10 @@ jobs:
     concurrency:
       group: deploy-core
       cancel-in-progress: false
+    # For record-production: whether the deploy ran. Skipped by the gate, it is
+    # neither a success nor a failure.
+    outputs:
+      deploy: ${{ steps.dispatch.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -761,6 +765,7 @@ jobs:
           HEAD_SHA="$HEAD_SHA" scripts/ci/deploy-gate.sh
 
       - name: Dispatch deploy-pod and watch it
+        id: dispatch
         if: steps.gate.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ secrets.AEGIS_DEPLOY_DISPATCH_TOKEN }}
@@ -792,3 +797,32 @@ jobs:
           fi
           echo "deploy-pod run ${id}: https://github.com/${DEPLOY_REPO}/actions/runs/${id}"
           gh run watch "$id" --repo "$DEPLOY_REPO" --exit-status --interval 5
+
+  # The run records its deploy on Carbon Forge with its own identity
+  # (scripts/ci/record-deploy.sh). A job of its own, because `id-token: write`
+  # lets every step of a job speak as this repository. It runs when the deploy
+  # ran, whether or not it then passed; nothing waits for it, and a deploy it
+  # cannot record is a warning, never a failure.
+  record-production:
+    name: Record the deploy (production)
+    needs: [deploy]
+    if: ${{ !cancelled() && (needs.deploy.outputs.deploy == 'success' || needs.deploy.outputs.deploy == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ENVIRONMENT: production
+      RESULT: ${{ needs.deploy.result }}
+      SHA: ${{ github.sha }}
+      # The Carbon Forge workspace whose tree this repository is the archive of.
+      CARBON_WORKSPACE: c8b0fadf-176c-418a-a8a4-a148dcf9fd1d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Record it on Carbon Forge
+        run: scripts/ci/record-deploy.sh
