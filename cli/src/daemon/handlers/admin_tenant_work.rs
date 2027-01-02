@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! What a suspended tenant has running, and how it is ended (AEGIS ADR-073
-//! §6). A run is ended, not held: nothing could go on with a held one.
+//! What a suspended or deleted tenant has running, and how it is ended (AEGIS
+//! ADR-073 §6). A run is ended, not held: nothing could go on with a held one.
 
 use std::collections::HashSet;
 
@@ -24,12 +24,14 @@ pub(crate) enum UnfinishedRun {
     Agent(ExecutionId),
 }
 
-/// What a suspension does beside the registry.
+/// What a suspension or a deletion does beside the registry.
 #[async_trait::async_trait]
 pub(crate) trait TenantWork: Send + Sync {
     /// Tell every node that the tenant is closed, so that none goes by a
     /// status it remembers.
     fn closed(&self, tenant: &TenantId, reason: &str);
+    /// Tell every node that the tenant is deleted, likewise.
+    fn deleted(&self, tenant: &TenantId);
     /// The tenant's unfinished runs, workflow runs first: one that is ended
     /// starts no more agents.
     async fn unfinished(&self, tenant: &TenantId) -> anyhow::Result<Vec<UnfinishedRun>>;
@@ -60,7 +62,7 @@ pub(crate) async fn end_all(work: &dyn TenantWork, tenant: &TenantId) -> anyhow:
         for run in new {
             asked.insert(run);
             if let Err(e) = work.end(tenant, run).await {
-                tracing::warn!(tenant_id = %tenant, ?run, error = %e, "a suspended tenant's run could not be ended");
+                tracing::warn!(tenant_id = %tenant, ?run, error = %e, "a closed tenant's run could not be ended");
                 failed.insert(run);
             }
         }
@@ -93,6 +95,16 @@ impl TenantWork for DaemonTenantWork {
                 tenant_slug: tenant.as_str().to_string(),
                 reason: reason.to_string(),
                 suspended_at: chrono::Utc::now(),
+            });
+    }
+
+    fn deleted(&self, tenant: &TenantId) {
+        self.state.team_access.forget_tenant(tenant);
+        self.state
+            .event_bus
+            .publish_tenant_event(TenantEvent::TenantSoftDeleted {
+                tenant_slug: tenant.as_str().to_string(),
+                deleted_at: chrono::Utc::now(),
             });
     }
 

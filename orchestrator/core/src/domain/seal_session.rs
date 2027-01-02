@@ -301,6 +301,9 @@ pub enum CallerAnswer {
     /// The session's tenant is suspended by an operator (403
     /// `TENANT_SUSPENDED`, ADR-073 §6). The message is fixed.
     TenantSuspended,
+    /// The session's tenant is deleted (403 `TENANT_DELETED`). The message is
+    /// fixed.
+    TenantDeleted,
     /// `answer`, with what the person lacks and where it is resolved
     /// (`error.needs`, Zaru ADR-0070 D1): the refusal keeps `answer`'s
     /// status, code and message.
@@ -769,6 +772,11 @@ impl CallerAnswer {
                 403,
                 "TENANT_SUSPENDED",
                 crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
+            ),
+            Self::TenantDeleted => SealRefusal::caller(
+                403,
+                "TENANT_DELETED",
+                crate::domain::tenancy::TENANT_DELETED_MESSAGE.to_string(),
             ),
             Self::ColonySuspended => SealRefusal::caller(
                 402,

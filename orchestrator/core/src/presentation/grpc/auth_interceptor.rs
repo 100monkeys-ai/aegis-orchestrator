@@ -194,7 +194,7 @@ pub async fn validate_grpc_request<T>(
         }
     }
 
-    // ADR-073 §6: nothing acts in a suspended tenant, as over REST.
+    // ADR-073 §6: nothing acts in a suspended or deleted tenant, as over REST.
     if let Some(tenants) = interceptor.tenants.clone() {
         let remembered = interceptor
             .team_access
@@ -209,6 +209,11 @@ pub async fn validate_grpc_request<T>(
             Some(TenantRefusal::Suspended) => {
                 return Err(Status::permission_denied(
                     crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE,
+                ))
+            }
+            Some(TenantRefusal::Deleted) => {
+                return Err(Status::permission_denied(
+                    crate::domain::tenancy::TENANT_DELETED_MESSAGE,
                 ))
             }
             Some(TenantRefusal::Unread) => {
@@ -561,21 +566,24 @@ mod tests {
         }
     }
 
-    /// ADR-073 §6 on gRPC: a suspended tenant's own call is refused with the
-    /// reason, one whose status cannot be read is to be tried again, and an
-    /// active one goes on.
+    /// ADR-073 §6 on gRPC: a suspended or deleted tenant's own call is refused
+    /// with the reason, one whose status cannot be read is to be tried again,
+    /// and an active one goes on.
     #[tokio::test]
     async fn a_tenants_own_call_is_held_to_its_registry_status() {
         let auth = |tenants: Arc<dyn TenantRepository>| {
             GrpcIamAuthInterceptor::new(Arc::new(AnAcmeUser), &test_config()).with_tenants(tenants)
         };
-        let suspended = auth(registry(&[("acme", TenantStatus::Suspended)]));
-        let refused = the_tenant_of(&suspended, None).await.unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
-        assert_eq!(
-            refused.message(),
-            crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE
-        );
+        use crate::domain::tenancy::{TENANT_DELETED_MESSAGE, TENANT_SUSPENDED_MESSAGE};
+        for (status, message) in [
+            (TenantStatus::Suspended, TENANT_SUSPENDED_MESSAGE),
+            (TenantStatus::Deleted, TENANT_DELETED_MESSAGE),
+        ] {
+            let closed = auth(registry(&[("acme", status)]));
+            let refused = the_tenant_of(&closed, None).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+            assert_eq!(refused.message(), message);
+        }
 
         let unread = auth(Arc::new(Tenants(None)));
         let refused = the_tenant_of(&unread, None).await.unwrap_err();

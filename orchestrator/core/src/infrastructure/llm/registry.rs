@@ -2567,6 +2567,7 @@ mod tests {
                 event_bus: Default::default(),
                 request_bodies: Default::default(),
                 ci: None,
+                tenant_erasure: Default::default(),
                 harness: None,
                 database: None,
                 temporal: None,

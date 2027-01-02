@@ -93,6 +93,17 @@ async fn a_call_in_a_suspended_tenant_is_refused_403_until_it_is_active() {
 }
 
 #[tokio::test]
+async fn a_call_in_a_deleted_tenant_is_refused_403() {
+    let (h, _) = reading(Some(TenantStatus::Deleted)).await;
+    let refusal = call(&h, None).await.unwrap_err().refusal();
+    assert_eq!(
+        (refusal.http_status, refusal.code),
+        (403, "TENANT_DELETED"),
+        "{refusal:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_status_that_cannot_be_read_refuses_the_call_as_the_platforms_fault() {
     let (h, _) = reading(None).await;
     let refusal = call(&h, None).await.unwrap_err().refusal();

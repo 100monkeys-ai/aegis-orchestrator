@@ -5015,6 +5015,36 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_audit(global_scope_audit.clone()),
     );
 
+    // The erase of deleted tenants, daily: the `tenant-erasure` cluster duty.
+    // Every batch asks again whether the tenant is still due, and a second
+    // pass finds nothing, so it carries no fence. Off, it only counts.
+    if let Some(ref pool) = db_pool {
+        use aegis_orchestrator_core::infrastructure::tenant_erasure::{
+            TenantErasure, PASS_INTERVAL,
+        };
+        let mut erasure = TenantErasure::new(
+            pool.clone(),
+            storage_provider.clone(),
+            config.spec.tenant_erasure.enabled,
+        );
+        if let Some(admin) = colony_keycloak_admin.clone() {
+            erasure = erasure.with_logins(admin);
+        }
+        let erasure = Arc::new(erasure);
+        duty_runner.register(
+            aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::TENANT_ERASURE,
+            aegis_orchestrator_core::application::cluster::DutySchedule::every(PASS_INTERVAL),
+            move |_fence| {
+                let erasure = erasure.clone();
+                async move {
+                    if let Err(e) = erasure.pass(chrono::Utc::now()).await {
+                        tracing::error!(error = %format!("{e:#}"), "the tenant erasure pass failed");
+                    }
+                }
+            },
+        );
+    }
+
     // Tenant repository — shared between TenantProvisioningService and colony handlers.
     let colony_tenant_repo: Option<Arc<dyn aegis_orchestrator_core::domain::repository::TenantRepository>> =
         db_pool.as_ref().map(|pool| {

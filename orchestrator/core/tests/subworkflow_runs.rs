@@ -7,7 +7,7 @@
 //! at most three deep, counted from the records, and a run that nothing else
 //! started has at most [`MAX_CHILD_RUNS`] below it (aa ITEM-537). Each child
 //! counts against the limits on workflow runs as a run a person starts does,
-//! and none starts in a suspended workspace (ADR-073 §6).
+//! and none starts in a suspended or deleted workspace (ADR-073 §6).
 
 use aegis_orchestrator_core::application::execution_events::{
     Applied, ExecutionEventIntake, IntakeError,
@@ -213,11 +213,12 @@ impl RateLimitEnforcer for Hour {
     }
 }
 
-/// The registry of tenants: every one is open until `suspended` is set, and
-/// none can be read while `unread` is.
+/// The registry of tenants: every one is open until `suspended` or `deleted`
+/// is set, and none can be read while `unread` is.
 #[derive(Default)]
 struct Registry {
     suspended: AtomicBool,
+    deleted: AtomicBool,
     unread: AtomicBool,
 }
 
@@ -231,6 +232,9 @@ impl TenantRepository for Registry {
         let mut tenant = Tenant::new(slug.clone(), name.clone(), name.clone(), name);
         if self.suspended.load(Ordering::SeqCst) {
             tenant.suspend();
+        }
+        if self.deleted.load(Ordering::SeqCst) {
+            tenant.soft_delete();
         }
         Ok(Some(tenant))
     }
@@ -1244,26 +1248,31 @@ async fn a_child_whose_limit_cannot_be_counted_is_asked_for_again() {
     assert_eq!(hour.counts(), (1, 1));
 }
 
-/// In a suspended workspace a run that is still under way starts no child, and
-/// the refused child costs nothing. Once the workspace is open again the next
-/// one starts.
+/// In a suspended or deleted workspace a run that is still under way starts no
+/// child, and the refused child costs nothing. Once the workspace is open
+/// again the next one starts.
 #[tokio::test]
-async fn a_child_is_not_started_in_a_suspended_workspace() {
+async fn a_child_is_not_started_in_a_suspended_or_deleted_workspace() {
     let hour = Hour::of(10);
     let f = Fixture::charged_to(&hour).await;
     let before = ExecutionId::new();
     f.starts(f.root, 1, before, &f.child).await.unwrap();
 
-    f.registry.suspended.store(true, Ordering::SeqCst);
-    let refused = ExecutionId::new();
-    let sentence = refusal(f.starts(f.root, 2, refused, &f.child).await);
-    assert!(sentence.contains("suspended"), "{sentence}");
-    assert!(f.run(refused).await.is_none(), "nothing is recorded");
-    assert_eq!(hour.counts(), (1, 1), "a refused child costs nothing");
-    // One that is on record already is no new start.
-    f.starts(f.root, 3, before, &f.child).await.unwrap();
+    for (closed, word) in [
+        (&f.registry.suspended, "suspended"),
+        (&f.registry.deleted, "deleted"),
+    ] {
+        closed.store(true, Ordering::SeqCst);
+        let refused = ExecutionId::new();
+        let sentence = refusal(f.starts(f.root, 2, refused, &f.child).await);
+        assert!(sentence.contains(word), "{sentence}");
+        assert!(f.run(refused).await.is_none(), "nothing is recorded");
+        assert_eq!(hour.counts(), (1, 1), "a refused child costs nothing");
+        // One that is on record already is no new start.
+        f.starts(f.root, 3, before, &f.child).await.unwrap();
+        closed.store(false, Ordering::SeqCst);
+    }
 
-    f.registry.suspended.store(false, Ordering::SeqCst);
     let after = ExecutionId::new();
     f.starts(f.root, 4, after, &f.child).await.unwrap();
     assert!(f.run(after).await.is_some());

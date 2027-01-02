@@ -1169,8 +1169,9 @@ pub struct EventOrigin {
 /// executions, workflows and canvas sessions, volume deregistration, and the
 /// four team events on which every node's request-context cache forgets a
 /// person's team access or tier (no other team event: `TenantContextSwitched`
-/// is published on every team-context request), and a tenant's suspension, on
-/// which it forgets that the tenant was open (no other tenant event).
+/// is published on every team-context request), and a tenant's suspension and
+/// deletion, on which it forgets that the tenant was open (no other tenant
+/// event).
 pub fn relayed_category(event: &DomainEvent) -> bool {
     matches!(
         event,
@@ -1178,7 +1179,9 @@ pub fn relayed_category(event: &DomainEvent) -> bool {
             | DomainEvent::Workflow(_)
             | DomainEvent::Canvas(_)
             | DomainEvent::Volume(_)
-            | DomainEvent::Tenant(TenantEvent::TenantSuspended { .. })
+            | DomainEvent::Tenant(
+                TenantEvent::TenantSuspended { .. } | TenantEvent::TenantSoftDeleted { .. }
+            )
             | DomainEvent::Team(
                 TeamEvent::TeamProvisioned { .. }
                     | TeamEvent::InvitationAccepted { .. }
@@ -3240,10 +3243,16 @@ mod tests {
         }
     }
 
-    /// Every node forgets a tenant's status when it is suspended; no other
-    /// tenant event is relayed.
+    /// Every node forgets a tenant's status when it is suspended or deleted;
+    /// no other tenant event is relayed.
     #[test]
-    fn a_tenants_suspension_is_relayed_and_no_other_tenant_event() {
+    fn a_tenants_suspension_and_deletion_are_relayed_and_no_other_tenant_event() {
+        assert!(relayed_category(&DomainEvent::Tenant(
+            TenantEvent::TenantSoftDeleted {
+                tenant_slug: "acme".into(),
+                deleted_at: Utc::now(),
+            }
+        )));
         assert!(relayed_category(&DomainEvent::Tenant(
             TenantEvent::TenantSuspended {
                 tenant_slug: "acme".into(),

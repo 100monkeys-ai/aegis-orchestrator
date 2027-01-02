@@ -489,6 +489,35 @@ pub(crate) fn create_router(
     // over their own narrow state.
     let router = router.merge(crate::daemon::handlers::admin_tenants::routes(&app_state));
 
+    // A person closes their own account, and keeps it after all, over the
+    // narrow `AccountTenants` port. Off with `spec.tenant_erasure`.
+    let router = router.merge(
+        crate::daemon::handlers::account_closing::account_closing_router(
+            crate::daemon::handlers::account_closing::AccountClosingState {
+                enabled: app_state.config.spec.tenant_erasure.enabled,
+                tenants: app_state
+                    .db_pool
+                    .clone()
+                    .zip(app_state.tenant_repo.clone())
+                    .map(|(pool, tenants)| {
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::account_closing::PgAccountTenants::new(
+                                pool, tenants,
+                            ),
+                        )
+                            as Arc<dyn aegis_orchestrator_core::infrastructure::account_closing::AccountTenants>
+                    }),
+                teams: app_state.team_repo.clone(),
+                memberships: app_state.membership_repo.clone(),
+                work: Arc::new(
+                    crate::daemon::handlers::admin_tenant_work::DaemonTenantWork {
+                        state: (*app_state).clone(),
+                    },
+                ),
+            },
+        ),
+    );
+
     // Admin rate-limit override management (ADR-072, ADR-073 §9). Mounted as
     // its own sub-router over the narrow `RateLimitOverrideStore` port so the
     // operator-only gate in `handlers::admin` is exercised through the real

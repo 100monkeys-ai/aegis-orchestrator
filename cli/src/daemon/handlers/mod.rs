@@ -8,6 +8,7 @@ use aegis_orchestrator_core::domain::{
 };
 use axum::{http::StatusCode, Json};
 
+pub(crate) mod account_closing;
 pub(crate) mod admin;
 pub(crate) mod admin_node_file;
 #[cfg(test)]

@@ -134,7 +134,7 @@ pub struct TeamAccessCache {
     ttl: Duration,
     members: DashMap<(String, String), (TeamAccess, Instant)>,
     colonies: DashMap<TenantId, (ColonyStatus, Instant)>,
-    /// The tenants the registry was found not to hold as suspended
+    /// The tenants the registry was found not to hold as suspended or deleted
     /// ([`super::tenant_standing`]).
     open_tenants: DashMap<TenantId, Instant>,
     /// One more on each forget; a lookup read at an older one stores
@@ -276,7 +276,10 @@ async fn forget_on(
         tokio::select! {
             event = events.recv() => match event {
                 Ok(DomainEvent::Team(event)) => forget(&event, tiers.as_deref(), &access),
-                Ok(DomainEvent::Tenant(TenantEvent::TenantSuspended { tenant_slug, .. })) => {
+                Ok(DomainEvent::Tenant(
+                    TenantEvent::TenantSuspended { tenant_slug, .. }
+                    | TenantEvent::TenantSoftDeleted { tenant_slug, .. },
+                )) => {
                     match TenantId::from_string(&tenant_slug) {
                         Ok(tenant) => access.forget_tenant(&tenant),
                         Err(_) => access.forget_all(),
@@ -644,6 +647,30 @@ mod tests {
         assert!(cache.tenant_is_open(&other));
         cache.remember_open_tenant(&acme, read_at);
         assert!(!cache.tenant_is_open(&acme), "an older read was remembered");
+    }
+
+    /// A tenant deleted on a peer is read again here at once, as a suspended
+    /// one is.
+    #[tokio::test]
+    async fn a_tenant_deleted_on_a_peer_is_forgotten_at_once() {
+        let bus = EventBus::new(16);
+        let cache = Arc::new(TeamAccessCache::new(Duration::from_secs(30)));
+        let acme = TenantId::from_realm_slug("acme").unwrap();
+        cache.remember_open_tenant(&acme, cache.generation());
+        tokio::spawn(forget_on_team_events(&bus, None, cache.clone()));
+        bus.publish_relayed(
+            DomainEvent::Tenant(crate::domain::events::TenantEvent::TenantSoftDeleted {
+                tenant_slug: "acme".into(),
+                deleted_at: Utc::now(),
+            }),
+            EventOrigin {
+                node_id: uuid::Uuid::new_v4(),
+                incarnation: 1,
+                seq: 1,
+            },
+        );
+        eventually(|| !cache.tenant_is_open(&acme)).await;
+        assert!(!cache.tenant_is_open(&acme));
     }
 
     #[tokio::test]

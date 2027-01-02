@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 pub const TENANT_SUSPENDED_MESSAGE: &str =
     "This workspace is suspended. An operator of the platform suspended it, and an operator can open it again.";
 
+/// What everyone acting in a deleted tenant is told, on every way in.
+pub const TENANT_DELETED_MESSAGE: &str = "This workspace has been deleted.";
+
 /// Tenant lifecycle status
 ///
 /// `Suspended` is an operator's act (ADR-073 §6) and closes any tenant. A

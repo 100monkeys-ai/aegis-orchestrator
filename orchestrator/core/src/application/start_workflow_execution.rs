@@ -467,27 +467,25 @@ impl StandardStartWorkflowExecutionUseCase {
     }
 
     /// Start no run in a tenant that `tenants` holds as suspended (ADR-073
-    /// §6). Wired once at startup.
+    /// §6) or deleted. Wired once at startup.
     pub fn set_tenants(&self, tenants: Arc<dyn crate::domain::repository::TenantRepository>) {
         // OnceLock silently ignores a second set; it is wired once at startup.
         let _ = self.tenants.set(tenants);
     }
 
-    /// Refuse a start in a suspended tenant, whatever asks for it. The status
-    /// is read each time; one that cannot be read starts nothing.
+    /// Refuse a start in a suspended or deleted tenant, whatever asks for it.
+    /// The status is read each time; one that cannot be read starts nothing.
     async fn refuse_suspended(&self, tenant_id: &TenantId) -> Result<()> {
         let Some(tenants) = self.tenants.get() else {
             return Ok(());
         };
-        let suspended =
-            crate::application::tenant_standing::is_suspended_now(tenants.as_ref(), tenant_id)
-                .await
-                .context("The workspace's status could not be read, so the run was not started")?;
-        if suspended {
-            return Err(crate::domain::execution::ExecutionError::Refused(
-                crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE.to_string(),
-            )
-            .into());
+        let closed = crate::application::tenant_standing::closed_now(tenants.as_ref(), tenant_id)
+            .await
+            .context("The workspace's status could not be read, so the run was not started")?;
+        if let Some(message) = closed {
+            return Err(
+                crate::domain::execution::ExecutionError::Refused(message.to_string()).into(),
+            );
         }
         Ok(())
     }
@@ -2875,14 +2873,22 @@ mod tests {
             .expect("the workflow execution is stored")
     }
 
-    /// ADR-073 §6: no run starts in a suspended tenant, whatever asks for it
-    /// (a person, a schedule, a webhook, a stimulus): nothing is on record
-    /// and the engine is asked nothing. An active tenant's run starts.
+    /// ADR-073 §6: no run starts in a suspended or a deleted tenant, whatever
+    /// asks for it (a person, a schedule, a webhook, a stimulus): nothing is
+    /// on record and the engine is asked nothing. An active tenant's run
+    /// starts.
     #[tokio::test]
-    async fn a_suspended_tenants_run_is_not_started() {
+    async fn a_suspended_or_deleted_tenants_run_is_not_started() {
         use crate::application::tenant_quota::test_support::{mk_tenant, FakeTenantRepo};
+        use crate::domain::tenancy::{
+            TenantStatus, TENANT_DELETED_MESSAGE, TENANT_SUSPENDED_MESSAGE,
+        };
         let acme = TenantId::from_string("acme-corp").unwrap();
-        for suspended in [true, false] {
+        for (held, message) in [
+            (TenantStatus::Suspended, Some(TENANT_SUSPENDED_MESSAGE)),
+            (TenantStatus::Deleted, Some(TENANT_DELETED_MESSAGE)),
+            (TenantStatus::Active, None),
+        ] {
             let workflow = build_test_workflow("outreach");
             let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
             workflow_repo
@@ -2899,9 +2905,7 @@ mod tests {
             );
             service.set_run_contexts(Arc::new(TenantTier("zaru-business")));
             let mut tenant = mk_tenant(&acme);
-            if suspended {
-                tenant.suspend();
-            }
+            tenant.status = held;
             service.set_tenants(Arc::new(FakeTenantRepo::with_tenant(tenant)));
             let started = service
                 .start_execution_for_tenant(
@@ -2921,13 +2925,13 @@ mod tests {
                     None,
                 )
                 .await;
-            if suspended {
+            if let Some(message) = message {
                 let refusal = started.unwrap_err();
                 assert!(
                     matches!(
                         refusal.downcast_ref::<crate::domain::execution::ExecutionError>(),
                         Some(crate::domain::execution::ExecutionError::Refused(why))
-                            if why == crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE
+                            if why == message
                     ),
                     "{refusal:?}"
                 );

@@ -177,6 +177,16 @@ impl TenantRepository for PostgresTenantRepository {
         }
     }
 
+    async fn status_of(&self, slug: &TenantId) -> Result<Option<TenantStatus>, RepositoryError> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status::text FROM tenants WHERE slug = $1")
+                .bind(slug.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(status.as_deref().map(parse_status))
+    }
+
     async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError> {
         let rows = sqlx::query(
             r#"
@@ -247,8 +257,8 @@ impl TenantRepository for PostgresTenantRepository {
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
-        // A deleted tenant's whole tree in the vault is owed in the same
-        // transaction (migration 077).
+        // Its secrets stay while it can be restored: their removal is owed by
+        // the erase (`tenant_erasure`).
         if matches!(status, TenantStatus::Deleted) {
             // DEC-97 clause 7 (CLAUSE-1041; aegis-architecture ITEM-12): a
             // deleted tenant's edges are revoked in the same transaction,
@@ -263,11 +273,6 @@ impl TenantRepository for PostgresTenantRepository {
             )
             .await
             .map_err(failed)?;
-            if let Some((mount, path)) = crate::application::vault_delete_outbox::owned_tree(slug) {
-                super::postgres_vault_delete_queue::enqueue_late(&mut tx, &mount, &path, true)
-                    .await
-                    .map_err(failed)?;
-            }
         }
         tx.commit().await.map_err(failed)?;
 

@@ -76,8 +76,10 @@ impl TenantOnboardingService {
         tier: TenantTier,
         quotas: TenantQuotas,
     ) -> Result<Tenant, TenantOnboardingError> {
-        // Step 1: Validate slug — check for conflicts in the tenants table.
-        if self.tenant_repo.find_by_slug(&slug).await?.is_some() {
+        // Step 1: Validate slug — check for conflicts in the tenants table. A
+        // deleted tenant still holds its slug, and its realm is not this one's
+        // to roll back.
+        if self.tenant_repo.status_of(&slug).await?.is_some() {
             return Err(TenantOnboardingError::SlugConflict(
                 slug.as_str().to_string(),
             ));

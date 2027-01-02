@@ -2288,8 +2288,17 @@ pub trait StorageEventRepository: Send + Sync {
 /// Repository interface for Tenant aggregates (ADR-056)
 #[async_trait]
 pub trait TenantRepository: Send + Sync {
-    /// Find an active tenant by slug
+    /// Find a tenant by slug. A deleted one is not found.
     async fn find_by_slug(&self, slug: &TenantId) -> Result<Option<Tenant>, RepositoryError>;
+
+    /// The status of the tenant `slug`, a deleted one's included; `None` when
+    /// there is no such tenant. What decides whether anything may act in it.
+    async fn status_of(
+        &self,
+        slug: &TenantId,
+    ) -> Result<Option<crate::domain::tenancy::TenantStatus>, RepositoryError> {
+        Ok(self.find_by_slug(slug).await?.map(|tenant| tenant.status))
+    }
 
     /// Find all active tenants
     async fn find_all_active(&self) -> Result<Vec<Tenant>, RepositoryError>;

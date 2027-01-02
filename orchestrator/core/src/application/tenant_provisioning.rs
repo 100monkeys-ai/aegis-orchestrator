@@ -30,7 +30,7 @@ use crate::domain::events::TenantEvent;
 use crate::domain::iam::ZaruTier;
 use crate::domain::repository::{RepositoryError, TenantRepository};
 use crate::domain::shared_kernel::TenantId;
-use crate::domain::tenancy::{Tenant, TenantTier};
+use crate::domain::tenancy::{Tenant, TenantStatus, TenantTier};
 use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::iam::keycloak_admin_client::{KeycloakAdminClient, KeycloakAdminError};
 
@@ -48,6 +48,26 @@ pub enum ProvisioningError {
     /// hard 500 — the user record will appear shortly.
     #[error("keycloak user not ready yet (retry on next login): {0}")]
     KeycloakUserNotReady(String),
+    /// The person's own tenant is deleted: their account is closed, and no
+    /// second tenant is made for them.
+    #[error("the account is closed")]
+    AccountClosed,
+}
+
+/// The tenant `slug` if there is one. [`ProvisioningError::AccountClosed`]
+/// when it is deleted: its row still holds the slug.
+async fn held_tenant(
+    tenants: &dyn TenantRepository,
+    slug: &TenantId,
+) -> Result<Option<Tenant>, ProvisioningError> {
+    let held = tenants.find_by_slug(slug).await?;
+    if let Some(tenant) = held.filter(|tenant| tenant.status != TenantStatus::Deleted) {
+        return Ok(Some(tenant));
+    }
+    match tenants.status_of(slug).await? {
+        Some(TenantStatus::Deleted) => Err(ProvisioningError::AccountClosed),
+        _ => Ok(None),
+    }
 }
 
 pub struct TenantProvisioningService {
@@ -120,7 +140,7 @@ impl TenantProvisioningService {
         // Resolve the tenant: keep the existing row if present, insert otherwise.
         // Either way we drop through to the Keycloak attribute reconciliation
         // below so previously-partial provisioning state self-heals.
-        let tenant = match self.tenant_repo.find_by_slug(&tenant_id).await? {
+        let tenant = match held_tenant(self.tenant_repo.as_ref(), &tenant_id).await? {
             Some(existing) => existing,
             None => {
                 let tier = Self::map_zaru_tier(zaru_tier);
@@ -196,6 +216,27 @@ impl TenantProvisioningService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::tenant_quota::test_support::{mk_tenant, FakeTenantRepo};
+
+    /// A person whose account is closed gets no second tenant at their next
+    /// sign-in: the first one is there, and can be kept or is erased.
+    #[tokio::test]
+    async fn a_deleted_tenant_is_neither_answered_nor_made_again() {
+        let own = TenantId::for_consumer_user("0b1e2c3d-0000-4000-8000-000000000001").unwrap();
+        for (status, found) in [(TenantStatus::Active, true), (TenantStatus::Deleted, false)] {
+            let mut tenant = mk_tenant(&own);
+            tenant.status = status;
+            let held = held_tenant(&FakeTenantRepo::with_tenant(tenant), &own).await;
+            match held {
+                Ok(Some(tenant)) => assert!(found && tenant.slug == own),
+                Err(ProvisioningError::AccountClosed) => assert!(!found),
+                other => panic!("{other:?}"),
+            }
+        }
+        let other = TenantId::for_consumer_user("0b1e2c3d-0000-4000-8000-000000000002").unwrap();
+        let held = held_tenant(&FakeTenantRepo::with_tenant(mk_tenant(&own)), &other).await;
+        assert!(matches!(held, Ok(None)), "{held:?}");
+    }
 
     /// Pure construction test — the `KeycloakUserNotReady` variant is part
     /// of the public error surface and its `Display` impl must clearly

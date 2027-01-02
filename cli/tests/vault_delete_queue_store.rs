@@ -3,9 +3,10 @@
 //! The vault deletes owed by deleted records (migration 077; ADR-164,
 //! Update of 2026-12-10) against a real PostgreSQL:
 //!
-//! - deleting a credential binding, a webhook source or a team, or marking
-//!   a tenant deleted, owes its secret (or its whole tree) in the same
-//!   transaction, and deleting nothing owes nothing;
+//! - deleting a credential binding, a webhook source or a team owes its
+//!   secret (or its whole tree) in the same transaction, and deleting nothing
+//!   owes nothing. A tenant that is marked deleted can be restored and owes
+//!   nothing yet;
 //! - the node died after that commit, before any vault delete: a drain on
 //!   another node does the delete and removes the row;
 //! - two nodes claiming at once never take the same row (SKIP LOCKED), and
@@ -220,12 +221,9 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
         )
         .await
         .unwrap();
-    assert!(db
-        .owed()
-        .await
-        .contains(&("tenant-acme/kv".into(), String::new(), true)));
-    // Each is looked at again, for a write that was under way.
-    assert_eq!((db.owed().await.len(), db.late().await), (4, 4));
+    // Each is looked at again, for a write that was under way; the
+    // organisation's tree is not among them.
+    assert_eq!((db.owed().await.len(), db.late().await), (3, 3));
 
     db.remove().await;
 }

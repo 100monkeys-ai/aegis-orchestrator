@@ -6,7 +6,7 @@
 //! itself, as it must not go by a remembered answer.
 //!
 //! Only that a tenant is open is remembered, for the request path's TTL, and
-//! it is forgotten on every node when the tenant is suspended
+//! it is forgotten on every node when the tenant is suspended or deleted
 //! ([`super::request_context_cache::forget_on_team_events`]). So a tenant is
 //! closed at once and is open again at its next request.
 
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::request_context_cache::TeamAccessCache;
 use crate::domain::repository::{RepositoryError, TenantRepository};
-use crate::domain::tenancy::TenantStatus;
+use crate::domain::tenancy::{TenantStatus, TENANT_DELETED_MESSAGE, TENANT_SUSPENDED_MESSAGE};
 use crate::domain::tenant::TenantId;
 
 /// Why nothing may act in a tenant now.
@@ -22,19 +22,24 @@ use crate::domain::tenant::TenantId;
 pub enum TenantRefusal {
     /// An operator suspended the tenant.
     Suspended,
+    /// The tenant is deleted, and can be restored for a time or is erased.
+    Deleted,
     /// The registry could not be read: never answered as if the tenant were
     /// open.
     Unread,
 }
 
-/// Whether `tenant_id` is suspended, read from the registry now: what each
-/// start of a run asks.
-pub async fn is_suspended_now(
+/// What a start of a run in `tenant_id` is refused with, suspended or deleted,
+/// read from the registry now; `None` when it may start.
+pub async fn closed_now(
     tenants: &dyn TenantRepository,
     tenant_id: &TenantId,
-) -> Result<bool, RepositoryError> {
-    let tenant = tenants.find_by_slug(tenant_id).await?;
-    Ok(tenant.is_some_and(|tenant| tenant.status == TenantStatus::Suspended))
+) -> Result<Option<&'static str>, RepositoryError> {
+    Ok(match tenants.status_of(tenant_id).await? {
+        Some(TenantStatus::Suspended) => Some(TENANT_SUSPENDED_MESSAGE),
+        Some(TenantStatus::Deleted) => Some(TENANT_DELETED_MESSAGE),
+        Some(TenantStatus::Active) | None => None,
+    })
 }
 
 /// The tenant registry, and which tenants were found open a moment ago.
@@ -60,11 +65,10 @@ impl TenantStandings {
             return None;
         }
         let read_at = self.remembered.generation();
-        match self.tenants.find_by_slug(tenant_id).await {
-            Ok(Some(tenant)) if tenant.status == TenantStatus::Suspended => {
-                Some(TenantRefusal::Suspended)
-            }
-            Ok(_) => {
+        match self.tenants.status_of(tenant_id).await {
+            Ok(Some(TenantStatus::Suspended)) => Some(TenantRefusal::Suspended),
+            Ok(Some(TenantStatus::Deleted)) => Some(TenantRefusal::Deleted),
+            Ok(Some(TenantStatus::Active) | None) => {
                 self.remembered.remember_open_tenant(tenant_id, read_at);
                 None
             }

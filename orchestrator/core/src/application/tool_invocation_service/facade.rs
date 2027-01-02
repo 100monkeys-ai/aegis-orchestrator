@@ -2038,10 +2038,11 @@ impl ToolInvocationService {
     }
 
     /// Refuse a call of a session whose tenant is suspended (ADR-073 §6; 403
-    /// `TENANT_SUSPENDED`). The session's record is unchanged: it goes on once
-    /// the tenant is active again. A registry that cannot be read refuses the
-    /// call. An operator's session, and one bound to an operator escalation,
-    /// are not read: operators are who opens a tenant again.
+    /// `TENANT_SUSPENDED`) or deleted (403 `TENANT_DELETED`). The session's
+    /// record is unchanged: it goes on once the tenant is active again. A
+    /// registry that cannot be read refuses the call. An operator's session,
+    /// and one bound to an operator escalation, are not read: operators are
+    /// who opens a tenant again.
     pub(super) async fn tenant_stands(
         &self,
         session: &crate::domain::seal_session::SealSession,
@@ -2055,14 +2056,20 @@ impl ToolInvocationService {
         let Some(standings) = self.tenant_standings.get().filter(|_| !operators) else {
             return Ok(());
         };
-        match standings.refusal(&session.tenant_id).await {
-            None => Ok(()),
-            Some(TenantRefusal::Suspended) => Err(SealSessionError::SessionInactive(
+        let closed = |reason: &str, answer| {
+            Err(SealSessionError::SessionInactive(
                 crate::domain::seal_session::SessionStatus::Revoked {
-                    reason: "tenant_suspended".to_string(),
+                    reason: reason.to_string(),
                 },
             )
-            .answered(CallerAnswer::TenantSuspended)),
+            .answered(answer))
+        };
+        match standings.refusal(&session.tenant_id).await {
+            None => Ok(()),
+            Some(TenantRefusal::Suspended) => {
+                closed("tenant_suspended", CallerAnswer::TenantSuspended)
+            }
+            Some(TenantRefusal::Deleted) => closed("tenant_deleted", CallerAnswer::TenantDeleted),
             Some(TenantRefusal::Unread) => Err(SealSessionError::InternalError(
                 "the session's tenant could not be read".to_string(),
             )),

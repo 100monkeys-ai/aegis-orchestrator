@@ -36,6 +36,9 @@ use crate::daemon::state::AppState;
 /// - `204 No Content`: tenant already existed or was freshly provisioned.
 /// - `204 No Content`: non-consumer identity (operator, service account,
 ///   tenant user) — no-op, this endpoint is only meaningful for consumers.
+/// - `409 Conflict` (`account_closed`): the person closed their account. The
+///   tenant middleware answers 403 `tenant_deleted` before, unless it read the
+///   tenant as open a moment ago.
 /// - `503 Service Unavailable`: provisioning service not configured, or
 ///   Keycloak has not yet materialised the user.
 /// - `500 Internal Server Error`: unexpected provisioning failure.
@@ -97,6 +100,11 @@ pub(crate) async fn ensure_provisioned_handler(
             )
                 .into_response()
         }
+        Err(ProvisioningError::AccountClosed) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "account_closed"})),
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(
                 user_sub = %identity.sub,

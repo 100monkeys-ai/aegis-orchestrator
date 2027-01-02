@@ -170,6 +170,10 @@ impl TenantWork for Work {
         self.done.lock().push(format!("closed {tenant}: {reason}"));
     }
 
+    fn deleted(&self, _: &TenantId) {
+        unreachable!("no operator's route deletes a tenant")
+    }
+
     async fn unfinished(&self, _: &TenantId) -> anyhow::Result<Vec<UnfinishedRun>> {
         if self.unread {
             anyhow::bail!("the runs cannot be read");

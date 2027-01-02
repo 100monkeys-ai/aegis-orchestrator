@@ -18,7 +18,8 @@
 //! 4. **JWT default** — derive from the validated identity's claims.
 //!
 //! Whichever step names it, a tenant that an operator suspended is refused
-//! 403 `tenant_suspended` ([`tenant_refusal`]; ADR-073 §6).
+//! 403 `tenant_suspended` ([`tenant_refusal`]; ADR-073 §6), and a deleted one
+//! 403 `tenant_deleted`.
 //!
 //! An `aegis_*` key with no stored role and no escalation acts in the
 //! workspace stored for it (`api_keys.workspace_tenant_id`) in place of
@@ -111,6 +112,10 @@ fn is_tenant_exempt(path: &str) -> bool {
         || path.starts_with("/v1/edge/daemon-releases/self")
 }
 
+/// Where a person reads, closes and keeps their own account. It is open to
+/// them while their own tenant is deleted: nobody else can restore it.
+const OWN_ACCOUNT_PATH: &str = "/v1/account/closing";
+
 /// JSON error body used for consumer-team-switch failures.
 fn forbid(code: &'static str, message: &'static str) -> Response {
     (
@@ -194,7 +199,8 @@ async fn named_tenant(
 /// registry (ADR-073 §6); `None` when it may, and on a node with no registry.
 /// No path is open in a suspended tenant, billing included: an operator
 /// closed it, and only an operator opens it. A team's own suspension, which
-/// a payment ends, is another question (`colony_refusal`).
+/// a payment ends, is another question (`colony_refusal`). A deleted tenant is
+/// closed alike.
 pub async fn tenant_refusal(
     state: &TenantMiddlewareState,
     tenant_id: &TenantId,
@@ -212,14 +218,18 @@ impl IntoResponse for TenantRefusal {
                 "tenant_suspended",
                 crate::domain::tenancy::TENANT_SUSPENDED_MESSAGE,
             ),
+            TenantRefusal::Deleted => forbid(
+                "tenant_deleted",
+                crate::domain::tenancy::TENANT_DELETED_MESSAGE,
+            ),
             TenantRefusal::Unread => TeamSwitchRefusal::Internal.into_response(),
         }
     }
 }
 
-/// What the platform's own services still ask in a suspended tenant: a run's
-/// record, and its cancel. The workflow worker brings the tenant's runs to
-/// their end with these two.
+/// What the platform's own services still ask in a suspended or deleted
+/// tenant: a run's record, and its cancel. The workflow worker brings the
+/// tenant's runs to their end with these two.
 fn brings_a_run_to_its_end(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v1/executions/") else {
         return false;
@@ -375,8 +385,8 @@ pub(crate) async fn colony_refusal(
             team_id,
             tenant_id: tenant_id.clone(),
         })),
-        // Active, or read and no team there (a deleted team's tenant):
-        // nothing is suspended, and operators and services still reach it.
+        // Active, or read and no team there (a deleted team's tenant, which
+        // `tenant_refusal` closes): nothing is suspended.
         _ => None,
     }
 }
@@ -1017,7 +1027,9 @@ pub async fn tenant_context_middleware(
 
     // 4. JWT default.
     if let Some(refusal) = tenant_refusal(&state, &base_tenant).await {
-        return refusal.into_response();
+        if refusal != TenantRefusal::Deleted || path != OWN_ACCOUNT_PATH {
+            return refusal.into_response();
+        }
     }
     if let Some(gate) = suspension_gate(&state, &method, &path, &base_tenant).await {
         return gate;
@@ -1446,6 +1458,7 @@ pub(crate) mod tests {
                 tid.as_str().to_string()
             }),
         );
+        let router = router.route(OWN_ACCOUNT_PATH, get(|| async { "the account" }));
 
         // Apply the tenant middleware first so it sits INSIDE the identity
         // injector (axum applies layers bottom-up — the last `.layer()` call
@@ -1945,6 +1958,35 @@ pub(crate) mod tests {
         state.tenant_repo = registry(&[("acme", TenantStatus::Active)]);
         let (status, body) = requested_by(&state, acme_user(), None).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "acme"));
+    }
+
+    /// Nothing acts in a deleted tenant, the platform's service accounts
+    /// included. The person whose own tenant it is still reaches their
+    /// account, where they can keep it; in a suspended one they do not.
+    #[tokio::test]
+    async fn a_deleted_tenant_is_closed_but_for_its_persons_account() {
+        let mut state = with_registry(registry(&[("acme", TenantStatus::Deleted)]));
+        for (identity, named) in [
+            (acme_user(), None),
+            (service_account_identity(), Some("acme")),
+        ] {
+            let (status, body) = requested_by(&state, identity, named).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("tenant_deleted"), "{body}");
+        }
+
+        let account = |state: &TenantMiddlewareState| {
+            let request = HttpRequest::builder().uri(OWN_ACCOUNT_PATH);
+            call(
+                build_app(state.clone(), Some(acme_user())),
+                request.body(Body::empty()).unwrap(),
+            )
+        };
+        let (status, body) = account(&state).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "the account"));
+        state.tenant_repo = registry(&[("acme", TenantStatus::Suspended)]);
+        let (status, _) = account(&state).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A team's registry status is an operator's and its team status is its

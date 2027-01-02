@@ -215,6 +215,10 @@ pub struct NodeConfigSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiConfig>,
 
+    /// The erase of a deleted tenant. Absent: off.
+    #[serde(default)]
+    pub tenant_erasure: TenantErasureConfig,
+
     /// The harness children this node runs: the profiles
     /// it adds to the built-in `claude-code`, `grok` and `codex`. Absent: the
     /// built-in ones alone.
@@ -3690,6 +3694,16 @@ impl RequestBodyLimits {
     }
 }
 
+/// `spec.tenant_erasure`: whether what a deleted tenant owned is erased once
+/// its time to be restored is over. Off, the daily duty counts what it would
+/// erase, logs it and erases nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TenantErasureConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// `spec.ci`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -3740,6 +3754,7 @@ impl Default for NodeConfigSpec {
             event_bus: EventBusConfig::default(),
             request_bodies: RequestBodyLimits::default(),
             ci: None,
+            tenant_erasure: TenantErasureConfig::default(),
             harness: None,
             iam: None,
             grpc_auth: None,
@@ -5272,6 +5287,7 @@ mod tests {
                 event_bus: EventBusConfig::default(),
                 request_bodies: RequestBodyLimits::default(),
                 ci: None,
+                tenant_erasure: TenantErasureConfig::default(),
                 harness: None,
                 registry_credentials: vec![],
                 iam: None,

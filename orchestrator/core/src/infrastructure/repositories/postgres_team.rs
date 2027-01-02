@@ -265,7 +265,9 @@ impl TeamRepository for PgTeamRepository {
             // as it does in an enrolment, which holds it meanwhile.
             sqlx::query(
                 "UPDATE tenants SET status = 'deleted', \
-                 deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW() \
+                 deleted_at = CASE WHEN status = 'deleted' \
+                     THEN COALESCE(deleted_at, NOW()) ELSE NOW() END, \
+                 updated_at = NOW() \
                  WHERE slug = $1",
             )
             .bind(tenant)
