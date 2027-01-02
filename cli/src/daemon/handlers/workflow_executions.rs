@@ -2856,21 +2856,23 @@ spec:
     /// workflow engine was asked, says so in the run's log.
     #[tokio::test]
     async fn the_log_says_when_an_end_was_recorded_after_asking_the_engine() {
-        for (event_type, error, said) in [
+        for (event_type, status, error, said) in [
             (
                 "WorkflowExecutionCompleted",
+                ExecutionStatus::Completed,
                 None,
                 "Workflow execution completed. Recorded after the workflow engine was asked: \
                  the run did not report its end",
             ),
             (
                 "WorkflowExecutionFailed",
+                ExecutionStatus::Failed,
                 Some("The check did not pass."),
                 "Workflow execution failed: The check did not pass. Recorded after the \
                  workflow engine was asked: the run did not report its end",
             ),
         ] {
-            let (repo, log) = log_of(ExecutionStatus::Failed).await;
+            let (repo, log) = log_of(status).await;
             let run = log.execution_id;
             let end = TemporalEventPayload {
                 event_type: event_type.to_string(),

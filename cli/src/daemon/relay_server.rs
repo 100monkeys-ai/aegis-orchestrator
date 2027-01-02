@@ -723,17 +723,79 @@ mod tests {
         }
     }
 
+    /// A database of a test's own on the test PostgreSQL, with every
+    /// migration applied.
+    struct OwnDatabase {
+        server: PgPool,
+        name: String,
+        pool: PgPool,
+    }
+
+    impl OwnDatabase {
+        /// `None` where `AEGIS_TEST_POSTGRES_URL` names no server, and the
+        /// test says it was skipped; CI sets it, and there it must be set.
+        async fn create() -> Option<Self> {
+            let url = match std::env::var("AEGIS_TEST_POSTGRES_URL") {
+                Ok(url) if !url.is_empty() => url,
+                _ if std::env::var_os("CI").is_some() => panic!(
+                    "AEGIS_TEST_POSTGRES_URL is not set; in CI this test must reach PostgreSQL"
+                ),
+                _ => {
+                    eprintln!("skipped: AEGIS_TEST_POSTGRES_URL is not set");
+                    return None;
+                }
+            };
+            let server = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("connect to the test PostgreSQL");
+            let name = format!("aegis_relay_{}", uuid::Uuid::new_v4().simple());
+            sqlx::query(&format!("CREATE DATABASE {name}"))
+                .execute(&server)
+                .await
+                .expect("create the test database");
+            let options = url
+                .parse::<PgConnectOptions>()
+                .expect("the test PostgreSQL URL parses")
+                .database(&name);
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .expect("connect to the test database");
+            crate::daemon::migrations::MIGRATOR
+                .run(&pool)
+                .await
+                .expect("apply the migrations");
+            Some(Self { server, name, pool })
+        }
+
+        async fn remove(self) {
+            self.pool.close().await;
+            sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+                .execute(&self.server)
+                .await
+                .expect("drop the test database");
+        }
+    }
+
     /// Adding a machine with a bearer token takes `node:register`, through
     /// the handler the relay builds; a token without it is told what to do.
+    /// Against a real PostgreSQL: whether the person's workspace may act is
+    /// read there before their token's scope.
     #[tokio::test]
     async fn a_bearer_adds_a_machine_only_with_the_scope_for_it() {
+        let Some(database) = OwnDatabase::create().await else {
+            return;
+        };
         let secrets_manager = SecretsManager::from_store(
             Arc::new(TestSecretStore::new()),
             Arc::new(EventBus::new(16)),
         );
         let RelayCluster { handler, .. } = build_relay_cluster(
             &NodeConfigManifest::default(),
-            &unreachable_pool(),
+            &database.pool,
             &secrets_manager,
             &Some(identity_provider(&[
                 ("person", consumer("person-1"), "openid agent:list"),
@@ -758,15 +820,16 @@ mod tests {
             .issue_enrollment_token(ask("person"))
             .await
             .expect_err("a token without the scope adds no machine");
-        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
-        assert!(refused.message().contains("node:register"), "{refused}");
-
         // With the scope the call reaches the signer, where it ends here: the
         // test store's signature is not in the form the issuer reads.
         let reached = handler
             .issue_enrollment_token(ask("operator"))
             .await
             .expect_err("the test store cannot sign an enrollment token");
+        database.remove().await;
+
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+        assert!(refused.message().contains("node:register"), "{refused}");
         assert_eq!(reached.code(), tonic::Code::Internal, "{reached}");
         assert!(reached.message().contains("request id"), "{reached}");
     }
@@ -812,39 +875,9 @@ mod tests {
     /// `AEGIS_TEST_POSTGRES_URL`; elsewhere the test says it was skipped.
     #[tokio::test]
     async fn an_administrator_issues_an_enrollment_token_through_the_relay_in_an_active_tenant() {
-        let url = match std::env::var("AEGIS_TEST_POSTGRES_URL") {
-            Ok(url) if !url.is_empty() => url,
-            _ if std::env::var_os("CI").is_some() => {
-                panic!("AEGIS_TEST_POSTGRES_URL is not set; in CI this test must reach PostgreSQL")
-            }
-            _ => {
-                eprintln!("skipped: AEGIS_TEST_POSTGRES_URL is not set");
-                return;
-            }
+        let Some(database) = OwnDatabase::create().await else {
+            return;
         };
-        let server = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("connect to the test PostgreSQL");
-        let name = format!("aegis_relay_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
-            .execute(&server)
-            .await
-            .expect("create the test database");
-        let options = url
-            .parse::<PgConnectOptions>()
-            .expect("the test PostgreSQL URL parses")
-            .database(&name);
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options)
-            .await
-            .expect("connect to the test database");
-        crate::daemon::migrations::MIGRATOR
-            .run(&pool)
-            .await
-            .expect("apply the migrations");
         for (slug, status) in [("acme", "active"), ("paused", "suspended")] {
             sqlx::query(
                 "INSERT INTO tenants (slug, display_name, status, keycloak_realm, openbao_namespace) \
@@ -852,12 +885,12 @@ mod tests {
             )
             .bind(slug)
             .bind(status)
-            .execute(&pool)
+            .execute(&database.pool)
             .await
             .expect("insert the tenant");
         }
 
-        let RelayCluster { handler, .. } = relay_for_an_administrator(&pool);
+        let RelayCluster { handler, .. } = relay_for_an_administrator(&database.pool);
         let mut answers = Vec::new();
         for tenant in ["aegis-system", "acme", "paused", "nobody"] {
             let answer = handler
@@ -866,11 +899,7 @@ mod tests {
                 .expect_err("the test store cannot sign an enrollment token");
             answers.push((tenant, answer));
         }
-        pool.close().await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-            .execute(&server)
-            .await
-            .expect("drop the test database");
+        database.remove().await;
 
         for (tenant, answer) in answers {
             if ["aegis-system", "acme"].contains(&tenant) {

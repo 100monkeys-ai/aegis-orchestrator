@@ -14,7 +14,7 @@ use tracing::Instrument;
 
 use crate::application::dispatch_capability::DispatchCapabilities;
 use crate::application::execution::ExecutionService;
-use crate::application::tool_invocation_service::ToolInvocationService;
+use crate::application::tool_invocation_service::{apart, ToolInvocationService};
 use crate::application::work_apart;
 use crate::domain::agent::{AgentId, ToolCallRequirement};
 use crate::domain::dispatch::{
@@ -1206,7 +1206,7 @@ impl InnerLoopService {
                     },
                 );
 
-                self.advance_loop(&execution_id).await
+                apart(|| self.advance_loop(&execution_id)).await
             }
             AgentMessage::DispatchResult {
                 execution_id,
@@ -1303,7 +1303,7 @@ impl InnerLoopService {
                     .await
                     .insert(execution_id.clone(), ctx);
 
-                self.advance_loop(&execution_id).await
+                apart(|| self.advance_loop(&execution_id)).await
             }
         }
     }
@@ -1745,9 +1745,9 @@ impl InnerLoopService {
                             tool = %tool_call.name
                         );
                         let execution_id = ExecutionId(uuid::Uuid::parse_str(execution_id_str)?);
-                        let exec_result = self
-                            .tool_invocation_service
-                            .invoke_tool_internal(
+                        let tools = &self.tool_invocation_service;
+                        let exec_result = apart(|| {
+                            tools.invoke_tool_internal(
                                 &ctx.agent_id,
                                 execution_id,
                                 ctx.tenant_id.clone(),
@@ -1756,8 +1756,9 @@ impl InnerLoopService {
                                 tool_call.name.clone(),
                                 tool_call.arguments.clone(),
                             )
-                            .instrument(call_span.clone())
-                            .await;
+                        })
+                        .instrument(call_span.clone())
+                        .await;
 
                         match exec_result {
                             Ok(crate::application::tool_invocation_service::ToolInvocationResult::DispatchRequired(action)) => {
@@ -2442,9 +2443,9 @@ impl InnerLoopService {
         tool: &str,
         arguments: &Value,
     ) -> Option<String> {
-        match self
-            .tool_invocation_service
-            .invoke_tool_internal(
+        let tools = &self.tool_invocation_service;
+        match apart(|| {
+            tools.invoke_tool_internal(
                 &agent_id,
                 execution_id,
                 tenant_id.clone(),
@@ -2453,7 +2454,8 @@ impl InnerLoopService {
                 tool.to_string(),
                 arguments.clone(),
             )
-            .await
+        })
+        .await
         {
             Ok(crate::application::tool_invocation_service::ToolInvocationResult::Direct(
                 value,

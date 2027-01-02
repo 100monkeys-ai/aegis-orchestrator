@@ -443,6 +443,23 @@ impl ToolInvocationService {
     }
 }
 
+/// The future `make` makes, kept on the heap.
+///
+/// A future holds every future it awaits, and without optimisation each poll
+/// also gives every one of them room of its own on the thread's stack, whether
+/// that one is awaited or not. The dispatch of a tool call awaits one future
+/// for each tool, one inside the other from the agent's message on: together
+/// more than the 2 MiB a thread has. `make` is a closure, so the caller never
+/// holds the future itself: it is made here and only its address goes back.
+#[inline(never)]
+pub(crate) fn apart<'a, T, F, Fut>(make: F) -> futures::future::BoxFuture<'a, T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// How a wait tool's loop runs.
 pub(super) struct WaitBounds {
     /// The time between two reads: at least a second.

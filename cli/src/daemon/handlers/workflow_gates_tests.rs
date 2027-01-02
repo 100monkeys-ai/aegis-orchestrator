@@ -14,6 +14,8 @@ use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::repository::{
     RepositoryError, WorkflowExecutionRepository, WorkflowRepository,
 };
+use aegis_orchestrator_core::domain::team::Team;
+use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowExecution,
@@ -30,7 +32,8 @@ use serde_json::{json, Value};
 
 use super::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::test_support::{
-    consumer, identity_provider, send, send_with_headers, serve, service_account, tenant_user,
+    consumer, identity_provider, send, send_with_headers, serve, serve_with_teams, service_account,
+    tenant_user, Teams,
 };
 
 const OWNER: &str = "owner-sub";
@@ -1809,7 +1812,12 @@ async fn workload_world(
         }
         ids.push(id);
     }
-    let base = serve(
+    // A team's requests are let in once its status is read, so the team is in
+    // the store the middleware reads.
+    let mut managed =
+        Team::provision("Managed".into(), MANAGER.into(), TenantTier::Business).expect("a team");
+    managed.tenant_id = team.clone();
+    let base = serve_with_teams(
         workflow_gates_router(WorkflowGatesState {
             executions,
             workflows,
@@ -1822,6 +1830,7 @@ async fn workload_world(
             ("member", tenant_user(TEAM_MEMBER, MANAGED_TEAM), READ),
         ])),
         None,
+        Some(Arc::new(Teams(vec![managed]))),
     )
     .await;
     WorkloadWorld {

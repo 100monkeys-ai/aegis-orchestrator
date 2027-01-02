@@ -1627,8 +1627,8 @@ impl ToolInvocationService {
             .map(crate::domain::operator_escalation::workspace_note);
 
         // 7. Delegate to unified dispatch core (iteration_number=0, empty audit history for SEAL path).
-        let result = self
-            .dispatch_tool_core(
+        let result = apart(|| {
+            self.dispatch_tool_core(
                 &agent_id,
                 execution_id,
                 &tenant_scope,
@@ -1643,7 +1643,8 @@ impl ToolInvocationService {
                 call_profile,
                 key_profile,
             )
-            .await;
+        })
+        .await;
         self.settle_secret_hold(&tenant_id, secret_hold, &result)
             .await;
         let result = match &workspace_note {
@@ -2282,21 +2283,23 @@ impl ToolInvocationService {
             .with_workload(execution.workload_initiator.clone());
 
         // 2. Delegate to unified dispatch core.
-        self.dispatch_tool_core(
-            agent_id,
-            execution_id,
-            &tenant_scope,
-            &security_context,
-            tool_name,
-            args,
-            iteration_number,
-            tool_audit_history,
-            caller_identity.as_ref(),
-            None,
-            None,
-            None,
-            None,
-        )
+        apart(|| {
+            self.dispatch_tool_core(
+                agent_id,
+                execution_id,
+                &tenant_scope,
+                &security_context,
+                tool_name,
+                args,
+                iteration_number,
+                tool_audit_history,
+                caller_identity.as_ref(),
+                None,
+                None,
+                None,
+                None,
+            )
+        })
         .await
     }
 
@@ -3183,23 +3186,25 @@ impl ToolInvocationService {
                 Err(sentence) => serde_json::json!({ "tool": tool_name, "error": sentence }),
             })),
             None => {
-                self.dispatch_after_gate_choosing(
-                    agent_id,
-                    execution_id,
-                    tenant_scope,
-                    &security_context,
-                    tool_name,
-                    args,
-                    iteration_number,
-                    tool_audit_history,
-                    caller_identity,
-                    invocation_id,
-                    started_at,
-                    call_contexts,
-                    started_conversation.as_deref(),
-                    &run_chain,
-                    registration_conversation.as_deref(),
-                )
+                apart(|| {
+                    self.dispatch_after_gate_choosing(
+                        agent_id,
+                        execution_id,
+                        tenant_scope,
+                        &security_context,
+                        tool_name,
+                        args,
+                        iteration_number,
+                        tool_audit_history,
+                        caller_identity,
+                        invocation_id,
+                        started_at,
+                        call_contexts,
+                        started_conversation.as_deref(),
+                        &run_chain,
+                        registration_conversation.as_deref(),
+                    )
+                })
                 .await
             }
         };
@@ -3576,8 +3581,8 @@ impl ToolInvocationService {
         //   3. tool descriptor `executor=="edge"` and tenant has exactly one
         //      connected edge → DispatchToEdge that node
         //   4. otherwise fall through to the existing routing.
-        if let Some(edge_result) = self
-            .try_dispatch_via_edge(
+        if let Some(edge_result) = apart(|| {
+            self.try_dispatch_via_edge(
                 &tool_name,
                 &args,
                 execution_id,
@@ -3585,15 +3590,16 @@ impl ToolInvocationService {
                 security_context,
                 tenant_scope,
             )
-            .await
+        })
+        .await
         {
             publish_result(&edge_result);
             return edge_result;
         }
 
         // Built-in orchestrator aegis.* tool dispatch chain.
-        let aegis_result = self
-            .try_dispatch_aegis_tool(
+        let aegis_result = apart(|| {
+            self.try_dispatch_aegis_tool(
                 &tool_name,
                 &mut args,
                 execution_id,
@@ -3608,7 +3614,8 @@ impl ToolInvocationService {
                 run_chain,
                 gated_conversation,
             )
-            .await;
+        })
+        .await;
         if let Some(result) = aegis_result {
             publish_result(&result);
             return result;
@@ -3660,18 +3667,20 @@ impl ToolInvocationService {
             };
 
         // Try invoking built-in tools (ADR-033, ADR-040, ADR-048)
-        match crate::application::tools::try_invoke_builtin(
-            &tool_name,
-            &args,
-            execution_id,
-            &self.fsal,
-            &self.volume_registry,
-            &self.web_tool_port,
-            &self.schema_registry,
-            mail_call,
-            calendar_call,
-            Some(security_context),
-        )
+        match apart(|| {
+            crate::application::tools::try_invoke_builtin(
+                &tool_name,
+                &args,
+                execution_id,
+                &self.fsal,
+                &self.volume_registry,
+                &self.web_tool_port,
+                &self.schema_registry,
+                mail_call,
+                calendar_call,
+                Some(security_context),
+            )
+        })
         .await
         {
             Ok(crate::application::tools::BuiltinToolResult::Handled(result)) => {
@@ -3727,14 +3736,16 @@ impl ToolInvocationService {
                     call_contexts,
                 )
                 .await;
-            self.invoke_own_mcp(
-                execution_id,
-                tenant_id,
-                &acting,
-                &tool_name,
-                args,
-                &handover,
-            )
+            apart(|| {
+                self.invoke_own_mcp(
+                    execution_id,
+                    tenant_id,
+                    &acting,
+                    &tool_name,
+                    args,
+                    &handover,
+                )
+            })
             .await
         } else if self.seal_gateway_url.is_some() {
             let acting = self
@@ -3764,14 +3775,16 @@ impl ToolInvocationService {
             };
             match as_shown {
                 Ok(()) => {
-                    self.invoke_seal_gateway_internal_grpc(
-                        execution_id,
-                        &tool_name,
-                        args,
-                        tenant_id,
-                        &acting,
-                        &security_context.name,
-                    )
+                    apart(|| {
+                        self.invoke_seal_gateway_internal_grpc(
+                            execution_id,
+                            &tool_name,
+                            args,
+                            tenant_id,
+                            &acting,
+                            &security_context.name,
+                        )
+                    })
                     .await
                 }
                 Err(e) => Err(e),
@@ -5122,13 +5135,15 @@ impl ToolInvocationService {
         // AEGIS ADR-157 D2: the tenant's host state.
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {
             return Some(
-                self.invoke_aegis_host_state_tool(
-                    tool_name,
-                    args,
-                    execution_id,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_host_state_tool(
+                        tool_name,
+                        args,
+                        execution_id,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             );
         }
@@ -5136,15 +5151,17 @@ impl ToolInvocationService {
         // registrations.
         if super::provider_states::PROVIDER_STATE_TOOLS.contains(&tool_name) {
             return Some(
-                self.invoke_aegis_provider_state_tool(
-                    tool_name,
-                    args,
-                    execution_id,
-                    agent_id,
-                    caller_identity,
-                    tenant_scope,
-                    call_contexts,
-                )
+                apart(|| {
+                    self.invoke_aegis_provider_state_tool(
+                        tool_name,
+                        args,
+                        execution_id,
+                        agent_id,
+                        caller_identity,
+                        tenant_scope,
+                        call_contexts,
+                    )
+                })
                 .await,
             );
         }
@@ -5152,16 +5169,14 @@ impl ToolInvocationService {
         // person's answer.
         if super::secrets::SECRET_TOOLS.contains(&tool_name) {
             return Some(
-                self.invoke_aegis_secret_tool(tool_name, args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_secret_tool(tool_name, args, tenant_scope)).await,
             );
         }
         // AEGIS ADR-164 W2: the tenant's workload identities: listed, a
         // change only on its person's answer.
         if super::identity::IDENTITY_TOOLS.contains(&tool_name) {
             return Some(
-                self.invoke_aegis_identity_tool(tool_name, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_identity_tool(tool_name, tenant_scope)).await,
             );
         }
         // AEGIS ADR-157 D10: the tenant's spokes, daemon release and
@@ -5171,40 +5186,47 @@ impl ToolInvocationService {
             || super::edge_spokes::EDGE_HOST_TOOLS.contains(&tool_name)
         {
             return Some(
-                self.invoke_aegis_edge_spoke_tool(
-                    tool_name,
-                    args,
-                    execution_id,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_edge_spoke_tool(
+                        tool_name,
+                        args,
+                        execution_id,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             );
         }
         // AEGIS ADR-139 N11: the person's schedules.
         if super::schedules::SCHEDULE_TOOLS.contains(&tool_name) {
             return Some(
-                self.invoke_aegis_schedule_tool(
-                    tool_name,
-                    args,
-                    execution_id,
-                    caller_identity,
-                    tenant_scope,
-                    call_contexts,
-                    run_chain,
-                )
+                apart(|| {
+                    self.invoke_aegis_schedule_tool(
+                        tool_name,
+                        args,
+                        execution_id,
+                        caller_identity,
+                        tenant_scope,
+                        call_contexts,
+                        run_chain,
+                    )
+                })
                 .await,
             );
         }
+        // Each tool's own future is made apart: this one awaits about ninety.
         match tool_name {
             "aegis.image.generate" => Some(
-                self.invoke_aegis_image_generate_tool(
-                    args,
-                    execution_id,
-                    iteration_number,
-                    &tenant_scope.authenticated_tenant,
-                    caller_identity,
-                )
+                apart(|| {
+                    self.invoke_aegis_image_generate_tool(
+                        args,
+                        execution_id,
+                        iteration_number,
+                        &tenant_scope.authenticated_tenant,
+                        caller_identity,
+                    )
+                })
                 .await,
             ),
             "aegis.agent.create" => {
@@ -5212,59 +5234,69 @@ impl ToolInvocationService {
                 // (AEGIS ADR-005 O7d).
                 let caller = self.calling_agent_name(tenant_scope, agent_id).await;
                 Some(
-                    self.invoke_aegis_agent_create_tool(args, tenant_scope, caller.as_deref())
-                        .await,
+                    apart(|| {
+                        self.invoke_aegis_agent_create_tool(args, tenant_scope, caller.as_deref())
+                    })
+                    .await,
                 )
             }
             "aegis.agent.update" => {
                 let caller = self.calling_agent_name(tenant_scope, agent_id).await;
                 Some(
-                    self.invoke_aegis_agent_update_tool(args, tenant_scope, caller.as_deref())
-                        .await,
+                    apart(|| {
+                        self.invoke_aegis_agent_update_tool(args, tenant_scope, caller.as_deref())
+                    })
+                    .await,
                 )
             }
             "aegis.agent.archive" | "aegis.agent.unarchive" => Some(
-                self.invoke_aegis_agent_archive_tool(tool_name, args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_agent_archive_tool(tool_name, args, tenant_scope)).await,
             ),
             "aegis.agent.versions" => Some(
-                self.invoke_aegis_agent_versions_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_agent_versions_tool(args, tenant_scope)).await,
             ),
             "aegis.agent.promote" | "aegis.agent.demote" => Some(
-                self.invoke_aegis_agent_scope_tool(
-                    tool_name,
-                    args,
-                    caller_identity,
-                    security_context,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_agent_scope_tool(
+                        tool_name,
+                        args,
+                        caller_identity,
+                        security_context,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.agent.generate" => Some(
-                self.invoke_aegis_agent_generate_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_agent_generate_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.agent.export" => Some(
-                self.invoke_aegis_agent_export_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_agent_export_tool(args, tenant_scope)).await,
             ),
-            "aegis.agent.list" => Some(self.invoke_aegis_agent_list_tool(args, tenant_scope).await),
-            "aegis.agent.logs" => Some(self.invoke_aegis_agent_logs_tool(args, tenant_scope).await),
+            "aegis.agent.list" => Some(
+                apart(|| self.invoke_aegis_agent_list_tool(args, tenant_scope)).await,
+            ),
+            "aegis.agent.logs" => Some(
+                apart(|| self.invoke_aegis_agent_logs_tool(args, tenant_scope)).await,
+            ),
             "aegis.workflow.archive" | "aegis.workflow.unarchive" => Some(
-                self.invoke_aegis_workflow_archive_tool(tool_name, args, tenant_scope)
+                apart(|| self.invoke_aegis_workflow_archive_tool(tool_name, args, tenant_scope))
                     .await,
             ),
             "aegis.workflow.versions" => Some(
-                self.invoke_aegis_workflow_versions_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_versions_tool(args, tenant_scope)).await,
             ),
-            "aegis.workflow.validate" => Some(self.invoke_aegis_workflow_validate_tool(args).await),
+            "aegis.workflow.validate" => Some(
+                apart(|| self.invoke_aegis_workflow_validate_tool(args)).await,
+            ),
             "aegis.workflow.run" => {
                 // The run it starts has the workload of the run it is called
                 // from, also where the call is a person's session's.
@@ -5276,343 +5308,370 @@ impl ToolInvocationService {
                     }
                 }
                 Some(
-                    self.invoke_aegis_workflow_run_tool(
-                        args,
-                        security_context,
-                        caller_identity,
-                        &scope,
-                    )
+                    apart(|| {
+                        self.invoke_aegis_workflow_run_tool(
+                            args,
+                            security_context,
+                            caller_identity,
+                            &scope,
+                        )
+                    })
                     .await,
                 )
             }
             "aegis.workflow.executions.list" => Some(
-                self.invoke_aegis_workflow_execution_list_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_execution_list_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.executions.get" => Some(
-                self.invoke_aegis_workflow_execution_get_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_execution_get_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.status" => Some(match self.status_scope(args, tenant_scope).await {
-                Ok(scope) => self.invoke_aegis_workflow_status_tool(args, &scope).await,
+                Ok(scope) => apart(|| self.invoke_aegis_workflow_status_tool(args, &scope)).await,
                 Err(e) => Err(e),
             }),
             "aegis.workflow.generate" => Some(
-                self.invoke_aegis_workflow_generate_tool(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_workflow_generate_tool(args, caller_identity, tenant_scope)
+                })
+                .await,
             ),
             "aegis.workflow.logs" => Some(
-                self.invoke_aegis_workflow_logs_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_logs_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.wait" => Some(
-                self.invoke_aegis_workflow_wait_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.cancel" => Some(
-                self.invoke_aegis_workflow_cancel_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_cancel_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.signal" => Some(
-                self.answer_gate_from(execution_id, args, caller_identity, tenant_scope)
+                apart(|| self.answer_gate_from(execution_id, args, caller_identity, tenant_scope))
                     .await,
             ),
             "aegis.workflow.remove" => Some(
-                self.invoke_aegis_workflow_remove_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_remove_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.list" => Some(
-                self.invoke_aegis_workflow_list_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_list_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.promote" => Some(
-                self.invoke_aegis_workflow_promote_tool(
-                    args,
-                    caller_identity,
-                    security_context,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_workflow_promote_tool(
+                        args,
+                        caller_identity,
+                        security_context,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.workflow.demote" => Some(
-                self.invoke_aegis_workflow_demote_tool(
-                    args,
-                    caller_identity,
-                    security_context,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_workflow_demote_tool(
+                        args,
+                        caller_identity,
+                        security_context,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.workflow.export" => Some(
-                self.invoke_aegis_workflow_export_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_export_tool(args, tenant_scope)).await,
             ),
             "aegis.workflow.update" => Some(
-                self.invoke_aegis_workflow_update_tool(
-                    args,
-                    execution_id,
-                    agent_id,
-                    caller_identity,
-                    &security_context.name,
-                    gated_conversation,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_workflow_update_tool(
+                        args,
+                        execution_id,
+                        agent_id,
+                        caller_identity,
+                        &security_context.name,
+                        gated_conversation,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.workflow.create" => Some(
-                self.invoke_aegis_workflow_create_tool(
-                    args,
-                    execution_id,
-                    agent_id,
-                    iteration_number,
-                    tool_audit_history,
-                    caller_identity,
-                    &security_context.name,
-                    gated_conversation,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_workflow_create_tool(
+                        args,
+                        execution_id,
+                        agent_id,
+                        iteration_number,
+                        tool_audit_history,
+                        caller_identity,
+                        &security_context.name,
+                        gated_conversation,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.task.execute" => Some(
-                self.invoke_aegis_task_execute_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_task_execute_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
-            "aegis.task.status" => {
-                Some(self.invoke_aegis_task_status_tool(args, tenant_scope).await)
-            }
-            "aegis.task.wait" | "aegis.agent.wait" => {
-                Some(self.invoke_aegis_task_wait_tool(args, tenant_scope).await)
-            }
-            "aegis.task.logs" => Some(self.invoke_aegis_task_logs_tool(args, tenant_scope).await),
-            "aegis.task.list" => Some(self.invoke_aegis_task_list_tool(args, tenant_scope).await),
-            "aegis.task.cancel" => {
-                Some(self.invoke_aegis_task_cancel_tool(args, tenant_scope).await)
-            }
-            "aegis.task.remove" => {
-                Some(self.invoke_aegis_task_remove_tool(args, tenant_scope).await)
-            }
-            "aegis.system.info" => Some(self.invoke_aegis_system_info_tool().await),
-            "aegis.system.config" => Some(self.invoke_aegis_system_config_tool().await),
+            "aegis.task.status" => Some(
+                apart(|| self.invoke_aegis_task_status_tool(args, tenant_scope)).await,
+            ),
+            "aegis.task.wait" | "aegis.agent.wait" => Some(
+                apart(|| self.invoke_aegis_task_wait_tool(args, tenant_scope)).await,
+            ),
+            "aegis.task.logs" => Some(
+                apart(|| self.invoke_aegis_task_logs_tool(args, tenant_scope)).await,
+            ),
+            "aegis.task.list" => Some(
+                apart(|| self.invoke_aegis_task_list_tool(args, tenant_scope)).await,
+            ),
+            "aegis.task.cancel" => Some(
+                apart(|| self.invoke_aegis_task_cancel_tool(args, tenant_scope)).await,
+            ),
+            "aegis.task.remove" => Some(
+                apart(|| self.invoke_aegis_task_remove_tool(args, tenant_scope)).await,
+            ),
+            "aegis.system.info" => Some(apart(|| self.invoke_aegis_system_info_tool()).await),
+            "aegis.system.config" => Some(apart(|| self.invoke_aegis_system_config_tool()).await),
             "aegis.approval.status" => Some(
-                self.invoke_aegis_approval_status_tool(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_approval_status_tool(args, caller_identity, tenant_scope)
+                })
+                .await,
             ),
             // ── AEGIS ADR-131 goals ─────────────────────────────────────
             "aegis.goal.create" => Some(
-                self.invoke_aegis_goal_create_tool(args, caller_identity, tenant_scope)
+                apart(|| self.invoke_aegis_goal_create_tool(args, caller_identity, tenant_scope))
                     .await,
             ),
             "aegis.goal.evaluate" => Some(
-                self.invoke_aegis_goal_evaluate_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_goal_evaluate_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.goal.status" => Some(
-                self.invoke_aegis_goal_status_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_goal_status_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.goal.cancel" => Some(
-                self.invoke_aegis_goal_cancel_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_goal_cancel_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             // ── ADR-117 Edge fleet system tools ────────────────────
             "aegis.edge.facts" => Some(
-                self.invoke_aegis_edge_facts_tool(
-                    args,
-                    execution_id,
-                    caller_identity,
-                    security_context,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_edge_facts_tool(
+                        args,
+                        execution_id,
+                        caller_identity,
+                        security_context,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.edge.fleet.list" => Some(
-                self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_edge_fleet_list_tool(args, tenant_scope)).await,
             ),
             "aegis.edge.fleet.invoke" => Some(
-                self.invoke_aegis_edge_fleet_invoke_tool(
-                    args,
-                    execution_id,
-                    caller_identity,
-                    security_context,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_edge_fleet_invoke_tool(
+                        args,
+                        execution_id,
+                        caller_identity,
+                        security_context,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.edge.fleet.cancel" => Some(
-                self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_edge_fleet_cancel_tool(args, tenant_scope)).await,
             ),
             "aegis.tools.list" | "aegis.tools.search" => Some(
-                self.invoke_aegis_tools_discovery(
-                    tool_name,
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_tools_discovery(
+                        tool_name,
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.agent.search" => Some(
-                self.invoke_aegis_agent_search_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_agent_search_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.workflow.search" => Some(
-                self.invoke_aegis_workflow_search_tool(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_workflow_search_tool(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.execute.intent" => Some(
-                self.invoke_aegis_execute_intent_for_goal(
-                    args,
-                    security_context,
-                    caller_identity,
-                    tenant_scope,
-                )
+                apart(|| {
+                    self.invoke_aegis_execute_intent_for_goal(
+                        args,
+                        security_context,
+                        caller_identity,
+                        tenant_scope,
+                    )
+                })
                 .await,
             ),
             "aegis.execute.status" => Some(
-                self.invoke_aegis_execute_status_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_execute_status_tool(args, tenant_scope)).await,
             ),
             "aegis.execute.wait" => Some(
-                self.invoke_aegis_workflow_wait_tool(args, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_workflow_wait_tool(args, tenant_scope)).await,
             ),
-            "aegis.runtime.list" => Some(self.invoke_aegis_runtime_list_tool(args).await),
+            "aegis.runtime.list" => Some(apart(|| self.invoke_aegis_runtime_list_tool(args)).await),
             // AEGIS ADR-135 D6: a document rendered by the renderer's fixed
             // program, answered as the file it produced.
             "aegis.document.render" => Some(
-                self.invoke_aegis_document_render_tool(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_document_render_tool(args, caller_identity, tenant_scope)
+                })
+                .await,
             ),
 
             // ── File operations (aegis.file.*) ─────────────────────────
             "aegis.file.list" => Some(
-                self.invoke_aegis_file_list(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_file_list(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.file.read" => Some(
-                self.invoke_aegis_file_read(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_file_read(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.file.write" => Some(
-                self.invoke_aegis_file_write(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_file_write(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.file.delete" => Some(
-                self.invoke_aegis_file_delete(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_file_delete(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.file.mkdir" => Some(
-                self.invoke_aegis_file_mkdir(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_file_mkdir(args, caller_identity, tenant_scope)).await,
             ),
 
             // ── Volume operations (aegis.volume.*) ─────────────────────
             "aegis.volume.create" => Some(
-                self.invoke_aegis_volume_create(args, caller_identity, tenant_scope)
+                apart(|| self.invoke_aegis_volume_create(args, caller_identity, tenant_scope))
                     .await,
             ),
             "aegis.volume.delete" => Some(
-                self.invoke_aegis_volume_delete(args, caller_identity, tenant_scope)
+                apart(|| self.invoke_aegis_volume_delete(args, caller_identity, tenant_scope))
                     .await,
             ),
             "aegis.volume.list" => Some(
-                self.invoke_aegis_volume_list(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_volume_list(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.volume.quota" => Some(
-                self.invoke_aegis_volume_quota(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_volume_quota(args, caller_identity, tenant_scope)).await,
             ),
 
             // ── Git operations (aegis.git.*) ───────────────────────────
             "aegis.git.clone" => Some(
-                self.invoke_aegis_git_clone(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_clone(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
             "aegis.git.commit" => Some(
-                self.invoke_aegis_git_commit(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_commit(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
             "aegis.git.delete" => Some(
-                self.invoke_aegis_git_delete(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_git_delete(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.git.diff" => Some(
-                self.invoke_aegis_git_diff(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_diff(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
             "aegis.git.land" => Some(
-                self.invoke_aegis_git_land(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_land(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
             "aegis.git.list" => Some(
-                self.invoke_aegis_git_list(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_git_list(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.git.push" => Some(
-                self.invoke_aegis_git_push(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_push(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
             "aegis.git.refresh" => Some(
-                self.invoke_aegis_git_refresh(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_git_refresh(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.git.status" => Some(
-                self.invoke_aegis_git_status(args, caller_identity, tenant_scope, execution_id)
-                    .await,
+                apart(|| {
+                    self.invoke_aegis_git_status(args, caller_identity, tenant_scope, execution_id)
+                })
+                .await,
             ),
 
             // ── Script operations (aegis.script.*) ─────────────────────
             "aegis.script.delete" => Some(
-                self.invoke_aegis_script_delete(args, caller_identity, tenant_scope)
+                apart(|| self.invoke_aegis_script_delete(args, caller_identity, tenant_scope))
                     .await,
             ),
             "aegis.script.get" => Some(
-                self.invoke_aegis_script_get(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_script_get(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.script.list" => Some(
-                self.invoke_aegis_script_list(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_script_list(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.script.save" => Some(
-                self.invoke_aegis_script_save(args, caller_identity, tenant_scope)
-                    .await,
+                apart(|| self.invoke_aegis_script_save(args, caller_identity, tenant_scope)).await,
             ),
             "aegis.script.update" => Some(
-                self.invoke_aegis_script_update(args, caller_identity, tenant_scope)
+                apart(|| self.invoke_aegis_script_update(args, caller_identity, tenant_scope))
                     .await,
             ),
 
@@ -5645,12 +5704,14 @@ impl ToolInvocationService {
                 };
                 match &self.file_operations_service {
                     Some(svc) => Some(
-                        super::attachments::invoke_aegis_attachment_read_tool(
-                            svc,
-                            &tenant_id,
-                            caller_identity.map(|identity| identity.sub.as_str()),
-                            args,
-                        )
+                        apart(|| {
+                            super::attachments::invoke_aegis_attachment_read_tool(
+                                svc,
+                                &tenant_id,
+                                caller_identity.map(|identity| identity.sub.as_str()),
+                                args,
+                            )
+                        })
                         .await,
                     ),
                     None => Some(Err(SealSessionError::InternalError(

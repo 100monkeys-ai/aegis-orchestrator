@@ -760,10 +760,11 @@ impl AgentRuntime for BootstrapContainer {
     ) -> Result<TaskOutput, RuntimeError> {
         let iteration = *self.iteration.lock().unwrap();
         let execution_id = self.execution_id.to_string();
-        let failed = |e: anyhow::Error| {
-            RuntimeError::ExecutionFailed(format!(
-                "the bootstrap exited 1: the orchestrator answered an error: {e}"
-            ))
+        // As the container runtime tells a bootstrap that exited non-zero.
+        let failed = |e: anyhow::Error| RuntimeError::ExecutionFailedWithLogs {
+            error: format!("the orchestrator answered an error: {e}"),
+            logs: vec![],
+            exit_code: Some(1),
         };
         let mut message = self
             .inner_loop
@@ -1075,6 +1076,30 @@ impl World {
             )
             .await
     }
+}
+
+/// The future of a tool call does not hold the future of each tool it may
+/// dispatch to. In a build without optimisation a poll also keeps a copy of
+/// what it awaits on the thread's stack, and one that held them all overflowed
+/// a thread of 2 MiB.
+#[tokio::test]
+async fn a_tool_calls_future_does_not_hold_its_dispatch() {
+    let w = world(agent("60s", 30), vec![answer("done")]).await;
+    let tools = w.inner_loop.tool_invocation_service.clone();
+    let call = tools.invoke_tool_internal(
+        &w.agent.id,
+        w.execution_id,
+        w.agent.tenant_id.clone(),
+        1,
+        Vec::new(),
+        "cmd.run".to_string(),
+        json!({}),
+    );
+    let bytes = std::mem::size_of_val(&call);
+    assert!(
+        bytes <= 16 * 1024,
+        "a tool call's future holds {bytes} bytes"
+    );
 }
 
 /// DEC-35: a fault of the platform's own is one sentence with a request id
