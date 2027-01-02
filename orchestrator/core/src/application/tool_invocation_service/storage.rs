@@ -1353,18 +1353,17 @@ fn parse_script_id(s: &str) -> Result<crate::domain::script::ScriptId, SealSessi
 }
 
 /// The view of a binding that the git tools return to an agent. The agent's
-/// model provider reads it, so the URL goes through [`RedactedUrl`]: the
-/// repository's address with no user info and no secret query value. Clone,
-/// fetch and push take the credential from the stored binding, so an agent
-/// never needs it.
+/// model provider reads it, so the repository's address is shown by its host
+/// and path alone ([`address_for_log`]). Clone, fetch and push take the
+/// credential from the stored binding, so an agent never needs it.
 ///
-/// [`RedactedUrl`]: crate::domain::secrets::RedactedUrl
+/// [`address_for_log`]: crate::application::git_clone_executor::address_for_log
 fn redacted_binding(b: &crate::domain::git_repo::GitRepoBinding) -> Value {
     json!({
         "id": b.id.0,
         "tenant_id": b.tenant_id,
         "credential_binding_id": b.credential_binding_id.map(|c| c.0),
-        "repo_url": crate::domain::secrets::RedactedUrl::from(&b.repo_url),
+        "repo_url": crate::application::git_clone_executor::address_for_log(b.repo_url.expose()),
         "git_ref": b.git_ref,
         "sparse_paths": b.sparse_paths,
         "volume_id": b.volume_id.0,
@@ -2534,6 +2533,10 @@ mod tests {
             (
                 "Mk7-git-tool-user@git.example.invalid:o/r.git",
                 "git.example.invalid:o/r.git",
+            ),
+            (
+                "https://git.example.invalid/o/r.git?any=Mk7-git-tool-query",
+                "git.example.invalid/o/r.git",
             ),
         ] {
             let binding = GitRepoBinding::new(

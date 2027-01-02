@@ -1313,11 +1313,11 @@ pub(crate) fn server_of(url: &str) -> Option<String> {
     (!host.is_empty() && !host.contains('=')).then(|| format!("{scheme}://{host}"))
 }
 
-/// The address of a remote as a log line names it: scheme, host, port and
-/// path, or `git@host:path`. User info, a query and a fragment can hold a
-/// credential and are left out; so is an address that cannot be read, or that
-/// can be read as naming two hosts.
-pub(crate) fn address_for_log(address: &str) -> String {
+/// The address of a remote as a log line and an answer name it: scheme, host,
+/// port and path, or `git@host:path`. User info, a query and a fragment can
+/// hold a credential and are left out; so is an address that cannot be read,
+/// or that can be read as naming two hosts.
+pub fn address_for_log(address: &str) -> String {
     if names_two_hosts(address) {
         return UNPARSEABLE_URL.to_string();
     }
@@ -2431,7 +2431,7 @@ impl GitCloneExecutor {
     ///   the clone and dropped immediately afterward.
     /// - `shallow == true` sets `depth = 1` on the fetch of a branch or a tag;
     ///   a commit can be behind every one, so for it all are fetched whole.
-    #[instrument(skip(self, credential), fields(binding_id = %binding.id, repo_url = %binding.repo_url.redacted()))]
+    #[instrument(skip(self, binding, credential), fields(binding_id = %binding.id, repo_url = %address_for_log(binding.repo_url.expose())))]
     pub async fn clone_libgit2(
         &self,
         binding: &GitRepoBinding,
@@ -2479,7 +2479,7 @@ impl GitCloneExecutor {
     /// Clone via the [`EphemeralCliEngine`]. Used for non-HostPath volume
     /// backends. Returns an error when no engine was injected at
     /// construction time.
-    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    #[instrument(skip(self, binding, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn clone_ephemeral(
         &self,
         binding: &GitRepoBinding,
@@ -2495,7 +2495,7 @@ impl GitCloneExecutor {
 
     /// Fetch and check out the binding's ref in its tree on a non-HostPath
     /// `volume`, through a git step. Returns the HEAD SHA.
-    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    #[instrument(skip(self, binding, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn fetch_ephemeral(
         &self,
         binding: &GitRepoBinding,
@@ -2511,7 +2511,7 @@ impl GitCloneExecutor {
     /// Check out the run's work branch in the tree on a non-HostPath
     /// `volume` and reset the tree as `tree` says, through one git step
     /// (AEGIS ADR-136 G5a; ADR-141's Update of 2026-10-14, R1).
-    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    #[instrument(skip(self, binding, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn work_branch_ephemeral(
         &self,
         binding: &GitRepoBinding,
@@ -2547,7 +2547,7 @@ impl GitCloneExecutor {
     /// Push the tree on a non-HostPath `volume` to `origin`, pointed at the
     /// binding's URL, through a git step; with `head`, only while the ref
     /// ends at that commit. Returns the ref pushed.
-    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    #[instrument(skip(self, binding, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn push_ephemeral(
         &self,
         binding: &GitRepoBinding,
@@ -2565,7 +2565,7 @@ impl GitCloneExecutor {
     /// Land the work branch `branch` of the tree on a non-HostPath `volume`
     /// on the binding's branch `git_ref`, through one git step (AEGIS
     /// ADR-141 F8); with `head`, only while the branch ends at that commit.
-    #[instrument(skip(self, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
+    #[instrument(skip(self, binding, volume, credential), fields(binding_id = %binding.id, volume_id = %volume.id))]
     pub async fn land_ephemeral(
         &self,
         binding: &GitRepoBinding,
@@ -2642,7 +2642,7 @@ impl GitCloneExecutor {
     /// can reach the commit) before checking out the exact SHA.
     ///
     /// Returns the HEAD SHA after checkout.
-    #[instrument(skip(self, credential), fields(binding_id = %binding.id, git_ref = ?binding.git_ref))]
+    #[instrument(skip(self, binding, credential), fields(binding_id = %binding.id, git_ref = ?binding.git_ref))]
     pub async fn fetch_and_checkout(
         &self,
         binding: &GitRepoBinding,
@@ -6269,6 +6269,41 @@ mod credential_tests {
         assert!(
             !config.contains("Mk7-"),
             ".git/config still holds the user info"
+        );
+    }
+
+    /// A git call's trace fields name the binding by its id, and the remote,
+    /// where they name it, by its host and path.
+    #[test]
+    fn no_git_call_records_the_query_of_its_remote() {
+        let dirs = tempfile::tempdir().unwrap();
+        let volume = seaweed_volume();
+        // Nobody listens there, and the executor has no engine for git steps:
+        // each call fails once its span is made.
+        let address = "http://127.0.0.1:1/o/r.git?any=Mk7-query-marker";
+        let b = binding(address, &volume, ephemeral());
+        let tree = dirs.path().join("tree");
+        let ((), logs) = crate::presentation::test_log_capture::capture_logs(async {
+            let executor = test_executor(dirs.path());
+            let (b, v) = (&b, &volume);
+            assert!(executor.clone_libgit2(b, &tree, None, true).await.is_err());
+            assert!(executor.fetch_and_checkout(b, &tree, None).await.is_err());
+            assert!(executor.clone_ephemeral(b, v, None, true).await.is_err());
+            assert!(executor.fetch_ephemeral(b, v, None).await.is_err());
+            let reset = RunTreePreparation::default();
+            let branch = executor.work_branch_ephemeral(b, v, "work", &reset, None);
+            assert!(branch.await.is_err());
+            let pushed = executor.push_ephemeral(b, v, None, None, None);
+            assert!(pushed.await.is_err());
+            let landed = executor.land_ephemeral(b, v, "work", "main", None, None);
+            assert!(landed.await.is_err());
+        });
+        let spans = logs.matches(&format!("binding_id={}", b.id)).count();
+        assert_eq!(spans, 7, "{logs}");
+        assert!(!logs.contains("Mk7-query-marker"), "{logs}");
+        assert!(
+            logs.contains("repo_url=http://127.0.0.1:1/o/r.git "),
+            "{logs}"
         );
     }
 

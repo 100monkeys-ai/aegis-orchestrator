@@ -51,11 +51,11 @@ use chrono::Utc;
 
 use crate::application::credential_service::{CredentialError, CredentialManagementService};
 use crate::application::git_clone_executor::{
-    address_used, clone_credential, commit_line, redact_git_output, remote_secrets, said_of_remote,
-    server_of, strip_remote_user_info, CloneError, CommitsToPush, Fetched, GitCloneExecutor,
-    Reached, ResolvedCredential, SparseCone, VolumeLanding, WorkBranchCheckout, COMMITS_SHOWN,
-    DEFAULT_BRANCH_NOT_KNOWN, GIT_STEP_KILL_AFTER, GIT_STEP_TIMEOUT,
-    PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
+    address_for_log, address_used, clone_credential, commit_line, redact_git_output,
+    remote_secrets, said_of_remote, server_of, strip_remote_user_info, CloneError, CommitsToPush,
+    Fetched, GitCloneExecutor, Reached, ResolvedCredential, SparseCone, VolumeLanding,
+    WorkBranchCheckout, COMMITS_SHOWN, DEFAULT_BRANCH_NOT_KNOWN, GIT_STEP_KILL_AFTER,
+    GIT_STEP_TIMEOUT, PUSH_FROM_A_VOLUME_GOES_TO_ORIGIN,
 };
 use crate::application::git_own_repository::{only_for, open_tree, OwnRepository};
 use crate::application::git_ssh_key::{attach_ssh_credentials, check_ssh_host_key};
@@ -746,7 +746,7 @@ impl GitRepoService {
     /// Nothing clones the binding yet, and a caller that stops waiting drops
     /// this where it stands: a request goes through
     /// [`Self::create_and_clone`].
-    #[instrument(skip(self, cmd), fields(owner = %cmd.owner, repo_url = %cmd.repo_url.redacted()))]
+    #[instrument(skip(self, cmd), fields(owner = %cmd.owner, repo_url = %address_for_log(cmd.repo_url.expose())))]
     pub async fn create_binding(
         &self,
         cmd: CreateGitRepoCommand,

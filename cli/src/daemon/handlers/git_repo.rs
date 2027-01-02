@@ -39,6 +39,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use uuid::Uuid;
 
+use aegis_orchestrator_core::application::git_clone_executor::address_for_log;
 use aegis_orchestrator_core::application::git_repo_service::{
     repository_deletion_answer, CreateGitRepoCommand, GitRepoError, GitRepoService, WebhookAuth,
     WebhookProvider,
@@ -239,12 +240,16 @@ fn commit_author(identity: Option<&UserIdentity>) -> (String, String) {
 /// GET responses (ADR-081 §Security). Callers that need the secret must
 /// retrieve it through a dedicated, separately-authenticated endpoint
 /// (added in A3 alongside the webhook implementation).
+///
+/// The repository's address is answered by its host and path alone: a user
+/// part, a query and a fragment can hold a credential, and the clone takes
+/// them from the stored binding.
 fn redacted_binding(b: &GitRepoBinding) -> serde_json::Value {
     json!({
         "id": b.id.0,
         "tenant_id": b.tenant_id,
         "credential_binding_id": b.credential_binding_id.map(|c| c.0),
-        "repo_url": b.repo_url,
+        "repo_url": address_for_log(b.repo_url.expose()),
         "git_ref": b.git_ref,
         "sparse_paths": b.sparse_paths,
         "volume_id": b.volume_id.0,
@@ -777,10 +782,14 @@ mod request_tests {
     }
 
     fn binding_labelled(label: &str) -> GitRepoBinding {
+        binding_of("https://github.com/example/site.git", label)
+    }
+
+    fn binding_of(address: &str, label: &str) -> GitRepoBinding {
         GitRepoBinding::new(
             aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
             None,
-            "https://github.com/example/site.git".to_string(),
+            address.to_string(),
             Default::default(),
             None,
             aegis_orchestrator_core::domain::shared_kernel::VolumeId::new(),
@@ -807,6 +816,36 @@ mod request_tests {
         let view = redacted_binding(&binding_labelled("my site"));
         assert_eq!(view["mountable"], serde_json::json!(false), "{view}");
         assert_eq!(view["note"], serde_json::Value::Null, "{view}");
+    }
+
+    /// The answer says where the repository is, by its host and path. The
+    /// binding keeps the whole address, which the clone uses.
+    #[test]
+    fn a_binding_is_answered_with_the_host_and_path_of_its_address() {
+        for (stored, shown) in [
+            (
+                "https://mark-1:mark-2@git.example.invalid/o/r.git",
+                "https://git.example.invalid/o/r.git",
+            ),
+            (
+                "https://git.example.invalid/o/r.git?any=mark-3#mark-4",
+                "https://git.example.invalid/o/r.git",
+            ),
+            (
+                "git@git.example.invalid:o/r.git",
+                "git@git.example.invalid:o/r.git",
+            ),
+            (
+                "https://mark-5?x@git.example.invalid/o/r.git",
+                "[unparseable-url]",
+            ),
+        ] {
+            let binding = binding_of(stored, "site");
+            let view = redacted_binding(&binding);
+            assert_eq!(view["repo_url"], serde_json::json!(shown), "{view}");
+            assert!(!view.to_string().contains("mark-"), "{view}");
+            assert_eq!(binding.repo_url.expose(), stored);
+        }
     }
 
     /// A removal whose cloned files are not deleted yet answers 202 and says
