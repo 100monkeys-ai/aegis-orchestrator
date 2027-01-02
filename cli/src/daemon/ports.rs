@@ -545,7 +545,7 @@ impl aegis_orchestrator_core::application::ports::AgentActivityPort for DaemonAg
         offset: usize,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
         let agent_id = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
-        let Some(of) = shown.of_agent(tenant_id, agent_id) else {
+        let Some(of) = shown.list_in(tenant_id, Some(agent_id)) else {
             return Ok(Vec::new());
         };
         let executions = self

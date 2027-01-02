@@ -47,6 +47,28 @@ impl ToolInvocationService {
             .ok_or_else(|| anyhow::anyhow!("Execution not found"))
     }
 
+    /// The record of run `exec_id` of `tenant_id`, where the caller is shown
+    /// it ([`RunsShown`](crate::application::run_access::RunsShown)). A run
+    /// they are not shown is answered as one the tenant does not hold.
+    async fn run_shown_to(
+        &self,
+        caller: Option<&crate::domain::iam::UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+        tenant_id: &crate::domain::tenant::TenantId,
+        exec_id: crate::domain::execution::ExecutionId,
+    ) -> anyhow::Result<crate::domain::execution::Execution> {
+        let run = self
+            .execution_service
+            .get_execution_record_for_tenant(tenant_id, exec_id)
+            .await?;
+        let shown =
+            crate::application::run_access::RunsShown::for_dispatch(scope, caller, tenant_id);
+        if !shown.holds(&run) {
+            anyhow::bail!("Execution not found");
+        }
+        Ok(run)
+    }
+
     pub(super) async fn invoke_aegis_task_execute_tool(
         &self,
         args: &mut Value,
@@ -204,6 +226,7 @@ impl ToolInvocationService {
     pub(super) async fn invoke_aegis_task_status_tool(
         &self,
         args: &mut Value,
+        caller: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -232,9 +255,7 @@ impl ToolInvocationService {
             // through the operator lookup (AEGIS DEC-83 c7).
             self.execution_for_operator(scope, exec_id).await
         } else {
-            self.execution_service
-                .get_execution_record_for_tenant(&tenant_id, exec_id)
-                .await
+            self.run_shown_to(caller, scope, &tenant_id, exec_id).await
         };
         match fetched {
             Ok(exec) => {
@@ -270,6 +291,7 @@ impl ToolInvocationService {
     pub(super) async fn invoke_aegis_task_wait_tool(
         &self,
         args: &mut Value,
+        caller: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -295,11 +317,7 @@ impl ToolInvocationService {
         let timeout = bounds.timeout_secs;
 
         loop {
-            match self
-                .execution_service
-                .get_execution_record_for_tenant(&tenant_id, exec_id)
-                .await
-            {
+            match self.run_shown_to(caller, scope, &tenant_id, exec_id).await {
                 Ok(exec) => {
                     let status_str = format!("{:?}", exec.status).to_lowercase();
                     let is_terminal = matches!(
@@ -354,6 +372,7 @@ impl ToolInvocationService {
     pub(super) async fn invoke_aegis_task_logs_tool(
         &self,
         args: &mut Value,
+        caller: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // ADR-097: bind/verify the requested tenant against the authenticated
@@ -390,17 +409,15 @@ impl ToolInvocationService {
             .map(|n| n as usize)
             .unwrap_or(0);
 
-        // The tenant gate is enforced here: get_execution_for_tenant returns
-        // an error when the execution doesn't belong to `tenant_id`, so a
-        // foreign-tenant UUID cannot reach the unscoped events query below.
+        // The gate is here: `run_shown_to` answers an error for a run that
+        // is not the tenant's or that the caller is not shown, so its UUID
+        // cannot reach the unscoped events query below.
         let fetched = if all_tenants {
             // AEGIS ADR-129 D17: under an active escalation, any tenant's,
             // through the operator lookup (AEGIS DEC-83 c7).
             self.execution_for_operator(scope, exec_id).await
         } else {
-            self.execution_service
-                .get_execution_for_tenant(&tenant_id, exec_id)
-                .await
+            self.run_shown_to(caller, scope, &tenant_id, exec_id).await
         };
         let execution = match fetched {
             Ok(execution) => execution,
@@ -444,9 +461,13 @@ impl ToolInvocationService {
         })))
     }
 
+    /// Handler for `aegis.task.list`: a page of the tenant's runs, or of one
+    /// agent's, of those the caller is shown
+    /// ([`RunsShown`](crate::application::run_access::RunsShown)).
     pub(super) async fn invoke_aegis_task_list_tool(
         &self,
         args: &mut Value,
+        caller: Option<&crate::domain::iam::UserIdentity>,
         scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         use crate::domain::repository::{ExecutionsOf, ListPage};
@@ -487,13 +508,16 @@ impl ToolInvocationService {
                 )),
             }
         } else {
-            let of = match agent_id {
-                Some(agent_id) => ExecutionsOf::Agent(tenant_id, agent_id),
-                None => ExecutionsOf::Tenant(tenant_id),
-            };
-            self.execution_service
-                .list_execution_rows(&of, true, limit + 1, offset)
-                .await
+            let shown =
+                crate::application::run_access::RunsShown::for_dispatch(scope, caller, &tenant_id);
+            match shown.list_in(&tenant_id, agent_id) {
+                Some(of) => {
+                    self.execution_service
+                        .list_execution_rows(&of, true, limit + 1, offset)
+                        .await
+                }
+                None => Ok(Vec::new()),
+            }
         };
         match listed {
             Ok(rows) => {

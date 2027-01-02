@@ -5582,18 +5582,22 @@ impl ToolInvocationService {
                 })
                 .await,
             ),
-            "aegis.task.status" => {
-                Some(apart(|| self.invoke_aegis_task_status_tool(args, tenant_scope)).await)
-            }
-            "aegis.task.wait" | "aegis.agent.wait" => {
-                Some(apart(|| self.invoke_aegis_task_wait_tool(args, tenant_scope)).await)
-            }
-            "aegis.task.logs" => {
-                Some(apart(|| self.invoke_aegis_task_logs_tool(args, tenant_scope)).await)
-            }
-            "aegis.task.list" => {
-                Some(apart(|| self.invoke_aegis_task_list_tool(args, tenant_scope)).await)
-            }
+            "aegis.task.status" => Some(
+                apart(|| self.invoke_aegis_task_status_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
+            "aegis.task.wait" | "aegis.agent.wait" => Some(
+                apart(|| self.invoke_aegis_task_wait_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
+            "aegis.task.logs" => Some(
+                apart(|| self.invoke_aegis_task_logs_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
+            "aegis.task.list" => Some(
+                apart(|| self.invoke_aegis_task_list_tool(args, caller_identity, tenant_scope))
+                    .await,
+            ),
             "aegis.task.cancel" => {
                 Some(apart(|| self.invoke_aegis_task_cancel_tool(args, tenant_scope)).await)
             }

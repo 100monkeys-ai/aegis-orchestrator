@@ -2092,6 +2092,31 @@ impl crate::application::ports::AgentActivityPort for AskedFor {
     }
 }
 
+/// The agent of a run that acts for a person reads, and waits for, a run that
+/// person started; any other run of the tenant is one that does not exist.
+#[tokio::test]
+async fn a_runs_agent_waits_for_the_runs_of_its_person() {
+    let h = harness().await;
+    let (_, of_its_person) = h.recorded_non_operator_runs[0];
+    for tool in ["aegis.task.status", "aegis.task.wait", "aegis.task.logs"] {
+        for (run, shown) in [(of_its_person, true), (h.operator_run_execution, false)] {
+            let args = json!({
+                "execution_id": run.0.to_string(),
+                "poll_interval_seconds": 1,
+                "timeout_seconds": 1,
+            });
+            let answer = h
+                .run_calls(h.operator_context_execution, tool, args)
+                .await
+                .expect("the tool answers");
+            let missing = answer["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("Execution not found"));
+            assert_eq!(missing, !shown, "{tool}: {answer}");
+        }
+    }
+}
+
 /// A call carries the kind its session or its run recorded to the tool: a
 /// service account is shown every run of an agent, and a person in a
 /// workspace that is not their own the runs they started, on a session and

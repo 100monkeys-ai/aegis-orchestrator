@@ -13,7 +13,7 @@
 //! The files follow AEGIS ADR-087, Update of 2026-12-25. A caller nobody can
 //! name ([`Asker::Unknown`]) is allowed none of them.
 //!
-//! What a list of an agent's runs holds for somebody is [`RunsShown`].
+//! What a list of runs holds for somebody is [`RunsShown`].
 
 use uuid::Uuid;
 
@@ -99,9 +99,9 @@ pub fn sees_run(asker: Asker<'_>, tenant: &TenantId, started_by: Option<&str>) -
     }
 }
 
-/// Whose runs of an agent somebody is shown in a tenant. A store reads a list
-/// by it ([`Self::of_agent`]), so a run they are not shown takes no place on
-/// a page of theirs.
+/// Whose agent runs somebody is shown in a tenant. A store reads a list by it
+/// ([`Self::list_in`]), so a run they are not shown takes no place on a page
+/// of theirs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunsShown {
     /// Everybody's.
@@ -160,16 +160,19 @@ impl RunsShown {
         Self::for_caller(caller, tenant)
     }
 
-    /// The list of `agent`'s runs in `tenant` that holds these; `None` when
-    /// it is empty whatever the store holds.
-    pub fn of_agent(&self, tenant: &TenantId, agent: AgentId) -> Option<ExecutionsOf> {
+    /// The list of the runs in `tenant`, of `agent` alone when one is given,
+    /// that holds these; `None` when it is empty whatever the store holds.
+    pub fn list_in(&self, tenant: &TenantId, agent: Option<AgentId>) -> Option<ExecutionsOf> {
         let tenant = tenant.clone();
         match self {
-            Self::Every => Some(ExecutionsOf::Agent(tenant, agent)),
+            Self::Every => Some(match agent {
+                Some(agent) => ExecutionsOf::Agent(tenant, agent),
+                None => ExecutionsOf::Tenant(tenant),
+            }),
             Self::StartedBy(person) => Some(ExecutionsOf::StartedBy {
                 tenant,
                 person: person.clone(),
-                agent: Some(agent),
+                agent,
                 workflows: Vec::new(),
             }),
             Self::OfWorkload(binding) => Some(ExecutionsOf::OfWorkload {
@@ -433,9 +436,9 @@ mod tests {
         }
     }
 
-    /// Of an agent's runs, those a list holds for somebody are those that
-    /// [`RunsShown::holds`] says they are shown: each person's, each
-    /// binding's, everybody's or none.
+    /// Of an agent's runs, and of a tenant's, those a list holds for somebody
+    /// are those that [`RunsShown::holds`] says they are shown: each
+    /// person's, each binding's, everybody's or none.
     #[tokio::test]
     async fn a_list_holds_the_runs_its_reader_is_shown() {
         use crate::domain::execution::ExecutionInput;
@@ -499,14 +502,21 @@ mod tests {
                 .map(|run| run.id)
                 .collect();
             assert_eq!(held, expected, "{shown:?}");
-            let mut listed = Vec::new();
-            if let Some(of) = shown.of_agent(&tenant, agent) {
-                for offset in 0..runs.len() {
-                    let page = repo.list_rows(&of, false, 1, offset).await.expect("a page");
-                    listed.extend(page.iter().map(|row| row.id));
+            let of_every_agent: Vec<_> = runs
+                .iter()
+                .filter(|run| shown.holds(run))
+                .map(|run| run.id)
+                .collect();
+            for (agent, expected) in [(Some(agent), expected), (None, of_every_agent)] {
+                let mut listed = Vec::new();
+                if let Some(of) = shown.list_in(&tenant, agent) {
+                    for offset in 0..runs.len() {
+                        let page = repo.list_rows(&of, false, 1, offset).await.expect("a page");
+                        listed.extend(page.iter().map(|row| row.id));
+                    }
                 }
+                assert_eq!(listed, expected, "{shown:?}, listed of {agent:?}");
             }
-            assert_eq!(listed, expected, "{shown:?}, listed");
         }
     }
 

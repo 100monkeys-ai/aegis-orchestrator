@@ -338,8 +338,8 @@ async fn the_pages_of_a_persons_own_executions_hold_nobody_elses() {
     db.drop().await;
 }
 
-/// The pages of a workload's executions of an agent hold those started for
-/// its binding, whether the record names the workload or its caller's kind
+/// The pages of a workload's executions, of one agent or of every agent, hold
+/// those started for its binding, whether the record names the workload or its caller's kind
 /// does alone, and none of another binding of the same issuer.
 #[tokio::test]
 async fn the_pages_of_a_workloads_executions_hold_its_own_bindings() {
@@ -383,15 +383,18 @@ async fn the_pages_of_a_workloads_executions_hold_its_own_bindings() {
         repo.save_for_tenant(&shared, &run).await.unwrap();
         ids.push(run.id);
     }
-    let of_mine = ExecutionsOf::OfWorkload {
-        tenant: shared.clone(),
-        binding: mine,
-        agent,
-    };
-    assert_eq!(
-        each_page_of_executions(&repo, &of_mine).await,
-        [ids[0], ids[3]]
-    );
+    for (agent, expected) in [
+        (Some(agent), vec![ids[0], ids[3]]),
+        (None, vec![ids[0], ids[3], ids[4]]),
+    ] {
+        let of_mine = ExecutionsOf::OfWorkload {
+            tenant: shared.clone(),
+            binding: mine,
+            agent,
+        };
+        let paged = each_page_of_executions(&repo, &of_mine).await;
+        assert_eq!(paged, expected, "{of_mine:?}");
+    }
 
     db.drop().await;
 }

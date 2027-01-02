@@ -1198,7 +1198,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
             }
             // As `Execution::workload_binding` reads a record.
             ExecutionsOf::OfWorkload { .. } => {
-                "tenant_id = $4 AND agent_id = $5 \
+                "tenant_id = $4 AND ($5::uuid IS NULL OR agent_id = $5) \
                  AND coalesce(workload_initiator->'binding'->>'id', \
                  initiating_user_kind->'Workload'->>'binding') = $6"
             }
@@ -1252,7 +1252,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 agent,
             } => query
                 .bind(tenant.as_str())
-                .bind(agent.0)
+                .bind(agent.map(|agent| agent.0))
                 .bind(binding.to_string()),
             ExecutionsOf::Active {
                 tenant,

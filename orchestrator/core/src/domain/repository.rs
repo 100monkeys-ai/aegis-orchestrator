@@ -512,12 +512,12 @@ pub enum ExecutionsOf {
         agent: Option<AgentId>,
         workflows: Vec<WorkflowId>,
     },
-    /// Those of `agent` in one tenant that were started for the workload of
-    /// `binding` ([`Execution::workload_binding`]).
+    /// Those in one tenant that were started for the workload of `binding`
+    /// ([`Execution::workload_binding`]), of `agent` alone when one is given.
     OfWorkload {
         tenant: TenantId,
         binding: uuid::Uuid,
-        agent: AgentId,
+        agent: Option<AgentId>,
     },
     /// Those that are pending or running: of `tenant`, or of every tenant
     /// when it is none, which only an operator may ask; those `person`
@@ -772,13 +772,13 @@ pub trait ExecutionRepository: Send + Sync {
 
     /// The executions [`ExecutionsOf::OfWorkload`] names, newest first: the
     /// `limit` after the first `offset`. It pages every execution of the
-    /// agent; the Postgres repository answers its rows ([`Self::list_rows`])
-    /// without it.
+    /// agent, or of the tenant when none is given; the Postgres repository
+    /// answers its rows ([`Self::list_rows`]) without it.
     async fn list_of_workload(
         &self,
         tenant_id: &TenantId,
         binding: uuid::Uuid,
-        agent_id: AgentId,
+        agent_id: Option<AgentId>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Execution>, RepositoryError> {
@@ -786,9 +786,13 @@ pub trait ExecutionRepository: Send + Sync {
         let mut found = Vec::new();
         let mut from = 0;
         loop {
-            let page = self
-                .find_by_agent_for_tenant(tenant_id, agent_id, PAGE, from)
-                .await?;
+            let page = match agent_id {
+                Some(agent_id) => {
+                    self.find_by_agent_for_tenant(tenant_id, agent_id, PAGE, from)
+                        .await?
+                }
+                None => self.find_recent_for_tenant(tenant_id, PAGE, from).await?,
+            };
             let read = page.len();
             found.extend(
                 page.into_iter()

@@ -3495,7 +3495,7 @@ async fn task_logs_tool_returns_paginated_execution_events() {
         "offset": 1,
     });
     let result = service
-        .invoke_aegis_task_logs_tool(&mut logs_args, &test_tenant_scope())
+        .invoke_aegis_task_logs_tool(&mut logs_args, None, &test_tenant_scope())
         .await
         .expect("task logs should return a result");
 
@@ -3623,7 +3623,7 @@ async fn task_logs_returns_an_executions_dispatch_events_in_sequence() {
     .with_workflow_execution_repo(workflow_execution_repo);
     let mut logs_args = serde_json::json!({"execution_id": execution.id.to_string()});
     let ToolInvocationResult::Direct(payload) = service
-        .invoke_aegis_task_logs_tool(&mut logs_args, &test_tenant_scope())
+        .invoke_aegis_task_logs_tool(&mut logs_args, None, &test_tenant_scope())
         .await
         .expect("task logs answers")
     else {
@@ -3702,7 +3702,7 @@ async fn task_logs_tool_returns_execution_fetch_error() {
         "execution_id": ExecutionId::new().to_string(),
     });
     let result = service
-        .invoke_aegis_task_logs_tool(&mut logs_args, &test_tenant_scope())
+        .invoke_aegis_task_logs_tool(&mut logs_args, None, &test_tenant_scope())
         .await
         .expect("task logs should return direct error payload");
 
@@ -6760,7 +6760,7 @@ async fn aegis_task_list_rejects_cross_tenant_args() {
     let mut args = serde_json::json!({ "tenant_id": "u-other-user-sub" });
 
     let err = service
-        .invoke_aegis_task_list_tool(&mut args, &scope)
+        .invoke_aegis_task_list_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect_err("cross-tenant request must be rejected");
 
@@ -8260,7 +8260,7 @@ fn make_task_execution_with_intent(intent: Option<String>) -> Execution {
 async fn invoke_task_list(service: &ToolInvocationService) -> Value {
     let mut args = serde_json::json!({});
     let result = service
-        .invoke_aegis_task_list_tool(&mut args, &test_tenant_scope())
+        .invoke_aegis_task_list_tool(&mut args, None, &test_tenant_scope())
         .await
         .expect("task list should return a result");
     let ToolInvocationResult::Direct(payload) = result else {
@@ -8464,7 +8464,7 @@ async fn aegis_task_list_answers_a_page_and_where_the_next_begins() {
     let service = build_task_list_service_with_executions(executions);
     let mut args = serde_json::json!({ "limit": 10_000 });
     let result = service
-        .invoke_aegis_task_list_tool(&mut args, &test_tenant_scope())
+        .invoke_aegis_task_list_tool(&mut args, None, &test_tenant_scope())
         .await
         .expect("task list should return a result");
     let ToolInvocationResult::Direct(payload) = result else {
@@ -8719,6 +8719,8 @@ async fn aegis_workflow_execution_list_emits_null_summary_when_input_has_no_inte
 struct TenantScopedTaskExecutionService {
     stored_tenant: TenantId,
     execution: Execution,
+    /// Further executions of the same tenant, for its reads and its lists.
+    others: Vec<Execution>,
     cancel_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
     delete_called: std::sync::Mutex<Option<(TenantId, ExecutionId)>>,
     list_called_with: std::sync::Mutex<Option<TenantId>>,
@@ -8731,6 +8733,7 @@ impl TenantScopedTaskExecutionService {
         Self {
             stored_tenant,
             execution,
+            others: Vec::new(),
             cancel_called: std::sync::Mutex::new(None),
             delete_called: std::sync::Mutex::new(None),
             list_called_with: std::sync::Mutex::new(None),
@@ -8773,12 +8776,30 @@ impl ExecutionService for TenantScopedTaskExecutionService {
         tenant_id: &TenantId,
         id: ExecutionId,
     ) -> Result<Execution> {
-        if *tenant_id == self.stored_tenant && self.execution.id == id {
-            Ok(self.execution.clone())
-        } else {
+        std::iter::once(&self.execution)
+            .chain(&self.others)
+            .find(|run| *tenant_id == self.stored_tenant && run.id == id)
+            .cloned()
             // The words of `StandardExecutionService`.
-            anyhow::bail!("Execution not found")
+            .ok_or_else(|| anyhow::anyhow!("Execution not found"))
+    }
+    /// The rows as `StandardExecutionService` answers them: its store's.
+    async fn list_execution_rows(
+        &self,
+        of: &crate::domain::repository::ExecutionsOf,
+        with_intent: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<crate::domain::repository::ExecutionListRow>> {
+        use crate::domain::repository::{ExecutionRepository, ExecutionsOf};
+        if let ExecutionsOf::Tenant(tenant) = of {
+            *self.list_called_with.lock().unwrap() = Some(tenant.clone());
         }
+        let store = crate::infrastructure::repositories::InMemoryExecutionRepository::new();
+        for run in std::iter::once(&self.execution).chain(&self.others) {
+            store.save_for_tenant(&self.stored_tenant, run).await?;
+        }
+        Ok(store.list_rows(of, with_intent, limit, offset).await?)
     }
     async fn get_execution_unscoped(&self, _: ExecutionId) -> Result<Execution> {
         anyhow::bail!("get_execution_unscoped must not be reached from aegis.task.* handlers")
@@ -8930,7 +8951,7 @@ async fn aegis_task_list_returns_only_callers_tenant_executions() {
     let scope = consumer_tenant_scope(tenant_a.clone());
     let mut args = serde_json::json!({});
     let result = service
-        .invoke_aegis_task_list_tool(&mut args, &scope)
+        .invoke_aegis_task_list_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect("task.list with empty args must succeed");
 
@@ -8981,7 +9002,7 @@ async fn aegis_task_status_rejects_cross_tenant_execution_id() {
     let scope = consumer_tenant_scope(tenant_a);
     let mut args = serde_json::json!({ "execution_id": exec_b_id.0.to_string() });
     let result = service
-        .invoke_aegis_task_status_tool(&mut args, &scope)
+        .invoke_aegis_task_status_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect("status tool returns a Direct payload (not an Err)");
 
@@ -9029,7 +9050,11 @@ async fn aegis_task_list_and_status_say_who_started_an_execution() {
         let scope = consumer_tenant_scope(tenant.clone());
 
         let listed = service
-            .invoke_aegis_task_list_tool(&mut serde_json::json!({}), &scope)
+            .invoke_aegis_task_list_tool(
+                &mut serde_json::json!({}),
+                Some(&calling_person("user-a-sub")),
+                &scope,
+            )
             .await
             .expect("the list answers");
         let ToolInvocationResult::Direct(listed) = listed else {
@@ -9039,13 +9064,218 @@ async fn aegis_task_list_and_status_say_who_started_an_execution() {
 
         let mut args = serde_json::json!({ "execution_id": exec_id.0.to_string() });
         let status = service
-            .invoke_aegis_task_status_tool(&mut args, &scope)
+            .invoke_aegis_task_status_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
             .await
             .expect("the status answers");
         let ToolInvocationResult::Direct(status) = status else {
             panic!("expected direct payload");
         };
         assert_eq!(status["started_by"], starter, "{status}");
+    }
+}
+
+/// What `tool` answers `caller` in `scope`, dispatched as a call is.
+async fn task_tool_answer(
+    service: &ToolInvocationService,
+    tool: &str,
+    mut args: Value,
+    caller: Option<&crate::domain::iam::UserIdentity>,
+    scope: &crate::domain::iam::TenantScope,
+) -> Value {
+    let answer = service
+        .try_dispatch_aegis_tool(
+            tool,
+            &mut args,
+            ExecutionId::new(),
+            AgentId::new(),
+            0,
+            &[],
+            &make_security_context("zaru-free"),
+            caller,
+            scope,
+            None,
+            None,
+            &crate::domain::execution::ProfileChain::default(),
+            None,
+        )
+        .await
+        .expect("the tool is dispatched")
+        .expect("the tool answers");
+    let ToolInvocationResult::Direct(answer) = answer else {
+        panic!("{tool}: the answer is not direct: {answer:?}");
+    };
+    answer
+}
+
+/// A run of `agent` that `person` started `minutes` ago and that has ended.
+fn ended_run(tenant: &TenantId, agent: AgentId, minutes: i64, person: Option<&str>) -> Execution {
+    let mut run = make_execution_with_tenant(tenant.clone());
+    run.agent_id = agent;
+    run.initiating_user_sub = person.map(str::to_string);
+    run.start();
+    run.start_iteration("act".to_string()).unwrap();
+    run.complete_iteration("Done.".to_string());
+    run.complete();
+    run.started_at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+    run
+}
+
+/// The ids on a page of `aegis.task.list`.
+fn listed_ids(page: &Value) -> Vec<String> {
+    page["executions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no executions: {page}"))
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The task tools answer the runs their caller is shown, and any other run as
+/// one that does not exist: in a company's own tenant a person's own; of a
+/// workload those of its binding, wherever it is; and everybody's in a team,
+/// in a person's own workspace, for a service account and for an operator.
+#[tokio::test]
+async fn the_task_tools_answer_the_runs_their_caller_is_shown() {
+    use crate::domain::iam::{AegisRole, IdentityKind, TenantScope, UserIdentity, ZaruTier};
+    use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+
+    const ADA: &str = "11110000-2222-4333-8444-555500001111";
+    const BOB: &str = "22220000-2222-4333-8444-555500002222";
+    let company = TenantId::from_realm_slug("acme").unwrap();
+    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let own = TenantId::for_consumer_user(ADA).unwrap();
+    let initiator = WorkloadInitiator {
+        binding: MachineTokenBinding {
+            id: uuid::Uuid::new_v4(),
+            revision: 1,
+        },
+        issuer: uuid::Uuid::new_v4(),
+        src: serde_json::json!({}),
+    };
+    let operator = IdentityKind::Operator {
+        aegis_role: AegisRole::Admin,
+    };
+    let machine = IdentityKind::ServiceAccount {
+        client_id: "aegis-test".to_string(),
+    };
+    let plain = |tenant: &TenantId| {
+        let kind = IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Free,
+            tenant_id: tenant.clone(),
+        };
+        TenantScope::new(tenant.clone(), kind)
+    };
+    let working = |tenant: &TenantId| plain(tenant).with_workload(Some(initiator.clone()));
+    let as_machine = plain(&company).with_recorded_kind(Some(machine));
+    let as_operator = TenantScope::new(company.clone(), operator);
+    let every: [usize; 4] = [0, 1, 2, 3];
+
+    // Who calls, in which scope, as which person, and the runs they are shown.
+    for (who, scope, person, shown) in [
+        ("a company's Ada", plain(&company), Some(ADA), &every[..1]),
+        ("a company's Bob", plain(&company), Some(BOB), &every[1..2]),
+        ("a company's nobody", plain(&company), None, &every[..0]),
+        ("its workload", working(&company), Some("wi"), &every[2..3]),
+        ("a service account", as_machine, Some(BOB), &every[..]),
+        ("an operator", as_operator, Some(BOB), &every[..]),
+        ("a team's Bob", plain(&team), Some(BOB), &every[..]),
+        ("a team's nobody", plain(&team), None, &every[..]),
+        (
+            "a team's workload",
+            working(&team),
+            Some("wi"),
+            &every[2..3],
+        ),
+        ("Ada at home", plain(&own), Some(ADA), &every[..]),
+    ] {
+        let tenant = &scope.authenticated_tenant;
+        let agent = AgentId::new();
+        let mut runs: Vec<Execution> = [Some(ADA), Some(BOB), Some("wi"), None]
+            .into_iter()
+            .zip(1..)
+            .map(|(starter, minutes)| ended_run(tenant, agent, minutes, starter))
+            .collect();
+        runs[2].workload_initiator = Some(initiator.clone());
+        let mut held = TenantScopedTaskExecutionService::new(tenant.clone(), runs[0].clone());
+        held.others = runs[1..].to_vec();
+        let service = build_task_service_with(Arc::new(held));
+
+        let caller = person.map(|sub| UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: scope.identity_kind.clone(),
+        });
+
+        for tool in [
+            "aegis.task.status",
+            "aegis.task.wait",
+            "aegis.agent.wait",
+            "aegis.task.logs",
+        ] {
+            let nowhere = ExecutionId::new();
+            let mut answers = Vec::new();
+            for id in std::iter::once(nowhere).chain(runs.iter().map(|run| run.id)) {
+                let args = serde_json::json!({ "execution_id": id.to_string() });
+                let answer = task_tool_answer(&service, tool, args, caller.as_ref(), &scope).await;
+                answers.push(answer.to_string().replace(&id.to_string(), "<id>"));
+            }
+            let missing = answers.remove(0);
+            assert!(missing.contains("not found"), "{who}, {tool}: {missing}");
+            for (at, answer) in answers.iter().enumerate() {
+                if shown.contains(&at) {
+                    let of_agent = answer.contains(&agent.0.to_string());
+                    assert!(of_agent, "{who}, {tool}, run {at}: {answer}");
+                } else {
+                    assert_eq!(answer, &missing, "{who}, {tool}, run {at}");
+                }
+            }
+        }
+
+        let expected: Vec<String> = shown.iter().map(|at| runs[*at].id.to_string()).collect();
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "agent_id": agent.0.to_string() }),
+        ] {
+            let tool = "aegis.task.list";
+            let page = task_tool_answer(&service, tool, args, caller.as_ref(), &scope).await;
+            assert_eq!(listed_ids(&page), expected, "{who}: {page}");
+            assert_eq!(page["count"], expected.len(), "{who}: {page}");
+        }
+    }
+}
+
+/// A page of `aegis.task.list` is filled from the runs its caller is shown,
+/// however many newer ones there are, and `next_offset` counts those alone.
+#[tokio::test]
+async fn a_page_of_the_task_list_is_filled_from_the_callers_runs() {
+    let company = TenantId::from_realm_slug("acme").unwrap();
+    let agent = AgentId::new();
+    let mut runs: Vec<Execution> = (1..=25)
+        .map(|minutes| ended_run(&company, agent, minutes, Some("bob")))
+        .collect();
+    let adas: Vec<Execution> = (26..=28)
+        .map(|minutes| ended_run(&company, agent, minutes, Some("ada")))
+        .collect();
+    runs.extend(adas.iter().cloned());
+    let mut held = TenantScopedTaskExecutionService::new(company.clone(), runs.remove(0));
+    held.others = runs;
+    let service = build_task_service_with(Arc::new(held));
+    let scope = consumer_tenant_scope(company);
+    let mut ada = calling_person("ada");
+    ada.identity_kind = scope.identity_kind.clone();
+
+    let ids: Vec<String> = adas.iter().map(|run| run.id.to_string()).collect();
+    for (offset, expected, next) in [
+        (0, &ids[..2], serde_json::json!(2)),
+        (2, &ids[2..], Value::Null),
+    ] {
+        let args = serde_json::json!({ "limit": 2, "offset": offset });
+        let page = task_tool_answer(&service, "aegis.task.list", args, Some(&ada), &scope).await;
+        assert_eq!(listed_ids(&page), expected, "{page}");
+        assert_eq!(page["next_offset"], next, "{page}");
     }
 }
 
@@ -9083,7 +9313,7 @@ async fn aegis_task_status_answers_an_undeclared_produced_file() {
     let scope = consumer_tenant_scope(tenant);
     let mut args = serde_json::json!({ "execution_id": exec_id.0.to_string() });
     let result = service
-        .invoke_aegis_task_status_tool(&mut args, &scope)
+        .invoke_aegis_task_status_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect("status tool returns a Direct payload");
     let ToolInvocationResult::Direct(payload) = result else {
@@ -9176,6 +9406,7 @@ async fn aegis_task_status_and_wait_answer_the_executions_error_and_a_rejected_a
         let status = service
             .invoke_aegis_task_status_tool(
                 &mut serde_json::json!({ "execution_id": exec_id.0.to_string() }),
+                Some(&calling_person("user-a-sub")),
                 &scope,
             )
             .await
@@ -9187,6 +9418,7 @@ async fn aegis_task_status_and_wait_answer_the_executions_error_and_a_rejected_a
                     "poll_interval_seconds": 1,
                     "timeout_seconds": 1,
                 }),
+                Some(&calling_person("user-a-sub")),
                 &scope,
             )
             .await
@@ -9241,7 +9473,7 @@ async fn aegis_task_wait_rejects_cross_tenant_execution_id() {
         "timeout_seconds": 1,
     });
     let result = service
-        .invoke_aegis_task_wait_tool(&mut args, &scope)
+        .invoke_aegis_task_wait_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect("wait tool returns a Direct payload");
 
@@ -9274,7 +9506,7 @@ async fn aegis_task_logs_rejects_cross_tenant_execution_id() {
     let scope = consumer_tenant_scope(tenant_a);
     let mut args = serde_json::json!({ "execution_id": exec_b_id.0.to_string() });
     let result = service
-        .invoke_aegis_task_logs_tool(&mut args, &scope)
+        .invoke_aegis_task_logs_tool(&mut args, Some(&calling_person("user-a-sub")), &scope)
         .await
         .expect("logs tool returns a Direct payload");
 

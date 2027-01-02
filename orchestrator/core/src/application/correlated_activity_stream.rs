@@ -175,7 +175,7 @@ impl CorrelatedActivityStreamService {
         shown: &RunsShown,
         _verbose: bool,
     ) -> Result<Vec<CorrelatedActivityEvent>> {
-        let Some(of) = shown.of_agent(tenant_id, agent_id) else {
+        let Some(of) = shown.list_in(tenant_id, Some(agent_id)) else {
             return Ok(Vec::new());
         };
         // The history of a run is read from the run held whole, so the runs
