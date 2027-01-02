@@ -12,7 +12,7 @@
 //! would erase, and erases nothing.
 //!
 //! A tenant is left whole, and reported, while something outside it stands on
-//! what it owns, or a bill of it is still owed ([`BLOCKERS`]): a foreign key
+//! what it owns, or a bill of it is still owed (`BLOCKERS`): a foreign key
 //! would take the other tenant's row along, or its files lie under this
 //! tenant's directory. That needs a person.
 //!

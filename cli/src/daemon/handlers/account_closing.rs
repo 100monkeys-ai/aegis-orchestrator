@@ -97,6 +97,7 @@ impl AccountClosingState {
 
 impl Account<'_> {
     /// The teams the person owns, each with how many others are in it.
+    #[allow(clippy::result_large_err)]
     async fn owned_teams(&self) -> Result<Vec<Value>, Response> {
         let mut owned = Vec::new();
         for team in self.teams.find_by_owner(&self.sub).await.map_err(failed)? {
@@ -114,6 +115,7 @@ impl Account<'_> {
         Ok(owned)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn state(&self) -> Result<AccountState, Response> {
         match self.tenants.state(&self.tenant).await {
             Ok(Some(state)) => Ok(state),
@@ -163,6 +165,7 @@ async fn end_work(work: Arc<dyn TenantWork>, tenant: TenantId) {
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn read_account(
     State(state): State<AccountClosingState>,
     identity: Option<Extension<UserIdentity>>,
@@ -172,6 +175,7 @@ async fn read_account(
     Ok(Account::answer(current, account.owned_teams().await?))
 }
 
+#[allow(clippy::result_large_err)]
 async fn close_account(
     State(state): State<AccountClosingState>,
     identity: Option<Extension<UserIdentity>>,
@@ -205,6 +209,7 @@ async fn close_account(
     Ok(Account::answer(account.state().await?, Vec::new()))
 }
 
+#[allow(clippy::result_large_err)]
 async fn keep_account(
     State(state): State<AccountClosingState>,
     identity: Option<Extension<UserIdentity>>,
