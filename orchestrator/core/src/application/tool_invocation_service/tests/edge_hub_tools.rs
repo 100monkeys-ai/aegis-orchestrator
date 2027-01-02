@@ -95,8 +95,24 @@ impl EdgeDaemonRepository for Edges {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+    /// As the real store: one row for each node id, and an edge that comes
+    /// again with the key it had keeps the time it was enrolled at.
     async fn upsert(&self, e: &EdgeDaemon) -> anyhow::Result<()> {
-        self.0.lock().push(e.clone());
+        let mut edges = self.0.lock();
+        match edges.iter_mut().find(|known| known.node_id == e.node_id) {
+            Some(known) => {
+                let enrolled_at = if known.public_key == e.public_key {
+                    known.enrolled_at
+                } else {
+                    e.enrolled_at
+                };
+                *known = EdgeDaemon {
+                    enrolled_at,
+                    ..e.clone()
+                };
+            }
+            None => edges.push(e.clone()),
+        }
         Ok(())
     }
     async fn get(&self, id: &NodeId) -> anyhow::Result<Option<EdgeDaemon>> {

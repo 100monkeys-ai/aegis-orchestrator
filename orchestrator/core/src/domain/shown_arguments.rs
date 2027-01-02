@@ -202,7 +202,7 @@ fn without_text(value: &mut Value) {
 ///
 /// A text's size is its own bytes; any other value's is that of its JSON.
 /// Arguments that are not an object are one entry named `arguments`. Past
-/// [`MAX_LOGGED_NAMES`] names the rest are counted under `more_arguments`.
+/// `MAX_LOGGED_NAMES` names the rest are counted under `more_arguments`.
 pub fn argument_sizes(arguments: &Value) -> String {
     fn size(value: &Value) -> usize {
         match value {
