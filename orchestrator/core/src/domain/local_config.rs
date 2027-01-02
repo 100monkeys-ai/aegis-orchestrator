@@ -201,6 +201,11 @@ impl LocalConfig {
         Self { content, loaded_at }
     }
 
+    /// The file of another node, which cleaned it before it sent it.
+    pub fn from_peer(content: String, loaded_at: DateTime<Utc>) -> Self {
+        Self { content, loaded_at }
+    }
+
     pub fn content(&self) -> &str {
         &self.content
     }

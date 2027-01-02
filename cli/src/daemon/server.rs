@@ -5768,7 +5768,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         effective_tier_service,
         person_tiers: person_tiers.clone(),
         config: config.clone(),
-        local_configs,
+        local_configs: local_configs.clone(),
         start_time: std::time::Instant::now(),
         database_readiness: database_readiness.clone(),
         builtin_workflows: builtin_workflows.clone(),
@@ -6547,6 +6547,22 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             use aegis_orchestrator_core::infrastructure::aegis_remote_storage_proto::remote_storage_service_server::RemoteStorageServiceServer;
             use aegis_orchestrator_core::infrastructure::storage::RemoteStorageServiceHandler;
 
+            // ADR-073 section 5b: another member asks here for the
+            // configuration file this node started with.
+            let node_config = joined_cluster.as_ref().map(|joined| {
+                use aegis_orchestrator_core::infrastructure::aegis_node_config_proto::node_config_server::NodeConfigServer;
+                use aegis_orchestrator_core::infrastructure::cluster::{
+                    ClusterNodeKeys, NodeConfigService,
+                };
+                NodeConfigServer::new(NodeConfigService::new(
+                    joined.membership.process().node_id,
+                    local_configs.clone(),
+                    envelope_verifier.clone(),
+                    Arc::new(ClusterNodeKeys(cluster_repo.clone())),
+                    joined.leases.clone(),
+                ))
+            });
+
             // The cluster server is ready while its database answers: every
             // NodeClusterService RPC reads or writes the cluster tables.
             let cluster_readiness =
@@ -6578,6 +6594,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     edge_run_service,
                     edge_run_relay,
                 );
+                let router = match node_config {
+                    Some(service) => router.add_service(service),
+                    None => router,
+                };
                 if let Err(e) = router.serve(cluster_addr).await {
                     tracing::error!(error = %e, "Cluster gRPC server failed");
                 }
@@ -6649,6 +6669,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     ),
                 )?;
+                // ADR-073 section 5b: an operator who asks this node for
+                // another member's file has that member asked.
+                local_configs.ask_peers_over(transport.clone());
                 let relay_transport = transport.clone();
                 // ADR-152 D8: an edge call this node's dispatch cannot run
                 // goes to the member whose Relay Coordinator holds the
@@ -8353,6 +8376,24 @@ models:
             (".with_canceller(execution_service.clone()),", 1),
         ] {
             assert_eq!(body.matches(wiring).count(), times, "{wiring}");
+        }
+    }
+
+    /// AEGIS ADR-073 section 5b: a joined node answers its configuration file
+    /// to the other members, and asks them for theirs.
+    #[test]
+    fn a_joined_node_answers_its_file_and_asks_the_others_for_theirs() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        for wiring in [
+            "NodeConfigServer::new(",
+            "local_configs.ask_peers_over(transport.clone());",
+        ] {
+            assert_eq!(body.matches(wiring).count(), 1, "{wiring}");
         }
     }
 

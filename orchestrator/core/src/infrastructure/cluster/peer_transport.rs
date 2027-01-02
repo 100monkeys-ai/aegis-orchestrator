@@ -110,7 +110,7 @@ impl SelfIssuedToken {
 pub struct GrpcPeerTransport {
     signing_key: Arc<ed25519_dalek::SigningKey>,
     token: Arc<SelfIssuedToken>,
-    channels: Mutex<HashMap<String, NodeClusterServiceClient<Channel>>>,
+    channels: Mutex<HashMap<String, Channel>>,
     tls: Option<ClusterTls>,
 }
 
@@ -139,16 +139,21 @@ impl GrpcPeerTransport {
     }
 
     pub(crate) async fn client(&self, address: &str) -> Result<NodeClusterServiceClient<Channel>> {
+        Ok(NodeClusterServiceClient::new(self.channel(address).await?))
+    }
+
+    /// The one connection to `address`, which every service there is called
+    /// over.
+    pub(crate) async fn channel(&self, address: &str) -> Result<Channel> {
         let mut channels = self.channels.lock().await;
-        if let Some(client) = channels.get(address) {
-            return Ok(client.clone());
+        if let Some(channel) = channels.get(address) {
+            return Ok(channel.clone());
         }
         let channel = cluster_tls::endpoint(address, self.tls.as_ref())?
             .connect_timeout(std::time::Duration::from_secs(1))
             .connect_lazy();
-        let client = NodeClusterServiceClient::new(channel);
-        channels.insert(address.to_string(), client.clone());
-        Ok(client)
+        channels.insert(address.to_string(), channel.clone());
+        Ok(channel)
     }
 }
 
