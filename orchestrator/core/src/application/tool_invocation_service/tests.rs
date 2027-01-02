@@ -9068,7 +9068,7 @@ spec:
         let markers = markers();
         assert_eq!(
             markers.len(),
-            34,
+            33,
             "the fixture has {} markers",
             markers.len()
         );

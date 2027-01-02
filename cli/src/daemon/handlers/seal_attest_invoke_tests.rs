@@ -1819,9 +1819,12 @@ async fn a_file_in_another_tenants_volume_answers_as_one_in_a_missing_volume() {
         none.body
     );
     // The operator's log keeps the distinction; no caller-visible text does.
-    let foreign_line = "volume of another tenant or owner; answered as not found";
-    assert!(theirs_call_log.contains(foreign_line), "{theirs_call_log}");
-    assert!(!none_call_log.contains(foreign_line), "{none_call_log}");
+    let line = "aegis.file: answered as not found";
+    assert!(theirs_call_log.contains(line), "{theirs_call_log}");
+    assert!(none_call_log.contains(line), "{none_call_log}");
+    let foreign = "error=unauthorized";
+    assert!(theirs_call_log.contains(foreign), "{theirs_call_log}");
+    assert!(!none_call_log.contains(foreign), "{none_call_log}");
 }
 
 #[tokio::test]

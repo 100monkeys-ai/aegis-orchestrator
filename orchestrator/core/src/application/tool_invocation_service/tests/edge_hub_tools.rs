@@ -2216,6 +2216,8 @@ async fn a_yes_to_a_hub_enrolled_again_since_stores_nothing() {
     };
     let card = ToolApprovalId::from_string(held["approval_id"].as_str().unwrap()).unwrap();
 
+    // Enrolled again, a hub has a new key: with its old one it is the same.
+    hub_a.public_key = vec![1; 32];
     hub_a.enrolled_at += chrono::Duration::minutes(1);
     w.edges.upsert(&hub_a).await.unwrap();
     let ran = gate

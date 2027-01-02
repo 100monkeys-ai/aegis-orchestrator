@@ -2214,6 +2214,7 @@ spec:
     egress:
       - preset: mirror
       - preset: apt-debian
+      - preset: not-of-this-node
   states:
     ONE:
       kind: ContainerRun

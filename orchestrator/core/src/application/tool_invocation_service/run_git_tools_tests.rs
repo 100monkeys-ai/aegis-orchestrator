@@ -2112,6 +2112,8 @@ spec:
     version: "3.11"
     isolation: inherit
     model: smart
+  task:
+    instruction: Change the repository you are given.
   tools: ["aegis.git.status", "aegis.git.diff", "aegis.git.commit", "aegis.git.push"]
 "#,
     )

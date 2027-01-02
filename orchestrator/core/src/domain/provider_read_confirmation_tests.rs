@@ -177,5 +177,8 @@ fn a_platform_provider_a_code_tool_and_a_read_that_writes_have_no_grant() {
     let mut writes = spec();
     writes["kinds"][1]["create"] = json!("get_label");
     let refused = ReadGrant::of(&registration(writes), own()).unwrap_err();
-    assert!(refused.contains("get_label"), "{refused}");
+    let said = "kinds[1]: the read tool also creates";
+    assert!(refused.contains(said), "{refused}");
+    // The place is told, never what stands there.
+    assert!(!refused.contains("get_label"), "{refused}");
 }

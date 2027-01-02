@@ -614,7 +614,10 @@ async fn a_read_tool_that_also_writes_is_refused() {
         match svc.save_provider(&tenant("a"), spec, "alice").await {
             Err(ProviderStateError::Invalid(p)) => {
                 assert_eq!(p.len(), 1, "{write}: {p:?}");
-                assert!(p[0].contains("get_label"), "{write}: {p:?}");
+                let said = "kinds[0]: the read tool also creates";
+                assert!(p[0].starts_with(said), "{write}: {p:?}");
+                // The place is told, never what stands there.
+                assert!(!p[0].contains("get_label"), "{write}: {p:?}");
             }
             other => panic!("{write} was stored: {other:?}"),
         }

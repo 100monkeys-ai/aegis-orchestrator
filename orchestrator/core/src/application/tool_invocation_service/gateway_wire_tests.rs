@@ -6148,7 +6148,7 @@ async fn a_held_remote_call_stores_its_declared_version_and_its_approved_run_sen
         ..Setup::gateway(&url)
     })
     .await;
-    vault
+    let connection = vault
         .bind(
             &h.tenant,
             USER,
@@ -6158,6 +6158,7 @@ async fn a_held_remote_call_stores_its_declared_version_and_its_approved_run_sen
             &[GrantTarget::AllAgents],
         )
         .await;
+    h.choose(SERVER, connection);
 
     let answer = h
         .call_with(

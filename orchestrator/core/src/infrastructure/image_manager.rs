@@ -228,13 +228,11 @@ async fn within_the_reserve(
     let Some(reserve) = reserve else {
         return pull.await;
     };
+    // The first look is made before anything is waited for. An interval's first
+    // tick may take a moment, and the pull would begin in it.
     let used = async {
-        let mut every = tokio::time::interval(PULL_LOOKS_EVERY);
-        loop {
-            every.tick().await;
-            if reserve.is_used_now() {
-                return;
-            }
+        while !reserve.is_used_now() {
+            tokio::time::sleep(PULL_LOOKS_EVERY).await;
         }
     };
     tokio::select! {

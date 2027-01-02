@@ -1864,8 +1864,12 @@ impl ContainerRuntime {
         // volume. If a previous run created aegis-vol-{uuid} as a plain local volume,
         // the NFS options on the new Mount are discarded and the container gets an
         // empty local volume instead of the NFS-backed SeaweedFS volume.
+        // A bind mount's source is a folder of the host and names no volume.
         if let Some(ref mounts) = host_config.mounts {
             for m in mounts {
+                if m.typ != Some(MountType::VOLUME) {
+                    continue;
+                }
                 if let Some(ref vol_name) = m.source {
                     if let Err(e) = self
                         .docker

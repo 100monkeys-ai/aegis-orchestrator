@@ -1819,7 +1819,9 @@ spec:
         }
     }
 
-    /// Two container states, `first` and `second` written into each.
+    /// Two container states, `first` and `second` written into each. A refusal
+    /// shows `…` for every text the manifest holds, so no name here is a word
+    /// that a test looks for.
     fn two_steps(first: &str, second: &str) -> Result<Workflow, String> {
         let yaml = format!(
             r#"
@@ -1832,7 +1834,7 @@ spec:
   states:
     ONE:
       kind: ContainerRun
-      name: one
+      name: first
       image: "alpine:3.20"
       command: ["true"]
       {first}
@@ -1843,7 +1845,7 @@ spec:
       kind: ParallelContainerRun
       completion: all_succeed
       steps:
-        - {{ name: two, image: "alpine:3.20", command: ["true"] }}
+        - {{ name: second, image: "alpine:3.20", command: ["true"] }}
       {second}
       transitions: []
 "#
@@ -1885,12 +1887,12 @@ spec:
         for (first, second, why) in [
             (labels("linux"), String::new(), "names no runner"),
             (node(NODE), node(other), "names another machine"),
-            (node("mine"), node("mine"), "edge"),
-            (labels(""), labels("linux"), "edge"),
-            (labels("-linux"), labels("linux"), "edge"),
-            (labels("\"a b\""), labels("linux"), "edge"),
-            (labels(&long), labels("linux"), "edge"),
-            (labels(&many.join(", ")), labels("linux"), "edge"),
+            (node("mine"), node("mine"), "is not a node id"),
+            (labels(""), labels("linux"), "exactly one"),
+            (labels("-linux"), labels("linux"), "is no label"),
+            (labels("\"a b\""), labels("linux"), "is no label"),
+            (labels(&long), labels("linux"), "is no label"),
+            (labels(&many.join(", ")), labels("linux"), "more than 16"),
             (
                 "placement: edge".to_string(),
                 labels("linux"),
@@ -1931,23 +1933,25 @@ spec:
         let named = run_on(&written.spec, Some(uuid::Uuid::new_v4()));
         assert!(!named.unwrap().unwrap().or_hosted);
 
-        let one = || edge("group: one");
+        // The refusal of an `edge` shows `…` for the word `edge` itself, which
+        // the manifest holds as its `placement`.
+        let one = || edge("group: box");
         let plain = two_steps(&one(), &one()).unwrap();
         assert!(!runs_on(&plain.spec).unwrap().unwrap().or_hosted);
         let long = edge(&format!("group: {}", "a".repeat(129)));
         for (first, second, why) in [
             (one(), edge("group: two"), "names another group"),
-            (edge("group: one, labels: [gpu]"), one(), "exactly one"),
+            (edge("group: box, labels: [gpu]"), one(), "exactly one"),
             (edge("or_hosted: true"), one(), "exactly one"),
-            (edge("group: \" \""), one(), "edge.group"),
+            (edge("group: \" \""), one(), "….group"),
             // They turn the direction of the text, or are not seen at all.
-            (edge(r#"group: "a\u202Eb""#), one(), "edge.group"),
-            (edge(r#"group: "a\u2066b""#), one(), "edge.group"),
-            (edge(r#"group: "a\u200Bb""#), one(), "edge.group"),
-            (edge(r#"group: "a\u00ADb""#), one(), "edge.group"),
-            (edge(r#"group: "a\uFEFFb""#), one(), "edge.group"),
-            (long, one(), "edge.group"),
-            (edge("group: one, or_hosted: true"), one(), "`or_hosted`"),
+            (edge(r#"group: "a\u202Eb""#), one(), "….group"),
+            (edge(r#"group: "a\u2066b""#), one(), "….group"),
+            (edge(r#"group: "a\u200Bb""#), one(), "….group"),
+            (edge(r#"group: "a\u00ADb""#), one(), "….group"),
+            (edge(r#"group: "a\uFEFFb""#), one(), "….group"),
+            (long, one(), "….group"),
+            (edge("group: box, or_hosted: true"), one(), "`or_hosted`"),
         ] {
             let refused = two_steps(&first, &second).expect_err(why);
             assert!(refused.contains(why), "{first}: {refused}");

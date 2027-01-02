@@ -2707,12 +2707,13 @@ fn a_judge_is_told_why_its_command_was_stopped() {
     assert!(ended.get("timeout_notice").is_none(), "{ended}");
 }
 
-/// The judge the tool gate asks before a call is started as a judge.
+/// The judge the tool gate asks before a call is started as a judge. It is
+/// told the agent's task, so the agent has one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tool_gates_judge_is_started_as_a_judge() {
     let w = world(
         agent_executing(
-            "    tool_validation:\n      - type: semantic\n        judge_agent: the-judge\n        criteria: sound",
+            "    tool_validation:\n      - type: semantic\n        judge_agent: the-judge\n        criteria: sound\n  task:\n    instruction: count the ticks",
         ),
         vec![
             run_command(json!({"command": "echo done", "cwd": "/tmp"})),
