@@ -704,7 +704,8 @@ pub struct ContainerStepConfig {
 
     /// Archives put into the container before it starts, each read by the
     /// engine at its `parent` (AEGIS ADR-050, Update of 2026-12-21, E7 item
-    /// 3: a restored cache). One that cannot be put is logged and skipped.
+    /// 3: a restored cache). One that cannot be put is logged and skipped. The
+    /// runner removes each file once it was put, or could not be.
     pub restore: Vec<RestoreArchive>,
 
     /// Paths read out of the stopped container before it is removed (E7

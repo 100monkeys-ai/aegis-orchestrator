@@ -44,6 +44,7 @@ use async_trait::async_trait;
 use crate::application::disk_reserve::{free_within, goes_on_falling};
 use crate::application::run_container_step::StepNetworks;
 use crate::application::step_room::{NoRoomForBuild, StepRooms};
+use crate::application::work_dir::WorkDir;
 use crate::domain::disk_reserve::DiskReserve;
 use crate::domain::image_build::check_remote_add;
 use crate::domain::image_build::{
@@ -229,12 +230,9 @@ impl SourceCheckout {
         run: uuid::Uuid,
         files: BTreeMap<String, VerifiedFile>,
     ) -> Result<Self, String> {
-        let name = format!("aegis-image-build-{run}-{}", uuid::Uuid::new_v4());
-        let root = std::env::temp_dir().join(name);
-        let keep = RemovedOnDrop(root.clone());
-        tokio::fs::create_dir_all(&root)
-            .await
+        let keep = WorkDir::new(&format!("aegis-image-build-{run}-"))
             .map_err(|e| format!("the source could not be written: {e}"))?;
+        let root = keep.path().to_path_buf();
         for (path, file) in files {
             if !stays_inside(&path) {
                 return Err(format!(
@@ -275,20 +273,6 @@ fn stays_inside(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-/// A directory removed, with everything in it, when this is dropped.
-struct RemovedOnDrop(PathBuf);
-
-impl Drop for RemovedOnDrop {
-    fn drop(&mut self) {
-        let Err(e) = std::fs::remove_dir_all(&self.0) else {
-            return;
-        };
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %self.0.display(), error = %e, "an image build's source was not removed");
-        }
-    }
 }
 
 #[async_trait]

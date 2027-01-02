@@ -13,6 +13,7 @@
 //! step, and an
 //! artifact that cannot be kept never does either.
 
+use crate::application::work_dir::{remove_left, WorkDir};
 use crate::domain::cache_pool::{CachePool, CachePools};
 use crate::domain::runtime::{CollectRequest, CollectedArchive, RestoreArchive};
 use crate::domain::tenant::TenantId;
@@ -42,6 +43,14 @@ pub const ARTIFACTS_VOLUME: &str = "run-artifacts";
 pub const CACHE_READ_WITHIN: Duration = Duration::from_secs(5 * 60);
 pub const CACHE_STORED_WITHIN: Duration = Duration::from_secs(10 * 60);
 pub const CACHE_EVICTED_WITHIN: Duration = Duration::from_secs(2 * 60);
+
+/// The directory of a tenant's `ci-cache` volume that holds each entry's own.
+const ENTRIES: &str = "entries";
+
+/// How old the files of a cache entry that no row names must be to be taken for
+/// those of a save whose process died: far older than any save that still goes
+/// on, on this node or another.
+const LEFT_BY_A_SAVE_AFTER_HOURS: i64 = 24;
 
 /// The node's limits on a tenant's cache (E7 item 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,11 +189,22 @@ pub trait StepFileStore: Send + Sync {
     ) -> Result<(), String>;
     /// Remove the directory `rel` of `tenant`'s `volume`, and all in it.
     async fn remove(&self, tenant: &TenantId, volume: &str, rel: &str) -> Result<(), String>;
+    /// The names of the directories in `rel` of `tenant`'s `volume` that were
+    /// last changed before `before`; none when `rel` is not there.
+    async fn unchanged_since(
+        &self,
+        tenant: &TenantId,
+        volume: &str,
+        rel: &str,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<String>, String>;
 }
 
 /// A step's plan: what is put into its container and what is read out.
 pub struct StepFilePlan {
-    /// Archives restored before the step starts.
+    /// Archives restored before the step starts. Each is there until a
+    /// container was given it; [`StepFilesUseCase::restore_again`] fetches them
+    /// for the next one.
     pub restore: Vec<RestoreArchive>,
     /// Paths read out of the stopped container.
     pub collect: Vec<CollectRequest>,
@@ -193,30 +213,21 @@ pub struct StepFilePlan {
     /// What the step's log is told: each path of the entry found that was
     /// not restored, and why (E7 item 3).
     pub notes: Vec<String>,
+    /// The entry restored, with its tenant and the paths the step names.
+    restored: Option<(TenantId, CacheEntry, Vec<String>)>,
     cache_save: Option<(usize, CachePool, String)>,
     artifacts: Option<(usize, StepArtifacts)>,
     work: WorkDir,
 }
 
-/// A directory of this node's that is removed with its guard.
-struct WorkDir(PathBuf);
-
-impl WorkDir {
-    fn new(prefix: &str) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path)
-            .map_err(|e| format!("a working directory could not be made: {e}"))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+impl StepFilePlan {
+    /// Remove the archives fetched for a container: none is started now.
+    pub(crate) async fn remove_restored(&self) {
+        for archive in &self.restore {
+            if let Err(e) = tokio::fs::remove_file(&archive.tar).await {
+                warn!(error = %e, "a fetched cache archive was not removed");
+            }
+        }
     }
 }
 
@@ -287,6 +298,7 @@ impl StepFilesUseCase {
             collect: Vec::new(),
             restored_key: None,
             notes: Vec::new(),
+            restored: None,
             cache_save: None,
             artifacts: None,
             work,
@@ -328,6 +340,7 @@ impl StepFilesUseCase {
                         // An entry that puts nothing back is not restored.
                         if !restore.is_empty() {
                             plan.restored_key = Some(entry.key.clone());
+                            plan.restored = Some((step.tenant.clone(), entry, cache.paths.clone()));
                         }
                         plan.restore = restore;
                         plan.notes = notes;
@@ -358,6 +371,22 @@ impl StepFilesUseCase {
             });
         }
         Ok(plan)
+    }
+
+    /// The archives of `plan`'s cache entry for one more container of its
+    /// step: those of the container before are gone. An entry that was evicted
+    /// meanwhile restores nothing, as one that cannot be read (E7 item 5).
+    pub async fn restore_again(&self, plan: &StepFilePlan) -> Vec<RestoreArchive> {
+        let Some((tenant, entry, named)) = &plan.restored else {
+            return Vec::new();
+        };
+        match self.fetch(tenant, entry, named, plan.work.path()).await {
+            Ok((restore, _)) => restore,
+            Err(e) => {
+                warn!(key = %entry.key, error = %e, "a cache entry could not be read again; the step runs again without it");
+                Vec::new()
+            }
+        }
     }
 
     /// The entry with exactly `key` in the first of `pools` that has one.
@@ -424,14 +453,13 @@ impl StepFilesUseCase {
                 continue;
             };
             let local = dir.join(&kept.file);
-            self.store
-                .get(
-                    tenant,
-                    CACHE_VOLUME,
-                    &format!("{}/{}", entry.location, kept.file),
-                    &local,
-                )
-                .await?;
+            let place = format!("{}/{}", entry.location, kept.file);
+            if let Err(e) = self.store.get(tenant, CACHE_VOLUME, &place, &local).await {
+                // The step runs without the entry, so what was fetched of it
+                // would lie there unused until the step ends.
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(e);
+            }
             let (archive, name) = (local.clone(), base_of(path).to_string());
             let held = tokio::task::spawn_blocking(move || holds_only(&archive, &name))
                 .await
@@ -540,7 +568,7 @@ impl StepFilesUseCase {
     ) -> Result<bool, String> {
         // Each save has its own directory, so two saves of one key never
         // write the same files; the index keeps the first (E7 item 4).
-        let location = format!("entries/{}", uuid::Uuid::new_v4());
+        let location = format!("{ENTRIES}/{}", uuid::Uuid::new_v4());
         let began = Instant::now();
         let until = Some(began + CACHE_STORED_WITHIN);
         let written = self
@@ -690,7 +718,41 @@ impl StepFilesUseCase {
         removed
     }
 
-    /// Have `duties` run [`Self::sweep`] at this node's start and then daily.
+    /// Remove the files of `tenant`'s cache that no row names: a save whose
+    /// process died wrote them, and no eviction finds them.
+    async fn remove_unnamed(&self, tenant: &TenantId, now: DateTime<Utc>) -> usize {
+        let before = now - ChronoDuration::hours(LEFT_BY_A_SAVE_AFTER_HOURS);
+        // The files first, then the rows: a save that ends in between has both.
+        let old = self
+            .store
+            .unchanged_since(tenant, CACHE_VOLUME, ENTRIES, before)
+            .await;
+        let named = self.index.cache_entries(tenant).await;
+        let (old, named) = match (old, named) {
+            (Ok(old), Ok(named)) => (old, named),
+            (Err(e), _) | (_, Err(e)) => {
+                warn!(tenant = %tenant, error = %e, "cache files that no row names could not be looked for");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for name in old {
+            let place = format!("{ENTRIES}/{name}");
+            if named.iter().any(|entry| entry.location == place) {
+                continue;
+            }
+            match self.store.remove(tenant, CACHE_VOLUME, &place).await {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    warn!(tenant = %tenant, place = %place, error = %e, "cache files that no row names could not be removed")
+                }
+            }
+        }
+        removed
+    }
+
+    /// Have `duties` run [`Self::sweep`] at this node's start and then daily,
+    /// and remove the working directories an earlier process left on this node.
     /// Counted from the start alone, a day would never be over on a node that
     /// starts again within each. Removing what is gone changes nothing, so
     /// every node may do it.
@@ -709,6 +771,11 @@ impl StepFilesUseCase {
                 async move {
                     let (evicted, expired) = files.sweep(Utc::now()).await;
                     info!(evicted, expired, "step cache and run artifacts swept");
+                    let removing =
+                        tokio::task::spawn_blocking(|| remove_left(&std::env::temp_dir()));
+                    if let Err(e) = removing.await {
+                        warn!(error = %e, "left working directories were not removed");
+                    }
                 }
             },
         );
@@ -721,6 +788,10 @@ impl StepFilesUseCase {
             Ok(tenants) => {
                 for tenant in tenants {
                     evicted += self.evict(&tenant, now).await;
+                    let unnamed = self.remove_unnamed(&tenant, now).await;
+                    if unnamed > 0 {
+                        info!(tenant = %tenant, unnamed, "removed the files of cache saves that were cut off");
+                    }
                 }
             }
             Err(e) => warn!(error = %e, "the cache's tenants could not be read"),
@@ -1404,6 +1475,25 @@ mod tests {
             let _ = std::fs::remove_dir_all(self.at(tenant, volume, rel));
             Ok(())
         }
+        async fn unchanged_since(
+            &self,
+            tenant: &TenantId,
+            volume: &str,
+            rel: &str,
+            before: DateTime<Utc>,
+        ) -> Result<Vec<String>, String> {
+            let Ok(entries) = std::fs::read_dir(self.at(tenant, volume, rel)) else {
+                return Ok(Vec::new());
+            };
+            Ok(entries
+                .map(|entry| entry.unwrap())
+                .filter(|entry| {
+                    let changed = entry.metadata().unwrap().modified().unwrap();
+                    DateTime::<Utc>::from(changed) < before
+                })
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .collect())
+        }
     }
 
     fn tenant() -> TenantId {
@@ -1924,6 +2014,64 @@ mod tests {
         assert_eq!(files.evict(&t, later).await, 1);
         assert!(index.cache_entries(&t).await.unwrap().is_empty());
         assert_eq!(store.files(), 0);
+    }
+
+    /// ITEM-748: a save whose process died leaves files that no row names. The
+    /// sweep removes them once no save can still be writing them, and leaves
+    /// the files of every entry.
+    #[tokio::test]
+    async fn the_sweep_removes_what_a_save_that_was_cut_off_left() {
+        let store = Arc::new(DirStore::new());
+        let files = use_case(store.clone(), Arc::new(InMemoryStepFileIndex::default()));
+        let t = tenant();
+        save(&files, &t, "npm-a", &["/root/.npm"]).await;
+        let part = tempfile::NamedTempFile::new().unwrap();
+        store
+            .put(&t, CACHE_VOLUME, "entries/cut-off/0.tar", part.path(), None)
+            .await
+            .unwrap();
+
+        files.sweep(Utc::now()).await;
+        assert_eq!(store.files(), 2, "it may still be written");
+
+        files.sweep(Utc::now() + ChronoDuration::days(2)).await;
+        assert_eq!(store.files(), 1);
+        let plan = files
+            .plan(
+                &step(&t, uuid::Uuid::new_v4()),
+                Some(&cache_of("npm-a", &["/root/.npm"])),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.restored_key.as_deref(), Some("npm-a"));
+    }
+
+    /// ITEM-748: the archives a container was given are fetched again for the
+    /// next one, and an entry that is gone by then restores nothing.
+    #[tokio::test]
+    async fn a_plans_archives_can_be_fetched_again_while_the_entry_is_there() {
+        let store = Arc::new(DirStore::new());
+        let files = use_case(store.clone(), Arc::new(InMemoryStepFileIndex::default()));
+        let t = tenant();
+        save(&files, &t, "npm-a", &["/root/.npm"]).await;
+        let plan = files
+            .plan(
+                &step(&t, uuid::Uuid::new_v4()),
+                Some(&cache_of("npm-a", &["/root/.npm"])),
+                None,
+            )
+            .await
+            .unwrap();
+        plan.remove_restored().await;
+        assert!(!plan.restore[0].tar.exists());
+
+        assert_eq!(files.restore_again(&plan).await, plan.restore);
+        assert_eq!(content_of(&plan.restore[0].tar), "kept");
+
+        store.fails.store(true, SeqCst);
+        assert!(files.restore_again(&plan).await.is_empty());
+        assert!(!plan.restore[0].tar.exists(), "nothing unused stays");
     }
 
     /// What the runs of a test are, by id; a run it does not name has no

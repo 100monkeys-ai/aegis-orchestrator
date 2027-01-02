@@ -8,7 +8,7 @@
 
 use crate::application::step_files::{StepFileStore, ARTIFACTS_VOLUME, CACHE_VOLUME};
 use crate::application::volume_manager::VolumeService;
-use crate::domain::storage::{OpenMode, StorageError, StorageProvider};
+use crate::domain::storage::{FileType, OpenMode, StorageError, StorageProvider};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::{StorageClass, Volume, VolumeBackend, VolumeId, VolumeOwnership};
 use crate::domain::write_back::UploadedChunk;
@@ -313,6 +313,37 @@ async fn put_in_order(
     Ok(offset)
 }
 
+/// The names of the directories in `path` that were last changed before
+/// `before`. One whose time the storage does not know is not among them.
+async fn directories_unchanged_since(
+    storage: &dyn StorageProvider,
+    path: &str,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>, String> {
+    let entries = match storage.readdir(path).await {
+        Ok(entries) => entries,
+        Err(StorageError::NotFound(_) | StorageError::FileNotFound(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let directory = matches!(entry.file_type, FileType::Directory);
+        if !directory || entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let changed = match storage.stat(&format!("{path}/{}", entry.name)).await {
+            Ok(attributes) => attributes.mtime,
+            // Another node may have removed it meanwhile.
+            Err(StorageError::NotFound(_) | StorageError::FileNotFound(_)) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if changed > 0 && changed < before.timestamp() {
+            names.push(entry.name);
+        }
+    }
+    Ok(names)
+}
+
 #[async_trait::async_trait]
 impl StepFileStore for VolumeStepFileStore {
     async fn put(
@@ -387,6 +418,18 @@ impl StepFileStore for VolumeStepFileStore {
             Err(crate::domain::storage::StorageError::NotFound(_)) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    async fn unchanged_since(
+        &self,
+        tenant: &TenantId,
+        volume: &str,
+        rel: &str,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<String>, String> {
+        let volume = self.volume(tenant, volume).await?;
+        let path = Self::path_in(&volume, rel)?;
+        directories_unchanged_since(self.storage.as_ref(), &path, before).await
     }
 }
 
@@ -633,6 +676,21 @@ mod tests {
         let size = put_file(&storage, "/0.tar", local.path(), None).await;
         assert_eq!(size, Ok(bytes.len() as u64));
         assert!(std::fs::read(root.path().join("0.tar")).unwrap() == bytes);
+    }
+
+    #[tokio::test]
+    async fn directories_are_told_by_when_they_were_last_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let storage =
+            crate::infrastructure::storage::LocalHostStorageProvider::new(root.path()).unwrap();
+        std::fs::create_dir_all(root.path().join("entries/one")).unwrap();
+        std::fs::write(root.path().join("entries/a-file"), b"x").unwrap();
+        let (now, hour) = (chrono::Utc::now(), chrono::Duration::hours(1));
+        let before = |before| directories_unchanged_since(&storage, "/entries", before);
+        assert_eq!(before(now + hour).await, Ok(vec!["one".to_string()]));
+        assert_eq!(before(now - hour).await, Ok(Vec::new()));
+        let absent = directories_unchanged_since(&storage, "/absent", now).await;
+        assert_eq!(absent, Ok(Vec::new()));
     }
 
     /// Two nodes that serve a workspace for the first time at once: both have

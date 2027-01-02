@@ -149,6 +149,7 @@ pub mod volume_leases;
 pub mod volume_manager;
 pub mod volume_mounts;
 pub mod work_apart;
+mod work_dir;
 pub mod workflow_scope;
 pub mod workload_attest;
 pub mod workload_identity_exchange;

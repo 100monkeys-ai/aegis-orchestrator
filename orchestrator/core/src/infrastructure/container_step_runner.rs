@@ -500,18 +500,23 @@ async fn unmount_remote(mut client: FuseClient, execution_id: &str, volume_id: &
     }
 }
 
+/// Ask the engine to remove a step's container, running or not, with the
+/// unnamed volumes its image declares: nothing else ever removes those.
+async fn remove_with_its_volumes(
+    docker: &Docker,
+    container_id: &str,
+) -> Result<(), bollard::errors::Error> {
+    let options = RemoveContainerOptions {
+        force: true,
+        v: true,
+        ..Default::default()
+    };
+    docker.remove_container(container_id, Some(options)).await
+}
+
 /// Remove a step's container, running or not.
 async fn remove_step_container(docker: &Docker, container_id: &str) {
-    if let Err(e) = docker
-        .remove_container(
-            container_id,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await
-    {
+    if let Err(e) = remove_with_its_volumes(docker, container_id).await {
         warn!(
             container_id = %container_id,
             error = %e,
@@ -771,17 +776,7 @@ impl ContainerStepRunnerImpl {
             if !is_orphaned_step(&container, prefix, cutoff) {
                 continue;
             }
-            match self
-                .docker
-                .remove_container(
-                    &id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-            {
+            match remove_with_its_volumes(&self.docker, &id).await {
                 Ok(()) => {
                     removed += 1;
                     info!(container_id = %id, name = %container.name, "removed a step container whose process died");
@@ -1374,6 +1369,11 @@ impl ContainerStepRunnerImpl {
                     error = %e,
                     "a step's cache was not restored"
                 );
+            }
+            // The container has its own copy now, on the same disk, and the
+            // step may run for hours (ITEM-748).
+            if let Err(e) = tokio::fs::remove_file(&archive.tar).await {
+                warn!(step_name = %config.name, error = %e, "a restored cache's archive was not removed");
             }
         }
 
@@ -4106,7 +4106,13 @@ mod tests {
                 } else if path.ends_with("/start") {
                     ("start", StopsAt::Start)
                 } else if method == Method::DELETE {
-                    seen.lock().unwrap().push("remove");
+                    // Else the unnamed volumes its image declares stay.
+                    let whole = uri.query().unwrap_or_default().contains("v=true");
+                    seen.lock().unwrap().push(if whole {
+                        "remove"
+                    } else {
+                        "remove without its volumes"
+                    });
                     return StatusCode::NO_CONTENT.into_response();
                 } else {
                     return json(StatusCode::NOT_FOUND, r#"{"message":"no such route"}"#);
@@ -4245,6 +4251,37 @@ mod tests {
             );
             assert_eq!(*asked.lock().unwrap(), reached, "{at:?}");
         }
+    }
+
+    /// ITEM-748: once the container has an archive of the step's cache, the
+    /// node's own copy is gone. A step may run for hours, and both would lie
+    /// on one disk.
+    #[tokio::test]
+    async fn a_restored_archive_is_gone_before_its_step_starts() {
+        use crate::domain::execution::ExecutionId;
+        use crate::domain::runtime::{ContainerStepRunner, RestoreArchive};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (docker, asked) =
+            stopping_engine(&dir.path().join("engine.sock"), StopsAt::Start).await;
+        let execution_id = ExecutionId::new();
+        let (runner, _bus, _unmounts) = runner_mounting(docker, execution_id, &[], None).await;
+        let tar = dir.path().join("0.tar");
+        std::fs::write(&tar, b"an archive").unwrap();
+        let mut step = step_mounting(execution_id, Vec::new());
+        step.restore = vec![RestoreArchive {
+            parent: "/cache".to_string(),
+            tar: tar.clone(),
+        }];
+
+        let result = runner.run_step(step).await;
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["create", "files", "files", "attach", "start", "remove"]
+        );
+        assert!(!tar.exists(), "the node keeps a copy of its own");
     }
 
     /// A step whose caller goes away before it ends lets go of what it held

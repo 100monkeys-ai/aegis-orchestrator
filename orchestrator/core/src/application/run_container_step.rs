@@ -2320,17 +2320,13 @@ impl RunContainerStepUseCase {
             input.state_name.to_string(),
             input.name.clone(),
         );
-        let (restore, collect) = match &plan {
-            Some(plan) => (plan.restore.clone(), plan.collect.clone()),
-            None => (Vec::new(), Vec::new()),
-        };
         let cache_notes = plan
             .as_ref()
             .map(|plan| plan.notes.clone())
             .unwrap_or_default();
         let place = endpoint.clone();
         let result = self
-            .execute_with(input, start, endpoint, restore, collect, run_ca)
+            .execute_with(input, start, endpoint, plan.as_ref(), run_ca)
             .await;
         let stored = self.stored(step).await;
         let mounted = self.registry().map(|registry| registry.volumes_of(step));
@@ -2894,7 +2890,7 @@ impl RunContainerStepUseCase {
             secrets: Default::default(),
             log: Arc::new(self.begin_log(run, &input, None, false).await),
         };
-        self.execute_with(input, start, endpoint, Vec::new(), Vec::new(), None)
+        self.execute_with(input, start, endpoint, None, None)
             .await
             .map_err(|e| match e {
                 RunContainerStepError::Step(e) => e,
@@ -2907,11 +2903,17 @@ impl RunContainerStepUseCase {
         input: RunContainerStepInput,
         mut start: StepStart,
         endpoint: crate::domain::runtime::RunEndpoint,
-        restore: Vec<crate::domain::runtime::RestoreArchive>,
-        collect: Vec<crate::domain::runtime::CollectRequest>,
+        plan: Option<&crate::application::step_files::StepFilePlan>,
         run_ca: Option<String>,
     ) -> Result<RunContainerStepOutput, RunContainerStepError> {
         let max_attempts = input.max_attempts.max(1);
+        let collect = plan.map(|plan| plan.collect.clone()).unwrap_or_default();
+        // Whether the cache as the plan fetched it waits for a container. One
+        // that is taken over has its cache, and may run for hours yet.
+        let mut fetched = start.taken.is_none();
+        if let (Some(plan), false) = (plan, fetched) {
+            plan.remove_restored().await;
+        }
         // A reference reaches here only on a path that did not resolve it
         // (a parallel step): it is refused, never run with its text.
         if input.env.values().any(|v| v.contains("((secret.")) {
@@ -2972,7 +2974,7 @@ impl RunContainerStepUseCase {
                 run_endpoint: Some(endpoint.clone()),
                 workflow_execution_id: input.workflow_execution_id,
                 files: Vec::new(),
-                restore: restore.clone(),
+                restore: Vec::new(),
                 collect: collect.clone(),
                 output: KeptOutput {
                     live: start.log.live(),
@@ -3011,6 +3013,14 @@ impl RunContainerStepUseCase {
             let outcome = match taken_over {
                 Some(outcome) => outcome,
                 None => {
+                    // The runner removes each archive it has put into a
+                    // container, so the next container's is fetched again.
+                    config.restore = match (plan, self.files.get()) {
+                        (Some(plan), _) if fetched => plan.restore.clone(),
+                        (Some(plan), Some(files)) => files.restore_again(plan).await,
+                        _ => Vec::new(),
+                    };
+                    fetched = false;
                     let call = start.call.as_deref();
                     let call = call.map(|call| StepCall {
                         call,
@@ -4575,6 +4585,181 @@ spec:
         );
     }
 
+    /// A store of one cache entry, which notes where each copy of it is put.
+    #[derive(Default)]
+    struct OneEntry(Mutex<Vec<std::path::PathBuf>>);
+
+    #[async_trait]
+    impl crate::application::step_files::StepFileStore for OneEntry {
+        async fn put(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _volume: &str,
+            _rel: &str,
+            _local: &std::path::Path,
+            _until: Option<tokio::time::Instant>,
+        ) -> Result<u64, String> {
+            Err("it takes nothing".to_string())
+        }
+        async fn get(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _volume: &str,
+            _rel: &str,
+            local: &std::path::Path,
+        ) -> Result<(), String> {
+            let mut archive = tar::Builder::new(std::fs::File::create(local).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            archive
+                .append_data(&mut header, "target/", std::io::empty())
+                .unwrap();
+            archive.finish().unwrap();
+            self.0.lock().unwrap().push(local.to_path_buf());
+            Ok(())
+        }
+        async fn remove(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _volume: &str,
+            _rel: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn unchanged_since(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _volume: &str,
+            _rel: &str,
+            _before: chrono::DateTime<Utc>,
+        ) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct OnePool;
+
+    #[async_trait]
+    impl crate::domain::cache_pool::CachePools for OnePool {
+        async fn pool_of(
+            &self,
+            _tenant: &crate::domain::tenant::TenantId,
+            _run: uuid::Uuid,
+        ) -> anyhow::Result<crate::domain::cache_pool::RunPools> {
+            let own = crate::domain::cache_pool::CachePool::named("own");
+            Ok(crate::domain::cache_pool::RunPools::new(own, None))
+        }
+    }
+
+    /// A runner that notes whether the node holds a copy of the step's cache
+    /// when it is called, and removes the copy it is given, as the real one
+    /// does. A container taken over ends red, and the first new one is lost.
+    struct SeesTheCache {
+        left: LeftStep,
+        copies: Arc<OneEntry>,
+        seen: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    impl SeesTheCache {
+        /// How often it was called, this time included.
+        fn sees(&self, called: &'static str) -> usize {
+            let held = self.copies.0.lock().unwrap().iter().any(|at| at.exists());
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((called, held));
+            seen.len()
+        }
+    }
+
+    #[async_trait]
+    impl ContainerStepRunner for SeesTheCache {
+        async fn run_step(
+            &self,
+            config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            let calls = self.sees("run");
+            assert_eq!(config.restore.len(), 1);
+            for archive in &config.restore {
+                let _ = std::fs::remove_file(&archive.tar);
+            }
+            if calls == 2 {
+                return Err(ContainerStepError::DockerError("lost".to_string()));
+            }
+            Ok(ended(0, "anew"))
+        }
+
+        async fn left_steps(&self, _run: uuid::Uuid) -> Vec<LeftStep> {
+            vec![self.left.clone()]
+        }
+
+        async fn take_over_step(
+            &self,
+            _left: &LeftStep,
+            _config: ContainerStepConfig,
+        ) -> Result<ContainerStepResult, ContainerStepError> {
+            self.sees("take");
+            Ok(ended(1, "taken over"))
+        }
+    }
+
+    /// ITEM-748: the node holds a copy of a step's cache only until a
+    /// container has it: none while a step goes on in the container it took
+    /// over, and a new one for each container that is started.
+    #[tokio::test(start_paused = true)]
+    async fn each_container_a_step_starts_is_given_its_cache_and_no_copy_waits() {
+        use crate::application::step_files::{
+            CacheEntry, CacheLimits, InMemoryStepFileIndex, KeptPath, StepFileIndex,
+            StepFilesUseCase,
+        };
+        let index = Arc::new(InMemoryStepFileIndex::default());
+        index
+            .add_cache_entry(&CacheEntry {
+                tenant_id: crate::domain::tenant::TenantId::default(),
+                pool: crate::domain::cache_pool::CachePool::named("own"),
+                key: "cargo".to_string(),
+                location: "entries/x".to_string(),
+                paths: vec![KeptPath {
+                    path: "/cache/target".to_string(),
+                    file: "0.tar".to_string(),
+                }],
+                size_bytes: 1,
+                saved_at: Utc::now(),
+                last_used_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let copies = Arc::new(OneEntry::default());
+        let files = StepFilesUseCase::new(
+            copies.clone(),
+            index,
+            Arc::new(OnePool),
+            CacheLimits::default(),
+        );
+        let runner = Arc::new(SeesTheCache {
+            left: left_step("mine", "lint", "call-7"),
+            copies,
+            seen: Mutex::new(Vec::new()),
+        });
+        let uc = RunContainerStepUseCase::new(runner.clone()).with_step_files(Arc::new(files));
+        uc.set_step_networks(Arc::new(LeftNetwork(Done::default())));
+        let mut input = make_input("lint");
+        input.max_attempts = 3;
+        let cache = serde_json::json!({"key": "cargo", "paths": ["/cache/target"]});
+        input.cache = Some(serde_json::from_value(cache).unwrap());
+
+        let out = uc
+            .run_called(input, Some("call-7".to_string()))
+            .await
+            .expect("the step ends");
+
+        assert_eq!(out.stdout, "anew");
+        assert_eq!(
+            *runner.seen.lock().unwrap(),
+            [("take", false), ("run", true), ("run", true)]
+        );
+    }
+
     /// A runner whose engine loses a container that is taken over.
     struct LosesTheLeftStep;
 
@@ -4620,8 +4805,7 @@ spec:
                     secrets: HashMap::from([(password, "pa55-w0rd".to_string())]),
                     log: Arc::new(log),
                 };
-                uc.execute_with(input, start, endpoint(), Vec::new(), Vec::new(), None)
-                    .await
+                uc.execute_with(input, start, endpoint(), None, None).await
             });
             let error = ended.err().map(|e| e.to_string());
             assert_eq!(error.is_none(), files_stored, "{error:?}");
