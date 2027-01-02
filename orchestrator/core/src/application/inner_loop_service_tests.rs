@@ -3975,3 +3975,182 @@ async fn a_judge_offered_tools_asks_for_no_schema() {
         "{asked:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// AEGIS ADR-131 U40: the shown form of a tool call's arguments
+// ---------------------------------------------------------------------------
+
+/// A text these tests write in one place only: the user part of
+/// [`ADDRESS_WRITTEN`].
+const MADE_UP: &str = "made-up-9f3a-value";
+/// An address as a model may write it.
+const ADDRESS_WRITTEN: &str = "https://name:made-up-9f3a-value@git.example.invalid/o/r.git";
+/// The same address by the rule of `RedactedUrl`.
+const ADDRESS_SHOWN: &str = "https://git.example.invalid/o/r.git";
+
+/// The model clones a repository by [`ADDRESS_WRITTEN`].
+fn clone_by_address() -> Turn {
+    call_tool("aegis.git.clone", json!({"repo_url": ADDRESS_WRITTEN, "label": "r"}))
+}
+
+impl World {
+    /// The arguments of each step stored on the execution's first try.
+    fn stored_arguments(&self) -> Vec<Value> {
+        self.records
+            .get(self.execution_id)
+            .iterations
+            .first()
+            .and_then(|iteration| iteration.trajectory.clone())
+            .unwrap_or_default()
+            .iter()
+            .map(|step| serde_json::from_str(&step.arguments_json).unwrap_or(Value::Null))
+            .collect()
+    }
+}
+
+/// AEGIS ADR-131 U40, U40a (2) and (3), U40b: the address of an
+/// `aegis.git.clone` is kept by the rule of `RedactedUrl`, in the call's
+/// event and on the step stored on its try; its other argument is kept as the
+/// model wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_address_is_kept_in_its_shown_form() {
+    let w = world(agent("60s", 30), vec![clone_by_address(), answer("done")]).await;
+    w.records.update(w.execution_id, |e| {
+        e.start_iteration("count the ticks".to_string()).unwrap();
+    });
+    let _ = w.generate().await;
+    let shown = json!({"repo_url": ADDRESS_SHOWN, "label": "r"});
+    let mut complaints = Vec::new();
+    match w.records.events_named("ToolDispatched").as_slice() {
+        [event] => {
+            if event["arguments"] != shown {
+                complaints.push(format!("the event's arguments are {}", event["arguments"]));
+            }
+        }
+        other => complaints.push(format!(
+            "the call is {} ToolDispatched events: {other:?}",
+            other.len()
+        )),
+    }
+    match w.stored_arguments().as_slice() {
+        [kept] => {
+            if *kept != shown {
+                complaints.push(format!("the stored step's arguments are {kept}"));
+            }
+        }
+        other => complaints.push(format!("the try's stored steps are {other:?}")),
+    }
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}
+
+/// AEGIS ADR-131 U40c: on the step stored on the try, the place of a
+/// `cmd.run`'s standard input holds `[REDACTED]`; the command itself read the
+/// input whole (`wc -c` counts its 16 bytes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commands_stdin_is_not_kept_on_the_stored_step_and_the_command_reads_it_whole() {
+    let w = world(
+        agent("60s", 30),
+        vec![
+            run_command(json!({"command": "wc -c", "cwd": "/tmp", "stdin": "the secret words"})),
+            answer("done"),
+        ],
+    )
+    .await;
+    let _ = w.run(None).await;
+    let mut complaints = Vec::new();
+    match w.stored_arguments().as_slice() {
+        [kept] => {
+            if *kept != json!({"command": "wc -c", "cwd": "/tmp", "stdin": "[REDACTED]"}) {
+                complaints.push(format!("the stored step's arguments are {kept}"));
+            }
+        }
+        other => complaints.push(format!("the try's stored steps are {other:?}")),
+    }
+    let record = w.records.get(w.execution_id);
+    let counted = record
+        .iterations
+        .first()
+        .and_then(|iteration| iteration.trajectory.as_deref())
+        .and_then(|steps| steps.first())
+        .and_then(|step| step.result_json.as_deref())
+        .and_then(|result| serde_json::from_str::<Value>(result).ok())
+        .and_then(|result| result["stdout"].as_str().map(|out| out.trim().to_string()));
+    if counted.as_deref() != Some("16") {
+        complaints.push(format!("the command counted {counted:?} bytes of input, not 16"));
+    }
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}
+
+/// AEGIS ADR-131 U40e: the guard against repeated calls compares the
+/// arguments as the model wrote them. Of four `wc -c` whose inputs are
+/// `aaaa`, `bbbb`, `aaaa` and `aaaa`, each answered 4, the third runs, since
+/// only one call before it was the same, and the fourth is not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_calls_that_differ_only_in_their_stdin_are_two_calls() {
+    let count =
+        |input: &str| run_command(json!({"command": "wc -c", "cwd": "/tmp", "stdin": input}));
+    let w = world(
+        agent("60s", 30),
+        vec![
+            count("aaaa"),
+            count("bbbb"),
+            count("aaaa"),
+            count("aaaa"),
+            answer("four each time"),
+        ],
+    )
+    .await;
+    let _ = w.run(None).await;
+    let statuses = w.dispatch_statuses();
+    assert_eq!(
+        statuses,
+        vec![
+            "dispatched".to_string(),
+            "dispatched".to_string(),
+            "dispatched".to_string(),
+            "refused repeated_call".to_string(),
+        ],
+        "the four calls were {statuses:?}"
+    );
+}
+
+/// AEGIS ADR-131 U40d: the log line written before a call is invoked carries
+/// the tool's name and, for each argument, its name and the size in bytes of
+/// its value; it carries no value.
+#[test]
+fn the_log_line_before_a_call_carries_argument_names_and_sizes_and_no_value() {
+    let ((), logs) = crate::presentation::test_log_capture::capture_logs(async {
+        let w = world(agent("60s", 30), vec![clone_by_address(), answer("done")]).await;
+        w.records.update(w.execution_id, |e| {
+            e.start_iteration("count the ticks".to_string()).unwrap();
+        });
+        let _ = w.generate().await;
+    });
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("Invoking tool"))
+        .collect();
+    let mut complaints = Vec::new();
+    match lines.as_slice() {
+        [line] => {
+            if line.contains(MADE_UP) || line.contains("git.example.invalid") {
+                complaints.push(format!("the line carries a value: {line}"));
+            }
+            if !line.contains("aegis.git.clone") {
+                complaints.push(format!("the line does not name the tool: {line}"));
+            }
+            for (name, bytes) in [("repo_url", ADDRESS_WRITTEN.len()), ("label", 1)] {
+                if !line.contains(&format!("\"{name}\":{bytes}")) {
+                    complaints.push(format!(
+                        "the line does not give {name} as {bytes} bytes: {line}"
+                    ));
+                }
+            }
+        }
+        other => complaints.push(format!(
+            "the call's \"Invoking tool\" lines are {}: {other:?}",
+            other.len()
+        )),
+    }
+    assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+}

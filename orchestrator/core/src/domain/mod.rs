@@ -142,6 +142,7 @@ pub mod seal_session_repository;
 pub mod secrets;
 pub mod security_context;
 pub mod shared_kernel;
+pub mod shown_arguments;
 pub mod state_abilities;
 pub mod state_versions;
 pub mod step_image;

@@ -668,8 +668,9 @@ pub enum ExecutionEvent {
         call_index: u32,
         tool_call_id: String,
         tool: String,
-        /// The arguments as the model wrote them; a `cmd.run`'s without its
-        /// standard input's text, which `stdin_given` stands for (U34c).
+        /// The arguments in their shown form (U40,
+        /// `domain::shown_arguments`); a `cmd.run`'s without its standard
+        /// input, which `stdin_given` stands for (U40c).
         arguments: serde_json::Value,
         /// `cmd.run` only: whether standard input was given.
         #[serde(default, skip_serializing_if = "Option::is_none")]

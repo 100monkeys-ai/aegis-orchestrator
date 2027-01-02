@@ -28,6 +28,7 @@ use crate::domain::execution::{
 use crate::domain::goal::{judge_context_or_default, JudgeContextSource};
 use crate::domain::iam::UserIdentity;
 use crate::domain::llm::{ChatMessage, ContentPart, GenerationOptions, ImageSource, ToolSchema};
+use crate::domain::shown_arguments::{argument_sizes, ArgumentMarks};
 use crate::domain::tenant::TenantId;
 use crate::infrastructure::llm::registry::{ApiKeySource, ProviderRegistry};
 
@@ -168,6 +169,10 @@ struct ExecutionContext {
     /// model and its log, as `<server>/<binding>/<code>`
     /// (own-servers-antifragile (d)).
     listing_told: Vec<String>,
+    /// What the tools listed for this try mark in their arguments, by tool
+    /// (AEGIS ADR-131 U40b): read from each listed schema, and kept for a
+    /// tool a later listing no longer has, whose steps the try still holds.
+    listed_marks: HashMap<String, ArgumentMarks>,
     /// How many messages of `conversation` an earlier generation's
     /// `LlmInteraction` already showed (AEGIS ADR-131 U34d): the next one's
     /// prompt is the messages after them.
@@ -175,6 +180,39 @@ struct ExecutionContext {
     /// What the execution's attachments add to the first user message of
     /// every model call of this try ([`turn_attachment_parts`]).
     attachment_parts: Vec<ContentPart>,
+}
+
+impl ExecutionContext {
+    /// What `tool` marks in its arguments (AEGIS ADR-131 U40b): the
+    /// orchestrator's own table, and the schema the tool was listed with.
+    fn marks_of(&self, tool: &str) -> ArgumentMarks {
+        let marks = ArgumentMarks::built_in(tool);
+        match self.listed_marks.get(tool) {
+            Some(listed) => marks.and(listed),
+            None => marks,
+        }
+    }
+
+    /// The try's trajectory as it is stored (AEGIS ADR-131 U40, U40c): each
+    /// step with its arguments in their shown form. The try itself keeps
+    /// them as the model wrote them, which the guard against repeated calls
+    /// compares (U40e).
+    fn trajectory_as_stored(&self) -> Vec<TrajectoryStep> {
+        self.trajectory
+            .iter()
+            .map(|step| {
+                let mut stored = step.clone();
+                let marks = self.marks_of(&step.tool_name);
+                if marks.is_empty() {
+                    return stored;
+                }
+                if let Ok(written) = serde_json::from_str::<Value>(&step.arguments_json) {
+                    stored.arguments_json = marks.shown(&written).to_string();
+                }
+                stored
+            })
+            .collect()
+    }
 }
 
 /// The content an agent's turn adds for its execution's attachments (AEGIS
@@ -307,14 +345,14 @@ pub(crate) fn command_failure_sentence(exit_code: i64, stderr: &str) -> String {
     }
 }
 
-/// A call's arguments as the model wrote them, for its event (AEGIS ADR-131
-/// U34c): a `cmd.run`'s without its standard input's text, and whether it
-/// gave one; any other tool's whole, with `None`.
-fn event_arguments(tool: &str, arguments: &Value) -> (Value, Option<bool>) {
+/// A call's arguments for its event (AEGIS ADR-131 U40, U40c): in their
+/// shown form by `marks`; a `cmd.run`'s without its standard input, and
+/// whether it gave one; any other tool's with `None`.
+fn event_arguments(tool: &str, arguments: &Value, marks: &ArgumentMarks) -> (Value, Option<bool>) {
+    let mut shown = marks.shown(arguments);
     if tool != "cmd.run" {
-        return (arguments.clone(), None);
+        return (shown, None);
     }
-    let mut shown = arguments.clone();
     let given = shown
         .as_object_mut()
         .and_then(|map| map.remove("stdin"))
@@ -696,7 +734,7 @@ impl InnerLoopService {
             .store_iteration_trajectory(
                 ExecutionId(uuid),
                 ctx.iteration_number,
-                ctx.trajectory.clone(),
+                ctx.trajectory_as_stored(),
             )
             .await
         {
@@ -836,7 +874,11 @@ impl InnerLoopService {
         let Ok(uuid) = uuid::Uuid::parse_str(execution_id_str) else {
             return;
         };
-        let (arguments, stdin_given) = event_arguments(&tool_call.name, &tool_call.arguments);
+        let (arguments, stdin_given) = event_arguments(
+            &tool_call.name,
+            &tool_call.arguments,
+            &ctx.marks_of(&tool_call.name),
+        );
         self.execution_service
             .record_execution_event(ExecutionEvent::ToolDispatched {
                 execution_id: ExecutionId(uuid),
@@ -1201,6 +1243,7 @@ impl InnerLoopService {
                         tool_call_requirement,
                         tool_call_reminded: false,
                         listing_told: Vec::new(),
+                        listed_marks: HashMap::new(),
                         conversation_shown: 0,
                         attachment_parts,
                     },
@@ -1351,6 +1394,15 @@ impl InnerLoopService {
                     Vec::new()
                 }
             };
+
+            // What each listed tool marks in its arguments (AEGIS ADR-131
+            // U40b), kept on the try for its events and the steps it stores.
+            for tool in &available_tools {
+                let marks = ArgumentMarks::of_schema(&tool.input_schema);
+                if !marks.is_empty() {
+                    ctx.listed_marks.insert(tool.name.clone(), marks);
+                }
+            }
 
             let tool_schemas: Vec<Value> = available_tools
                 .iter()
@@ -1732,7 +1784,7 @@ impl InnerLoopService {
                             execution_id = %execution_id_str,
                             tool = %tool_call.name,
                             tool_call_id = %tool_call.id,
-                            arguments = %tool_call.arguments,
+                            argument_bytes = %argument_sizes(&tool_call.arguments),
                             "Invoking tool"
                         );
 
