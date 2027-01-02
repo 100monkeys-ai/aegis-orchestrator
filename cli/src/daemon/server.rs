@@ -6111,6 +6111,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         });
     }
 
+    let workflow_definitions_for_grpc: Arc<
+        dyn aegis_orchestrator_core::application::register_workflow::RunnableWorkflowDefinitions,
+    > = register_workflow_use_case.clone();
+
     listeners.spawn("runtime", async move {
         tracing::info!(address = %grpc_addr, "Starting gRPC server");
         if let Err(e) = aegis_orchestrator_core::presentation::grpc::server::start_grpc_server(
@@ -6139,6 +6143,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 output_handler_service: Some(output_handler_service),
                 fsal: Some(nfs_gateway.fsal().clone()),
                 fuse_mount_client: fuse_mount_client.clone(),
+                workflow_definitions: Some(workflow_definitions_for_grpc),
                 readiness: grpc_readiness,
             },
         )

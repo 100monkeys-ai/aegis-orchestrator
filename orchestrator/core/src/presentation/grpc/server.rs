@@ -311,6 +311,10 @@ pub struct AegisRuntimeService {
     /// BC-7: the FSAL a new workspace volume's first files are written
     /// through (ADR-087 D6). Unset: a request that brings files is refused.
     fsal: Option<Arc<crate::domain::fsal::AegisFSAL>>,
+    /// Answers the definition a workflow run starts on (zaru ITEM-2063).
+    /// Unset: `GetWorkflowDefinition` is unavailable on this node.
+    workflow_definitions:
+        Option<Arc<dyn crate::application::register_workflow::RunnableWorkflowDefinitions>>,
 }
 
 impl AegisRuntimeService {
@@ -447,6 +451,7 @@ impl AegisRuntimeService {
             workspace_volume_limits: WorkspaceVolumeLimits::default(),
             output_handler_service: None,
             fuse_mount_client: None,
+            workflow_definitions: None,
             fsal: None,
         }
     }
@@ -541,6 +546,15 @@ impl AegisRuntimeService {
         svc: Arc<dyn crate::application::output_handler_service::OutputHandlerService>,
     ) -> Self {
         self.output_handler_service = Some(svc);
+        self
+    }
+
+    /// Set what answers the definition a workflow run starts on (zaru ITEM-2063).
+    pub fn with_workflow_definitions(
+        mut self,
+        definitions: Arc<dyn crate::application::register_workflow::RunnableWorkflowDefinitions>,
+    ) -> Self {
+        self.workflow_definitions = Some(definitions);
         self
     }
 
@@ -1754,6 +1768,43 @@ impl AegisRuntime for AegisRuntimeService {
         }
     }
 
+    /// The definition a workflow run starts on, made from the stored record
+    /// when the worker asks (zaru ITEM-2063). Nothing keeps a copy of it.
+    async fn get_workflow_definition(
+        &self,
+        request: Request<GetWorkflowDefinitionRequest>,
+    ) -> Result<Response<GetWorkflowDefinitionResponse>, Status> {
+        let auth = self.authorize(&request, "GetWorkflowDefinition").await?;
+        Self::service_account_only(&auth, "GetWorkflowDefinition")?;
+        let Some(ref definitions) = self.workflow_definitions else {
+            return Err(Status::unavailable(
+                "This node does not answer workflow definitions",
+            ));
+        };
+        let tenant_id = Self::step_tenant(auth, &request, &request.get_ref().tenant_id);
+        let req = request.into_inner();
+        let workflow_id = crate::domain::workflow::WorkflowId::from_string(&req.workflow_id)
+            .map_err(|_| Status::invalid_argument("workflow_id is not a workflow id"))?;
+        let definition = definitions
+            .runnable_definition(&tenant_id, workflow_id)
+            .await
+            .map_err(|e| {
+                use crate::application::register_workflow::RegistryReadFailed;
+                let sentence = format!("The workflow definition could not be made: {e:#}");
+                if e.downcast_ref::<RegistryReadFailed>().is_some() {
+                    Status::unavailable(sentence)
+                } else {
+                    Status::failed_precondition(sentence)
+                }
+            })?
+            .ok_or_else(|| Status::not_found(format!("Workflow {} not found", req.workflow_id)))?;
+        let definition_json = serde_json::to_string(&definition)
+            .map_err(|e| Status::internal(format!("The workflow definition is not JSON: {e}")))?;
+        Ok(Response::new(GetWorkflowDefinitionResponse {
+            definition_json,
+        }))
+    }
+
     /// Search for workflows matching a natural-language query (ADR-075).
     async fn search_workflows(
         &self,
@@ -2696,6 +2747,9 @@ pub struct GrpcServerConfig {
             tonic::transport::Channel,
         >,
     >,
+    /// Answers the definition a workflow run starts on (zaru ITEM-2063).
+    pub workflow_definitions:
+        Option<Arc<dyn crate::application::register_workflow::RunnableWorkflowDefinitions>>,
     /// What this server needs in order to serve, reported over
     /// `grpc.health.v1.Health`. Empty: `SERVING` once listening.
     pub readiness: Vec<ReadinessCheck>,
@@ -2773,6 +2827,10 @@ pub async fn serve_grpc_server(
 
     if let Some(fuse_client) = config.fuse_mount_client {
         service = service.with_fuse_mount_client(fuse_client);
+    }
+
+    if let Some(definitions) = config.workflow_definitions {
+        service = service.with_workflow_definitions(definitions);
     }
 
     if let Some(fsal) = &config.fsal {
@@ -4291,6 +4349,171 @@ mod tests {
         assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
     }
 
+    /// zaru ITEM-2063: a record that cannot be run as stored (its agent or
+    /// judge is gone) is a failed precondition; a store that cannot be read
+    /// is unavailable, so asking again is worth it.
+    #[tokio::test]
+    async fn get_workflow_definition_tells_a_record_that_cannot_run_from_a_failed_read() {
+        use crate::application::register_workflow::{
+            RegistryReadFailed, RunnableWorkflowDefinitions,
+        };
+        use crate::application::temporal_mapper::TemporalWorkflowDefinition;
+        use crate::domain::workflow::WorkflowId;
+
+        /// Refuses every workflow: as a failed read when `store_down`, else
+        /// as a record whose agent is gone.
+        struct NoDefinition {
+            store_down: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl RunnableWorkflowDefinitions for NoDefinition {
+            async fn runnable_definition(
+                &self,
+                _tenant_id: &TenantId,
+                _workflow_id: WorkflowId,
+            ) -> anyhow::Result<Option<TemporalWorkflowDefinition>> {
+                if self.store_down {
+                    let read = RegistryReadFailed("Failed to read the workflow record".to_string());
+                    return Err(anyhow::anyhow!("the store cannot be reached").context(read));
+                }
+                anyhow::bail!("Agent 'coder-v1' referenced in state 'START' not found")
+            }
+        }
+
+        for (store_down, code) in [
+            (false, tonic::Code::FailedPrecondition),
+            (true, tonic::Code::Unavailable),
+        ] {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_workflow_definitions(Arc::new(NoDefinition { store_down }));
+
+            let refused = service
+                .get_workflow_definition(Request::new(GetWorkflowDefinitionRequest {
+                    workflow_id: "0b6f4c1e-8d2a-4f5b-9c3d-7e1a2b3c4d5e".to_string(),
+                    tenant_id: "zaru-consumer".to_string(),
+                }))
+                .await
+                .expect_err("a definition that cannot be made was answered");
+            assert_eq!(refused.code(), code, "{}", refused.message());
+        }
+    }
+
+    /// zaru ITEM-2063: the worker asks for the definition a run starts on. A
+    /// node that cannot make one answers unavailable, a workflow id that is
+    /// not one is refused, a workflow the tenant does not see is not found,
+    /// and one it sees is answered as the JSON the worker runs.
+    #[tokio::test]
+    async fn get_workflow_definition_answers_what_the_record_says() {
+        use crate::application::register_workflow::RunnableWorkflowDefinitions;
+        use crate::application::temporal_mapper::{
+            TemporalWorkflowDefinition, TemporalWorkflowMapper,
+        };
+        use crate::domain::workflow::WorkflowId;
+        use crate::infrastructure::workflow_parser::WorkflowParser;
+
+        const KNOWN: &str = "0b6f4c1e-8d2a-4f5b-9c3d-7e1a2b3c4d5e";
+        const YAML: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: asked-of-core
+  version: "2.0.0"
+spec:
+  initial_state: START
+  states:
+    START:
+      kind: Agent
+      agent: coder-v1
+      input: "{{input}}"
+      transitions:
+        - condition: always
+          target: END
+    END:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo "done"
+      transitions: []
+"#;
+
+        /// Knows one workflow, `KNOWN`, and only for the consumer tenant.
+        struct OneDefinition;
+
+        #[async_trait::async_trait]
+        impl RunnableWorkflowDefinitions for OneDefinition {
+            async fn runnable_definition(
+                &self,
+                tenant_id: &TenantId,
+                workflow_id: WorkflowId,
+            ) -> anyhow::Result<Option<TemporalWorkflowDefinition>> {
+                if *tenant_id != TenantId::consumer() || workflow_id.to_string() != KNOWN {
+                    return Ok(None);
+                }
+                let mut workflow =
+                    WorkflowParser::parse_yaml(YAML).map_err(|e| anyhow::anyhow!("{e}"))?;
+                workflow.id = workflow_id;
+                Ok(Some(TemporalWorkflowMapper::to_temporal_definition(
+                    &workflow, tenant_id,
+                )?))
+            }
+        }
+
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let ask = |workflow_id: &str| {
+            Request::new(GetWorkflowDefinitionRequest {
+                workflow_id: workflow_id.to_string(),
+                tenant_id: "zaru-consumer".to_string(),
+            })
+        };
+
+        let bare = AegisRuntimeService::new(execution_service.clone(), validation_service.clone());
+        let unconfigured = bare
+            .get_workflow_definition(ask(KNOWN))
+            .await
+            .expect_err("a node that cannot make a definition answered one");
+        assert_eq!(unconfigured.code(), tonic::Code::Unavailable);
+
+        let service = AegisRuntimeService::new(execution_service, validation_service)
+            .with_workflow_definitions(Arc::new(OneDefinition));
+
+        let malformed = service
+            .get_workflow_definition(ask("not-a-workflow"))
+            .await
+            .expect_err("a malformed workflow id was accepted");
+        assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+
+        let unknown = service
+            .get_workflow_definition(ask("00000000-0000-0000-0000-0000000000ff"))
+            .await
+            .expect_err("a workflow nobody stored was answered");
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+
+        let answered = service
+            .get_workflow_definition(ask(KNOWN))
+            .await
+            .expect("answers")
+            .into_inner();
+        let definition: serde_json::Value =
+            serde_json::from_str(&answered.definition_json).expect("the definition is JSON");
+        assert_eq!(definition["workflow_id"], KNOWN);
+        assert_eq!(definition["version"], "2.0.0");
+        assert_eq!(definition["initial_state"], "START");
+    }
+
     /// AEGIS ADR-143 I5a: a node with no tool invocation service answers an
     /// image generation step unavailable, and a workflow execution id that
     /// is not one is refused before anything is read.
@@ -4505,6 +4728,7 @@ mod tests {
                 output_handler_service: None,
                 fsal: None,
                 fuse_mount_client: None,
+                workflow_definitions: None,
                 readiness: vec![],
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -4734,6 +4958,7 @@ mod tests {
             output_handler_service: None,
             fsal: None,
             fuse_mount_client: None,
+            workflow_definitions: None,
             readiness: vec![readiness_check(move || {
                 let up = check_up.load(Ordering::SeqCst);
                 async move { up }
@@ -4837,6 +5062,7 @@ mod tests {
             output_handler_service: None,
             fsal: None,
             fuse_mount_client: None,
+            workflow_definitions: None,
             readiness: vec![],
             state_services_use_case: None,
             run_image_build_use_case: None,
@@ -5282,6 +5508,7 @@ mod tests {
             output_handler_service: None,
             fsal: None,
             fuse_mount_client: None,
+            workflow_definitions: None,
             readiness: vec![],
             state_services_use_case: None,
             run_image_build_use_case: None,
@@ -6366,6 +6593,24 @@ mod tests {
                     Some(tonic::Code::Unavailable),
                     "{readable:?}"
                 );
+            }
+        }
+
+        /// The definition a run starts on is the worker's to ask for: it
+        /// names the agents and judges of any tenant the request names.
+        #[tokio::test]
+        async fn only_the_worker_asks_for_a_definition() {
+            for (caller, answer) in [
+                (consumer_user(), tonic::Code::PermissionDenied),
+                (worker_service_account(), tonic::Code::Unavailable),
+            ] {
+                let result = service(caller, None)
+                    .get_workflow_definition(with_token(GetWorkflowDefinitionRequest {
+                        workflow_id: uuid::Uuid::new_v4().to_string(),
+                        tenant_id: "tenant-b".to_string(),
+                    }))
+                    .await;
+                assert_eq!(code(&result), Some(answer));
             }
         }
 
@@ -7554,6 +7799,7 @@ mod tests {
                 output_handler_service: None,
                 fsal: None,
                 fuse_mount_client: None,
+                workflow_definitions: None,
                 readiness: vec![],
                 state_services_use_case: None,
                 run_image_build_use_case: None,
