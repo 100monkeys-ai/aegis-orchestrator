@@ -105,7 +105,7 @@ pub async fn resolve_attachment_refs(
             name: stat.name,
             mime_type: stat.mime_type,
             size: stat.size,
-            sha256: stat.sha256,
+            sha256: None,
         });
     }
     Ok(out)

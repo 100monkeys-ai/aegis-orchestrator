@@ -665,7 +665,7 @@ impl DaemonClient {
     }
 
     /// Stat a single file in a volume to get attachment-shaped metadata
-    /// (`name`, `mime_type`, `size`, `sha256`). Backs the CLI's
+    /// (`name`, `mime_type`, `size`). Backs the CLI's
     /// `--attachment <volume_id:path>` shorthand resolver.
     pub async fn stat_attachment_file(
         &self,
@@ -696,8 +696,6 @@ pub struct AttachmentStatResponse {
     pub name: String,
     pub mime_type: String,
     pub size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

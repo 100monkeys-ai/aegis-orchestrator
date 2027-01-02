@@ -459,7 +459,7 @@ pub(crate) async fn list_files(
 /// GET /v1/volumes/:id/files/stat (ADR-113)
 ///
 /// Returns content-sniffed metadata for a single file in the form
-/// `{ name, mime_type, size, sha256 }`. Backs the CLI's
+/// `{ name, mime_type, size }`. Backs the CLI's
 /// `--attachment <volume_id:path>` shorthand: the CLI issues this stat per
 /// flag and assembles a full `AttachmentRef` from the response. MIME type is
 /// content-sniffed via `infer`, never derived from the path or trusted from

@@ -25,6 +25,10 @@ pub const UPLOAD_PIECE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The most bytes a download reads from storage at once.
 const DOWNLOAD_PART_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The most bytes of a file's start its type is sniffed from: as many as
+/// `infer` takes of a file it opens itself.
+const TYPE_BYTES: u64 = 8 * 1024;
+
 /// One piece of a file: `data`, laid at `offset` of a file of `total` bytes
 /// that belongs at `path`. `upload_id` is the sender's, one for each file.
 #[derive(Debug, Clone, Copy)]
@@ -238,6 +242,19 @@ impl FileOperationsService {
         self.read_span(file, owner, offset, length).await
     }
 
+    /// The MIME type the first bytes of `file` show, whatever its name says.
+    pub(super) async fn sniffed_type(
+        &self,
+        file: &OpenedFile,
+        owner: &str,
+    ) -> Result<String, FileOperationsError> {
+        let length = file.size_bytes.min(TYPE_BYTES);
+        let start = self.read_span(file, owner, 0, length).await?;
+        Ok(infer::get(&start)
+            .map(|kind| kind.mime_type().to_string())
+            .unwrap_or_else(|| "application/octet-stream".to_string()))
+    }
+
     /// The `length` bytes of `file` at `offset`. Fewer are an error, never a
     /// short answer: the file has become shorter.
     pub(super) async fn read_span(
@@ -306,11 +323,17 @@ mod tests {
     /// Ten bytes no text holds.
     const FILM: &[u8] = b"\x00\xff\x89\xe2\x28\xa1\x0d\x0a\x1a\xfe";
 
-    struct NoEvents;
+    /// How many bytes each read of storage gave.
+    #[derive(Default)]
+    struct Reads(parking_lot::Mutex<Vec<u64>>);
 
     #[async_trait]
-    impl EventPublisher for NoEvents {
-        async fn publish_storage_event(&self, _: StorageEvent) {}
+    impl EventPublisher for Reads {
+        async fn publish_storage_event(&self, event: StorageEvent) {
+            if let StorageEvent::FileRead { bytes_read, .. } = event {
+                self.0.lock().push(bytes_read);
+            }
+        }
     }
 
     /// A person's volume of `limit` bytes in a directory of this machine.
@@ -320,6 +343,7 @@ mod tests {
         volume: VolumeId,
         tenant: TenantId,
         service: FileOperationsService,
+        reads: Arc<Reads>,
         upload_id: Uuid,
     }
 
@@ -345,11 +369,12 @@ mod tests {
             volumes.save(&volume).await.unwrap();
             let root = dir.path().join(format!("hosts/{id}"));
             std::fs::create_dir_all(&root).unwrap();
+            let reads = Arc::new(Reads::default());
             let fsal = Arc::new(AegisFSAL::new(
                 Arc::new(LocalHostStorageProvider::new(dir.path()).unwrap()),
                 volumes as Arc<dyn VolumeRepository>,
                 Arc::new(parking_lot::RwLock::new(HashMap::new())),
-                Arc::new(NoEvents),
+                reads.clone(),
             ));
             let service = FileOperationsService::new(
                 fsal,
@@ -362,6 +387,7 @@ mod tests {
                 volume: id,
                 tenant,
                 service,
+                reads,
                 upload_id: Uuid::new_v4(),
             }
         }
@@ -519,5 +545,31 @@ mod tests {
             .await
             .unwrap();
         assert!([first, rest].concat() == film, "the parts are not the file");
+    }
+
+    #[tokio::test]
+    async fn a_file_is_described_from_its_size_and_its_start() {
+        let person = Person::with_volume_of(1024).await;
+        let mut picture = vec![0; 3 * 1024 * 1024];
+        picture[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        std::fs::write(person.root.join("picture.bin"), &picture).unwrap();
+        std::fs::write(person.root.join("empty.png"), b"").unwrap();
+
+        for (path, mime_type, size, read) in [
+            ("/picture.bin", "image/png", picture.len() as u64, 8 * 1024),
+            ("/empty.png", "application/octet-stream", 0, 0),
+        ] {
+            person.reads.0.lock().clear();
+            let stat = person
+                .service
+                .stat_attachment_for_user(&person.volume, &person.tenant, OWNER, path)
+                .await
+                .unwrap();
+            assert_eq!(stat.name, path[1..]);
+            assert_eq!(stat.mime_type, mime_type);
+            assert_eq!(stat.size, size);
+            let bytes: u64 = person.reads.0.lock().iter().sum();
+            assert!(bytes <= read, "{bytes} bytes of {path} were read");
+        }
     }
 }
