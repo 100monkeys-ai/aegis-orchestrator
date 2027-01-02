@@ -858,24 +858,54 @@ async fn ship_and_run(
     }
 }
 
+/// The most bytes of a release that are read: this hub holds it in memory,
+/// and what it is shows only when all of it was read.
+const RELEASE_MOST: u64 = 512 * 1024 * 1024;
+/// How long fetching a release may take, from the call to its last byte.
+const RELEASE_TIME: Duration = Duration::from_secs(600);
+
 /// Fetch a release's executable and check it is the release: its SHA-256
 /// must be `sha256`. Nothing is shipped otherwise.
 pub async fn fetch_release(url: &str, sha256: &str) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("release url {url:?} must be https"));
     }
-    let resp = reqwest::get(url)
+    let resp = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(RELEASE_TIME)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
+        .get(url)
+        .send()
         .await
         .map_err(|e| format!("fetch {url}: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("fetch {url}: {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = read_within(resp, RELEASE_MOST)
         .await
-        .map_err(|e| format!("fetch {url}: {e}"))?
-        .to_vec();
+        .map_err(|e| format!("fetch {url}: {e}"))?;
     verify_release(bytes, sha256).map_err(|e| format!("the release at {url} {e}"))
+}
+
+/// The body of `resp`, of at most `most` bytes: refused by the length it
+/// announces, or at the piece that passes `most`.
+async fn read_within(mut resp: reqwest::Response, most: u64) -> Result<Vec<u8>, String> {
+    let too_much = || {
+        let most = most / (1024 * 1024);
+        format!("it has more than {most} MiB, so it was not read")
+    };
+    if resp.content_length().is_some_and(|bytes| bytes > most) {
+        return Err(too_much());
+    }
+    let mut body = Vec::new();
+    while let Some(piece) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if (body.len() + piece.len()) as u64 > most {
+            return Err(too_much());
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok(body)
 }
 
 /// `bytes` when their SHA-256 is `sha256`.
@@ -1479,6 +1509,48 @@ mod tests {
         );
         assert!(verify_release(bytes.clone(), &sha(&bytes)).is_ok());
         assert!(verify_release(bytes, &sha(b"another")).is_err());
+    }
+
+    /// The address of a server that answers its one caller `head` and then
+    /// `piece`, once or until the caller goes away.
+    async fn sending(head: &'static str, piece: Vec<u8>, endless: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/aegis", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = [0; 4096];
+            let _ = stream.read(&mut asked).await;
+            let _ = stream.write_all(head.as_bytes()).await;
+            while stream.write_all(&piece).await.is_ok() && endless {}
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_release_is_read_up_to_a_limit() {
+        const MOST: u64 = 1024 * 1024;
+        let unsaid = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+        let said = "HTTP/1.1 200 OK\r\ncontent-length: 1048577\r\nconnection: close\r\n\r\n";
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let whole = vec![b'x'; MOST as usize];
+        let url = sending(unsaid, whole.clone(), false).await;
+        let answer = client.get(url).send().await.unwrap();
+        assert_eq!(read_within(answer, MOST).await.unwrap(), whole);
+
+        // The first sends nothing of what it announces: it is refused by the
+        // length alone. The second announces nothing and never ends.
+        for (head, piece, endless) in [(said, Vec::new(), false), (unsaid, vec![b'x'; 4096], true)]
+        {
+            let url = sending(head, piece, endless).await;
+            let answer = client.get(url).send().await.unwrap();
+            let read = tokio::time::timeout(Duration::from_secs(20), read_within(answer, MOST));
+            let why = read.await.expect("refused at the limit").unwrap_err();
+            assert_eq!(why, "it has more than 1 MiB, so it was not read");
+        }
     }
 
     #[test]

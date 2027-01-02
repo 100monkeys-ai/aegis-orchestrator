@@ -1347,9 +1347,43 @@ pub(super) fn without_pod_values(said: &str, spec: &str) -> String {
     })
 }
 
+/// The most bytes that what an apply tells of its resources may have: a hub
+/// reads 4 MiB of its spoke's report or none of it, and a message to core
+/// holds no more.
+const TOLD_MOST: usize = 3 * 1024 * 1024;
+/// What a resource is told by when its texts are left out.
+const NOT_TOLD: &str = "what it said is left out: the report of this run was too long";
+
+/// Leave the texts of the longest resources out of `told` until it has `most`
+/// bytes: each keeps its id and its status. A text goes whole, because whoever
+/// hides a value in it would not know a part of it. How many were left out.
+fn leave_texts_out(told: &mut [Value], most: usize) -> usize {
+    let size = |resource: &Value| resource.to_string().len();
+    let mut longest: Vec<(usize, usize)> = told.iter().map(size).zip(0..).collect();
+    longest.sort_by_key(|sized| std::cmp::Reverse(*sized));
+    let mut all: usize = longest.iter().map(|(bytes, _)| bytes + 1).sum();
+    let mut left_out = 0;
+    for (bytes, i) in longest {
+        if all <= most {
+            break;
+        }
+        if let Some(fields) = told[i].as_object_mut() {
+            for texts in ["changes", "equal", "output"] {
+                fields.remove(texts);
+            }
+            fields.insert("diff".to_string(), json!(NOT_TOLD));
+        }
+        all = all - bytes + size(&told[i]);
+        left_out += 1;
+    }
+    left_out
+}
+
 /// Apply a state: `{"resources": [ {"id", "kind", ...} ]}`. Resources run in
 /// order; a resource with `watch: [ids]` acts again when any of them changed.
-/// The first failure stops the run unless `continue_on_failure` is set.
+/// The first failure stops the run unless `continue_on_failure` is set. A
+/// report that would be too long leaves texts out and says so in
+/// `texts_left_out`.
 pub async fn apply(state: &Value, check: bool) -> Value {
     let mut resources = state
         .get("resources")
@@ -1451,12 +1485,17 @@ pub async fn apply(state: &Value, check: bool) -> Value {
             break;
         }
     }
-    json!({
+    let left_out = leave_texts_out(&mut out, TOLD_MOST);
+    let mut report = json!({
         "check": check,
         "changed": n_changed,
         "failed": n_failed,
         "resources": out,
-    })
+    });
+    if left_out > 0 {
+        report["texts_left_out"] = json!(left_out);
+    }
+    report
 }
 
 /// What the host is: the facts a state's templates and a workflow's
@@ -2219,6 +2258,54 @@ mod tests {
         // What nobody reads of an output does not make the command fail.
         let printed = told("head -c 52428800 /dev/zero").await;
         assert_eq!(printed["status"], "changed", "{}", printed["diff"]);
+    }
+
+    /// A hub reads 4 MiB of a spoke's report or none of it. Of a longer one,
+    /// each resource is still named with its status, and some without what it
+    /// said.
+    #[tokio::test]
+    async fn a_long_report_names_every_resource_and_leaves_texts_out() {
+        let script = "head -c 15000 /dev/zero | tr '\\0' x >&2; exit 3";
+        let resources: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({ "id": format!("c{i}"), "kind": "command",
+                        "unless": ["false"], "run": ["sh", "-c", script] })
+            })
+            .collect();
+        let state = json!({ "continue_on_failure": true, "resources": resources });
+        let report = apply(&state, false).await;
+
+        let bytes = report.to_string().len();
+        assert!(bytes < 4 * 1024 * 1024, "{bytes} bytes");
+        assert_eq!(report["failed"], 300);
+        let told = report["resources"].as_array().unwrap();
+        assert_eq!(told.len(), 300);
+        for (i, resource) in told.iter().enumerate() {
+            assert_eq!(resource["id"], format!("c{i}"));
+            assert_eq!(resource["status"], "failed");
+        }
+        let left_out = told.iter().filter(|r| r["diff"] == NOT_TOLD).count();
+        assert!(left_out > 0 && left_out < 300, "{left_out}");
+        assert_eq!(report["texts_left_out"], left_out);
+    }
+
+    /// The longest texts go first, and each goes whole.
+    #[test]
+    fn a_report_leaves_the_longest_texts_out_first() {
+        let long = "x".repeat(1000);
+        let mut told = vec![
+            json!({ "id": "a", "status": "failed", "diff": "the disk is full" }),
+            json!({ "id": "b", "status": "ok", "diff": "read", "output": long }),
+            json!({ "id": "c", "status": "changed", "diff": "image", "changes": [long] }),
+        ];
+        let as_told = told.clone();
+        assert_eq!(leave_texts_out(&mut told, 10_000), 0);
+        assert_eq!(told, as_told);
+
+        assert_eq!(leave_texts_out(&mut told, 500), 2);
+        assert_eq!(told[0], as_told[0]);
+        assert_eq!(told[1], json!({ "id": "b", "status": "ok", "diff": NOT_TOLD }));
+        assert_eq!(told[2], json!({ "id": "c", "status": "changed", "diff": NOT_TOLD }));
     }
 
     /// A list is never read in part, and how the program ended is still known.
