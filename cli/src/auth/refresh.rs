@@ -167,7 +167,7 @@ mod tests {
             name: "myzaru.com".to_string(),
             env: "myzaru.com".to_string(),
             realm: "zaru-consumer".to_string(),
-            workspace: Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string()),
+            workspace: Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_string()),
             client_id: "aegis-cli".to_string(),
             access_key: "old-access".into(),
             refresh_key: "Mk7-consumer-refresh-marker".into(),
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(refreshed.realm, "zaru-consumer");
         assert_eq!(
             refreshed.workspace.as_deref(),
-            Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e")
+            Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d")
         );
         assert_eq!(refreshed.refresh_key.expose(), "new-refresh");
     }

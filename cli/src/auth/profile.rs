@@ -233,7 +233,7 @@ mod tests {
 
     /// A profile as `~/.aegis/auth.json` stores it. Captured from the derived
     /// serde form while the keys were `String`s.
-    const PROFILE_FIXTURE: &str = r#"{"name":"default","env":"dev.example.com","realm":"zaru-consumer","workspace":"t-465fa94f-36a6-464b-b82d-88f2bc07b03e","client_id":"aegis-cli","access_key":"Mk7-profile-access-key-marker","refresh_key":"Mk7-profile-refresh-key-marker","expires_at":"2026-09-28T00:00:00Z","roles":["user"],"scopes":["openid"]}"#;
+    const PROFILE_FIXTURE: &str = r#"{"name":"default","env":"dev.example.com","realm":"zaru-consumer","workspace":"t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d","client_id":"aegis-cli","access_key":"Mk7-profile-access-key-marker","refresh_key":"Mk7-profile-refresh-key-marker","expires_at":"2026-09-28T00:00:00Z","roles":["user"],"scopes":["openid"]}"#;
 
     #[test]
     fn aegis_profile_debug_does_not_print_the_keys() {
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(profile.login, LoginKind::Device);
         assert!(profile.chosen_profiles.is_empty());
         profile.login = LoginKind::ApiKey;
-        let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        let team = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
         profile.chosen_profiles.insert(
             team.to_string(),
             ChosenProfile {

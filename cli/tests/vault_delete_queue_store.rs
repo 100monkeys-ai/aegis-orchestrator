@@ -119,7 +119,7 @@ impl TestDb {
     }
 }
 
-const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
+const PERSON: &str = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
 
 async fn binding(pool: &PgPool) -> (Uuid, String) {
     let id = Uuid::new_v4();
@@ -176,7 +176,7 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
         false
     )));
 
-    let team_tenant = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+    let team_tenant = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
     sqlx::query(
         "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
          VALUES ($1, 'Team', 'zaru-consumer', 'tenant-zaru-consumer')",
@@ -228,7 +228,7 @@ async fn deleting_an_owning_record_owes_its_secret_in_the_same_transaction() {
     db.remove().await;
 }
 
-const TEAM_TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const TEAM_TENANT: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 
 fn path_in(tenant: &TenantId, id: Uuid) -> SecretPath {
     SecretPath::for_tenant(
@@ -247,7 +247,7 @@ async fn a_teams_server(repo: &PostgresCredentialBindingRepository) -> UserCrede
         owner_user_id: "sub-1".to_string(),
         tenant_id: tenant.clone(),
         credential_type: CredentialType::Secret,
-        provider: CredentialProvider::new("acme-465fa94f"),
+        provider: CredentialProvider::new("acme-4a5b6c7d"),
         secret_path: path_in(&tenant, id),
         scope: CredentialScope::Team {
             team_id: Uuid::parse_str(TEAM_TENANT.trim_start_matches("t-")).unwrap(),
@@ -647,7 +647,7 @@ async fn a_change_or_a_move_to_a_name_that_is_taken_changes_nothing() {
     let repo = PostgresCredentialBindingRepository::new(db.pool.clone());
     let acme = a_teams_server(&repo).await;
     let mut from = a_teams_server(&repo).await;
-    from.provider = CredentialProvider::new("notes-465fa94f");
+    from.provider = CredentialProvider::new("notes-4a5b6c7d");
     repo.save(&from).await.unwrap();
     let from = repo.find_by_id(&from.id).await.unwrap().expect("stored");
     let acme_in = |tenant: &str, owner: &str| OwnServerName {

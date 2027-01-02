@@ -1683,7 +1683,7 @@ async fn the_postgres_repository_lists_the_same_gates() {
 /// The person whose own workspace holds runs a workload started.
 const WORKLOAD_PERSON: &str = "workload-person-sub";
 /// A team with runs a workload started, its manager and another member.
-const MANAGED_TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const MANAGED_TEAM: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 const MANAGER: &str = "manager-sub";
 const TEAM_MEMBER: &str = "team-member-sub";
 

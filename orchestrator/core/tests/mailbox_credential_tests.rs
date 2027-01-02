@@ -1334,7 +1334,7 @@ async fn an_oauth_mailbox_answers_its_access_token_for_xoauth2_never_the_value_f
     }
 
     // Zaru ADR-0085 S5: it works in the workspace it was added in only.
-    let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::from_realm_slug("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     assert!(
         c.h.service
             .tool_mailbox(&actor(&team), &id)

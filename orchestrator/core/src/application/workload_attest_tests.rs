@@ -28,7 +28,7 @@ use crate::domain::workload_identity_exchange::{
 use crate::infrastructure::repositories::postgres_profile::InMemoryProfileRepository;
 
 const ORIGIN: &str = "https://api.test.example";
-const TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const TENANT: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 const SHA: &str = "0123abcd4567ef89";
 
 fn tenant() -> TenantId {

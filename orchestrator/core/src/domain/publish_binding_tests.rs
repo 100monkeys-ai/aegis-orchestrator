@@ -11,7 +11,7 @@ const WORKSPACE: &str = "845fa621-43df-4561-a9af-2fd85e7d4644";
 const TREE: &str = "8c44e100-2bd2-4804-bace-6d5520584440";
 
 fn tenant() -> TenantId {
-    TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap()
+    TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap()
 }
 
 fn spec() -> PublishBindingSpec {

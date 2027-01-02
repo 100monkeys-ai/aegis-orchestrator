@@ -8,7 +8,7 @@ const PATH: &str = "/api/internal/payment-notice";
 
 fn due() -> PaymentNotice {
     PaymentNotice {
-        user_id: "d7f81700-35d3-49b6-b237-c391ccc19035".to_string(),
+        user_id: "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6".to_string(),
         kind: PaymentNoticeKind::Due,
         plan: "pro",
         subscription_id: "sub_1".to_string(),
@@ -23,7 +23,7 @@ async fn the_web_client_is_sent_whom_to_tell_and_of_what() {
         .mock("POST", PATH)
         .match_header("authorization", "Bearer example")
         .match_body(mockito::Matcher::Json(serde_json::json!({
-            "user_id": "d7f81700-35d3-49b6-b237-c391ccc19035",
+            "user_id": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
             "kind": "due",
             "plan": "pro",
             "subscription_id": "sub_1",

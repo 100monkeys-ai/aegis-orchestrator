@@ -174,7 +174,7 @@ kind: ProviderState
 metadata: { name: ms }
 spec:
   provider: gh-labels
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: v1, kind: milestone, owner: acme, repo: web, title: v1, state: absent }
 "#;

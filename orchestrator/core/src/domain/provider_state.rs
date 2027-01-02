@@ -1777,7 +1777,7 @@ kind: ProviderState
 metadata: { name: edge-lb }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: ready, kind: lb_monitor, description: "edge readiness", type: https, path: /health/ready, expected_codes: "200" }
     - id: vm
@@ -1818,7 +1818,7 @@ spec:
         let p = parse(&bad).unwrap_err();
         assert!(p.iter().any(|x| x.contains("not a lb_monitor")), "{p:?}");
         assert!(p.iter().any(|x| x.contains("\"nope\"")), "{p:?}");
-        let no_account = LB.replace("  account_id: 7f696bea9939feff1d6d2d902be9bc3c\n", "");
+        let no_account = LB.replace("  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9\n", "");
         assert!(parse(&no_account)
             .unwrap_err()
             .iter()

@@ -471,7 +471,7 @@ fn tenant_ownership_zaru_prefix_for_per_user_consumer_tenant() {
     // Regression: ADR-097 per-user tenant slugs (`u-{sub}`) must be accepted
     // for `zaru-*` SecurityContexts when the principal authenticated against
     // the consumer realm. Tier contexts are realm-scoped (ADR-056).
-    let per_user = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+    let per_user = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
     let ctx = make_context("zaru-pro", vec![wildcard_capability()], vec![]);
     assert!(ctx
         .validate_tenant_ownership(&per_user, &RealmKind::Consumer)

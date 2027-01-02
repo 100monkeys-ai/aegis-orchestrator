@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::domain::provider_registration::{ProviderCall, CLOUDFLARE_KINDS};
 
-const ACCOUNT: &str = "7f696bea9939feff1d6d2d902be9bc3c";
-const ZONE_ID: &str = "cb72aa219d0fcecea5b0d0403a780f92";
+const ACCOUNT: &str = "7a1b2c3d4e5f60718293a4b5c6d7e8f9";
+const ZONE_ID: &str = "c1b2a3d4e5f60718293a4b5c6d7e8f90";
 
 fn cloudflare() -> ProviderRegistrationSpec {
     serde_json::from_value(json!({
@@ -463,7 +463,7 @@ fn a_refused_create_fails_with_cloudflares_errors() {
 }
 
 const SPECTRUM: &str = "{ id: ssh, kind: spectrum_application, zone: myzaru.com, name: ssh.myzaru.com, protocol: tcp/22, script: zaru-web }";
-const WORKER_TAG: &str = "e8f70fdbc8b1fb0b8ddb1af166186758";
+const WORKER_TAG: &str = "e1f2a3b4c5d60718293a4b5c6d7e8f90";
 
 /// The zone's applications and the account's Workers, and what a write
 /// answers.

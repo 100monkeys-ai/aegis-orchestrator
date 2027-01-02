@@ -1,8 +1,9 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! The samples in this tree's code and tests use invented values: host names
-//! nobody runs, and addresses of the documentation ranges (192.0.2.0/24,
-//! 198.51.100.0/24, 203.0.113.0/24) or of a private range.
+//! nobody runs, addresses of the documentation ranges (192.0.2.0/24,
+//! 198.51.100.0/24, 203.0.113.0/24) or of a private range, and made-up
+//! account, zone and tenant ids.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -37,6 +38,17 @@ const HOSTS: &[&str] = &[concat!("nuclear", "-vm-"), concat!("aegis", "-node-")]
 /// Private ranges samples do not use, in halves too.
 const RANGES: &[&str] = &[concat!("10.", "121."), concat!("10.", "110.")];
 
+/// The first eight characters of ids samples do not use, in halves too. A
+/// sample that needs an id makes one up, such as
+/// `t-3f2a9c1e-7b4d-4e8a-9c5f-1d2e3f4a5b6c` for a team's tenant.
+const IDS: &[&str] = &[
+    concat!("7f69", "6bea"),
+    concat!("cb72", "aa21"),
+    concat!("e8f7", "0fdb"),
+    concat!("465f", "a94f"),
+    concat!("d7f8", "1700"),
+];
+
 fn is_public(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
     !(a == 0
@@ -60,6 +72,12 @@ fn real_values(text: &str, allowed: &[&str]) -> Vec<String> {
             if rest.starts_with(|c: char| c.is_ascii_digit()) {
                 found.push(format!("a host name, {host}..."));
             }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for id in IDS {
+        if lower.contains(id) {
+            found.push(format!("an id, {id}..."));
         }
     }
     for word in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
@@ -99,6 +117,26 @@ fn the_check_tells_an_example_from_a_public_address() {
 }
 
 #[test]
+fn the_check_tells_a_made_up_id_from_one_in_use() {
+    for example in [
+        "account_id: 0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        "t-3f2a9c1e-7b4d-4e8a-9c5f-1d2e3f4a5b6c",
+        "u-a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d",
+    ] {
+        assert!(real_values(example, &[]).is_empty(), "{example}");
+    }
+    for id in IDS {
+        for sample in [
+            format!("t-{id}-0000-4000-8000-000000000000"),
+            format!("stripe-{id}.create_charge"),
+            id.to_ascii_uppercase(),
+        ] {
+            assert_eq!(real_values(&sample, &[]).len(), 1, "{sample}");
+        }
+    }
+}
+
+#[test]
 fn samples_in_source_files_use_example_values() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = 0;
@@ -122,7 +160,7 @@ fn samples_in_source_files_use_example_values() {
     assert!(files > 100, "only {files} source files were read");
     assert!(
         found.is_empty(),
-        "use example values (192.0.2.0/24, example.com):\n{}",
+        "use example values (192.0.2.0/24, example.com, a made-up id):\n{}",
         found.join("\n")
     );
 }

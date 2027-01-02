@@ -724,7 +724,7 @@ mod tests {
         // for `zaru-*` SecurityContexts as long as the principal authenticated
         // against the consumer realm. Tier contexts are realm-scoped, not
         // tenant-slug-scoped (ADR-056).
-        let per_user_tenant = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let per_user_tenant = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
         assert!(
             validate_context_ownership("zaru-pro", &per_user_tenant, &RealmKind::Consumer).is_ok()
         );
@@ -737,7 +737,7 @@ mod tests {
     fn test_validate_context_ownership_zaru_rejected_for_non_consumer_realm() {
         // Same per-user tenant slug shape, but principal authenticated against
         // a non-consumer realm — must still be rejected.
-        let per_user_tenant = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let per_user_tenant = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
         let realm = RealmKind::Tenant {
             slug: "acme-corp".to_string(),
         };

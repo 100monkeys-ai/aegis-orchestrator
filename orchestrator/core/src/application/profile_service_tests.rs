@@ -816,7 +816,7 @@ async fn a_team_profile_names_and_runs_only_what_its_owner_added_in_the_team() {
 
     let mut h = harness().await;
     let owner = person(OWNER);
-    let team = TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::from_realm_slug("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let from_own_workspace = h.b.github.clone();
     h.b.github.id = CredentialBindingId::new();
     h.b.github.tenant_id = team.clone();
@@ -882,7 +882,7 @@ async fn a_team_profile_names_and_runs_only_what_its_owner_added_in_the_team() {
 
 /// The team the profiles below are made in.
 fn a_team() -> TenantId {
-    TenantId::from_realm_slug("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap()
+    TenantId::from_realm_slug("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap()
 }
 
 /// A profile of the owner's in [`a_team`] naming a mailbox and a GitHub
@@ -1401,8 +1401,8 @@ const GRANT_07993000: &[&str] = &[
     "calendar.*",
     "carbon-forge.*",
     "github.*",
-    "hugging-face-d7f81700.*",
-    "context7-d7f81700.*",
+    "hugging-face-d1e2f3a4.*",
+    "context7-d1e2f3a4.*",
     "@aegis:plumbing",
     "aegis.agent.create",
     "aegis.agent.update",
@@ -1483,8 +1483,8 @@ fn the_07993000_grant_admits_its_families_and_named_aegis_tools_only() {
             "google-calendar",
             "carbon-forge",
             "github",
-            "hugging-face-d7f81700",
-            "context7-d7f81700",
+            "hugging-face-d1e2f3a4",
+            "context7-d1e2f3a4",
         ]
         .into_iter()
         .map(str::to_string)
@@ -1496,8 +1496,8 @@ fn the_07993000_grant_admits_its_families_and_named_aegis_tools_only() {
         "calendar.create",
         "carbon-forge.pages_read",
         "github.create_issue",
-        "hugging-face-d7f81700.hub_repo_details",
-        "context7-d7f81700.query-docs",
+        "hugging-face-d1e2f3a4.hub_repo_details",
+        "context7-d1e2f3a4.query-docs",
     ]
     .into_iter()
     .chain(

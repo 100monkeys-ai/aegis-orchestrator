@@ -470,8 +470,8 @@ async fn the_07993000_shape_gives_its_families_in_binding_order() {
             calendar: Some(SETTINGS),
             ..binding("oauth2", "google-calendar")
         },
-        binding("secret", "hugging-face-d7f81700"),
-        binding("secret", "context7-d7f81700"),
+        binding("secret", "hugging-face-d1e2f3a4"),
+        binding("secret", "context7-d1e2f3a4"),
     ] {
         bindings.push(bind(pool, b).await);
     }
@@ -488,8 +488,8 @@ async fn the_07993000_shape_gives_its_families_in_binding_order() {
             "google.*",
             "calendar.*",
             "google-calendar.*",
-            "hugging-face-d7f81700.*",
-            "context7-d7f81700.*",
+            "hugging-face-d1e2f3a4.*",
+            "context7-d1e2f3a4.*",
         ])
     );
     db.remove().await;

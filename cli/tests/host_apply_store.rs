@@ -98,7 +98,7 @@ fn row(apply: Uuid, executor: NodeId) -> HostApply {
     HostApply::new(
         apply,
         "host-a".into(),
-        TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap(),
+        TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap(),
         "motd".into(),
         3,
         executor,
@@ -143,7 +143,7 @@ async fn an_edge_is_enrolled_again_only_by_another_key() {
         return;
     };
     let edges = PgEdgeDaemonRepository::new(db.pool.clone());
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let enrolled = |key: u8, minutes: i64| EdgeDaemon {
         node_id: n(77),
         tenant_id: tenant.clone(),
@@ -173,7 +173,7 @@ async fn a_host_opened_again_counts_from_then() {
         return;
     };
     let store = PgHostApplyStore::new(db.pool.clone());
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let apply = Uuid::new_v4();
     let ago = |hours: i64| Utc::now() - chrono::Duration::hours(hours);
     // The row's run ended so, a day ago.
@@ -256,7 +256,7 @@ async fn the_approved_hosts_are_those_of_exactly_one_version() {
         return;
     };
     let store = PgHostApplyStore::new(db.pool.clone());
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let other = TenantId::new("t-0b7d1c2e-0000-4000-8000-000000000001").unwrap();
     // Two applies of version 3 on one host, and one of version 4 on another.
     for _ in 0..2 {
@@ -286,7 +286,7 @@ async fn a_retry_reopens_a_failed_host_and_never_an_applied_one() {
         return;
     };
     let store = PgHostApplyStore::new(db.pool.clone());
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let apply = Uuid::new_v4();
     store.open(&row(apply, n(5)), None).await.unwrap();
     assert!(store
@@ -391,7 +391,7 @@ async fn the_hosts_an_approved_apply_began_with_are_approved_as_of_its_first_row
         return;
     };
     let store = PgHostApplyStore::new(db.pool.clone());
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let apply = Uuid::new_v4();
     let hour_ago = Utc::now() - chrono::Duration::hours(1);
     let began_with = |host: &str| {

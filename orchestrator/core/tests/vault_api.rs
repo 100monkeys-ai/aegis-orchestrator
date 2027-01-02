@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-const OWNER: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+const OWNER: &str = "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6";
 const OTHER: &str = "0b6c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
 const VALUE: &str = "sk-vault-core-fixture-4Rw";
 

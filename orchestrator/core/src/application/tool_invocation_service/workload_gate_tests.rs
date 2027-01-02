@@ -477,7 +477,7 @@ async fn a_workloads_call_takes_no_always_and_only_the_workspaces_people_answer_
 async fn a_teams_workload_is_answered_by_its_managers() {
     use crate::application::tool_approval_service::WorkloadApprovers;
     let h = harness().await;
-    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let approvers = crate::application::workload_identity_service::RegistryApprovers {
         managers: h.team_managers.clone(),
     };

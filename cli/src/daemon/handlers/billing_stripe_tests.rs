@@ -17,8 +17,8 @@ use crate::daemon::handlers::stripe_stand_in::{
 };
 use crate::daemon::handlers::test_support::consumer;
 
-const PERSON: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
-const TENANT: &str = "u-d7f8170035d349b6b237c391ccc19035";
+const PERSON: &str = "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6";
+const TENANT: &str = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
 const CHANGE: &str = "POST /v1/subscriptions/sub_1";
 /// A day before the end of the period, for a plan set to end on it.
 const OWN_DAY: i64 = PERIOD_END - 86_400;

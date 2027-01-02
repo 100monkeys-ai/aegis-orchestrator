@@ -790,15 +790,15 @@ mod tests {
 
     #[test]
     fn a_sources_secret_is_in_its_tenants_own_store() {
-        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let at = secret_path(&team, "aegis-temporal-worker", None);
         assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");
         assert_eq!(
             at.path(),
-            "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/webhooks/aegis-temporal-worker"
+            "teams/t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d/webhooks/aegis-temporal-worker"
         );
         let id = Uuid::new_v4();
-        let person = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let person = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
         for (tenant, root) in [(&team, "teams"), (&person, "users")] {
             let at = secret_path(tenant, "gh", Some(id));
             assert_eq!(at.effective_mount(), "tenant-zaru-consumer/kv");

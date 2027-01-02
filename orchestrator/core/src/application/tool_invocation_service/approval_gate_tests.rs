@@ -2952,7 +2952,7 @@ async fn a_write_without_its_persons_answer_changes_nothing() {
 // ---------------------------------------------------------------------------
 
 const SECRET_DELETE: &str = "aegis.secret.delete";
-const TEAM_TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const TEAM_TENANT: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 
 fn team() -> TenantId {
     TenantId::new(TEAM_TENANT).unwrap()
@@ -3863,7 +3863,7 @@ async fn an_identity_change_takes_a_standing_allow_once_its_warning_was_acknowle
 #[tokio::test]
 async fn a_non_manager_of_a_team_is_refused_an_identity_change() {
     let h = harness().await;
-    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
 
     let refused = h
         .identity_call(&team, ISSUER_PUT, identity_issuer_args(&team))

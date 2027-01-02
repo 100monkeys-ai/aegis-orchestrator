@@ -1630,7 +1630,7 @@ fn read_persisted_controller_endpoint(state_dir: &Path) -> Option<String> {
 async fn enroll_persists_tenant_id_to_aegis_config_after_handshake() {
     let stub = ScriptedStub::default();
     let issued_node_id = Uuid::new_v4().to_string();
-    let issued = make_node_security_token(&issued_node_id, "u-d7f8170035d349b6b237c391ccc19035");
+    let issued = make_node_security_token(&issued_node_id, "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6");
     stub.script_attest(Ok(AttestNodeResponse {
         challenge_nonce: vec![11u8; 32],
         challenge_id: Uuid::new_v4().to_string(),
@@ -1642,7 +1642,7 @@ async fn enroll_persists_tenant_id_to_aegis_config_after_handshake() {
     let (endpoint, _shutdown) = spawn_scripted_server(stub.clone()).await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let token = make_enrollment_jwt("BEASTLY1", "u-d7f8170035d349b6b237c391ccc19035", &endpoint);
+    let token = make_enrollment_jwt("BEASTLY1", "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6", &endpoint);
     enroll_run(enroll_args(token, tmp.path()), OutputFormat::Text)
         .await
         .expect("enroll must succeed");
@@ -1650,7 +1650,7 @@ async fn enroll_persists_tenant_id_to_aegis_config_after_handshake() {
     let tid = read_persisted_tenant_id(tmp.path())
         .expect("tenant_id must be present (not null) after successful enrollment");
     assert_eq!(
-        tid, "u-d7f8170035d349b6b237c391ccc19035",
+        tid, "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6",
         "persisted tenant_id must equal the JWT's tid claim"
     );
     let cep = read_persisted_controller_endpoint(tmp.path())

@@ -549,19 +549,19 @@ mod tests {
     #[test]
     fn a_tool_name_and_a_pattern_take_the_new_family() {
         assert_eq!(
-            tool_name("stripe.create_charge", "stripe", "stripe-d7f81700").as_deref(),
-            Some("stripe-d7f81700.create_charge")
+            tool_name("stripe.create_charge", "stripe", "stripe-d1e2f3a4").as_deref(),
+            Some("stripe-d1e2f3a4.create_charge")
         );
         assert_eq!(
-            tool_name("stripe.*", "stripe", "stripe-d7f81700").as_deref(),
-            Some("stripe-d7f81700.*")
+            tool_name("stripe.*", "stripe", "stripe-d1e2f3a4").as_deref(),
+            Some("stripe-d1e2f3a4.*")
         );
         assert_eq!(
-            tool_name("stripe", "stripe", "stripe-d7f81700").as_deref(),
-            Some("stripe-d7f81700")
+            tool_name("stripe", "stripe", "stripe-d1e2f3a4").as_deref(),
+            Some("stripe-d1e2f3a4")
         );
         assert_eq!(
-            tool_name("stripe-live.x", "stripe", "stripe-d7f81700"),
+            tool_name("stripe-live.x", "stripe", "stripe-d1e2f3a4"),
             None
         );
     }
@@ -569,11 +569,11 @@ mod tests {
     #[test]
     fn one_name_chosen_in_two_scopes_becomes_two_keys() {
         let families: Families = HashMap::from([
-            ("b1".to_string(), renamed("stripe", "stripe-d7f81700", "u")),
-            ("b2".to_string(), renamed("stripe", "stripe-465fa94f", "u")),
+            ("b1".to_string(), renamed("stripe", "stripe-d1e2f3a4", "u")),
+            ("b2".to_string(), renamed("stripe", "stripe-4a5b6c7d", "u")),
             (
                 "b3".to_string(),
-                renamed("stripe-live", "stripe-live-d7f81700", "u"),
+                renamed("stripe-live", "stripe-live-d1e2f3a4", "u"),
             ),
         ]);
         let stored = json!({
@@ -586,14 +586,14 @@ mod tests {
         assert_eq!(
             rewritten.unwrap(),
             json!({
-                "stripe-d7f81700": ["b1"],
-                "stripe-465fa94f": ["b2"],
-                "stripe-live-d7f81700": ["b3"],
+                "stripe-d1e2f3a4": ["b1"],
+                "stripe-4a5b6c7d": ["b2"],
+                "stripe-live-d1e2f3a4": ["b3"],
                 "github": ["g1"],
             })
         );
         // A second run moves nothing.
-        let again = json!({ "stripe-d7f81700": ["b1"] });
+        let again = json!({ "stripe-d1e2f3a4": ["b1"] });
         assert_eq!(contexts(&again, &families), (None, 0));
         // A former name whose binding was not renamed is left, and counted.
         let stray = json!({ "stripe": ["gone"] });
@@ -604,10 +604,10 @@ mod tests {
     fn a_profiles_patterns_follow_its_own_bindings() {
         let olds: HashSet<String> = ["stripe".to_string(), "stripe-live".to_string()].into();
         let renames = vec![
-            ("stripe".to_string(), "stripe-d7f81700".to_string()),
+            ("stripe".to_string(), "stripe-d1e2f3a4".to_string()),
             (
                 "stripe-live".to_string(),
-                "stripe-live-d7f81700".to_string(),
+                "stripe-live-d1e2f3a4".to_string(),
             ),
         ];
         let stored = json!(["stripe.*", "stripe-live.create_charge", "mail.send"]);
@@ -616,8 +616,8 @@ mod tests {
         assert_eq!(
             rewritten.unwrap(),
             json!([
-                "stripe-d7f81700.*",
-                "stripe-live-d7f81700.create_charge",
+                "stripe-d1e2f3a4.*",
+                "stripe-live-d1e2f3a4.create_charge",
                 "mail.send"
             ])
         );

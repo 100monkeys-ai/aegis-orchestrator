@@ -518,7 +518,7 @@ async fn deleting_a_user_tenant_revokes_its_edges() {
     let Some(db) = TestDb::create().await else {
         return;
     };
-    let gone_tenant = "u-d7f8170035d349b6b237c391ccc19035";
+    let gone_tenant = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
     let kept_tenant = "u-0a1b2c3d4e5f40718293a4b5c6d7e8f9";
     for t in [gone_tenant, kept_tenant] {
         sqlx::query(

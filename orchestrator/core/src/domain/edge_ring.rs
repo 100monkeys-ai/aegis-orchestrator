@@ -561,7 +561,7 @@ mod tests {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO";
 
     fn tenant() -> TenantId {
-        TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap()
+        TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap()
     }
 
     /// A ring of four members.

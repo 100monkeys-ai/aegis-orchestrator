@@ -85,7 +85,7 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
     let client = crate::daemon::DaemonClient::new("127.0.0.1", port)
         .unwrap()
         .with_auth("person-access-token".to_string())
-        .with_tenant(Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string()));
+        .with_tenant(Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_string()));
     let session = SealSession::attest(client, "zaru-pro")
         .await
         .expect("attested");

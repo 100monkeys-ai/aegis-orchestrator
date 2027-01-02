@@ -41,7 +41,7 @@ use crate::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 const PERSON_DATA_RULE: &str = r#"path "tenant-zaru-consumer/kv/data/users/*""#;
 const PERSON_METADATA_RULE: &str = r#"path "tenant-zaru-consumer/kv/metadata/users/*""#;
 
-const ALICE: &str = "d7f81700-35d3-49b6-b237-c391ccc19035";
+const ALICE: &str = "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6";
 const BOB: &str = "0b6c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f";
 
 fn policy_text() -> String {

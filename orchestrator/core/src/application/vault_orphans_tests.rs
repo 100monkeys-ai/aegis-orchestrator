@@ -14,8 +14,8 @@ use super::*;
 use crate::domain::secrets::{SecretStore, SensitiveString};
 use crate::infrastructure::secrets_manager::TestSecretStore;
 
-const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
-const TEAM: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const PERSON: &str = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
+const TEAM: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 const ORG: &str = "acme";
 
 #[derive(Default)]
@@ -471,7 +471,7 @@ async fn the_realm_mount_is_walked_by_its_admitted_trees_never_its_root() {
     put(
         &inner,
         REALM_MOUNT,
-        "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/host-states/x",
+        "teams/t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d/host-states/x",
     )
     .await;
     put(&inner, REALM_MOUNT, "clients/zaru-web").await;

@@ -283,12 +283,12 @@ mod tests {
         assert!(refused.to_string().contains("--workspace"), "{refused}");
         assert_eq!(
             crate::auth::explicit_workspace_from(
-                Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"),
+                Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"),
                 "x"
             )
             .unwrap()
             .as_deref(),
-            Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e")
+            Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d")
         );
         assert_eq!(
             crate::auth::explicit_workspace_from(Some("personal"), "x").unwrap(),

@@ -102,7 +102,7 @@ async fn the_terms_kept_are_those_of_the_stored_subscription() {
         return;
     };
     let rows = PostgresBillingRepository::new(db.pool.clone());
-    let tenant = TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+    let tenant = TenantId::from_string("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
     sqlx::query(
         "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
          VALUES ($1, $1, $1, $1)",

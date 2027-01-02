@@ -317,7 +317,7 @@ mod person_tenant_tests {
     /// A person's own tenant names its person; no other tenant does.
     #[test]
     fn a_personal_tenant_names_its_person() {
-        let sub = "d7f81700-35d3-49b6-b237-c391ccc19035";
+        let sub = "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6";
         let tenant = TenantId::for_consumer_user(sub).unwrap();
         assert_eq!(tenant.consumer_user_sub().as_deref(), Some(sub));
         for other in ["zaru-consumer", "aegis-system", "t-1234", "u-not-hex"] {

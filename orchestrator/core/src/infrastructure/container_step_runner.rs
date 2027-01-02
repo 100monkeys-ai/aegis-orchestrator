@@ -3198,7 +3198,7 @@ mod tests {
 
         let run = uuid::Uuid::new_v4();
         let person =
-            crate::domain::tenant::TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+            crate::domain::tenant::TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
         let mut step = shell_step("true", None, std::time::Duration::from_secs(600));
         step.workflow_execution_id = Some(run);
         step.run_endpoint = Some(RunEndpoint {
@@ -4381,7 +4381,7 @@ mod tests {
             "ports": [5432],
         }))
         .unwrap();
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let state = StateName::new("TEST").unwrap();
         let (run, none) = (uuid::Uuid::new_v4(), HashMap::new());
         let started = runner

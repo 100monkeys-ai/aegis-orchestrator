@@ -5,7 +5,7 @@
 
 use super::*;
 
-const TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+const TENANT: &str = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
 const APPLIANCES: &str = "{ Selector: { tags: [ { Has: appliance } ] } }";
 const ONE_SECRET: &str = r#"
     - { id: token, kind: file, path: /etc/token, content: "((secret.token))" }

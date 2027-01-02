@@ -551,7 +551,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write_pre_handshake_config(tmp.path(), "controller.example:443");
         let outcome = make_outcome(
-            "u-d7f8170035d349b6b237c391ccc19035",
+            "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6",
             "controller.example:443",
         );
         persist_handshake_outcome_to_config(tmp.path(), &outcome)
@@ -566,7 +566,7 @@ mod tests {
             .and_then(|v| v.get("tenant_id"))
             .and_then(|v| v.as_str())
             .expect("tenant_id must be a string after persist");
-        assert_eq!(tid, "u-d7f8170035d349b6b237c391ccc19035");
+        assert_eq!(tid, "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6");
 
         let endpoint = doc
             .get("spec")

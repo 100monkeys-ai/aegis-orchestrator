@@ -787,13 +787,13 @@ mod tests {
 
     #[test]
     fn a_scopes_short_id_is_its_owner_ids_first_eight_hex_characters() {
-        assert_eq!(short_id("d7f81700-35d3-49b6-b237-c391ccc19035"), "d7f81700");
+        assert_eq!(short_id("d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6"), "d1e2f3a4");
         assert_eq!(
-            short_id("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"),
-            "465fa94f"
+            short_id("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"),
+            "4a5b6c7d"
         );
-        assert_eq!(short_id("u-d7f8170035d349b6b237c391ccc19035"), "d7f81700");
-        assert_eq!(short_id("D7F81700-35d3"), "d7f81700");
+        assert_eq!(short_id("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6"), "d1e2f3a4");
+        assert_eq!(short_id("D1E2F3A4-b5c6"), "d1e2f3a4");
         // A slug has no hex prefix: its short id is fixed, and as long.
         let slug = short_id("zaru-consumer");
         assert_eq!(slug.len(), SHORT_ID_LEN);
@@ -805,25 +805,25 @@ mod tests {
     fn a_family_is_the_name_and_the_scopes_short_id_and_gives_the_name_back() {
         use crate::domain::credential::CredentialScope;
         use crate::domain::shared_kernel::TenantId;
-        let tenant = TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap();
-        let team = uuid::Uuid::parse_str("465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::from_string("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
+        let team = uuid::Uuid::parse_str("4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let personal = scope_owner_id(
             &CredentialScope::Personal,
-            "d7f81700-35d3-49b6-b237-c391ccc19035",
+            "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
             &tenant,
         );
         let team_owner = scope_owner_id(&CredentialScope::Team { team_id: team }, "x", &tenant);
-        assert_eq!(team_owner, "t-465fa94f-36a6-464b-b82d-88f2bc07b03e");
+        assert_eq!(team_owner, "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d");
         assert_eq!(
             own_family("stripe", &short_id(&personal)),
-            "stripe-d7f81700"
+            "stripe-d1e2f3a4"
         );
         assert_eq!(
             own_family("stripe-live", &short_id(&team_owner)),
-            "stripe-live-465fa94f"
+            "stripe-live-4a5b6c7d"
         );
         assert_eq!(
-            own_name_of("stripe-live-465fa94f", "465fa94f"),
+            own_name_of("stripe-live-4a5b6c7d", "4a5b6c7d"),
             "stripe-live"
         );
     }
@@ -831,8 +831,8 @@ mod tests {
     #[test]
     fn the_model_reads_the_label_and_the_full_name() {
         assert_eq!(
-            own_tool_description("Stripe (live)", "stripe-live-465fa94f", "Create a charge."),
-            "[Stripe (live), server stripe-live-465fa94f] Create a charge."
+            own_tool_description("Stripe (live)", "stripe-live-4a5b6c7d", "Create a charge."),
+            "[Stripe (live), server stripe-live-4a5b6c7d] Create a charge."
         );
     }
 

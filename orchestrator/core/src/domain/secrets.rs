@@ -1597,15 +1597,15 @@ mod tests {
         /// cannot leave that prefix by construction.
         #[test]
         fn a_teams_secret_is_under_its_own_prefix_in_the_realm_mount() {
-            let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+            let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
             let p = SecretPath::for_tenant(team, "kv", "host-states/api");
             assert_eq!(p.effective_mount(), "tenant-zaru-consumer/kv");
             assert_eq!(
                 p.path,
-                "teams/t-465fa94f-36a6-464b-b82d-88f2bc07b03e/host-states/api"
+                "teams/t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d/host-states/api"
             );
             let again = SecretPath::for_tenant(
-                TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap(),
+                TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap(),
                 "kv",
                 p.path.clone(),
             );
@@ -1613,10 +1613,10 @@ mod tests {
                 again.path, p.path,
                 "a stored path read back is not prefixed twice"
             );
-            let person = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+            let person = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
             let q =
-                SecretPath::for_tenant(person, "kv", "users/u-d7f8170035d349b6b237c391ccc19035/x");
-            assert_eq!(q.path, "users/u-d7f8170035d349b6b237c391ccc19035/x");
+                SecretPath::for_tenant(person, "kv", "users/u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6/x");
+            assert_eq!(q.path, "users/u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6/x");
         }
 
         /// A person's secrets live under their own `users/<tenant>/`, added
@@ -1624,7 +1624,7 @@ mod tests {
         /// path that omits it, or names another person's, stays inside it.
         #[test]
         fn a_persons_path_cannot_leave_its_own_prefix() {
-            let alice = "u-d7f8170035d349b6b237c391ccc19035";
+            let alice = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
             let bob = "u-0b6c2f4e9a1d4c7e8f3a2b1c0d9e8f7a";
             let p = SecretPath::for_tenant(TenantId::new(alice).unwrap(), "kv", "secrets/x");
             assert_eq!(p.effective_mount(), "tenant-zaru-consumer/kv");
@@ -1645,7 +1645,7 @@ mod tests {
         /// A team's path that names another team's stays inside its own.
         #[test]
         fn a_teams_path_cannot_name_another_teams() {
-            let a = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            let a = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
             let b = "t-0b6c2f4e-9a1d-4c7e-8f3a-2b1c0d9e8f7a";
             let p = SecretPath::for_tenant(TenantId::new(a).unwrap(), "kv", format!("teams/{b}/x"));
             assert!(p.path.starts_with(&format!("teams/{a}/")), "{}", p.path);
@@ -1655,8 +1655,8 @@ mod tests {
         /// or a team (as `registry_secret_location` already refuses them).
         #[test]
         fn a_dot_segment_cannot_climb_out_of_the_prefix() {
-            let alice = "u-d7f8170035d349b6b237c391ccc19035";
-            let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            let alice = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
+            let team = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
             for (tenant, own, rel) in [
                 (
                     alice,
@@ -1689,9 +1689,9 @@ mod tests {
         /// constructors are the only way in).
         #[test]
         fn a_deserialized_path_cannot_leave_its_tenants_prefix() {
-            let alice = "u-d7f8170035d349b6b237c391ccc19035";
+            let alice = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
             let bob = "u-0b6c2f4e9a1d4c7e8f3a2b1c0d9e8f7a";
-            let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+            let team = "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
             for (tenant, own, path) in [
                 (
                     alice,
@@ -1732,7 +1732,7 @@ mod tests {
         /// stored binding reads back as it was written.
         #[test]
         fn a_well_formed_path_round_trips_through_serde() {
-            let alice = TenantId::new("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+            let alice = TenantId::new("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
             for p in [
                 SecretPath::for_tenant(alice, "kv", "credentials/c"),
                 SecretPath::new("aegis-system", "kv", "openai/key"),

@@ -489,7 +489,7 @@ async fn a_gate_trail_keeps_who_answered_from_the_gate_exit() {
                     "response": "yes",
                     "feedback": null,
                     "timeout": false,
-                    "answered_by": "d7f81700-35d3-49b6-b237-c391ccc19035",
+                    "answered_by": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
                     "transcript": "an Agent state's output is not kept",
                 },
             }),
@@ -524,7 +524,7 @@ async fn a_gate_trail_keeps_who_answered_from_the_gate_exit() {
             json!({
                 "response": "yes",
                 "timeout": false,
-                "answered_by": "d7f81700-35d3-49b6-b237-c391ccc19035",
+                "answered_by": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
             }),
             json!({"response": "no"}),
         ],

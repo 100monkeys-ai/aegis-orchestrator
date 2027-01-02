@@ -2815,7 +2815,7 @@ mod tests {
     #[tokio::test]
     async fn the_openbao_store_asks_for_an_honest_path_as_written() {
         for path in [
-            "users/u-1/d7f81700-35d3-49b6-b237-c391ccc19035/credentials/0b6c",
+            "users/u-1/d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6/credentials/0b6c",
             "teams/t-1/host-states/ovh/app-1.key_2",
             "users/u-1/repo:org@host/credentials/0b6c",
         ] {

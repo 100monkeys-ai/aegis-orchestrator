@@ -1231,7 +1231,7 @@ async fn an_apps_connection_serves_only_the_workspace_it_is_stored_in() {
         .await;
     let vault = Shared::new().member(&server.url());
     let service = &vault.service;
-    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     for (stored_in, elsewhere) in [(tenant(), team.clone()), (team, tenant())] {
         let stored = service
             .store_app_connection(StoreAppConnection {
@@ -1291,7 +1291,7 @@ async fn a_connection_in_a_team_serves_while_the_team_and_its_person_are_active(
         service(vault.bindings.clone(), &vault.secrets, &server.url())
             .with_team_members(team_now.clone(), team_now.clone()),
     );
-    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let team = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     vault
         .service
         .store_app_connection(StoreAppConnection {

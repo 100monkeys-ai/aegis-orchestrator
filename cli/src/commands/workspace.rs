@@ -206,7 +206,7 @@ mod tests {
         vec![Team {
             slug: "100monkeys".to_string(),
             display_name: "100monkeys.ai".to_string(),
-            tenant_id: "t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string(),
+            tenant_id: "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_string(),
             role: "owner".to_string(),
         }]
     }
@@ -221,11 +221,11 @@ mod tests {
         for name in [
             "100monkeys",
             "100monkeys.ai",
-            "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+            "t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
         ] {
             assert_eq!(
                 resolve_workspace(name, &teams()).unwrap().as_deref(),
-                Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"),
+                Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"),
                 "{name}"
             );
         }
@@ -255,7 +255,7 @@ mod tests {
     fn the_workspace_is_named_in_a_sentence_by_its_name() {
         assert_eq!(label_of(None, &teams()), "your personal workspace");
         assert_eq!(
-            label_of(Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e"), &teams()),
+            label_of(Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"), &teams()),
             "the team workspace 100monkeys.ai"
         );
     }

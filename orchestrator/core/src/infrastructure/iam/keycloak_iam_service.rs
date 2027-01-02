@@ -1748,7 +1748,7 @@ mod tests {
         let realm = consumer_realm();
         for claim in ["enterprise", "business", "not-a-tier"] {
             let claims = make_claims(
-                "d7f8170035d349b6b237c391ccc19035",
+                "d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6",
                 serde_json::json!({ "zaru_tier": claim }),
             );
             let kind = service
@@ -1771,7 +1771,7 @@ mod tests {
     fn consumer_jwt_without_tenant_claim_derives_per_user_tenant() {
         let service = make_test_service();
         let realm = consumer_realm();
-        let sub = "d7f8170035d349b6b237c391ccc19035";
+        let sub = "d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
         let claims = make_claims(sub, serde_json::json!({ "zaru_tier": "free" }));
 
         let kind = service.resolve_identity_kind(&claims, &realm).unwrap();

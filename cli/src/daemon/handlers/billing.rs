@@ -6494,10 +6494,10 @@ mod tests {
         use aegis_orchestrator_core::domain::tenant::TenantId;
 
         // Valid per-user consumer tenant ID → UUID with hyphens.
-        let tenant_id = TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap();
+        let tenant_id = TenantId::from_string("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap();
         assert_eq!(
             consumer_tenant_id_to_user_sub(&tenant_id),
-            Some("d7f81700-35d3-49b6-b237-c391ccc19035".to_string())
+            Some("d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6".to_string())
         );
 
         // The shared consumer realm slug is not a per-user tenant — must return None.
@@ -6886,7 +6886,7 @@ mod tests {
             .unwrap();
             assert_eq!(of_team, (3, Some(team_id)));
 
-            let person = "u-d7f8170035d349b6b237c391ccc19035";
+            let person = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
             let of_person = seats_after_subscription_update(
                 Some(&teams),
                 Some(&memberships),
@@ -6928,7 +6928,7 @@ mod tests {
             assert!(repo.get_subscription(&tenant_id).await.unwrap().is_none());
         }
 
-        const PERSON: &str = "u-d7f8170035d349b6b237c391ccc19035";
+        const PERSON: &str = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6";
 
         fn held(id: &str, tier: TenantTier, status: SubscriptionStatus) -> HeldSubscription {
             HeldSubscription {
@@ -7006,7 +7006,7 @@ mod tests {
             let repo = InMemoryBillingRepo::default();
             // Local row has customer_id=cus_stale and sub_id=sub_live.
             repo.insert(mk_sub(
-                "u-d7f8170035d349b6b237c391ccc19035",
+                "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6",
                 "cus_stale",
                 Some("sub_live"),
             ));
@@ -7082,7 +7082,7 @@ mod tests {
             // Seed: row has user_sub=kc-sub-42 and a STALE cus_old id.
             let now = chrono::Utc::now();
             repo.insert(TenantSubscription {
-                tenant_id: TenantId::from_string("u-d7f8170035d349b6b237c391ccc19035").unwrap(),
+                tenant_id: TenantId::from_string("u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6").unwrap(),
                 stripe_customer_id: "cus_old".into(),
                 stripe_subscription_id: Some("sub_live".into()),
                 tier: TenantTier::Pro,
@@ -7146,7 +7146,7 @@ mod tests {
         fn checkout_session_metadata_includes_user_sub() {
             // Mirror the literal construction in create_checkout_handler.
             let identity_sub = "kc-sub-abc-123".to_string();
-            let tenant_id = "u-d7f8170035d349b6b237c391ccc19035".to_string();
+            let tenant_id = "u-d1e2f3a4b5c64d7e8f90a1b2c3d4e5f6".to_string();
             let mut tenant_meta: std::collections::HashMap<String, String> = [
                 ("user_sub".to_string(), identity_sub.clone()),
                 ("tenant_id".to_string(), tenant_id.clone()),

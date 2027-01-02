@@ -2765,7 +2765,7 @@ mod tests {
 
     #[test]
     fn an_attestation_travels_in_the_payload_with_no_user_token() {
-        let tenant = TenantId::from_string("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::from_string("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let attested = principal_envelope(
             &HostStatePrincipal::Attested {
                 principal: "user-1".into(),
@@ -3109,7 +3109,7 @@ mod tests {
     /// it needs.
     #[tokio::test]
     async fn an_edge_that_has_not_declared_support_is_sent_no_step_that_needs_it() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let env = serde_json::json!({ "command": "make", "env_additions": { "T": "1" } });
         let secrets = serde_json::json!({ "command": "make", "secrets": { "a/b#c": "canary" } });
         let part = serde_json::json!({ "dest": "/srv/cut-1", "part": { "first": true } });
@@ -3151,7 +3151,7 @@ mod tests {
     /// not is still sent every step that needs none.
     #[tokio::test]
     async fn an_edge_is_sent_the_steps_it_supports() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let env = serde_json::json!({ "command": "make", "env_additions": { "T": "1" } });
         let part = serde_json::json!({ "dest": "/srv/cut-1", "part": { "first": true } });
         let whole = serde_json::json!({ "dest": "/srv/cut-1" });
@@ -3186,7 +3186,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_state_targeting_a_spoke_is_applied_by_its_hub_with_the_key_read_for_the_run() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
         let hub_id = hub.node_id;
@@ -3279,7 +3279,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_spoke_is_reached_only_through_a_hub_of_its_own_tenant() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let other = TenantId::new("t-0b7d1c2e-0000-4000-8000-000000000001").unwrap();
         let w = world();
         // Another tenant's hub, connected and declaring ssh-hub.
@@ -3383,7 +3383,7 @@ mod tests {
     /// all the same does not reach the answer of the step that ran it.
     #[tokio::test]
     async fn a_structured_result_of_a_command_is_left_out_of_the_steps_answer() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let edge = hub_edge(&tenant, &["shell"]);
         w.edges.upsert(&edge).await.unwrap();
@@ -3416,7 +3416,7 @@ mod tests {
     /// the hosts that answered are still a success.
     #[tokio::test]
     async fn a_fleet_step_names_the_host_whose_edge_is_away() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let here = hub_edge(&tenant, &["shell"]);
         let away = hub_edge(&tenant, &["shell"]);
@@ -3449,7 +3449,7 @@ mod tests {
     /// long session record of a hub is not told.
     #[tokio::test]
     async fn a_steps_command_goes_through_the_live_hub_of_a_host_whose_edge_is_away() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let short: fn(&str, &Value) -> Value =
             |_, _| serde_json::json!({ "all": "left out", "ssh_session": { "spoke": "kept" } });
         let long: fn(&str, &Value) -> Value =
@@ -3515,7 +3515,7 @@ mod tests {
     /// no command for it, and the host's record says why.
     #[tokio::test]
     async fn a_hub_enrolled_again_is_sent_no_command_for_its_spoke() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let mut hub = hub_edge(
             &tenant,
@@ -3562,7 +3562,7 @@ mod tests {
     /// With the daemon back it is applied by the daemon itself.
     #[tokio::test]
     async fn a_host_whose_own_edge_is_away_is_reached_through_its_live_hub() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
         let hub = hub_edge(&tenant, &ssh_hub);
@@ -3636,7 +3636,7 @@ mod tests {
     /// and one that nothing reaches is named, never left out in silence.
     #[tokio::test]
     async fn a_target_by_tag_keeps_the_hosts_whose_edges_are_away() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
         let hub = hub_edge(&tenant, &ssh_hub);
@@ -3692,7 +3692,7 @@ mod tests {
     /// are away, or which spoke of the same host would work.
     #[tokio::test]
     async fn a_target_nobody_answers_names_what_was_tried_and_what_would_work() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let ssh_hub = [crate::domain::edge_spoke::SSH_HUB_CAPABILITY];
         let away = hub_edge(&tenant, &ssh_hub);
@@ -3747,7 +3747,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_daemon_is_released_by_a_different_hub_and_never_by_itself() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
         w.edges.upsert(&hub).await.unwrap();
@@ -3840,7 +3840,7 @@ mod tests {
     #[tokio::test]
     async fn with_one_ring_hub_stopped_a_release_replaces_every_live_daemon_through_another_hub() {
         use crate::domain::edge_ring::{HubRingDeclaration, HubRingRepository};
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let mut ids = Vec::new();
         for _ in 0..3 {
@@ -4013,7 +4013,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_release_waits_for_a_replaced_hub_before_it_goes_through_it() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let (sent, _guards) =
             ring_whose_replaced_daemons_refuse(&w, &tenant, Duration::from_secs(60)).await;
@@ -4037,7 +4037,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_release_stops_with_the_hub_named_when_a_replaced_hub_does_not_come_back() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let (sent, _guards) =
             ring_whose_replaced_daemons_refuse(&w, &tenant, Duration::from_secs(86_400)).await;
@@ -4069,7 +4069,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hub_bootstraps_a_spoke_and_the_spoke_records_the_daemon_it_enrolled() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
         w.edges.upsert(&hub).await.unwrap();
@@ -4120,7 +4120,7 @@ mod tests {
     /// replaces an enrolled daemon.
     #[tokio::test]
     async fn a_spoke_that_already_runs_a_daemon_is_not_bootstrapped_again() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let hub = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
         w.edges.upsert(&hub).await.unwrap();
@@ -4210,7 +4210,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_apply_of_this_nodes_own_host_is_refused_and_nothing_is_sent() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let World {
             service,
             registry,
@@ -4264,7 +4264,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_apply_targeting_another_host_is_applied_from_this_one() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let World {
             service,
             registry,
@@ -4307,7 +4307,7 @@ mod tests {
     {
         const ROOT: &str =
             "-----BEGIN CERTIFICATE-----\nplatform-root\n-----END CERTIFICATE-----\n";
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let World {
             service,
             registry,
@@ -4441,7 +4441,7 @@ mod tests {
     /// command a check guards is not run by a plan, so it may name one.
     #[tokio::test]
     async fn a_plan_leaves_out_a_check_that_names_a_secret_and_says_so() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4518,7 +4518,7 @@ spec:
     /// the one each host last applied, and in one word how the host's file is.
     #[tokio::test]
     async fn a_plan_says_what_is_new_since_the_version_last_applied() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4580,7 +4580,7 @@ spec:
     /// word is this state's only for a file the version last applied had.
     #[tokio::test]
     async fn a_plan_calls_a_file_its_own_only_when_the_state_applied_it() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4659,7 +4659,7 @@ spec:
     /// which lines of a file match it.
     #[tokio::test]
     async fn a_plan_of_a_version_not_approved_names_no_lines() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4716,7 +4716,7 @@ spec:
     /// whether its containers are there and run.
     #[tokio::test]
     async fn a_plan_of_a_version_not_approved_tells_no_label_a_pod_has_now() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4822,7 +4822,7 @@ spec:
     /// and a certificate is checked without the credentials it is issued with.
     #[tokio::test]
     async fn a_plan_sends_no_secret_to_a_host_its_version_was_not_approved_for() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         put_web_secrets(&w, &tenant).await;
         let host = hub_edge(&tenant, &[]);
@@ -4857,7 +4857,7 @@ spec:
     /// later was not approved, and no plan sends the value until it is.
     #[tokio::test]
     async fn a_plan_sends_a_secret_once_every_host_of_the_target_was_approved() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         put_web_secrets(&w, &tenant).await;
         let first = hub_edge(&tenant, &[]);
@@ -4911,7 +4911,7 @@ spec:
                 "\n    - {{ id: p{i}, kind: file, path: \"{path}\", content: hi }}"
             ));
         }
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let w = world();
         let host = hub_edge(&tenant, &[]);
         w.edges.upsert(&host).await.unwrap();
@@ -4999,7 +4999,7 @@ spec:
 
     #[tokio::test]
     async fn an_all_hosts_apply_hands_the_serving_nodes_own_host_to_the_lowest_member_off_it() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, on_b, on_c] = p.members;
@@ -5048,7 +5048,7 @@ spec:
 
     #[tokio::test]
     async fn with_no_live_member_off_its_host_the_serving_nodes_host_is_reported_not_applied() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, _, _] = p.members;
@@ -5106,7 +5106,7 @@ spec:
     /// says what to write instead. Asking sends no host anything.
     #[tokio::test]
     async fn a_fleet_invoke_on_this_members_own_host_is_another_members_or_nobodys() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, _, _] = p.members;
@@ -5153,7 +5153,7 @@ spec:
 
     #[tokio::test]
     async fn a_retry_after_a_partial_failure_runs_only_the_hosts_that_did_not_apply() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, on_b, on_c] = p.members;
@@ -5276,7 +5276,7 @@ spec:
 
     #[tokio::test]
     async fn a_plan_names_every_host_whose_daemon_cannot_take_an_attested_hand_off() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, _, _] = p.members;
@@ -5312,7 +5312,7 @@ spec:
 
     #[tokio::test]
     async fn an_apply_handed_to_an_old_daemon_refuses_that_host_with_the_plans_sentence() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let p = platform(&tenant).await;
         let [a, b, c] = p.hosts;
         let [serving, on_b, on_c] = p.members;
@@ -5365,7 +5365,7 @@ spec:
     /// differs from the active one, under the update tool's validation.
     #[tokio::test]
     async fn a_file_is_registered_by_content_and_validated_as_an_update() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let World { service, .. } = world();
         let first = manifest("All");
         let refused = service
@@ -5401,7 +5401,7 @@ spec:
     /// moved before the apply is refused and nothing reaches a host.
     #[tokio::test]
     async fn a_pinned_apply_runs_its_version_and_refuses_one_that_moved() {
-        let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
         let World {
             service,
             registry,

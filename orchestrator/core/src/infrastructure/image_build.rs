@@ -1992,7 +1992,7 @@ spec:
         }
 
         async fn harness(password: Option<&str>) -> Harness {
-            let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+            let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
             let bindings = Arc::new(InMemoryPublishBindingRepository::new());
             let spec: PublishBindingSpec = serde_json::from_value(json!({
                 "name": "nuclear-notes",

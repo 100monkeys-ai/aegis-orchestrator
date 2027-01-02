@@ -111,7 +111,7 @@ mod tests {
         let personal = EdgeApiClient::new(api().with_tenant(None));
         let _: serde_json::Value = personal.get("/v1/edge/fleet/runs").await.expect("served");
         let team = EdgeApiClient::new(
-            api().with_tenant(Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string())),
+            api().with_tenant(Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_string())),
         );
         let _: serde_json::Value = team.get("/v1/edge/fleet/runs").await.expect("served");
 
@@ -121,7 +121,7 @@ mod tests {
             vec![
                 (None, bearer.clone()),
                 (
-                    Some("t-465fa94f-36a6-464b-b82d-88f2bc07b03e".to_string()),
+                    Some("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_string()),
                     bearer
                 ),
             ]

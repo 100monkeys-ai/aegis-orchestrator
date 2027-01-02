@@ -58,7 +58,7 @@ kind: ProviderState
 metadata: { name: platform-web }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: ask, kind: worker_route, zone: myzaru.com, pattern: "ask.myzaru.com/*", script: zaru-web-production }
     - { id: ask-domain, kind: worker_domain, zone: myzaru.com, hostname: ask2.myzaru.com, service: zaru-web-production }
@@ -109,7 +109,7 @@ fn a_worker_domain_is_attached_to_its_service_in_the_account() {
     let m = parse(WORKERS_AND_PAGES).expect("valid");
     let w = &wants(&m, false)[1].1;
     assert_eq!(w["scope"], "account");
-    assert_eq!(w["account"], "7f696bea9939feff1d6d2d902be9bc3c");
+    assert_eq!(w["account"], "7a1b2c3d4e5f60718293a4b5c6d7e8f9");
     assert_eq!(w["list"], "workers/domains");
     assert_eq!(w["key"], json!({ "hostname": "ask2.myzaru.com" }));
     assert_eq!(
@@ -173,7 +173,7 @@ kind: ProviderState
 metadata: { name: platform-spectrum }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: ssh, kind: spectrum_application, zone: carbonforge.dev, name: ssh.carbonforge.dev, protocol: tcp/22, script: nuclear-notes-production }
 "#;
@@ -185,7 +185,7 @@ fn a_spectrum_application_sends_its_port_to_a_worker_named_by_its_script() {
     let w = &wants(&m, true)[0].1;
     assert_eq!(w["scope"], "zone");
     assert_eq!(w["zone"], "carbonforge.dev");
-    assert_eq!(w["account"], "7f696bea9939feff1d6d2d902be9bc3c");
+    assert_eq!(w["account"], "7a1b2c3d4e5f60718293a4b5c6d7e8f9");
     assert_eq!(w["list"], "spectrum/apps");
     let dns = json!({ "type": "CNAME", "name": "ssh.carbonforge.dev" });
     assert_eq!(w["key"], json!({ "dns": dns, "protocol": "tcp/22" }));
@@ -213,7 +213,7 @@ fn a_bad_spectrum_application_is_refused() {
     );
     refused(", script: nuclear-notes-production", "", "needs script");
     refused(
-        "account_id: 7f696bea9939feff1d6d2d902be9bc3c",
+        "account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9",
         "",
         "account_id",
     );
@@ -233,7 +233,7 @@ fn the_generated_code_reads_every_page_and_writes_only_when_applying() {
         assert!(code.starts_with("async () => {"), "{code}");
         assert!(code.contains("total_pages"), "{code}");
         assert!(code.contains("if (want.check)"), "{code}");
-        assert_eq!(args["account_id"], "7f696bea9939feff1d6d2d902be9bc3c");
+        assert_eq!(args["account_id"], "7a1b2c3d4e5f60718293a4b5c6d7e8f9");
     }
 }
 
@@ -257,7 +257,7 @@ kind: ProviderState
 metadata: { name: pool-health }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: vm, kind: lb_pool, name: pool-a, origins: [ { name: a, address: 192.0.2.1, enabled: true } ] }
     - id: mail
@@ -417,7 +417,7 @@ kind: ProviderState
 metadata: { name: game-dev }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: db, kind: d1_database, name: game-dev, primary_location_hint: enam }
     - { id: bundles, kind: r2_bucket, name: game-bundles-dev, locationHint: enam }
@@ -440,7 +440,7 @@ fn a_database_and_a_bucket_are_created_by_name_and_never_deleted() {
     ] {
         let w = &all[i].1;
         assert_eq!(w["scope"], "account");
-        assert_eq!(w["account"], "7f696bea9939feff1d6d2d902be9bc3c");
+        assert_eq!(w["account"], "7a1b2c3d4e5f60718293a4b5c6d7e8f9");
         assert_eq!(w["list"], list);
         assert_eq!(w["key"], json!({ "name": name }));
         assert_eq!(w["body"], json!({ "name": name }));
@@ -461,7 +461,7 @@ kind: ProviderState
 metadata: { name: bad-data }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: a, kind: d1_database }
     - { id: b, kind: d1_database, name: "../workers" }
@@ -489,7 +489,7 @@ spec:
     ] {
         assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
     }
-    let no_account = DATA_STATE.replace("  account_id: 7f696bea9939feff1d6d2d902be9bc3c\n", "");
+    let no_account = DATA_STATE.replace("  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9\n", "");
     let p = parse(&no_account).unwrap_err();
     for at in ["[0] (d1_database)", "[1] (r2_bucket)"] {
         assert!(
@@ -509,7 +509,7 @@ kind: ProviderState
 metadata: { name: bad-lifecycle }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: a, kind: r2_bucket_lifecycle, delete_after_days: { gone/: 30 } }
     - { id: b, kind: r2_bucket_lifecycle, bucket: "../copies", delete_after_days: { gone/: 30 } }
@@ -547,7 +547,7 @@ kind: ProviderState
 metadata: { name: bad-lock }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: a, kind: r2_bucket_lock, keep_days: 365 }
     - { id: b, kind: r2_bucket_lock, bucket: "../copies", keep_days: 365 }
@@ -581,7 +581,7 @@ kind: ProviderState
 metadata: { name: bad-web }
 spec:
   provider: cloudflare
-  account_id: 7f696bea9939feff1d6d2d902be9bc3c
+  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9
   resources:
     - { id: a, kind: worker_route, zone: myzaru.com, pattern: "ask.other.com/*", script: zaru-web }
     - { id: b, kind: worker_route, zone: myzaru.com, pattern: "b.myzaru.com/*" }
@@ -607,7 +607,7 @@ spec:
     }
 
     let no_account =
-        WORKERS_AND_PAGES.replace("  account_id: 7f696bea9939feff1d6d2d902be9bc3c\n", "");
+        WORKERS_AND_PAGES.replace("  account_id: 7a1b2c3d4e5f60718293a4b5c6d7e8f9\n", "");
     let p = parse(&no_account).unwrap_err();
     for at in [
         "[1] (worker_domain)",

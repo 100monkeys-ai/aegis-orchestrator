@@ -14,7 +14,7 @@ use crate::domain::shared_kernel::{NodeId, TenantId};
 
 #[test]
 fn a_member_counts_as_away_once_the_grace_has_passed_and_until_it_is_back() {
-    let tenant = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let tenant = TenantId::new("t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d").unwrap();
     let members: Vec<NodeId> = (0..4).map(|_| NodeId::new()).collect();
     let ring = HubRingDeclaration {
         name: "platform".into(),
@@ -43,7 +43,7 @@ fn a_member_counts_as_away_once_the_grace_has_passed_and_until_it_is_back() {
             .to_string();
         assert!(line.contains("ring=\"platform\""), "{line}");
         assert!(
-            line.contains("tenant=\"t-465fa94f-36a6-464b-b82d-88f2bc07b03e\""),
+            line.contains("tenant=\"t-4a5b6c7d-1e2f-4a3b-8c4d-5e6f7a8b9c0d\""),
             "{line}"
         );
         line.rsplit(' ').next().unwrap_or_default().to_string()
