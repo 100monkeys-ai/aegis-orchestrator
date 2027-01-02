@@ -47,7 +47,7 @@ const NOT_YET: &[(&str, &str, &str)] = &[
         "deploy",
         "becomes a Subworkflow of the registered aegis-deploy workflow at the cutover",
     ),
-    ("security.yml", "codeql", CODEQL),
+    ("codeql.yml", "codeql", CODEQL),
     ("crates-publish.yml", "verify", ON_A_TAG),
     ("crates-publish.yml", "package-core", ON_A_TAG),
     ("crates-publish.yml", "publish-core", ON_A_TAG),
