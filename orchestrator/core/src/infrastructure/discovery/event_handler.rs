@@ -1462,6 +1462,33 @@ mod tests {
     /// Drive the handler with `AgentRemoved` for an explicit tenant and
     /// assert the `RemoveDiscoveryAgentRequest` is tenant-scoped — not
     /// hardcoded to consumer.
+    /// An update indexes the agent as it is stored, under the event's tenant.
+    #[tokio::test]
+    async fn handle_event_indexes_an_updated_agent_as_it_is_stored() {
+        let cortex = Arc::new(FakeCortexClient::default());
+        let agent_repo = Arc::new(InMemoryAgentRepository::new());
+        let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
+        let dave = TenantId::for_consumer_user("dave").expect("valid per-user tenant id for dave");
+        let agent = make_agent("beta");
+        agent_repo.save_for_tenant(&dave, &agent).await.unwrap();
+        let handler = make_handler(cortex.clone(), agent_repo, workflow_repo);
+
+        let event = DomainEvent::AgentLifecycle(AgentLifecycleEvent::AgentUpdated {
+            agent_id: agent.id,
+            tenant_id: dave.clone(),
+            old_version: "1.0.0".to_string(),
+            new_version: "1.0.1".to_string(),
+            updated_at: Utc::now(),
+        });
+        handler.handle_event(event).await;
+
+        let calls = cortex.index_agent_requests.lock().await;
+        assert_eq!(calls.len(), 1, "exactly one IndexAgent call expected");
+        assert_eq!(calls[0].agent_id, agent.id.to_string());
+        assert_eq!(calls[0].tenant_id, dave.to_string());
+        assert_eq!(calls[0].name, "beta");
+    }
+
     #[tokio::test]
     async fn handle_event_removes_agent_under_event_tenant_id() {
         let cortex = Arc::new(FakeCortexClient::default());

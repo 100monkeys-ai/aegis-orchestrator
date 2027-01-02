@@ -18,9 +18,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aegis_orchestrator_core::domain::events::RateLimitEvent;
+use aegis_orchestrator_core::domain::iam::ZaruTier;
 use aegis_orchestrator_core::domain::rate_limit::{
-    RateLimitBucket, RateLimitEnforcer, RateLimitPolicy, RateLimitResourceType, RateLimitScope,
-    RateLimitWindow,
+    tier_defaults, RateLimitBucket, RateLimitEnforcer, RateLimitPolicy, RateLimitResourceType,
+    RateLimitScope, RateLimitWindow,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::event_bus::{DomainEvent, EventBus, EventReceiver};
@@ -305,6 +306,40 @@ async fn the_fourth_charge_in_an_hour_of_three_is_refused() {
         fourth,
         Err((RateLimitBucket::Hourly, 0)),
         "the fourth charge in an hour whose limit is 3 must be refused"
+    );
+
+    db.remove().await;
+}
+
+/// ADR-075 §9: a Free person's searches of agents are 30 an hour.
+#[tokio::test]
+async fn the_31st_agent_search_in_an_hour_of_a_free_person_is_refused() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let enforcer = PostgresWindowEnforcer::new(db.pool.clone());
+    let policy = tier_defaults(&ZaruTier::Free)
+        .into_iter()
+        .find(|policy| {
+            policy.resource_type
+                == RateLimitResourceType::SealToolCall {
+                    tool_pattern: "aegis.agent.search".into(),
+                }
+        })
+        .expect("a Free limit on aegis.agent.search");
+
+    for n in 1..=30 {
+        enforcer
+            .check_and_increment(&scope(), &policy, 1)
+            .await
+            .unwrap_or_else(|e| panic!("search {n} of 30 was refused: {e:?}"));
+    }
+    assert_eq!(
+        enforcer
+            .check_and_increment(&scope(), &policy, 1)
+            .await
+            .map_err(|refusal| (refusal.bucket, refusal.remaining)),
+        Err((RateLimitBucket::Hourly, 0))
     );
 
     db.remove().await;
