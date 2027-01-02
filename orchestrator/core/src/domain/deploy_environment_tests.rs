@@ -122,6 +122,27 @@ fn an_environment_is_deployed_to_only_from_what_it_names() {
     assert!(!staging.admits(&RunOrigin::Lane("trunk".into())));
 }
 
+/// A release can hold fixes that are not on the trunk, so a run on one is
+/// told as the release's, and no word for the trunk, a cut or a lane admits
+/// it.
+#[test]
+fn a_run_on_a_release_is_not_the_trunks_a_cuts_or_a_lanes() {
+    let mut open = spec();
+    open.deploys_from = vec!["trunk".into(), "cut:*".into(), "lane:*".into()];
+    for event in ["release.made", "manual"] {
+        let origin = RunOrigin::of_input(&json!({ "carbon_pipeline": {
+            "tree": "repos/app", "event": event, "lane": null, "revision_id": null, "release": 3
+        } }));
+        assert_eq!(origin.to_string(), "the release 3", "{event}");
+        assert!(!open.admits(&origin), "{event}");
+    }
+    // A run that names no release is what it was.
+    let trunk = RunOrigin::of_input(&json!({ "carbon_pipeline": {
+        "tree": "repos/app", "event": "lane.landed", "release": null
+    } }));
+    assert_eq!(trunk, RunOrigin::Trunk);
+}
+
 #[test]
 fn a_glob_matches_whole_names() {
     for (glob, text, matches) in [

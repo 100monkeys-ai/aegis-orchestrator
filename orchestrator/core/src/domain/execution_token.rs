@@ -132,7 +132,8 @@ pub fn issuer_grant_scope(
 /// The Carbon pipeline run a run a workload started was dispatched as, read
 /// from its input's `carbon_pipeline` (Carbon Forge ADR-0217 D2.5): Carbon
 /// Forge's run id, the lane and composition it dispatched the run on, and
-/// what it recorded of that lane (Carbon SCM ADR-0044 D2).
+/// what it recorded of that lane (Carbon SCM ADR-0044 D2), or the release it
+/// dispatched the run on and the manifest that was sealed with (R12.11a).
 /// The run's grant names the run id, and Carbon Forge checks every other
 /// claim against its own record of that run (AEGIS ADR-147 Update
 /// `issuer-mint-2026-12-22`).
@@ -142,6 +143,8 @@ pub struct PipelineDispatch {
     pub lane: Option<String>,
     pub composition_hash: Option<String>,
     pub recorded: Option<RecordedLane>,
+    pub release: Option<i64>,
+    pub manifest_sha256: Option<String>,
 }
 
 /// What `pipeline` names of its run's lane as recorded: nothing when it
@@ -183,15 +186,39 @@ impl PipelineDispatch {
             lane: text("lane"),
             composition_hash: text("composition_hash"),
             recorded: pipeline.map(recorded_lane).transpose()?.flatten(),
+            release: pipeline
+                .and_then(|pipeline| pipeline.get("release"))
+                .and_then(serde_json::Value::as_i64),
+            manifest_sha256: text("manifest_sha256"),
         })
     }
 
     /// `tree` as its start pins it: on a lane, at the composition Carbon
     /// Forge dispatched the run at and with what it recorded of the lane,
     /// since no binding reads the lane before the run's token exists. The granted token reads it again before the
-    /// tree (ADR-149 C2). A tree on a lane Carbon Forge did not dispatch the
-    /// run on is refused with the sentence returned.
+    /// tree (ADR-149 C2). A tree at a release is held to the manifest the
+    /// release was sealed with. A tree on a lane or at a release Carbon Forge
+    /// did not dispatch the run on is refused with the sentence returned.
     pub fn pin(&self, tree: RunTree) -> Result<RunTree, String> {
+        if let Some(release) = tree.release {
+            if self.release != Some(release) {
+                return Err(format!(
+                    "This run's tree is release {release} of {}, and Carbon Forge did not dispatch the run on it.",
+                    tree.path
+                ));
+            }
+            let Some(manifest_sha256) = self.manifest_sha256.clone() else {
+                return Err(format!(
+                    "Carbon Forge dispatched this run on release {release} of {} at no manifest_sha256, so the run could not tell whether it reads what was released.",
+                    tree.path
+                ));
+            };
+            return Ok(RunTree {
+                manifest_sha256: Some(manifest_sha256),
+                composition_hash: self.composition_hash.clone(),
+                ..tree
+            });
+        }
         let Some(lane) = &tree.lane else {
             return Ok(tree);
         };
@@ -220,7 +247,7 @@ pub const EXECUTION_TOKEN_LIFETIME_SECONDS: u64 = 86_400;
 /// token (X3): the binding is never its fallback. It says what gives a run
 /// one: a code tree, or the workspace of a run that works on none (Update
 /// `run-without-a-tree-2026-12-31`, W8).
-pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call. A run is given one when it starts: for the code tree its start names with `trees`, [{workspace, path, revision | lane}], or for the Carbon Forge workspace its start names with `carbon_forge`, {workspace}, or its manifest with `spec.carbon_forge.workspace`.";
+pub const RUN_HOLDS_NO_EXECUTION_TOKEN: &str = "This run holds no execution token for Carbon Forge, so it makes no Carbon Forge call. A run is given one when it starts: for the code tree its start names with `trees`, [{workspace, path, revision | lane | release}], or for the Carbon Forge workspace its start names with `carbon_forge`, {workspace}, or its manifest with `spec.carbon_forge.workspace`.";
 
 /// A run's execution token as the secret store keeps it: its id in Carbon
 /// Forge, its secret, and the Carbon Forge user it acts as (its person,
@@ -614,6 +641,8 @@ mod tests {
             workspace: "w".to_string(),
             path: "repos/x".to_string(),
             revision: None,
+            release: None,
+            manifest_sha256: None,
             lane: lane.map(str::to_string),
             composition_hash: None,
             recorded: None,
@@ -678,6 +707,39 @@ mod tests {
             let refusal = PipelineDispatch::of_input(&input(refused.clone())).unwrap_err();
             assert!(refusal.contains("lane_mark"), "{refused}: {refusal}");
         }
+    }
+
+    /// Carbon SCM R12.11a: a dispatched release is the tree's, with the
+    /// manifest and the content hash it was sealed with. A tree at another
+    /// release, and a dispatch that names no manifest, are refused.
+    #[test]
+    fn a_dispatch_gives_its_release_the_manifest_it_was_sealed_with() {
+        let tree = |release: i64| {
+            crate::domain::run_tree::parse_requested_trees(
+                &json!([{ "workspace": "w", "path": "repos/x", "release": release }]),
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let mut input = json!({ "carbon_pipeline": {
+            "run_id": "r", "event": "release.made", "lane": null, "revision_id": null,
+            "release": 3, "composition_hash": "c", "manifest_sha256": "m"
+        } });
+        let dispatch = PipelineDispatch::of_input(&input).unwrap();
+        let pinned = serde_json::to_value(dispatch.pin(tree(3)).unwrap()).unwrap();
+        assert_eq!(pinned["release"], json!(3));
+        assert_eq!(pinned["manifest_sha256"], json!("m"));
+        assert_eq!(pinned["composition_hash"], json!("c"));
+        let other = dispatch.pin(tree(4)).unwrap_err();
+        assert!(other.contains("release 4"), "{other}");
+
+        input["carbon_pipeline"]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_sha256");
+        let bare = PipelineDispatch::of_input(&input).unwrap();
+        let refused = bare.pin(tree(3)).unwrap_err();
+        assert!(refused.contains("manifest_sha256"), "{refused}");
     }
 
     /// The grant asks for the run's reach and what its start reads with the

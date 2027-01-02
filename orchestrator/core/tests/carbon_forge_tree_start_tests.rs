@@ -3,7 +3,7 @@
 //! # A carbon-forge run names its tree (AEGIS ADR-147 C2, C4)
 //!
 //! AEGIS ADR-147 (Proposed, page revision 55541) C2: a run names one tree
-//! by the dispatch key `trees`, `[{workspace, path, revision | lane}]`, and its
+//! by the dispatch key `trees`, `[{workspace, path, revision | lane | release}]`, and its
 //! Carbon Forge binding by `contexts`. Like `repositories` and `contexts`,
 //! `trees` is the platform's: a start checks its shape before anything is
 //! held, and the tree is materialized into the run's volume before its
@@ -152,8 +152,8 @@ async fn a_trees_entry_naming_neither_a_revision_nor_a_lane_is_refused_by_the_sh
     assert!(
         refusal
             .to_string()
-            .contains("[{workspace, path, revision | lane}]"),
-        "AEGIS ADR-149 C2: the refusal does not give the shape [{{workspace, path, revision | lane}}]: {refusal:#}"
+            .contains("[{workspace, path, revision | lane | release}]"),
+        "AEGIS ADR-149 C2: the refusal does not give the shape [{{workspace, path, revision | lane | release}}]: {refusal:#}"
     );
     assert!(temporal.is_empty(), "a refused start reached Temporal");
 }

@@ -861,7 +861,9 @@ impl StandardStartWorkflowExecutionUseCase {
     /// AEGIS ADR-147 C2, ADR-149 C2: the trees a start names, parsed once,
     /// each named on a lane pinned to that lane's composition before the
     /// run's token is minted, so the mint, the tree and the run's record
-    /// all hold the composition the start read.
+    /// all hold the composition the start read. A release that Carbon Forge
+    /// dispatched is pinned to the manifest it was sealed with (Carbon SCM
+    /// R12.11a).
     async fn requested_trees(
         &self,
         tenant_id: &TenantId,
@@ -876,7 +878,10 @@ impl StandardStartWorkflowExecutionUseCase {
             None => return Ok(Vec::new()),
             Some(value) => parse_requested_trees(value).map_err(refused)?,
         };
-        if requested.iter().all(|tree| tree.lane.is_none()) {
+        if requested
+            .iter()
+            .all(|tree| tree.lane.is_none() && tree.release.is_none())
+        {
             return Ok(requested);
         }
         // AEGIS ADR-147 Update `issuer-mint-2026-12-22`: a run a workload
@@ -1072,7 +1077,7 @@ impl StandardStartWorkflowExecutionUseCase {
     }
 
     /// AEGIS ADR-147 C2, C4: the trees a start names, by
-    /// `[{workspace, path, revision | lane}]`, each materialized into the run's
+    /// `[{workspace, path, revision | lane | release}]`, each materialized into the run's
     /// volume `tree` before its first agent, as the run's person, through
     /// the binding the run's `contexts` chose for Carbon Forge. The
     /// persisted input keeps each tree with its volume and the blob refs

@@ -150,6 +150,10 @@ pub enum RunOrigin {
     Trunk,
     Cut(String),
     Lane(String),
+    /// A release of a tree, by its number. It can hold fixes that are not on
+    /// the trunk, so it is never taken for the trunk's, and no word of
+    /// `deploys_from` names one.
+    Release(String),
     /// A cut that is prepared and not taken.
     Candidate,
     /// A run of no Carbon tree.
@@ -175,6 +179,9 @@ impl RunOrigin {
         if text("event") == Some(CUT_PREPARED_EVENT) {
             return Self::Candidate;
         }
+        if let Some(release) = pipeline.get("release").filter(|release| !release.is_null()) {
+            return Self::Release(release.to_string());
+        }
         if let Some(cut) = text("cut") {
             return Self::Cut(cut.to_string());
         }
@@ -191,6 +198,7 @@ impl std::fmt::Display for RunOrigin {
             Self::Trunk => write!(f, "the trunk"),
             Self::Cut(cut) => write!(f, "the cut {cut:?}"),
             Self::Lane(lane) => write!(f, "the lane {lane:?}"),
+            Self::Release(release) => write!(f, "the release {release}"),
             Self::Candidate => write!(f, "a cut that is not taken"),
             Self::NoTree => write!(f, "no Carbon tree"),
         }
@@ -208,7 +216,7 @@ impl EnvironmentSpec {
             RunOrigin::Lane(lane) => from
                 .strip_prefix(FROM_LANE)
                 .is_some_and(|glob| glob_matches(glob, lane)),
-            RunOrigin::Candidate | RunOrigin::NoTree => false,
+            RunOrigin::Release(_) | RunOrigin::Candidate | RunOrigin::NoTree => false,
         })
     }
 

@@ -63,6 +63,7 @@ impl CachePool {
             RunOrigin::Lane(lane) => format!("lane:{lane}"),
             _ if unlanded => format!("unlanded:{}", other_lanes(input)),
             RunOrigin::Trunk | RunOrigin::Cut(_) => "trunk".to_string(),
+            RunOrigin::Release(release) => format!("release:{release}"),
             RunOrigin::Candidate => "candidate".to_string(),
             RunOrigin::NoTree => "none".to_string(),
         };
@@ -295,6 +296,21 @@ mod tests {
         let mut other = own.clone();
         other.src["iss"] = json!("https://ci.example.com");
         assert_ne!(pool(lane.clone(), Some(&own)), pool(lane, Some(&other)));
+    }
+
+    /// A release can hold fixes that are not on the trunk, so a run on one
+    /// writes a pool of its own, whatever started it.
+    #[test]
+    fn a_run_on_a_release_does_not_write_the_trusted_pool() {
+        let on = |event: &str, release: i64| {
+            let workload = signed(json!({ "run_event": event }));
+            let pipeline = json!({ "tree": "repos/app", "event": event, "release": release });
+            pool(pipeline, Some(&workload))
+        };
+        for event in ["release.made", "manual"] {
+            assert!(!on(event, 3).is_trusted(), "{event}");
+            assert_ne!(on(event, 3), on(event, 4), "{event}");
+        }
     }
 
     #[test]

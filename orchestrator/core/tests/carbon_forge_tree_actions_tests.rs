@@ -1920,6 +1920,35 @@ async fn without_a_tree(fx: &Fixture, workspace: Option<&str>) {
         .unwrap();
 }
 
+/// A release stands beside the trunk, so the files of a run on one are not
+/// written over it: nothing is stored and no lane is made.
+#[tokio::test]
+async fn tree_write_of_a_run_on_a_release_writes_nothing() {
+    let fx = fixture().await;
+    let mut execution = fx
+        .executions
+        .find_by_id_for_tenant(&fx.tenant, ExecutionId(fx.run))
+        .await
+        .unwrap()
+        .expect("the run is recorded");
+    let tree = execution.input["trees"][0].as_object_mut().unwrap();
+    tree.remove("revision");
+    tree.insert("release".to_string(), json!(3));
+    fx.executions
+        .save_for_tenant(&fx.tenant, &execution)
+        .await
+        .unwrap();
+    let answer = answered(run_action(
+        &fx,
+        "tree_write",
+        Some("carbon-forge: the task"),
+    ))
+    .await;
+    let sentence = answer.sentence.unwrap_or_default();
+    assert!(sentence.contains("release 3"), "{sentence}");
+    assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+}
+
 /// zaru ITEM-2566: a step on a tree in a run whose start named none is told
 /// what the start names, and an alert step that a workspace is enough.
 #[tokio::test]

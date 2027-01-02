@@ -4,7 +4,8 @@
 //!
 //! `carbon-forge` works on a Carbon Forge code tree instead of a git
 //! repository. A start names it by the dispatch key `trees` (C2): one entry
-//! naming its workspace, its path and the revision the run starts from. The
+//! naming its workspace, its path and the revision the run starts from, or
+//! the lane or the release it is on. The
 //! start materializes that revision into a volume of the run's own, named
 //! `tree` and mounted at `/workspace` (C4), and records on the entry the
 //! volume and the blob each file was verified against. The run's DIFF,
@@ -26,7 +27,7 @@ use crate::domain::workflow::ActionName;
 pub const TREES_INPUT_KEY: &str = "trees";
 
 /// The shape a start's `trees` takes (C2).
-pub const TREES_SHAPE: &str = "[{workspace, path, revision | lane}]";
+pub const TREES_SHAPE: &str = "[{workspace, path, revision | lane | release}]";
 
 /// The volume name by which a ContainerRun step mounts its run's tree (C4):
 /// the run's, never a declared volume.
@@ -193,7 +194,7 @@ pub const RUN_HOLDS_NO_TREE: &str = "this run holds no tree";
 
 /// The refusal of a tree step in a run whose start named no tree. It says
 /// what a start names.
-pub const RUN_NAMES_NO_TREE: &str = "This run holds no tree: a run works on a code tree only when its start names it in `trees`, [{workspace, path, revision | lane}].";
+pub const RUN_NAMES_NO_TREE: &str = "This run holds no tree: a run works on a code tree only when its start names it in `trees`, [{workspace, path, revision | lane | release}].";
 
 /// The reserved input key by which a start names the Carbon Forge workspace
 /// of a run that names no tree (AEGIS ADR-147 Update
@@ -312,12 +313,13 @@ pub const TREES_ARE_A_WORKFLOWS: &str =
 /// The sentence refusing a `trees` of any other shape (C2).
 pub fn trees_refusal() -> String {
     format!(
-        "trees must be {TREES_SHAPE}: one tree, naming its Carbon Forge workspace, its path, and either the trunk revision the run starts from or the open lane it starts on, never both"
+        "trees must be {TREES_SHAPE}: one tree, naming its Carbon Forge workspace, its path, and exactly one of the trunk revision the run starts from, the open lane it starts on and the number of the release it reads"
     )
 }
 
-/// A tree as a start names it: its workspace and path, and either a trunk
-/// revision or a lane of the person's own (AEGIS ADR-149 C2).
+/// A tree as a start names it: its workspace and path, and one of a trunk
+/// revision, a lane of the person's own (AEGIS ADR-149 C2) and a release
+/// (Carbon SCM R12.11a).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestedTree {
@@ -327,6 +329,8 @@ struct RequestedTree {
     revision: Option<i64>,
     #[serde(default)]
     lane: Option<String>,
+    #[serde(default)]
+    release: Option<i64>,
 }
 
 /// A run's tree as its record carries it: as named, and once materialized
@@ -337,16 +341,27 @@ pub struct RunTree {
     pub workspace: String,
     pub path: String,
     /// The trunk revision the run starts from; `None` for a run started on
-    /// a lane.
+    /// a lane or on a release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
     /// The lane of the person's own the run started on (AEGIS ADR-149 C2);
     /// `None`: the run writes to its own lane, [`tree_lane`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
+    /// The release the run is on, by its number (Carbon SCM R12.11a). A
+    /// release never changes, and it can hold fixes that are not on the
+    /// trunk, so it is read as itself and never as its base revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<i64>,
+    /// The digest of the files the run's release was sealed with, as Carbon
+    /// Forge dispatched the run: every page of the tree is held to it. `None`
+    /// for a run that is on no release, or that no pipeline dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     /// The lane's composition hash as its start read it from `lanes.get`,
     /// before the mint and again after the tree: what the run's tree is, and
-    /// what Carbon Forge's attested gates compare.
+    /// what Carbon Forge's attested gates compare. For a run dispatched on a
+    /// release, the release's content hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition_hash: Option<String>,
     /// What Carbon Forge recorded of the lane with the pipeline run it
@@ -435,7 +450,8 @@ pub struct VerifiedFile {
 }
 
 /// The trees a start names (C2): none, or exactly one entry of
-/// `{workspace, path, revision}` or `{workspace, path, lane}`; any other shape is refused by
+/// `{workspace, path, revision}`, `{workspace, path, lane}` or
+/// `{workspace, path, release}`; any other shape is refused by
 /// [`trees_refusal`]. A materialized entry (one carrying a volume) is the
 /// platform's and is never taken from a caller.
 pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
@@ -453,9 +469,10 @@ pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
             if tree.workspace.trim().is_empty() || tree.path.trim().is_empty() {
                 return Err(trees_refusal());
             }
-            match (&tree.revision, &tree.lane) {
-                (Some(_), None) => {}
-                (None, Some(lane)) if !lane.trim().is_empty() => {}
+            match (&tree.revision, &tree.lane, tree.release) {
+                (Some(_), None, None) => {}
+                (None, Some(lane), None) if !lane.trim().is_empty() => {}
+                (None, None, Some(release)) if release > 0 => {}
                 _ => return Err(trees_refusal()),
             }
             Ok(RunTree {
@@ -463,6 +480,8 @@ pub fn parse_requested_trees(value: &Value) -> Result<Vec<RunTree>, String> {
                 path: tree.path,
                 revision: tree.revision,
                 lane: tree.lane,
+                release: tree.release,
+                manifest_sha256: None,
                 composition_hash: None,
                 recorded: None,
                 volume_id: None,
@@ -491,7 +510,8 @@ impl RunTree {
 
     /// The run's tree as its workflow's templates read it, under
     /// [`TREE_BLACKBOARD_KEY`]: its workspace, path, the lane the run acts
-    /// on, and the composition its start pinned when it started on a lane.
+    /// on, the revision or the release it is on, and the composition its
+    /// start pinned.
     /// What a `tool_call` on the tree server names its lane by (ADR-167
     /// D12.2: carbon-tree-check approves the lane it checked, at the
     /// composition read before materialisation). Never its volume or blobs.
@@ -503,6 +523,9 @@ impl RunTree {
         });
         if let Some(revision) = self.revision {
             tree["revision"] = revision.into();
+        }
+        if let Some(release) = self.release {
+            tree["release"] = release.into();
         }
         if let Some(composition_hash) = &self.composition_hash {
             tree["composition_hash"] = composition_hash.clone().into();
@@ -546,6 +569,48 @@ pub fn recorded_lane_changed(lane: &str, held: &LaneMark, holds: &LaneMark) -> S
     )
 }
 
+/// Why `page`, an answer of `trees.materialize` about `tree`, is not the
+/// release the run is on (Carbon SCM R12.11a): `None` when it is, and for a
+/// run on no release. A candidate is read by its number too, and it still
+/// changes, so only what was released is taken. Where the run was dispatched
+/// with the release's manifest, the page names that manifest.
+pub fn release_read_refusal(tree: &RunTree, page: &Value) -> Option<String> {
+    let release = tree.release?;
+    let path = &tree.path;
+    let answered = page.get("release").unwrap_or(&Value::Null);
+    let number = answered.get("number").and_then(Value::as_i64);
+    if number != Some(release) {
+        let number = number.map_or("no release".to_string(), |number| {
+            format!("release {number}")
+        });
+        return Some(format!(
+            "This run is on release {release} of {path}, and trees.materialize answered {number}, so its tree was not read."
+        ));
+    }
+    if answered.get("status").and_then(Value::as_str) != Some("released") {
+        return Some(format!(
+            "Number {release} of {path} is not released, and a run reads a release only once it is made."
+        ));
+    }
+    let sealed = tree.manifest_sha256.as_deref()?;
+    let held = page.get("manifest_sha256").and_then(Value::as_str);
+    if held == Some(sealed) {
+        return None;
+    }
+    Some(format!(
+        "This run was dispatched on release {release} of {path} with the manifest_sha256 {sealed}, and trees.materialize answered {}, so its tree was not read.",
+        held.unwrap_or("none")
+    ))
+}
+
+/// The refusal of a write of a run on a release: its files stand beside the
+/// trunk, and written over it they would take back what landed since.
+pub fn release_not_written(release: i64) -> String {
+    format!(
+        "this run is on release {release}, which stands beside the trunk, so its files are not written to a lane; start a run on a trunk revision or on a lane to change the code"
+    )
+}
+
 /// The refusal of a start whose lane conflicts with the trunk.
 pub fn lane_in_conflict(lane: &str, conflict: &serde_json::Value) -> String {
     format!(
@@ -573,7 +638,9 @@ pub fn blob_mismatch(path: &str, expected: &str, actual: &str) -> String {
 /// builds the lane's composition its start pinned (AEGIS ADR-149 C2); the
 /// revision its source names is the trunk revision that composition was
 /// read over, so a change on the lane is built as the lane holds it, never
-/// as the trunk does.
+/// as the trunk does. A run started on a release builds that release: its
+/// source names the release's number as its revision, since a release is no
+/// revision of the trunk.
 pub fn build_source_refusal(
     tree: &RunTree,
     source: &crate::domain::workflow::ImageBuildSource,
@@ -582,6 +649,15 @@ pub fn build_source_refusal(
         return Some(format!(
             "source.tree '{}' is not this run's tree ({}): an image.build builds the tree its run was started on",
             source.tree, tree.path
+        ));
+    }
+    if let Some(release) = tree.release {
+        if source.revision.trim().parse::<i64>().ok() == Some(release) {
+            return None;
+        }
+        return Some(format!(
+            "source.revision '{}' is not the release this run is on ({release}): an image.build of a run on a release names the release's number as its revision, {{{{input.carbon_pipeline.release}}}} for a pipeline's run",
+            source.revision
         ));
     }
     // A lane run builds the lane's composition, whatever trunk revision its
@@ -1369,6 +1445,55 @@ mod tests {
         assert_eq!(trunk[0].lane_of_run(run), tree_lane(run));
     }
 
+    /// Carbon SCM R12.11a: a start may name a release in place of a revision
+    /// or a lane, by its number, and the run's record and its templates name
+    /// it.
+    #[test]
+    fn a_start_names_one_tree_by_workspace_path_and_release() {
+        let trees =
+            parse_requested_trees(&json!([{ "workspace": "w", "path": "code/x", "release": 3 }]))
+                .unwrap();
+        let recorded = serde_json::to_value(&trees[0]).unwrap();
+        assert_eq!(recorded["release"], json!(3));
+        assert_eq!(recorded.get("revision"), None);
+        assert_eq!(recorded.get("lane"), None);
+        let run = uuid::Uuid::new_v4();
+        let read = trees[0].on_blackboard(run);
+        assert_eq!(read["release"], json!(3));
+        assert_eq!(read["lane"], json!(tree_lane(run)));
+        for refused in [
+            json!([{ "workspace": "w", "path": "p", "release": 3, "revision": 1 }]),
+            json!([{ "workspace": "w", "path": "p", "release": 3, "lane": "feature/x" }]),
+            json!([{ "workspace": "w", "path": "p", "release": 0 }]),
+            json!([{ "workspace": "w", "path": "p", "release": "3" }]),
+            json!([{ "workspace": "w", "path": "p", "release": 3, "manifest_sha256": "m" }]),
+        ] {
+            let refusal = parse_requested_trees(&refused).unwrap_err();
+            assert!(refusal.contains(TREES_SHAPE), "{refused}: {refusal}");
+            assert!(refusal.contains("release"), "{refused}: {refusal}");
+        }
+    }
+
+    /// An image.build of a run on a release names that release, and no
+    /// revision passes for it.
+    #[test]
+    fn a_release_runs_build_names_its_release() {
+        let tree = parse_requested_trees(
+            &json!([{ "workspace": "w", "path": "repos/app", "release": 3 }]),
+        )
+        .unwrap()
+        .remove(0);
+        let source = |revision: &str| crate::domain::workflow::ImageBuildSource {
+            tree: "repos/app".to_string(),
+            revision: revision.to_string(),
+        };
+        assert_eq!(build_source_refusal(&tree, &source("3")), None);
+        for other in ["4", "8390", ""] {
+            let refused = build_source_refusal(&tree, &source(other)).expect(other);
+            assert!(refused.contains("release"), "{refused}");
+        }
+    }
+
     /// AEGIS ADR-147 Update `execution-token-2026-10-17` X1: the run's
     /// Carbon Forge reach is the constant table's union over the Action
     /// states its workflow names, and nothing else.
@@ -1566,6 +1691,8 @@ spec:
                 path: "repos/app".to_string(),
                 revision,
                 lane: lane.map(str::to_string),
+                release: None,
+                manifest_sha256: None,
                 composition_hash: lane.map(|_| "c".repeat(64)),
                 recorded: None,
                 volume_id: Some(uuid::Uuid::nil().to_string()),
@@ -1672,6 +1799,8 @@ spec:
             composition_hash: None,
             volume_id: Some("v".to_string()),
             recorded: None,
+            release: None,
+            manifest_sha256: None,
             blobs: vec![TreeBlob {
                 path: "host-states/web-pod.yaml".to_string(),
                 sha256: sha256_hex(yaml),
@@ -1726,6 +1855,8 @@ spec:
             composition_hash: None,
             volume_id: Some("v".to_string()),
             recorded: None,
+            release: None,
+            manifest_sha256: None,
             blobs: vec![
                 blob("Makefile", b"all:\n"),
                 blob("scripts/a.sh", b"a\n"),

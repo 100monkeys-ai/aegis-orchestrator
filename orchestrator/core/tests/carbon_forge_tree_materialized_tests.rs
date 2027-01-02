@@ -38,6 +38,8 @@
 //! | the same, X4: the granted token revokes itself at the run's end | `a_workload_started_runs_token_revokes_itself_at_the_end` |
 //! | ADR-147 Update `run-without-a-tree-2026-12-31` W2 to W4: a run naming a workspace and no tree is minted for that workspace and its manifest's tools, attested | `a_run_naming_a_workspace_and_no_tree_is_minted_for_it_and_its_manifests_tools` |
 //! | the same, W5: a revision run that alerts is attested by its tree and its own lane | `a_revision_run_that_alerts_is_attested_with_no_composition` |
+//! | Carbon SCM R12.11a: every page of a run on a release is read at that release | `a_run_on_a_release_reads_every_page_of_the_tree_at_that_release` |
+//! | the same: a page of another release, of another manifest or of a candidate refuses the run | `a_page_that_is_not_the_runs_release_refuses_it` |
 //! | ADR-167 D12, Update of 2026-12-22 (CLAUSE-1199): an attestation sent to `tokens.mint_execution` with a person's binding names no `pipeline_run` | `a_person_binding_mint_attestation_names_no_pipeline_run` |
 
 mod carbon_forge_support;
@@ -3292,6 +3294,178 @@ async fn a_workload_started_run_mints_and_materializes_its_tree() {
         tree["volume_id"].is_string(),
         "the run's tree names no volume: {tree}"
     );
+}
+
+/// The release the runs below are on.
+const RELEASE: i64 = 5;
+
+/// The digest of the files `RELEASE` was sealed with.
+fn release_manifest() -> String {
+    "d".repeat(64)
+}
+
+/// `carbon_pipeline` as Carbon Forge dispatches a `release.made` run of the
+/// pipeline `ci` on `RELEASE`: it names no lane and no revision.
+fn dispatched_release_run() -> Value {
+    json!({
+        "carbon_pipeline": {
+            "run_id": PIPELINE_RUN,
+            "pipeline": "ci",
+            "event": "release.made",
+            "tree": TREE_PATH,
+            "lane": null,
+            "revision_id": null,
+            "composition_hash": "e".repeat(64),
+            "seal_hash": "f".repeat(64),
+            "manifest_sha256": release_manifest(),
+            "release": RELEASE,
+        }
+    })
+}
+
+/// `RELEASE` listed in two pages, the fields of `second` changed on the
+/// second. A read that names no release is refused.
+fn release_in_two_pages(second: Value) -> Answer {
+    Answer::by(move |args| {
+        if args["release"].as_i64() != Some(RELEASE) {
+            return Answer::RemoteError("The read named no release.".to_string());
+        }
+        let mut page = materialized();
+        page.as_object_mut().unwrap().remove("revision_id");
+        page["base_revision_id"] = json!(REVISION);
+        page["release"] = json!({ "number": RELEASE, "status": "released" });
+        page["manifest_sha256"] = json!(release_manifest());
+        if args["offset"].as_u64().unwrap_or(0) == 0 {
+            page["next_offset"] = json!(1);
+        } else {
+            page["entries"][0]["path"] = json!("second.md");
+            for (field, value) in second.as_object().unwrap() {
+                page[field.as_str()] = value.clone();
+            }
+        }
+        Answer::Result(page)
+    })
+}
+
+/// The pipeline `ci` of `TREE_PATH` started by the workload with `input`, on
+/// `RELEASE`, its listing answered by `pages`.
+async fn start_release_run(forge: &TokenEndpoint, input: Value, pages: Answer) -> Started {
+    start_naming_as(
+        pipeline_workflow("ci", &"c".repeat(64)),
+        json!({ "workspace": WORKSPACE, "path": TREE_PATH, "release": RELEASE }),
+        input,
+        README_BEFORE,
+        |answers| {
+            answers.insert("trees.materialize".to_string(), pages);
+        },
+        Starter::Workload {
+            origin: forge.origin(),
+        },
+    )
+    .await
+}
+
+/// Carbon SCM R12.11a: a run on a release reads the tree at the release,
+/// every page of it, and its record names the release and the files it was
+/// sealed with. The grant names the run's own lane and no composition, as
+/// for any run that is on no lane.
+#[tokio::test]
+async fn a_run_on_a_release_reads_every_page_of_the_tree_at_that_release() {
+    let forge = TokenEndpoint::answering(200, granted()).await;
+    let pages = release_in_two_pages(json!({}));
+    let started = start_release_run(&forge, dispatched_release_run(), pages).await;
+    let run = run_of(&started);
+
+    let calls = calls_of(&started.calls);
+    let reads: Vec<&Value> = calls
+        .iter()
+        .filter(|(tool, _)| tool == "trees.materialize")
+        .map(|(_, arguments)| arguments)
+        .collect();
+    assert_eq!(reads.len(), 2, "the tree was not read in its two pages");
+    for read in reads {
+        assert_eq!(read["release"].as_i64(), Some(RELEASE));
+        for other in ["lane", "revision_id", "trunk_revision_id"] {
+            assert_eq!(read.get(other), None, "{other}: {read}");
+        }
+    }
+    assert!(!calls.iter().any(|(tool, _)| tool == "lanes.get"));
+
+    let forms = forge.forms();
+    assert_eq!(forms.len(), 1, "the run's token was not granted once");
+    let claims = forms[0]["assertion"].split('.').nth(1).unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&claims).unwrap();
+    assert_eq!(claims["pipeline_run"].as_str(), Some(PIPELINE_RUN));
+    assert_eq!(claims["lane"].as_str(), Some(lane_of(run).as_str()));
+    assert!(claims["composition_hash"].is_null(), "{claims}");
+
+    let persisted = started
+        .executions
+        .find_by_id_for_tenant(&started.tenant, ExecutionId(run))
+        .await
+        .unwrap()
+        .expect("the run was persisted");
+    let tree = &persisted.input["trees"][0];
+    assert_eq!(tree["release"].as_i64(), Some(RELEASE));
+    assert_eq!(tree["manifest_sha256"], json!(release_manifest()));
+    assert!(tree.get("revision").is_none() && tree.get("lane").is_none());
+    let paths: Vec<&str> = tree["blobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|blob| blob["path"].as_str())
+        .collect();
+    assert_eq!(paths, ["README.md", "second.md"]);
+}
+
+/// The same: a page that answers another release, a candidate, other files
+/// than the release was sealed with, or no release at all refuses the run
+/// before its first step.
+#[tokio::test]
+async fn a_page_that_is_not_the_runs_release_refuses_it() {
+    for (second, named) in [
+        (
+            json!({ "release": { "number": 6, "status": "released" } }),
+            "release 5",
+        ),
+        (
+            json!({ "release": { "number": RELEASE, "status": "candidate" } }),
+            "not released",
+        ),
+        (json!({ "release": null }), "release 5"),
+        (
+            json!({ "manifest_sha256": "0".repeat(64) }),
+            "manifest_sha256",
+        ),
+        (json!({ "manifest_sha256": null }), "manifest_sha256"),
+    ] {
+        let forge = TokenEndpoint::answering(200, granted()).await;
+        let pages = release_in_two_pages(second.clone());
+        let started = start_release_run(&forge, dispatched_release_run(), pages).await;
+        let text = refusal_before_any_step(&started).await;
+        assert!(text.contains(named), "{second}: {text}");
+    }
+}
+
+/// A tree at another release than Carbon Forge dispatched the run on, or a
+/// dispatch that names no manifest, is refused before any grant.
+#[tokio::test]
+async fn a_release_carbon_forge_did_not_dispatch_is_refused_before_any_grant() {
+    let mut other = dispatched_release_run();
+    other["carbon_pipeline"]["release"] = json!(6);
+    let mut bare = dispatched_release_run();
+    bare["carbon_pipeline"]["manifest_sha256"] = Value::Null;
+    for (input, named) in [(other, "release 5"), (bare, "manifest_sha256")] {
+        let forge = TokenEndpoint::answering(200, granted()).await;
+        let pages = release_in_two_pages(json!({}));
+        let started = start_release_run(&forge, input, pages).await;
+        let text = refusal_before_any_step(&started).await;
+        assert!(text.contains(named), "{text}");
+        assert!(forge.forms().is_empty(), "a refused run was granted a token");
+    }
 }
 
 /// A grant Carbon Forge refuses refuses the run at its start with Carbon

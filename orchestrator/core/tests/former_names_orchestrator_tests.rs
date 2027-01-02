@@ -467,6 +467,8 @@ async fn the_run_tree_server_is_the_entry_formerly_named_nuclear_notes() {
         path: "code/former-names".to_string(),
         revision: Some(4242),
         lane: None,
+        release: None,
+        manifest_sha256: None,
         composition_hash: None,
         recorded: None,
         volume_id: None,

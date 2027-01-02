@@ -54,10 +54,10 @@ use crate::domain::execution_token::{
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
     blob_mismatch, checkout_blobs, file_mode_of, git_mode_of, lane_in_conflict, lane_moved,
-    lane_not_open, mode_diff, parse_run_trees, recorded_lane_changed, sha256_hex, unified_diff,
-    CheckoutFile, FileChange, LaneMark, RunTree, RunTreeError, RunTreeFiles, RunTrees, TreeBlob,
-    ALERTS_NAME_A_WORKSPACE, CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE,
-    TREES_INPUT_KEY,
+    lane_not_open, mode_diff, parse_run_trees, recorded_lane_changed, release_not_written,
+    release_read_refusal, sha256_hex, unified_diff, CheckoutFile, FileChange, LaneMark, RunTree,
+    RunTreeError, RunTreeFiles, RunTrees, TreeBlob, ALERTS_NAME_A_WORKSPACE,
+    CHECKOUT_TREE_MAX_BYTES, RUN_HOLDS_NO_TREE, RUN_NAMES_NO_TREE, TREES_INPUT_KEY,
 };
 use crate::domain::seal_session::{CallerAnswer, SealSessionError};
 use crate::domain::secrets::SensitiveString;
@@ -1497,8 +1497,9 @@ impl ToolInvocationService {
         }
     }
 
-    /// The entries of `tree`'s revision, or of the trunk composed with its
-    /// lane now (AEGIS ADR-149 C2), every page of them. A lane in conflict
+    /// The entries of `tree`'s revision, of its release (Carbon SCM R12.11a),
+    /// or of the trunk composed with its lane now (AEGIS ADR-149 C2), every
+    /// page of them. A lane in conflict
     /// with the trunk is refused in its own sentence, as Carbon Forge's.
     /// With `recurse`, each submodule link's referenced cut follows it, its
     /// files under the link's path marked `within` it (Carbon SCM R3.32).
@@ -1543,10 +1544,11 @@ impl ToolInvocationService {
         if recurse {
             args["recurse"] = json!(true);
         }
-        match (&tree.lane, tree.revision) {
-            (Some(lane), _) => args["lane"] = json!(lane),
-            (None, Some(revision)) => args["revision_id"] = json!(revision),
-            (None, None) => {}
+        match (&tree.lane, tree.release, tree.revision) {
+            (Some(lane), _, _) => args["lane"] = json!(lane),
+            (None, Some(release), _) => args["release"] = json!(release),
+            (None, None, Some(revision)) => args["revision_id"] = json!(revision),
+            (None, None, None) => {}
         }
         // Carbon SCM ADR-0044 D3: a recorded lane is read over the trunk it
         // was recorded with; null is a trunk that held no such tree.
@@ -1567,6 +1569,10 @@ impl ToolInvocationService {
                 turn,
             )
             .await?;
+        if let Some(sentence) = release_read_refusal(tree, &page) {
+            return Err(SealSessionError::InvalidArguments(sentence.clone())
+                .answered(CallerAnswer::RemoteToolError(sentence)));
+        }
         if let Some(lane) = &tree.lane {
             // Carbon SCM ADR-0044 D4: a recorded lane is held to its own mark,
             // and not to its composition, which also names the lane's other
@@ -2616,6 +2622,7 @@ impl ToolInvocationService {
                 "path": tree.path,
                 "revision": tree.revision,
                 "lane": tree.lane,
+                "release": tree.release,
                 "composition_hash": tree.composition_hash,
             })),
             part: None,
@@ -3044,13 +3051,17 @@ impl ToolInvocationService {
     /// added or changed stored as a blob, the lane made, and the tree's full
     /// list of entries put on it, each file with the mode the run left it
     /// ([`git_mode_left`]), with `message` as the intent; the trunk is
-    /// not written. `Some` of a refusal's sentence when nothing changed.
+    /// not written. `Some` of a refusal's sentence when nothing changed, and
+    /// for a run on a release.
     async fn tree_write(
         &self,
         tenant_id: &TenantId,
         tree: &TreeOfRun,
         message: &str,
     ) -> Result<Result<Option<String>, SealSessionError>, RepositoryActionError> {
+        if let Some(release) = tree.tree.release {
+            return Ok(Ok(Some(release_not_written(release))));
+        }
         let manifest = match self
             .tree_manifest(tree.run, tenant_id, &tree.acting, &tree.tree, false)
             .await
@@ -3988,6 +3999,7 @@ impl ToolInvocationService {
                 tree = %tree.path,
                 revision = ?tree.revision,
                 lane = ?tree.lane,
+                release = ?tree.release,
                 composition_hash = ?tree.composition_hash,
                 volume_id = ?tree.volume_id,
                 blobs = %serde_json::to_string(&tree.blobs).unwrap_or_default(),
@@ -4695,6 +4707,7 @@ impl crate::application::run_image_build::BuildSources for ToolInvocationService
             tree = %tree.tree.path,
             revision = ?tree.tree.revision,
             lane = ?tree.tree.lane,
+            release = ?tree.tree.release,
             composition_hash = ?tree.tree.composition_hash,
             files = files.len(),
             "An image build's source is the run's tree"
