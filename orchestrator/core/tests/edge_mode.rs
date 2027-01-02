@@ -1255,9 +1255,119 @@ spec:
         assert!(waits.contains("busy with another run"), "{waits}");
     }
 
+    /// The sentence on the record of the run `started`, which the engine was
+    /// given at once and which is on our servers.
+    async fn hosted_at_once(server: &Server, started: StartedWorkflowExecution) -> String {
+        assert_eq!(started.status, "running");
+        let run = run_of(&started);
+        assert!(server.given().await.contains(&run));
+        let record = server.record(run).await;
+        assert_eq!(record.edge_id, None);
+        let why = &record.input[HOSTED_INSTEAD_INPUT_KEY];
+        assert!(why["since"].is_string(), "{why}");
+        why["sentence"].as_str().expect("a sentence").to_string()
+    }
+
+    /// A run that no machine can take starts on our servers at once where its
+    /// pipeline allows that, and its record says why. The same run without
+    /// that line is refused.
+    #[tokio::test]
+    async fn a_run_that_no_machine_fits_starts_on_our_servers_at_once() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let unregistered = make_edge(&server.mine, &["builds"], "linux");
+        server.repo.upsert(&unregistered).await.unwrap();
+        let team = TenantId::new("t-acme".to_string()).unwrap();
+        let mut theirs = make_edge(&team, &["gpu"], "linux");
+        theirs.capabilities.local_tools.push("runner".into());
+        server.repo.register(&theirs).await;
+        let _on = [&runner, &unregistered, &theirs].map(|edge| server.connect(edge));
+        server.group(&server.mine, "builders", "builds", &[]).await;
+        server.group(&team, "theirs", "gpu", &[]).await;
+
+        // The machine that fits is too old to run a service.
+        let command = "command: [\"true\"]";
+        assert!(MANIFEST.contains(command));
+        let image = format!("docker.io/library/postgres@sha256:{}", "b".repeat(64));
+        let with_service = MANIFEST.replace(
+            command,
+            &format!(
+                "{command}\n      services:\n        - {{ name: postgres, image: \"{image}\", ports: [5432] }}"
+            ),
+        );
+
+        let node = |node: Uuid| format!("node: \"{node}\"");
+        let none = "registered for builds";
+        for (manifest, named, why) in [
+            (MANIFEST, "labels: [gpu]".to_string(), none),
+            (MANIFEST, node(Uuid::new_v4()), "not an edge host of yours"),
+            (
+                MANIFEST,
+                node(theirs.node_id.0),
+                "not an edge host of yours",
+            ),
+            (
+                MANIFEST,
+                node(unregistered.node_id.0),
+                "does not run containers",
+            ),
+            (MANIFEST, "group: nobody".to_string(), "no edge group named"),
+            (MANIFEST, "group: theirs".to_string(), "no edge group named"),
+            (MANIFEST, "group: builders".to_string(), none),
+            (
+                with_service.as_str(),
+                "labels: [linux]".to_string(),
+                "runs no services",
+            ),
+        ] {
+            let hosted = on(manifest, &format!("{{ {named}, or_hosted: true }}"));
+            let started = server.start(hosted).await;
+            let started = started.unwrap_or_else(|error| panic!("{named}: {error:#}"));
+            let sentence = hosted_at_once(&server, started).await;
+            for said in [why, "started on our servers"] {
+                assert!(sentence.contains(said), "{named}: {sentence}");
+            }
+            assert!(!sentence.contains("five minutes"), "{named}: {sentence}");
+
+            let alone = server.start(on(manifest, &format!("{{ {named} }}"))).await;
+            let refused = format!("{:#}", alone.unwrap_err());
+            for said in [why, "nothing was started"] {
+                assert!(refused.contains(said), "{named}: {refused}");
+            }
+        }
+    }
+
+    /// A server that places no run on a machine keeps a run that our servers
+    /// may take.
+    #[tokio::test]
+    async fn a_server_that_places_no_runs_starts_one_that_may_be_hosted() {
+        let server = Server::new();
+        let started = server.start(or_hosted()).await.unwrap();
+        let sentence = hosted_at_once(&server, started).await;
+        assert!(sentence.contains("places no run"), "{sentence}");
+    }
+
+    /// What only a machine is not given keeps no run off our servers. A run
+    /// that has a machine is refused for it as before.
+    #[tokio::test]
+    async fn what_a_runner_is_not_given_refuses_only_a_run_that_has_one() {
+        let server = Server::placing();
+        let tree = "{ name: tree, mount_path: /src, read_only: true }";
+        let written = or_hosted().replace(tree, "{ name: tree, mount_path: /src }");
+        assert_ne!(written, or_hosted());
+        let runner = server.runner(&["linux"]).await;
+        let _on = server.connect(&runner);
+        let refused = server.refused(written.clone(), serde_json::json!({})).await;
+        assert!(refused.contains("read_only: true"), "{refused}");
+
+        server.repo.delete(&runner.node_id).await.unwrap();
+        let started = server.start(written).await.unwrap();
+        let sentence = hosted_at_once(&server, started).await;
+        assert!(sentence.contains("registered for builds"), "{sentence}");
+    }
+
     /// A group that is not there, another workspace's, and one with no
-    /// machine registered for builds are refused at once, also when our
-    /// servers may take over.
+    /// machine registered for builds are refused at once.
     #[tokio::test]
     async fn a_group_without_a_runner_is_refused_at_once() {
         let server = Server::placing();
@@ -1272,11 +1382,9 @@ spec:
             ("theirs", "no edge group named \"theirs\""),
             ("builders", "registered for builds"),
         ] {
-            for more in ["", ", or_hosted: true"] {
-                let manifest = on(MANIFEST, &format!("{{ group: {name}{more} }}"));
-                let refused = server.refused(manifest, serde_json::json!({})).await;
-                assert!(refused.contains(why), "{why}: {refused}");
-            }
+            let manifest = on(MANIFEST, &format!("{{ group: {name} }}"));
+            let refused = server.refused(manifest, serde_json::json!({})).await;
+            assert!(refused.contains(why), "{why}: {refused}");
         }
     }
 
@@ -1480,8 +1588,7 @@ spec:
         assert_eq!(server.record(second).await.edge_id, None);
     }
 
-    /// A group, and our servers behind it, change nothing about whose files a
-    /// run may bring to a runner.
+    /// A group changes nothing about whose files a run may bring to a runner.
     #[tokio::test]
     async fn a_group_takes_no_forks_lane_and_no_unsigned_proposed_run() {
         let server = Server::placing();
@@ -1491,20 +1598,93 @@ spec:
         let nothing = serde_json::json!({});
         let fork = serde_json::json!({ "carbon_pipeline": { "from_fork": true } });
         let proposed = serde_json::json!({ "carbon_pipeline": { "proposed": true } });
-        for edge in [
-            "{ group: builders }",
-            "{ group: builders, or_hosted: true }",
+        let grouped = || on(MANIFEST, "{ group: builders }");
+        for (input, workload) in [
+            (&nothing, signed("lane", Some(true))),
+            (&fork, signed("lane", Some(false))),
+            (&proposed, signed("lane", None)),
+            (&proposed, None),
         ] {
-            for (input, workload) in [
-                (&nothing, signed("lane", Some(true))),
-                (&fork, signed("lane", Some(false))),
-                (&proposed, signed("lane", None)),
-                (&proposed, None),
-            ] {
-                let said = format!("{edge} {input} {workload:?}");
-                let refused = server.refused_signed(on(MANIFEST, edge), input.clone(), workload);
-                assert!(refused.await.contains("fork"), "{said}");
+            let said = format!("{input} {workload:?}");
+            let refused = server.refused_signed(grouped(), input.clone(), workload);
+            assert!(refused.await.contains("fork"), "{said}");
+        }
+    }
+
+    /// A fork's run, and a lane's of which nobody signed that it is no fork's,
+    /// start on our servers at once where the pipeline allows that, also while
+    /// a machine that fits is on and free. None of them is given the machine.
+    #[tokio::test]
+    async fn a_forks_run_starts_on_our_servers_at_once_and_on_no_runner() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let _on = server.connect(&runner);
+        let json = |value: &str| serde_json::from_str::<serde_json::Value>(value).unwrap();
+        let nothing = json("{}");
+        let fork = json(r#"{ "carbon_pipeline": { "from_fork": true } }"#);
+        let proposed = json(r#"{ "carbon_pipeline": { "proposed": true } }"#);
+        let for_a_lane = json(r#"{ "carbon_pipeline": { "lane": "a/b" } }"#);
+        let from_a_lane = json(r#"{ "aegis_started_from": { "as": "lane" } }"#);
+        let (forks, unsigned) = ("are a fork's", "signed that the lane is no fork's");
+        for (input, workload, why) in [
+            (&nothing, signed("lane", Some(true)), forks),
+            (&fork, signed("lane", Some(false)), forks),
+            (&fork, None, forks),
+            (&nothing, signed("lane", None), unsigned),
+            (&proposed, signed("lane", None), unsigned),
+            (&proposed, None, unsigned),
+            (&for_a_lane, None, unsigned),
+            (&from_a_lane, None, unsigned),
+        ] {
+            let said = format!("{input} {workload:?}");
+            let started = server.start_signed(or_hosted(), input.clone(), workload);
+            let started = started.await;
+            let started = started.unwrap_or_else(|error| panic!("{said}: {error:#}"));
+            let sentence = hosted_at_once(&server, started).await;
+            for part in [why, "started on our servers"] {
+                assert!(sentence.contains(part), "{said}: {sentence}");
             }
+        }
+
+        // The machine was free all the time, and a member's lane is given it.
+        let members = server.start_signed(or_hosted(), nothing, signed("lane", Some(false)));
+        let record = server.record(run_of(&members.await.unwrap())).await;
+        assert_eq!(record.edge_id, Some(runner.node_id.0));
+        assert!(record.input.get(HOSTED_INSTEAD_INPUT_KEY).is_none());
+    }
+
+    /// The lane a person names as the run's files is not placed on a machine
+    /// either, and is not refused for the machine's sake: what this server has
+    /// not is the service that reads the files.
+    #[tokio::test]
+    async fn a_direct_run_on_a_lanes_files_is_hosted_where_its_pipeline_allows_it() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let _on = server.connect(&runner);
+        let lane = serde_json::json!({ "trees": [{
+            "workspace": "c8b0fadf-176c-418a-a8a4-a148dcf9fd1d",
+            "path": "repos/app",
+            "lane": "somebody/a-change",
+        }] });
+        for workload in [None, signed("lane", Some(false))] {
+            let said = format!("{workload:?}");
+            let started = server.start_signed(or_hosted(), lane.clone(), workload);
+            let error = format!("{:#}", started.await.unwrap_err());
+            assert!(!error.contains("run hosted instead"), "{said}: {error}");
+        }
+        let recorded = server
+            .executions
+            .list_paginated_for_tenant(&server.mine, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 2);
+        for run in recorded {
+            assert_eq!(run.edge_id, None);
+            let why = &run.input[HOSTED_INSTEAD_INPUT_KEY]["sentence"];
+            assert!(
+                why.as_str().is_some_and(|why| why.contains("lane")),
+                "{why}"
+            );
         }
     }
 
@@ -1666,15 +1846,41 @@ spec:
         assert_eq!(server.record(run).await.edge_id, Some(node));
     }
 
-    /// A group is read again for as long as a run waits. Once it is gone, or
-    /// has no machine for builds left, the run fails and is not moved.
+    /// A run that was given a machine fails when the machine is revoked, also
+    /// where the answer that gave it was lost. It is not moved.
     #[tokio::test(start_paused = true)]
-    async fn a_waiting_run_fails_once_its_group_has_no_runner() {
-        for change in ["deleted", "selects others", "untagged", "member revoked"] {
+    async fn a_run_that_was_given_a_machine_is_not_moved_when_it_is_revoked() {
+        let server = Server::placing();
+        let runner = server.runner(&["linux"]).await;
+        let run = run_of(&server.start(or_hosted()).await.unwrap());
+        minutes(1).await;
+        let node = runner.node_id.0;
+        let runs = &server.executions;
+        let claimed = runs.claim_edge_host(&server.mine, run, node).await;
+        assert!(claimed.unwrap());
+        server.repo.delete(&runner.node_id).await.unwrap();
+        minutes(10).await;
+        assert!(server.given().await.is_empty());
+        let status = server.record(run).await.status;
+        assert_eq!(status, ExecutionStatus::Failed);
+    }
+
+    /// A group is read again for as long as a run waits. Once it is gone, or
+    /// has no machine for builds left, the run fails; where its pipeline
+    /// allows it, the run starts on our servers then, without the five
+    /// minutes. A group that is set up wrongly fails both.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_run_ends_its_wait_once_its_group_has_no_runner() {
+        let changes = ["deleted", "selects others", "untagged", "member revoked"];
+        let cases = changes.map(|change| [(change, false), (change, true)]);
+        for (change, or_hosted) in cases.into_iter().flatten() {
             let server = Server::placing();
             let runner = server.runner(&["builds"]).await;
             let mut group = server.group(&server.mine, "builders", "builds", &[]).await;
-            let grouped = on(MANIFEST, "{ group: builders, or_hosted: true }");
+            let grouped = on(
+                MANIFEST,
+                &format!("{{ group: builders, or_hosted: {or_hosted} }}"),
+            );
             let run = run_of(&server.start(grouped).await.unwrap());
             minutes(1).await;
             let status = server.record(run).await.status;
@@ -1691,7 +1897,17 @@ spec:
                 }
                 _ => server.repo.delete(&runner.node_id).await.unwrap(),
             }
-            minutes(10).await;
+            minutes(1).await;
+            if or_hosted && change != "untagged" {
+                assert_eq!(server.given().await, [run], "{change}");
+                let record = server.record(run).await;
+                assert_eq!(record.edge_id, None, "{change}");
+                let why = &record.input[HOSTED_INSTEAD_INPUT_KEY]["sentence"];
+                let why = why.as_str().expect("a sentence");
+                assert!(why.contains("started on our servers"), "{change}: {why}");
+                assert!(!why.contains("five minutes"), "{change}: {why}");
+                continue;
+            }
             let status = server.record(run).await.status;
             assert_eq!(status, ExecutionStatus::Failed, "{change}");
             assert!(server.given().await.is_empty(), "{change}");

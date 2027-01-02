@@ -379,7 +379,8 @@ pub enum StateKindYaml {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
         /// The runner: `{labels: [...]}`, `{node: <id>}` or `{group: <name>}`.
-        /// With `or_hosted: true` beside it, the hosted servers take over when
+        /// With `or_hosted: true` beside it, the hosted servers take the run at
+        /// once when there is no such machine or the code is a fork's, and when
         /// no such machine has been connected for five minutes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]
@@ -396,7 +397,8 @@ pub enum StateKindYaml {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<PlacementYaml>,
         /// The runner: `{labels: [...]}`, `{node: <id>}` or `{group: <name>}`.
-        /// With `or_hosted: true` beside it, the hosted servers take over when
+        /// With `or_hosted: true` beside it, the hosted servers take the run at
+        /// once when there is no such machine or the code is a fork's, and when
         /// no such machine has been connected for five minutes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<crate::domain::runner_choice::RunnerKeys>")]

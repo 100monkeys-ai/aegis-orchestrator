@@ -40,8 +40,9 @@ pub struct RunnerKeys {
     /// registered for builds and free takes the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Whether the run starts on the hosted servers when no machine that fits
-    /// has been connected for five minutes. All steps say the same.
+    /// Whether the run starts on the hosted servers when no machine takes it:
+    /// at once when none fits or the code is a fork's, and after five minutes
+    /// in which none that fits was connected. All steps say the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub or_hosted: bool,
 }

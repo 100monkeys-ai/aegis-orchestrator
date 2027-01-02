@@ -7,8 +7,9 @@
 //! is registered for builds and while its owner has not turned that off. A
 //! run whose machines are all off or busy waits for one; a run with no such
 //! machine is refused. A run for an edge host is run hosted instead only where
-//! its pipeline allows that, and only while it has no machine: once none that
-//! fits has been connected for [`HOSTED_AFTER`].
+//! its pipeline allows that, and only while it has no machine: at once when
+//! none fits or its files may be a fork's, and otherwise once none that fits
+//! has been connected for [`HOSTED_AFTER`] (Update of 2027-01-02).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,11 +59,15 @@ pub const EDGE_RUN_MEMBER_INPUT_KEY: &str = "edge_run_member";
 /// alone. Core writes it; a caller's is taken out.
 pub const HOSTED_INSTEAD_INPUT_KEY: &str = "edge_run_hosted_instead";
 
-/// What the record of a run for `on` says when our servers take it over at
-/// `now`.
-pub fn say_hosted_instead(on: &RunsOn, now: DateTime<Utc>) -> serde_json::Value {
+/// Why a run is on our servers whose machines were all off for
+/// [`HOSTED_AFTER`].
+pub const NONE_CONNECTED: &str = "None was connected for five minutes";
+
+/// What the record of a run for `on` says when our servers take it at `now`
+/// because of `why`, a sentence without its end.
+pub fn say_hosted_instead(on: &RunsOn, why: &str, now: DateTime<Utc>) -> serde_json::Value {
     let sentence = format!(
-        "This run is for {}. None was connected for five minutes, so it was started on our servers, as its pipeline allows.",
+        "This run is for {}. {why}, so it was started on our servers, as its pipeline allows.",
         on.said()
     );
     serde_json::json!({ "since": now.to_rfc3339(), "sentence": sentence })
@@ -87,7 +92,10 @@ pub struct RunPlaces {
 /// Why there is no machine for a run, in a sentence without its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoRunner {
-    /// None of the workspace's machines may run it.
+    /// None of the workspace's machines may run it. Our servers may, where the
+    /// run's pipeline allows that.
+    NoneFits(String),
+    /// What the run names is set up wrongly, which a person mends.
     Refused(String),
     /// The machines could not be read; another look may find one.
     Unread(String),
@@ -96,7 +104,7 @@ pub enum NoRunner {
 impl NoRunner {
     pub fn why(self) -> String {
         match self {
-            Self::Refused(why) | Self::Unread(why) => why,
+            Self::NoneFits(why) | Self::Refused(why) | Self::Unread(why) => why,
         }
     }
 }
@@ -201,9 +209,9 @@ impl EdgeRunners {
         // Another tenant's host is answered as one that does not exist.
         let edge = edge
             .filter(|edge| edge.tenant_id == *tenant)
-            .ok_or_else(|| NoRunner::Refused(format!("{node} is not an edge host of yours")))?;
+            .ok_or_else(|| NoRunner::NoneFits(format!("{node} is not an edge host of yours")))?;
         match self.why_not(&edge).await? {
-            Some(why) => Err(NoRunner::Refused(why)),
+            Some(why) => Err(NoRunner::NoneFits(why)),
             None => Ok(edge),
         }
     }
@@ -232,7 +240,7 @@ impl EdgeRunners {
         let group = self.groups.get_by_name(tenant, name).await;
         let group = group.map_err(|e| unread(&format!("The edge group {name:?}"), e))?;
         let group = group.ok_or_else(|| {
-            NoRunner::Refused(format!("This workspace has no edge group named {name:?}"))
+            NoRunner::NoneFits(format!("This workspace has no edge group named {name:?}"))
         })?;
         if group.selector.by_tools_or_labels() {
             return Err(NoRunner::Refused(format!(
@@ -303,7 +311,7 @@ impl EdgeRunners {
         if !found.is_empty() {
             return Ok(found);
         }
-        Err(NoRunner::Refused(why.unwrap_or_else(|| {
+        Err(NoRunner::NoneFits(why.unwrap_or_else(|| {
             format!(
                 "No machine of this workspace is registered for builds as {}",
                 on.said()

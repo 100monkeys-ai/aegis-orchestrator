@@ -19,8 +19,8 @@
 
 use crate::application::edge::run_placement::{
     say_hosted_instead, NoRunner, RunPlaces, WaitingPlace, EDGE_RUN_MEMBER_INPUT_KEY, HOSTED_AFTER,
-    HOSTED_INSTEAD_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN, LOOK_EVERY, NOT_STARTED, WAITING_AT_MOST,
-    WAITS_AT_MOST,
+    HOSTED_INSTEAD_INPUT_KEY, LOOKS_BEFORE_READING_AGAIN, LOOK_EVERY, NONE_CONNECTED, NOT_STARTED,
+    WAITING_AT_MOST, WAITS_AT_MOST,
 };
 use crate::application::git_repo_service::{
     Cloning, NamedRepositories, RunHoldGuard, RunRepositoryError,
@@ -61,6 +61,9 @@ use tracing::error;
 /// How often a run whose repository is being cloned is looked at, to see
 /// whether it was ended meanwhile.
 const LOOK_AT_A_CLONING_RUN_EVERY: Duration = Duration::from_secs(2);
+
+/// Why a run that was ended before it had its runner is not started.
+const ENDED_AS_IT_WAITED: &str = "This run was ended while it waited for its runner.";
 
 /// Workflow execution start request
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -284,6 +287,36 @@ struct Placing<'a> {
     place: WaitingPlace,
 }
 
+/// Where a run whose steps name a runner goes.
+enum Place<'a> {
+    /// To one of these machines, once one is free.
+    Runner(Placing<'a>),
+    /// To our servers at once. Its record keeps this, which says why.
+    OurServers(serde_json::Value),
+}
+
+/// What the wait of a run for its runner ended with.
+enum Free {
+    Runner(Enrolment),
+    /// Our servers take the run, for this reason.
+    OurServers(String),
+}
+
+/// The refusal of a start because of `why`, with nothing on record.
+fn not_placed(why: String) -> anyhow::Error {
+    crate::domain::execution::ExecutionError::Refused(format!("{why}; {NOT_STARTED}")).into()
+}
+
+/// Where a run for `on` goes that is given no machine because of `why`: to our
+/// servers where its pipeline allows that, else nowhere.
+fn without_a_runner<'a>(on: &RunsOn, why: String) -> Result<Option<Place<'a>>> {
+    if !on.or_hosted {
+        return Err(not_placed(why));
+    }
+    let said = say_hosted_instead(on, &why, Utc::now());
+    Ok(Some(Place::OurServers(said)))
+}
+
 /// A run that is on record and waits for its runner.
 struct WaitingRun {
     tenant_id: TenantId,
@@ -497,26 +530,23 @@ impl StandardStartWorkflowExecutionUseCase {
         let _ = self.run_places.set((places, Arc::downgrade(self)));
     }
 
-    /// The machines the run `request` starts may be placed on, or `None` when
-    /// its steps name no runner. Whatever keeps it off every one of them
-    /// refuses it here, before anything is on record.
+    /// Where the run `request` starts goes, or `None` when its steps name no
+    /// runner. Whatever keeps it off every machine is found here, before
+    /// anything is on record: it refuses the run, or sends it to our servers
+    /// where its pipeline allows that (ADR-117, Update of 2027-01-02).
     async fn placing(
         &self,
         tenant_id: &TenantId,
         workflow: &Workflow,
         request: &StartWorkflowExecutionRequest,
         identity: Option<&UserIdentity>,
-    ) -> Result<Option<Placing<'_>>> {
-        use crate::domain::execution::ExecutionError;
+    ) -> Result<Option<Place<'_>>> {
         use crate::domain::run_tree::TREES_INPUT_KEY;
-        let refused = |why: String| {
-            anyhow::Error::new(ExecutionError::Refused(format!("{why}; {NOT_STARTED}")))
-        };
         if let Some(why) = self.child_on_a_runner(tenant_id, workflow).await? {
-            return Err(refused(why));
+            return Err(not_placed(why));
         }
-        let named = named_machine(&request.input).map_err(refused)?;
-        let Some(runs_on) = run_on(&workflow.spec, named).map_err(refused)? else {
+        let named = named_machine(&request.input).map_err(not_placed)?;
+        let Some(runs_on) = run_on(&workflow.spec, named).map_err(not_placed)? else {
             return Ok(None);
         };
         // A run that waits is on record, so a server that keeps no starts
@@ -525,15 +555,14 @@ impl StandardStartWorkflowExecutionUseCase {
         let places = self.run_places.get().filter(|_| keeps_starts);
         let places = places.and_then(|(places, me)| Some((places, me.upgrade()?)));
         let Some((places, starts)) = places else {
-            return Err(refused(
-                "This server places no run on an edge host".to_string(),
-            ));
+            let why = "This server places no run on an edge host";
+            return without_a_runner(&runs_on, why.to_string());
         };
         // A run that another run starts has that run's workload, so its claims
         // speak for this one too, and its input does not.
         let workload = request.workload_initiator.as_ref();
         if workload.is_none() && workload_started(identity) {
-            return Err(refused(
+            return Err(not_placed(
                 "The run does not name the workload that starts it, so where its files come from is not known"
                     .to_string(),
             ));
@@ -541,46 +570,45 @@ impl StandardStartWorkflowExecutionUseCase {
         let from_fork = workload.and_then(|workload| workload.signed_from_fork());
         let input = &request.input;
         if says_fork(input) || from_fork == Some(true) {
-            return Err(refused(
-                "The files of this run are a fork's, and a fork's code is run on no runner"
-                    .to_string(),
-            ));
+            let why = "The files of this run are a fork's, and a fork's code is run on no runner";
+            return without_a_runner(&runs_on, why.to_string());
         }
         let of_no_fork = workload.is_some_and(|workload| workload.on_a_lane_of_no_fork());
         // A proposed run is a lane's, also where it names none.
         let of_a_lane = is_proposed(input) || carries_lane_code(input, workload);
         if of_a_lane && !of_no_fork {
-            return Err(refused(
-                "A lane's run is run on a runner only when Carbon Forge signed that the lane is no fork's, and nothing says so for this one"
-                    .to_string(),
-            ));
+            let why = "A lane's run is run on a runner only when Carbon Forge signed that the lane is no fork's, and nothing says so for this one";
+            return without_a_runner(&runs_on, why.to_string());
         }
         // A tree is read as the workload alone, whose grant Carbon Forge
         // checks against the lane the token is for.
         let has_trees = input.get(TREES_INPUT_KEY).is_some();
         if has_trees && carries_lane_code(input, None) && !workload_started(identity) {
-            return Err(refused(
-                "A run on a lane's files is run on a runner only when Carbon Forge started it"
-                    .to_string(),
-            ));
+            let why =
+                "A run on a lane's files is run on a runner only when Carbon Forge started it";
+            return without_a_runner(&runs_on, why.to_string());
         }
+        let found = match places.runners.matching(tenant_id, workflow, &runs_on).await {
+            Ok(found) => found,
+            Err(NoRunner::NoneFits(why)) => return without_a_runner(&runs_on, why),
+            Err(none) => return Err(not_placed(none.why())),
+        };
+        // Asked of a run that has a machine: our servers give a run all of it.
         if let Some(why) = what_not_carried(&workflow.spec) {
-            return Err(refused(why));
+            return Err(not_placed(why));
         }
-        let found = places.runners.matching(tenant_id, workflow, &runs_on).await;
-        let found = found.map_err(|none| refused(none.why()))?;
         let place = places.runners.place_to_wait(tenant_id).ok_or_else(|| {
-            refused(format!(
+            not_placed(format!(
                 "{WAITING_AT_MOST} runs of this workspace wait for a runner already"
             ))
         })?;
-        Ok(Some(Placing {
+        Ok(Some(Place::Runner(Placing {
             places,
             starts,
             runs_on,
             found,
             place,
-        }))
+        })))
     }
 
     /// Why `workflow` is not started: a workflow it starts, or one that this
@@ -633,16 +661,17 @@ impl StandardStartWorkflowExecutionUseCase {
             .await;
         drop(place);
         let ready = match free {
-            Ok(None) => {
+            Ok(Free::Runner(edge)) => Ok(Some(edge)),
+            Ok(Free::OurServers(why)) => {
                 match self.refuse_unlisted_pipeline(&tenant_id, &request, identity.as_ref()) {
                     Ok(()) => self
-                        .hand_to_our_servers(&runs_on, &mut accepted)
+                        .hand_to_our_servers(&runs_on, &why, &mut accepted)
                         .await
                         .map(|()| None),
                     Err(refused) => Err(refused),
                 }
             }
-            taken => taken,
+            Err(error) => Err(error),
         };
         match ready {
             Ok(edge) => {
@@ -709,33 +738,41 @@ impl StandardStartWorkflowExecutionUseCase {
         }
     }
 
-    /// Note on `accepted`, which was for `runs_on`, that it starts on our
-    /// servers. Refused where none of them could hold one of its steps, as any
-    /// hosted run is.
-    async fn hand_to_our_servers(&self, runs_on: &RunsOn, accepted: &mut Accepted) -> Result<()> {
+    /// Note on `accepted`, which waited for `runs_on`, that it starts on our
+    /// servers because of `why`. Refused where none of them could hold one of
+    /// its steps, as any hosted run is.
+    async fn hand_to_our_servers(
+        &self,
+        runs_on: &RunsOn,
+        why: &str,
+        accepted: &mut Accepted,
+    ) -> Result<()> {
         if let Some(rooms) = self.step_rooms.get() {
             if let Some(sentence) = rooms.refuse_start(&accepted.workflow).await {
                 return Err(crate::domain::execution::ExecutionError::Refused(sentence).into());
             }
         }
-        let said = say_hosted_instead(runs_on, Utc::now());
+        let said = say_hosted_instead(runs_on, why, Utc::now());
         write_own(HOSTED_INSTEAD_INPUT_KEY, said, &mut accepted.input);
         Ok(())
     }
 
-    /// Whether `run` is on record with no machine. One it asked for may be its
-    /// own although the answer was lost.
-    async fn has_no_machine(&self, tenant_id: &TenantId, run: ExecutionId) -> bool {
+    /// Whether `run` is on record with a machine, or `None` where its record
+    /// could not be read. One it asked for may be its own although the answer
+    /// was lost.
+    async fn has_a_machine(&self, tenant_id: &TenantId, run: ExecutionId) -> Option<bool> {
         let runs = &self.execution_repository;
         let record = runs.find_by_id_for_tenant(tenant_id, run).await;
-        matches!(record, Ok(Some(record)) if record.edge_id.is_none())
+        Some(record.ok()??.edge_id.is_some())
     }
 
-    /// The runner `accepted` has taken, once one was on and free; `None` once
-    /// our servers take it over; an error when it was ended, has waited too
-    /// long, or has no runner any more. The runs that wait here ask for a
-    /// machine one at a time, so many of them ask the database no more often
-    /// than one; `found` are the machines as they were read last.
+    /// The runner `accepted` has taken, once one was on and free, or that our
+    /// servers take it, once none fits any more or none was on for
+    /// [`HOSTED_AFTER`], where its pipeline allows that; an error when it was
+    /// ended, has waited too long, or has no runner any more. The runs that
+    /// wait here ask for a machine one at a time, so many of them ask the
+    /// database no more often than one; `found` are the machines as they were
+    /// read last.
     async fn free_runner(
         &self,
         tenant_id: &TenantId,
@@ -743,7 +780,7 @@ impl StandardStartWorkflowExecutionUseCase {
         starting: &Starting,
         runs_on: &RunsOn,
         mut found: Vec<Enrolment>,
-    ) -> Result<Option<Enrolment>> {
+    ) -> Result<Free> {
         let refused = |why: String| {
             anyhow::Error::new(crate::domain::execution::ExecutionError::Refused(why))
         };
@@ -762,18 +799,37 @@ impl StandardStartWorkflowExecutionUseCase {
                 // turned off since.
                 match runners.matching(tenant_id, workflow, runs_on).await {
                     Ok(now) => found = now,
-                    Err(NoRunner::Refused(why)) => {
-                        return Err(refused(format!(
-                            "{why}; the run was not started, and it is not run hosted instead"
-                        )));
-                    }
                     Err(NoRunner::Unread(_)) => found.clear(),
+                    Err(none) => {
+                        let moves = runs_on.or_hosted && matches!(none, NoRunner::NoneFits(_));
+                        let has_one = if moves {
+                            self.has_a_machine(tenant_id, run).await
+                        } else {
+                            Some(true)
+                        };
+                        match has_one {
+                            Some(false) if starting.over().await => {
+                                return Err(refused(ENDED_AS_IT_WAITED.to_string()));
+                            }
+                            Some(false) => return Ok(Free::OurServers(none.why())),
+                            // A run that was given the machine that is gone
+                            // is not moved.
+                            Some(true) => {
+                                return Err(refused(format!(
+                                    "{}; the run was not started, and it is not run hosted instead",
+                                    none.why()
+                                )));
+                            }
+                            // Its record is read again at the next look.
+                            None => found.clear(),
+                        }
+                    }
                 }
                 let mut asks = to_ask_for;
                 asks.retain(|edge| found.contains(edge));
                 let runs = self.execution_repository.as_ref();
                 match runners.claim(runs, tenant_id, run, &asks).await {
-                    Ok(Some(edge)) => return Ok(Some(edge)),
+                    Ok(Some(edge)) => return Ok(Free::Runner(edge)),
                     // The machine is busy, or this run was ended and keeps
                     // the others from asking.
                     Ok(None) => read_again |= !asks.is_empty(),
@@ -788,13 +844,11 @@ impl StandardStartWorkflowExecutionUseCase {
             }
             if read_again {
                 if starting.over().await {
-                    return Err(refused(
-                        "This run was ended while it waited for its runner.".to_string(),
-                    ));
+                    return Err(refused(ENDED_AS_IT_WAITED.to_string()));
                 }
                 let hosted = runs_on.or_hosted && last_on.elapsed() >= HOSTED_AFTER;
-                if hosted && self.has_no_machine(tenant_id, run).await {
-                    return Ok(None);
+                if hosted && self.has_a_machine(tenant_id, run).await == Some(false) {
+                    return Ok(Free::OurServers(NONE_CONNECTED.to_string()));
                 }
                 looks_before_reading = LOOKS_BEFORE_READING_AGAIN;
             }
@@ -1802,10 +1856,17 @@ impl StandardStartWorkflowExecutionUseCase {
         Self::refuse_repository_count(&workflow, &request.input)?;
 
         // DEC-117 clause 10: a run whose steps name a runner is placed on one
-        // of its workspace's own machines, or refused.
-        let placing = self
+        // of its workspace's own machines, or refused. One that no machine can
+        // take starts on our servers where its pipeline allows that, as any
+        // hosted run does from here on.
+        let place = self
             .placing(tenant_id, &workflow, &request, identity)
             .await?;
+        let (placing, hosted_instead) = match place {
+            None => (None, None),
+            Some(Place::Runner(placing)) => (Some(placing), None),
+            Some(Place::OurServers(said)) => (None, Some(said)),
+        };
 
         // Whose Carbon pipelines our servers run is about their room, and a
         // run on its workspace's own machine takes none.
@@ -1918,6 +1979,9 @@ impl StandardStartWorkflowExecutionUseCase {
         .map_err(crate::domain::execution::ExecutionError::Refused)?;
         if let Some(workspace) = named_workspace {
             crate::domain::run_tree::name_workspace(&mut persisted_input, &workspace);
+        }
+        if let Some(said) = hosted_instead {
+            write_own(HOSTED_INSTEAD_INPUT_KEY, said, &mut persisted_input);
         }
         // From here on the run is accepted: what follows may take minutes,
         // and it is on record while it does (zaru ITEM-2054).
