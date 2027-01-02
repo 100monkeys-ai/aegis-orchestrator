@@ -3944,6 +3944,13 @@ async fn a_choice_of_none_or_of_a_binding_not_the_persons_is_refused_and_nothing
             format!("This tool needs your own credential for '{SERVER}', and none was chosen for this run."),
         ),
         (
+            "a deleted binding",
+            json!(crate::domain::credential::CredentialBindingId::new().0.to_string()),
+            format!(
+                "This tool needs your own credential for '{SERVER}', and the one chosen for this run no longer exists."
+            ),
+        ),
+        (
             "another person's binding",
             json!(others.0.to_string()),
             format!(

@@ -322,6 +322,29 @@ async fn a_chosen_binding_that_is_not_alices_active_one_for_the_server_answers_n
     assert!(carried.is_empty(), "a chosen binding that is not Alice's own active one for the server was the credential: {carried:?}");
 }
 
+/// Zaru ADR-0085 S10: only a deleted connection is gone; a revoked one and
+/// another person's are still stored.
+#[tokio::test]
+async fn only_a_deleted_connection_is_gone() {
+    let v = vault();
+    let alice = tenant_of(ALICE);
+    let active = v.store(ALICE, &alice, SERVER, "active").await;
+    let revoked = v.store(ALICE, &alice, SERVER, "revoked").await;
+    v.revoke(revoked).await;
+    let bobs = v.store(BOB, &tenant_of(BOB), SERVER, "bobs").await;
+    let deleted = v.store(ALICE, &alice, SERVER, "deleted").await;
+    v.bindings.delete(&deleted).await.unwrap();
+
+    for (case, id, gone) in [
+        ("an active one", active, false),
+        ("a revoked one", revoked, false),
+        ("another person's", bobs, false),
+        ("a deleted one", deleted, true),
+    ] {
+        assert_eq!(v.service.is_gone(&id).await.unwrap(), gone, "{case}");
+    }
+}
+
 /// Zaru ADR-0085 S5: a connection works only in the workspace it was added
 /// in. Alice keeps one in her own workspace and one, for herself alone, in a
 /// team's. A call acting in either workspace is offered and carries that

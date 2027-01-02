@@ -1055,7 +1055,57 @@ async fn a_start_on_a_profile_naming_a_connection_of_another_workspace_is_refuse
     }
 
     set(|b| b.revoke());
-    assert_eq!(start().await, Ok(Vec::new()), "a removed connection");
+    let left_out = start().await.expect("a removed connection refuses nothing");
+    assert_eq!(left_out.len(), 1, "a removed connection: {left_out:?}");
+}
+
+/// AEGIS ADR-140 D4, Zaru ADR-0085 S10: a run on a profile that names a
+/// deleted connection starts without it, and its start says that the
+/// connection no longer exists: once, and under its server where the input
+/// names it too.
+#[tokio::test]
+async fn a_start_on_a_profile_says_which_of_its_connections_no_longer_exist() {
+    use crate::application::profile_chain::resolve_start;
+    use crate::domain::execution::{
+        DroppedConnection, CONNECTION_GONE, CONTEXTS_INPUT_KEY, PROFILE_INPUT_KEY,
+    };
+    let h = harness().await;
+    let id = a_team_profile(&h).await;
+    let deleted = h.b.github.id;
+    h.held.0.lock().unwrap().retain(|b| b.id != deleted);
+
+    for (case, mut input, server) in [
+        (
+            "the profile alone",
+            json!({ PROFILE_INPUT_KEY: id.to_string() }),
+            "",
+        ),
+        (
+            "the profile and a stored choice",
+            json!({
+                PROFILE_INPUT_KEY: id.to_string(),
+                CONTEXTS_INPUT_KEY: { "github": deleted.0.to_string() },
+            }),
+            "github",
+        ),
+    ] {
+        let left_out = resolve_start(Some(&h.service), &a_team(), Some(OWNER), None, &mut input)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the start was refused: {e}"));
+        assert_eq!(
+            left_out,
+            vec![DroppedConnection {
+                server: server.to_string(),
+                binding_id: deleted.0.to_string(),
+                reason: CONNECTION_GONE.to_string(),
+            }],
+            "{case}"
+        );
+        assert!(
+            input[CONTEXTS_INPUT_KEY].get("github").is_none(),
+            "{case}: the run carries the deleted connection: {input}"
+        );
+    }
 }
 
 /// The owner's own servers as the tool invocation service reads them: a

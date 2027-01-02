@@ -8885,6 +8885,58 @@ mod tests {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
+    /// A credential source that holds nothing and knows one connection to be
+    /// deleted.
+    struct DeletedConnection(crate::domain::credential::CredentialBindingId);
+
+    #[async_trait::async_trait]
+    impl crate::application::credential_service::ToolCredentialSource for DeletedConnection {
+        async fn tool_server_credential(
+            &self,
+            _: &crate::application::credential_service::ToolCallActor<'_>,
+            _: &str,
+        ) -> anyhow::Result<Option<crate::domain::secrets::SensitiveString>> {
+            Ok(None)
+        }
+        async fn is_gone(
+            &self,
+            id: &crate::domain::credential::CredentialBindingId,
+        ) -> anyhow::Result<bool> {
+            Ok(id == &self.0)
+        }
+    }
+
+    /// Zaru ADR-0085 S10: a start that chose a deleted connection, as a
+    /// schedule's does, is refused with a sentence that says it no longer
+    /// exists.
+    #[tokio::test]
+    async fn a_chosen_connection_that_was_deleted_is_refused_as_gone() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = nuclear_notes_reader(true);
+        let deleted = crate::domain::credential::CredentialBindingId::new();
+        let (service, _runtime, _repo, _bus) = refusal_service(&tenant_id, &[&agent], &[]).await;
+        service.set_context_bindings(Arc::new(DeletedConnection(deleted)));
+        let refused = service
+            .start_execution(
+                agent.id,
+                input_with(serde_json::json!({
+                    "tenant_id": tenant_id.as_str(),
+                    "contexts": { "nuclear-notes": deleted.0.to_string() }
+                })),
+                "test-ctx".to_string(),
+                Some(&the_person(&tenant_id)),
+            )
+            .await
+            .expect_err("a start on a deleted connection");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Execution refused: context '{}' chosen for nuclear-notes no longer exists",
+                &deleted.0.simple().to_string()[..8]
+            )
+        );
+    }
+
     /// One profile of `PERSON`'s, for the starts of AEGIS ADR-140 D6.
     struct OneProfile {
         id: uuid::Uuid,
@@ -13901,7 +13953,8 @@ impl StandardExecutionService {
     /// tenant, of the provider its key names, Active); the first that fails
     /// refuses the start, named by its first eight hex digits (a binding
     /// that fails is never among the person's active ones, so it has no
-    /// other name). A key the node does not know is checked the same. With
+    /// other name); one that was deleted is said to be (Zaru ADR-0085
+    /// S10). A key the node does not know is checked the same. With
     /// no source wired, the call-time check alone stands.
     async fn refuse_unusable_contexts(
         &self,
@@ -13927,8 +13980,17 @@ impl StandardExecutionService {
                 .iter()
                 .find(|id| !usable.iter().any(|binding| &binding.id == *id))
             {
+                let gone = source
+                    .is_gone(unusable)
+                    .await
+                    .context("reading whether a chosen binding was deleted")?;
+                let why = if gone {
+                    "no longer exists"
+                } else {
+                    "is not an active credential of yours for it"
+                };
                 return Err(ExecutionError::Refused(format!(
-                    "context '{}' chosen for {service} is not an active credential of yours for it",
+                    "context '{}' chosen for {service} {why}",
                     crate::application::credential_service::binding_digits(unusable)
                 ))
                 .into());

@@ -1257,6 +1257,14 @@ pub trait ToolCredentialSource: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether the connection `id` was deleted, so that a refusal of a
+    /// choice of it can say so (Zaru ADR-0085 S10). One that is stored, in
+    /// whatever state and whoever's, is not. The default says of none that
+    /// it is gone.
+    async fn is_gone(&self, _id: &CredentialBindingId) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// The person's own credential for `server` on a call that belongs to no
     /// execution and chose nothing (a remote client acting as the person,
     /// Zaru ADR-0069 D4): the secret of their newest Active binding whose
@@ -1717,6 +1725,10 @@ impl ToolCredentialSource for StandardCredentialManagementService {
         }
         self.active_context_bindings(tenant_id, user_id, &CredentialProvider::new(server))
             .await
+    }
+
+    async fn is_gone(&self, id: &CredentialBindingId) -> anyhow::Result<bool> {
+        Ok(self.repo.find_by_id(id).await?.is_none())
     }
 
     async fn app_connections(

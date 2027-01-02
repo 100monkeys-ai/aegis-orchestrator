@@ -226,6 +226,18 @@ pub trait RunProfiles: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The ids of the connections the profile names that were deleted or
+    /// revoked since (AEGIS ADR-140 D4): a run on it starts without them,
+    /// and its start says so (Zaru ADR-0085 S10).
+    async fn gone_of(
+        &self,
+        _tenant: &TenantId,
+        _person: Option<&str>,
+        _id: Uuid,
+    ) -> Result<Vec<String>, ProfileError> {
+        Ok(Vec::new())
+    }
+
     /// The profile's name, for a refusal that names it; `None` when it
     /// cannot be read.
     async fn name_of(
@@ -461,10 +473,13 @@ pub fn binding_families(binding: &UserCredentialBinding) -> Vec<String> {
     families
 }
 
+/// The state of a binding revoked or deleted since (D4).
+const REMOVED: &str = "removed";
+
 fn binding_state(binding: Option<&UserCredentialBinding>) -> &'static str {
     match binding.map(|b| &b.status) {
         Some(CredentialStatus::Active) => "active",
-        None | Some(CredentialStatus::Revoked) => "removed",
+        None | Some(CredentialStatus::Revoked) => REMOVED,
         Some(CredentialStatus::Expired) => "expired",
         Some(CredentialStatus::PendingOAuth) => "pending_oauth",
         Some(CredentialStatus::PendingMigration) => "pending_migration",
@@ -1368,6 +1383,26 @@ impl RunProfiles for ProfileService {
             .into_iter()
             .filter(|b| b.status == CredentialStatus::Active)
             .map(|b| b.metadata.label)
+            .collect())
+    }
+
+    async fn gone_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: Uuid,
+    ) -> Result<Vec<String>, ProfileError> {
+        let profile = self.of_person(tenant, person, id).await?;
+        let owned = self.owner_bindings(tenant, &profile.user_sub).await?;
+        let elsewhere = self.named_elsewhere(&profile, &owned).await?;
+        Ok(profile
+            .bindings
+            .iter()
+            .filter(|id| {
+                let named = owned.iter().chain(&elsewhere).find(|b| &b.id == *id);
+                binding_state(named) == REMOVED
+            })
+            .map(|id| id.0.to_string())
             .collect())
     }
 

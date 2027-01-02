@@ -2455,6 +2455,9 @@ impl ToolInvocationService {
             Ok(Some(credential)) => Ok(credential),
             Ok(None) => Err(binding_required(
                 match context {
+                ContextChoice::Binding(id) if source.is_gone(&id).await.unwrap_or(false) => format!(
+                    "This tool needs your own credential for '{server}', and the one chosen for this run no longer exists."
+                ),
                 ContextChoice::Binding(_) => format!(
                     "This tool needs your own credential for '{server}', and the one chosen for this run is not an active credential of yours for it."
                 ),

@@ -28,7 +28,7 @@ use serde_json::Value;
 use crate::application::profile_service::{ProfileError, RunProfiles};
 use crate::domain::execution::{
     contexts_chosen, contexts_outside_profile, DroppedConnection, ExecutionContexts, ProfileChain,
-    ServerChoice, CONNECTION_NOT_IN_EVERY_PROFILE, CONTEXTS_INPUT_KEY,
+    ServerChoice, CONNECTION_GONE, CONNECTION_NOT_IN_EVERY_PROFILE, CONTEXTS_INPUT_KEY,
 };
 use crate::domain::tenant::TenantId;
 
@@ -129,7 +129,8 @@ pub fn connections_of_another_workspace(profile: &str, labels: &[String]) -> Str
 /// workspace with [`connections_of_another_workspace`]). The input's
 /// `contexts` become the chain's
 /// bindings with any the input names applied over them, narrowed to the
-/// chain's; the chain is written back. Answers the bindings left out. An
+/// chain's; the chain is written back. Answers the bindings left out, each
+/// that a profile names and that no longer exists among them. An
 /// input carrying no profile and a definition naming none is left as it is.
 pub async fn resolve_start(
     profiles: Option<&dyn RunProfiles>,
@@ -146,7 +147,13 @@ pub async fn resolve_start(
     }
     let profiles = profiles.ok_or_else(unavailable)?;
     let held = chain_contexts(profiles, tenant, person, &chain).await?;
+    let mut gone: Vec<String> = Vec::new();
     for profile in chain.all() {
+        for id in profiles.gone_of(tenant, person, profile).await? {
+            if !gone.contains(&id) {
+                gone.push(id);
+            }
+        }
         let labels = profiles.elsewhere_of(tenant, person, profile).await?;
         if !labels.is_empty() {
             let name = profiles
@@ -159,15 +166,22 @@ pub async fn resolve_start(
         }
     }
     let own = input.get(CONTEXTS_INPUT_KEY);
-    let (contexts, dropped) = if contexts_chosen(own) {
+    let (contexts, mut dropped) = if contexts_chosen(own) {
         let own = ExecutionContexts::from_value(own);
         let dropped: Vec<DroppedConnection> = own
             .outside(&held)
             .into_iter()
-            .map(|(server, binding_id)| DroppedConnection {
-                server,
-                binding_id,
-                reason: CONNECTION_NOT_IN_EVERY_PROFILE.to_string(),
+            .map(|(server, binding_id)| {
+                let reason = if gone.contains(&binding_id) {
+                    CONNECTION_GONE
+                } else {
+                    CONNECTION_NOT_IN_EVERY_PROFILE
+                };
+                DroppedConnection {
+                    server,
+                    binding_id,
+                    reason: reason.to_string(),
+                }
             })
             .collect();
         // The servers the input names take its choice, narrowed to what
@@ -186,6 +200,15 @@ pub async fn resolve_start(
     } else {
         (held, Vec::new())
     };
+    for binding_id in gone {
+        if !dropped.iter().any(|d| d.binding_id == binding_id) {
+            dropped.push(DroppedConnection {
+                server: String::new(),
+                binding_id,
+                reason: CONNECTION_GONE.to_string(),
+            });
+        }
+    }
     if let Value::Object(map) = input {
         map.insert(CONTEXTS_INPUT_KEY.to_string(), contexts.to_value());
     }

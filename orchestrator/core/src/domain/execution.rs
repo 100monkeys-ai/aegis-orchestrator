@@ -353,6 +353,11 @@ pub const PROFILE_BOUNDS_SHAPE: &str = "'profile_bounds' must be a list of profi
 pub const CONNECTION_NOT_IN_EVERY_PROFILE: &str =
     "This connection is not in every profile this run carries.";
 
+/// Why a connection a run's profile names was left out of the run at its
+/// start: it was deleted or revoked since (AEGIS ADR-140 D4; Zaru ADR-0085
+/// S10).
+pub const CONNECTION_GONE: &str = "This connection no longer exists.";
+
 /// The refusal of a call naming a connection its profile does not hold
 /// (AEGIS ADR-140 D10, relaxed by the Updates, 2026-12-13): a run or
 /// schedule may carry its profile with a subset of that profile's bindings,
@@ -364,16 +369,20 @@ pub fn contexts_outside_profile(profile_name: &str) -> String {
     )
 }
 
-/// One binding a run's start left out of the connections it inherited or a
-/// schedule stored, because not every profile the run carries holds it;
-/// recorded on the run's start event.
+/// One binding a run's start left out of the connections it inherited, a
+/// schedule stored or its profiles name, because not every profile the run
+/// carries holds it or because it no longer exists; recorded on the run's
+/// start event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DroppedConnection {
-    /// The server (`contexts` key) the binding was chosen under.
+    /// The server (`contexts` key) the binding was chosen under; empty for
+    /// one that no longer exists and only a profile names, since its server
+    /// went with it.
     pub server: String,
     /// The binding left out.
     pub binding_id: String,
-    /// Why it was left out: [`CONNECTION_NOT_IN_EVERY_PROFILE`].
+    /// Why it was left out: [`CONNECTION_NOT_IN_EVERY_PROFILE`] or
+    /// [`CONNECTION_GONE`].
     pub reason: String,
 }
 
