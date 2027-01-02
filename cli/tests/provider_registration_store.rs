@@ -250,6 +250,7 @@ async fn a_workspace_registration_is_its_own_and_replaced_in_place() {
     };
     let repo = PgProviderRegistrationRepository::new(db.pool.clone());
     let (a, b) = (tenant("a"), tenant("b"));
+    let before = repo.get(&a, "cloudflare").await.unwrap().unwrap();
     let saved = repo
         .upsert(&a, &labels("github-aaaa1111"), "alice")
         .await
@@ -269,14 +270,13 @@ async fn a_workspace_registration_is_its_own_and_replaced_in_place() {
     // Each write is its registration's next version, and no other's.
     let version = |r: &ProviderRegistration| serde_json::to_value(r).unwrap()["version"].clone();
     assert_eq!((version(&saved), version(&replaced)), (json!(1), json!(2)));
-    for (tenant, name, stands) in [
-        (&a, "gh-labels", 2),
-        (&b, "gh-labels", 1),
-        (&a, "cloudflare", 1),
-    ] {
-        let read = repo.get(tenant, name).await.unwrap().unwrap();
-        assert_eq!(version(&read), stands, "{name}");
+    for (tenant, stands) in [(&a, 2), (&b, 1)] {
+        let read = repo.get(tenant, "gh-labels").await.unwrap().unwrap();
+        assert_eq!(version(&read), stands);
     }
+    // A migration that changes the platform's registration raises its version.
+    let after = repo.get(&a, "cloudflare").await.unwrap().unwrap();
+    assert_eq!(version(&after), version(&before));
     assert_eq!(
         repo.get(&a, "gh-labels")
             .await
