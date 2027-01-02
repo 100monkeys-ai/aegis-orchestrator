@@ -383,6 +383,55 @@ async fn the_pages_of_the_active_runs_hold_none_that_has_ended() {
     db.drop().await;
 }
 
+#[tokio::test]
+async fn the_pages_of_the_active_executions_hold_none_that_has_ended() {
+    let Some(db) = Db::new().await else { return };
+    let repo = PostgresExecutionRepository::new(db.pool.clone());
+    let mine = insert_tenant(&db.pool, "listed-mine").await;
+    let theirs = insert_tenant(&db.pool, "listed-theirs").await;
+    let first = insert_agent(&db.pool, &mine).await;
+    let second = insert_agent(&db.pool, &mine).await;
+    let foreign = insert_agent(&db.pool, &theirs).await;
+
+    let mut ids = Vec::new();
+    for (at, (tenant, agent, starter, status)) in [
+        (&mine, first, "me", ExecutionStatus::Running),
+        (&mine, first, "me", ExecutionStatus::Completed),
+        (&theirs, foreign, "me", ExecutionStatus::Running),
+        (&mine, second, "colleague", ExecutionStatus::Pending),
+        (&mine, first, "me", ExecutionStatus::Failed),
+        (&mine, second, "me", ExecutionStatus::Cancelled),
+        (&mine, second, "me", ExecutionStatus::Running),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut run = execution(tenant, agent, 20 - at as i64, "work");
+        run.status = status;
+        run.initiating_user_sub = Some(starter.to_string());
+        repo.save_for_tenant(tenant, &run).await.unwrap();
+        ids.push(run.id);
+    }
+    let active = |tenant: Option<&TenantId>, person: Option<&str>, agent| ExecutionsOf::Active {
+        tenant: tenant.cloned(),
+        person: person.map(str::to_string),
+        agent,
+    };
+    for (of, expected) in [
+        (active(Some(&mine), None, None), vec![ids[0], ids[3], ids[6]]),
+        (active(Some(&mine), Some("me"), None), vec![ids[0], ids[6]]),
+        (active(Some(&mine), None, Some(second)), vec![ids[3], ids[6]]),
+        (active(Some(&mine), Some("me"), Some(second)), vec![ids[6]]),
+        (active(Some(&mine), None, Some(foreign)), vec![]),
+        (active(None, None, None), vec![ids[0], ids[2], ids[3], ids[6]]),
+    ] {
+        let paged = each_page_of_executions(&repo, &of).await;
+        assert_eq!(paged, expected, "{of:?}");
+    }
+
+    db.drop().await;
+}
+
 /// A row's origin is the one the run's own page answers, whatever the input
 /// holds in its place.
 #[tokio::test]

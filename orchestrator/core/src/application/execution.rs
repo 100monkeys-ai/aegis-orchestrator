@@ -395,6 +395,11 @@ pub trait ExecutionService: Send + Sync {
                     "this service does not list by who started an execution"
                 ));
             }
+            ExecutionsOf::Active { .. } => {
+                return Err(anyhow!(
+                    "this service does not list the active executions alone"
+                ));
+            }
         };
         Ok(ExecutionListRow::of_each(executions, with_intent))
     }

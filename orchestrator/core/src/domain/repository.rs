@@ -512,6 +512,14 @@ pub enum ExecutionsOf {
         agent: Option<AgentId>,
         workflows: Vec<WorkflowId>,
     },
+    /// Those that are pending or running: of `tenant`, or of every tenant
+    /// when it is none, which only an operator may ask; those `person`
+    /// started alone when one is given, and of `agent` alone when one is.
+    Active {
+        tenant: Option<TenantId>,
+        person: Option<String>,
+        agent: Option<AgentId>,
+    },
 }
 
 /// An agent execution as a list shows it, without its input and its
@@ -755,6 +763,45 @@ pub trait ExecutionRepository: Send + Sync {
         ))
     }
 
+    /// The executions that are pending or running, newest first, as
+    /// [`ExecutionsOf::Active`] names them: the `limit` after the first
+    /// `offset`. It pages every execution; the Postgres repository answers
+    /// its rows ([`Self::list_rows`]) without it.
+    async fn list_active(
+        &self,
+        tenant_id: Option<&TenantId>,
+        person: Option<&str>,
+        agent_id: Option<AgentId>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Execution>, RepositoryError> {
+        const PAGE: usize = 500;
+        let mut active = Vec::new();
+        let mut from = 0;
+        loop {
+            let page = match tenant_id {
+                Some(tenant_id) => self.find_recent_for_tenant(tenant_id, PAGE, from).await?,
+                None => self.list_recent_all_paginated(PAGE, from).await?,
+            };
+            let read = page.len();
+            active.extend(page.into_iter().filter(|execution| {
+                matches!(
+                    execution.status,
+                    crate::domain::execution::ExecutionStatus::Pending
+                        | crate::domain::execution::ExecutionStatus::Running
+                ) && agent_id.is_none_or(|id| id == execution.agent_id)
+                    && person.is_none_or(|sub| {
+                        execution.initiating_user_sub.as_deref() == Some(sub)
+                    })
+            }));
+            if read < PAGE || active.len() >= offset.saturating_add(limit) {
+                break;
+            }
+            from += read;
+        }
+        Ok(active.into_iter().skip(offset).take(limit).collect())
+    }
+
     /// List recent executions across every tenant, newest first.
     ///
     /// Used by `list_executions_handler` and `dashboard_summary_handler`
@@ -809,6 +856,14 @@ pub trait ExecutionRepository: Send + Sync {
                 workflows,
             } => {
                 self.find_started_by_for_tenant(tenant, person, *agent, workflows, limit, offset)
+                    .await?
+            }
+            ExecutionsOf::Active {
+                tenant,
+                person,
+                agent,
+            } => {
+                self.list_active(tenant.as_ref(), person.as_deref(), *agent, limit, offset)
                     .await?
             }
         };

@@ -299,6 +299,9 @@ pub(crate) struct ListExecutionsQuery {
     pub(crate) limit: Option<usize>,
     /// Executions to skip before the page, newest first; 0 when absent.
     pub(crate) offset: Option<usize>,
+    /// True answers only the executions that are pending or running. It
+    /// goes with `agent_id` or alone, not with `workflow_name`.
+    pub(crate) active: Option<bool>,
 }
 
 pub(crate) async fn get_execution_handler(
@@ -835,6 +838,9 @@ pub(crate) async fn list_executions_handler(
 /// is refused with 404, and a store that cannot be read with 500: a list is
 /// answered only when all of it was read.
 ///
+/// `active=true` lists the pending and the running ones alone. Beside a
+/// workflow name it is refused with 400.
+///
 /// A person who named a team (`workspace`) is listed that team's executions
 /// ([`run_tenant`]), whoever started them. In a company's own tenant the list
 /// holds the executions the person started and nobody else's ([`sees_run`]).
@@ -849,6 +855,14 @@ pub(crate) async fn list_executions(
     workspace: Option<&TenantId>,
     query: &ListExecutionsQuery,
 ) -> Result<(Vec<serde_json::Value>, Option<usize>), Refusal> {
+    let active = query.active == Some(true);
+    if active && query.workflow_name.is_some() {
+        let error = "active goes with agent_id or alone, not with workflow_name";
+        return Err((
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": error})),
+        ));
+    }
     let agent_id = query.agent_id.map(AgentId);
     let limit = query.limit.unwrap_or(20).min(max_limit);
     let offset = query.offset.unwrap_or(0);
@@ -890,7 +904,18 @@ pub(crate) async fn list_executions(
     // to a person's own executions is part of what is read, so that row is
     // one of theirs too.
     let read = limit.saturating_add(1);
-    let rows = if let Some(person) = own_alone {
+    let rows = if active {
+        let every_tenant = is_operator(identity) && agent_id.is_none();
+        let of = ExecutionsOf::Active {
+            tenant: (!every_tenant).then_some(tenant_id),
+            person: own_alone.map(str::to_string),
+            agent: agent_id,
+        };
+        execution_repo
+            .list_rows(&of, false, read, offset)
+            .await
+            .map_err(lookup_failed)?
+    } else if let Some(person) = own_alone {
         let of = ExecutionsOf::StartedBy {
             tenant: tenant_id,
             person: person.to_string(),
@@ -2969,6 +2994,59 @@ mod list_offset_tests {
                 "{query} answers the rows {range:?}, newest first"
             );
         }
+    }
+
+    /// `active=true` answers the pending and the running executions alone,
+    /// newest first, of the caller's tenant, or of every tenant for an
+    /// operator; with an agent it answers that agent's.
+    #[tokio::test]
+    async fn the_active_executions_are_listed_alone() {
+        use aegis_orchestrator_core::domain::execution::ExecutionStatus;
+        let tenant = TenantId::for_consumer_user("owner-sub").expect("owner tenant");
+        let other = TenantId::for_consumer_user("other-sub").expect("other tenant");
+        let (agent, second_agent) = (AgentId::new(), AgentId::new());
+        for (caller, filter, expected) in [
+            (consumer("owner-sub"), String::new(), vec![3, 1, 0]),
+            (consumer("owner-sub"), "&limit=1&offset=1".into(), vec![1]),
+            (
+                consumer("owner-sub"),
+                format!("&agent_id={}", second_agent.0),
+                vec![3],
+            ),
+            (operator(AegisRole::Admin), String::new(), vec![4, 3, 1, 0]),
+        ] {
+            let executions: Vec<Execution> = [
+                (&tenant, agent, ExecutionStatus::Running),
+                (&tenant, agent, ExecutionStatus::Pending),
+                (&tenant, agent, ExecutionStatus::Completed),
+                (&tenant, second_agent, ExecutionStatus::Running),
+                (&other, agent, ExecutionStatus::Running),
+            ]
+            .into_iter()
+            .zip(0..)
+            .map(|((tenant, agent, status), second)| {
+                let mut execution = execution(tenant, agent, second);
+                execution.status = status;
+                execution
+            })
+            .collect();
+            let service = StoreListed::default();
+            stored(&service.repo, &executions).await;
+            let (status, ids) = list(service, caller, &format!("?active=true{filter}")).await;
+            assert_eq!(status, 200);
+            let expected: Vec<String> = expected
+                .into_iter()
+                .map(|at: usize| executions[at].id.0.to_string())
+                .collect();
+            assert_eq!(ids, expected, "{filter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_active_executions_of_a_workflow_name_are_refused() {
+        let query = "?active=true&workflow_name=ci";
+        let response = answer(StoreListed::default(), consumer("owner-sub"), query).await;
+        assert_eq!(response.status().as_u16(), 400);
     }
 
     /// An operator's list of every tenant pages the same way.

@@ -1177,6 +1177,12 @@ impl ExecutionRepository for PostgresExecutionRepository {
                  AND ($7::uuid[] IS NULL OR input->>'workflow_execution_id' IN \
                  (SELECT id::text FROM workflow_executions WHERE workflow_id = ANY($7)))"
             }
+            ExecutionsOf::Active { .. } => {
+                "status IN ('pending', 'running') \
+                 AND ($4::text IS NULL OR tenant_id = $4) \
+                 AND ($5::text IS NULL OR initiating_user_sub = $5) \
+                 AND ($6::uuid IS NULL OR agent_id = $6)"
+            }
         };
         let sql = format!(
             r#"
@@ -1215,6 +1221,14 @@ impl ExecutionRepository for PostgresExecutionRepository {
                     .bind(agent.map(|agent| agent.0))
                     .bind(workflows)
             }
+            ExecutionsOf::Active {
+                tenant,
+                person,
+                agent,
+            } => query
+                .bind(tenant.as_ref().map(|tenant| tenant.as_str()))
+                .bind(person.as_deref())
+                .bind(agent.map(|agent| agent.0)),
         };
         let rows = query
             .fetch_all(&self.pool)
