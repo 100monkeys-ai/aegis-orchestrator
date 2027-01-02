@@ -14681,7 +14681,6 @@ impl StandardExecutionService {
         // left unfilled refuses the start.
         // AEGIS ADR-136 G3: so does it take its workflow execution's
         // repositories.
-        let mut input = input;
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: the start's
         // own choices read each server by its own name.
         self.resolve_former_contexts(&mut input)?;
