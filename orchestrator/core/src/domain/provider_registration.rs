@@ -16,7 +16,7 @@
 //!
 //! A registration is workspace-scoped; a platform registration (no tenant)
 //! is offered to every workspace. Cloudflare's is seeded by migration 074;
-//! 075, 130, 162, 197, 200, 202 and 219 add kinds.
+//! 075, 130, 162, 197, 200, 202, 219 and 226 add kinds.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -45,6 +45,7 @@ pub const CLOUDFLARE_KINDS: &[&str] = &[
     "notification_policy",
     "r2_bucket_lifecycle",
     "r2_bucket_lock",
+    "container_application",
 ];
 
 /// The code generators built into the orchestrator, with the kinds each

@@ -310,7 +310,8 @@ fn generate(
             | "zone_setting"
             | "d1_database"
             | "r2_bucket"
-            | "spectrum_application",
+            | "spectrum_application"
+            | "container_application",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         ("cloudflare", "r2_bucket_lifecycle") => {
             Ok(BucketLifecycle::from_resource(r, spec)?.code(check))
@@ -740,11 +741,13 @@ const ZONE_SETTINGS: &[(&str, &[&str])] = &[
 /// Where Cloudflare may be asked to place a D1 database or an R2 bucket.
 const LOCATION_HINTS: &[&str] = &["wnam", "enam", "weur", "eeur", "apac", "oc"];
 
-/// A Workers or Pages object, a zone's setting, a D1 database, an R2 bucket
-/// or a Spectrum application whose origin is a Worker, as a state declares it
+/// A Workers or Pages object, a zone's setting, a D1 database, an R2 bucket,
+/// a Spectrum application whose origin is a Worker or the limit of a container
+/// application, as a state declares it
 /// (`worker_route`, `worker_domain`, `worker_settings`, `pages_project`,
 /// `pages_domain`, `zone_setting`, `d1_database`, `r2_bucket`,
-/// `spectrum_application`): read from its collection (every page of it) by
+/// `spectrum_application`, `container_application`): read from its collection
+/// (every page of it) by
 /// the fields that name it, or, for a Worker's settings and a zone's setting,
 /// read as one object. Only the declared fields
 /// are compared; a change sends the declared body with the kind's own
@@ -1140,8 +1143,53 @@ impl CfObject {
                     present,
                 })
             }
+            // The deploy that made the application owns its image and starts
+            // its rollouts, each with a request of its own; the limit is
+            // changed without one.
+            "container_application" => {
+                let name =
+                    str_field(r, "name").ok_or("needs name, the container application's name")?;
+                if !database_ok(name) {
+                    return Err(format!(
+                        "name {name:?} must be a container application's name: letters, digits, '-' or '_'"
+                    ));
+                }
+                if !present {
+                    return Err("cannot be absent: the application is made and removed by its own deploy, not declared here".into());
+                }
+                let body = declared(&["name"]);
+                let other = body
+                    .as_object()
+                    .and_then(|o| o.keys().find(|k| *k != "max_instances"));
+                if let Some(field) = other {
+                    return Err(format!(
+                        "does not take {field}: only name and max_instances"
+                    ));
+                }
+                if !body["max_instances"].as_u64().is_some_and(|n| n >= 1) {
+                    return Err(
+                        "needs max_instances, a whole number of instances of at least 1".into(),
+                    );
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: "containers/applications".into(),
+                    single: false,
+                    key: json!({ "name": name }),
+                    filter: Value::Null,
+                    id_field: "id",
+                    body,
+                    create_only: json!({}),
+                    create: None,
+                    update: Some(("PATCH", "/{id}")),
+                    delete: None,
+                    present,
+                })
+            }
             other => Err(format!(
-                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket or a Spectrum application"
+                "kind {other:?} is not a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket, a Spectrum application or a container application"
             )),
         }
     }
@@ -1153,14 +1201,22 @@ impl CfObject {
             r.map(|(method, path)| json!({ "method": method, "path": path }))
                 .unwrap_or(Value::Null)
         };
+        // The one field whose values are safe to show, by the name it is told
+        // under: a zone's setting, and a container application's limit.
+        let shown = match self.list.strip_prefix("settings/") {
+            Some(setting) => json!({ "name": setting, "field": "value" }),
+            None if self.list == "containers/applications" => {
+                json!({ "name": "max_instances", "field": "max_instances" })
+            }
+            None => Value::Null,
+        };
         let want = json!({
             "scope": self.scope,
             "account": self.account,
             "zone": self.zone,
             "list": self.list,
             "single": self.single,
-            // A zone's setting by its name: its values are safe to show.
-            "setting": self.list.strip_prefix("settings/"),
+            "shown": shown,
             "key": self.key,
             "filter": self.filter,
             "id_field": self.id_field,
@@ -1268,10 +1324,10 @@ impl CfObject {
   const diffs = Object.keys(want.body).filter((k) => !same(have[k], want.body[k]));
   const equal = Object.keys(want.body).filter((k) => !diffs.includes(k));
   if (diffs.length === 0) return {{ status: "ok", diff: "in place" + idOf(have), equal }};
-  // Only a zone's setting has values that are safe to show.
-  const differs = want.setting ? [{{ name: want.setting, from: have.value, to: want.body.value }}] : diffs.map((k) => ({{ name: k }}));
+  const values = want.shown && {{ name: want.shown.name, from: have[want.shown.field] ?? null, to: want.body[want.shown.field] }};
+  const differs = values ? [values] : diffs.map((k) => ({{ name: k }}));
   if (!want.update) return {{ status: "failed", diff: diffs.join(", ") + " differs and cannot be updated here; delete and recreate it" }};
-  const change = want.setting ? want.setting + " from " + JSON.stringify(have.value) + " to " + JSON.stringify(want.body.value) : diffs.join(", ");
+  const change = values ? values.name + " from " + JSON.stringify(values.from) + " to " + JSON.stringify(values.to) : diffs.join(", ");
   if (want.check) return {{ status: "changed", diff: "would set " + change, differs, equal }};
   const written = await cloudflare.request({{ method: want.update.method, path: at(want.update.path), body: want.body }});
   if (written && written.success === false) return {{ status: "failed", diff: ("setting " + change + " failed: " + JSON.stringify(written.errors)).slice(0, 600) }};

@@ -573,6 +573,74 @@ spec:
     }
 }
 
+const CONTAINERS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: app-containers }
+spec:
+  provider: cloudflare
+  account_id: 0123456789abcdef0123456789abcdef
+  resources:
+    - { id: app, kind: container_application, name: example-app, max_instances: 10 }
+"#;
+
+/// A container application is found by its name and only its limit is sent:
+/// its image and its rollout belong to the deploy that made it.
+#[test]
+fn a_container_applications_limit_is_patched_alone() {
+    assert!(CLOUDFLARE_KINDS.contains(&"container_application"));
+    let m = parse(CONTAINERS_STATE).expect("valid");
+    let w = &wants(&m, true)[0].1;
+    assert_eq!(w["scope"], "account");
+    assert_eq!(w["account"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(w["list"], "containers/applications");
+    assert_eq!(w["key"], json!({ "name": "example-app" }));
+    assert_eq!(w["body"], json!({ "max_instances": 10 }));
+    assert_eq!(w["create"], Value::Null);
+    assert_eq!(w["update"], json!({ "method": "PATCH", "path": "/{id}" }));
+    assert_eq!(w["delete"], Value::Null);
+}
+
+/// A limit that would stop the application, and a field that belongs to its
+/// deploy, are refused before anything is asked.
+#[test]
+fn a_bad_container_application_is_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-containers }
+spec:
+  provider: cloudflare
+  account_id: 0123456789abcdef0123456789abcdef
+  resources:
+    - { id: a, kind: container_application, max_instances: 4 }
+    - { id: b, kind: container_application, name: "../app", max_instances: 4 }
+    - { id: c, kind: container_application, name: app }
+    - { id: d, kind: container_application, name: app, max_instances: 0 }
+    - { id: e, kind: container_application, name: app, max_instances: "4" }
+    - { id: f, kind: container_application, name: app, max_instances: 1.5 }
+    - { id: g, kind: container_application, name: app, max_instances: 4, state: absent }
+    - { id: h, kind: container_application, name: app, max_instances: 4, configuration: { image: x } }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (container_application): needs name",
+        "[1] (container_application): name \"../app\"",
+        "[2] (container_application): needs max_instances",
+        "[3] (container_application): needs max_instances",
+        "[4] (container_application): needs max_instances",
+        "[5] (container_application): needs max_instances",
+        "[6] (container_application): cannot be absent",
+        "[7] (container_application): does not take configuration",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+    let no_account =
+        CONTAINERS_STATE.replace("  account_id: 0123456789abcdef0123456789abcdef\n", "");
+    let p = parse(&no_account).unwrap_err();
+    assert!(p.iter().any(|x| x.contains("account_id")), "{p:?}");
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"

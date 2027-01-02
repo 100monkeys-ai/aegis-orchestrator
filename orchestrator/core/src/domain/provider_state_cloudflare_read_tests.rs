@@ -1010,6 +1010,117 @@ fn a_buckets_lock_that_cannot_be_read_or_written_fails() {
     }
 }
 
+const CONTAINERS: &str =
+    "{ id: app, kind: container_application, name: example-app, max_instances: 10 }";
+
+/// The account's container applications, the declared one with `limit`, and
+/// what a change answers.
+fn container_rules(limit: Value, changed: Value) -> Value {
+    let path = format!("/accounts/{ACCOUNT}/containers/applications");
+    json!([
+        { "path": path, "answer": ok(json!([
+            { "id": "c-0", "name": "example-app-old", "max_instances": 10 },
+            { "id": "c-1", "name": "example-app", "max_instances": limit, "instances": 0,
+              "configuration": { "image": "registry.example.com/app@sha256:00" } },
+        ])) },
+        { "method": "PATCH", "path": format!("{path}/c-1"), "answer": changed },
+    ])
+}
+
+/// An application that has its declared limit is in place.
+#[test]
+fn a_container_application_with_its_limit_is_in_place() {
+    for check in [true, false] {
+        let ran = run(
+            &code_of(CONTAINERS, check),
+            container_rules(json!(10), refused()),
+        );
+        assert_eq!(
+            (ran.status(), ran.diff()),
+            ("ok", "in place"),
+            "{}",
+            ran.out
+        );
+        assert!(!ran.wrote(), "check {check}: wrote {:?}", ran.sent);
+    }
+}
+
+/// A plan names both limits and writes nothing. An apply sends the limit alone
+/// in one PATCH of the application, and asks for no rollout.
+#[test]
+fn a_container_applications_limit_says_from_what_to_what_it_changes() {
+    let rules = container_rules(json!(4), ok(json!({ "id": "c-1" })));
+    let plan = run(&code_of(CONTAINERS, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        ("changed", "would set max_instances from 4 to 10"),
+        "{}",
+        plan.out
+    );
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(CONTAINERS, false), rules);
+    assert_eq!(
+        (apply.status(), apply.diff()),
+        ("changed", "set max_instances from 4 to 10"),
+        "{}",
+        apply.out
+    );
+    let differs = json!([{ "name": "max_instances", "from": 4, "to": 10 }]);
+    assert_eq!(apply.out["differs"], differs);
+    let writes: Vec<_> = apply
+        .sent
+        .iter()
+        .filter(|s| !s.starts_with("GET "))
+        .collect();
+    assert_eq!(
+        writes,
+        [&format!(
+            "PATCH /accounts/{ACCOUNT}/containers/applications/c-1"
+        )]
+    );
+    assert_eq!(apply.bodies, [json!({ "max_instances": 10 })]);
+}
+
+/// An application without a limit is told as such.
+#[test]
+fn a_container_application_without_a_limit_gets_one() {
+    let plan = run(
+        &code_of(CONTAINERS, true),
+        container_rules(Value::Null, refused()),
+    );
+    assert_eq!(
+        plan.diff(),
+        "would set max_instances from null to 10",
+        "{}",
+        plan.out
+    );
+}
+
+/// An application that is not there is made by its deploy, never here; one
+/// that cannot be read or changed is a failure with Cloudflare's errors.
+#[test]
+fn a_container_application_that_is_missing_or_refused_fails() {
+    let path = format!("/accounts/{ACCOUNT}/containers/applications");
+    for check in [true, false] {
+        let ran = run(
+            &code_of(CONTAINERS, check),
+            json!([{ "path": path, "answer": ok(json!([])) }]),
+        );
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("does not exist"), "{}", ran.out);
+        assert!(!ran.wrote(), "wrote {:?}", ran.sent);
+    }
+    for (check, rules) in [
+        (true, json!([{ "path": path, "answer": refused() }])),
+        (false, container_rules(json!(4), refused())),
+    ] {
+        let ran = run(&code_of(CONTAINERS, check), rules);
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+    }
+}
+
 /// A write Cloudflare refuses is the object's failure, not a change.
 #[test]
 fn a_refused_load_balancing_write_fails_with_cloudflares_errors() {
