@@ -54,10 +54,7 @@ impl ToolInvocationService {
         let Some(service) = &self.provider_state_service else {
             return Ok(None);
         };
-        match service
-            .get_provider(tenant, &state.manifest.spec.provider)
-            .await
-        {
+        match service.registration_of(tenant, state).await {
             Ok(registration) => {
                 Ok(Some(registration).filter(|registration| self.is_on_own_server(registration)))
             }
@@ -236,6 +233,7 @@ impl ToolInvocationService {
         }
         let summary = [
             "provider",
+            "provider_version",
             "server",
             "address",
             "credential",
@@ -296,10 +294,23 @@ impl ToolInvocationService {
         let credential = text("credential_id")
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
             .ok_or("the card names no credential")?;
-        let registration = service
+        let stands = service
             .get_provider(tenant, provider)
             .await
             .map_err(|e| e.to_string())?;
+        // A state may go through an earlier version than the one that stands. A
+        // card made before cards named theirs is for that one.
+        let shown = request.arguments.get("provider_version");
+        let shown = shown
+            .and_then(Value::as_i64)
+            .and_then(|version| i32::try_from(version).ok());
+        let registration = match shown {
+            Some(version) if version != stands.version => service
+                .provider_version(tenant, stands.id, version)
+                .await
+                .map_err(|e| format!("{CHANGED_SINCE_THE_CARD} ({e})"))?,
+            _ => stands,
+        };
         let grant = self
             .grant_of(
                 tenant,
@@ -352,16 +363,12 @@ impl ToolInvocationService {
             .as_ref()
             .ok_or("provider states are not available on this node")?;
         let name = &registration.spec.name;
+        // The arguments were made out through this version, which may be
+        // removed since.
         let now = service
-            .get_provider(tenant, name)
+            .registration_at(tenant, &registration.pin())
             .await
             .map_err(|e| e.to_string())?;
-        // The arguments were made out through `registration`.
-        if now.id != registration.id || now.spec != registration.spec {
-            return Err(format!(
-                "the provider {name} changed since this plan or apply began"
-            ));
-        }
         let (grant, confirmation) = self.standing_reads(tenant, acting, &now).await?;
         if !grant.reads.iter().any(|r| r.tool == tool) {
             return Err(format!("{tool} is no read tool of the provider {name}"));

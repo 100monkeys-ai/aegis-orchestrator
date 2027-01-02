@@ -2178,6 +2178,8 @@ struct ProviderStateView {
     status: &'static str,
     description: Option<String>,
     provider: String,
+    /// The version of the provider's registration it goes through.
+    provider_version: Option<i32>,
     resources: usize,
     manifest_yaml: String,
     created_by: String,
@@ -2191,6 +2193,7 @@ fn provider_state_view(s: &crate::domain::provider_state::ProviderState) -> Prov
         status: s.status.as_str(),
         description: s.manifest.metadata.description.clone(),
         provider: s.manifest.spec.provider.clone(),
+        provider_version: s.registration.as_ref().map(|r| r.version),
         resources: s.manifest.spec.resources.len(),
         manifest_yaml: s.manifest_yaml.clone(),
         created_by: s.created_by.clone(),

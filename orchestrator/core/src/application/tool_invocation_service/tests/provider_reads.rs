@@ -250,6 +250,27 @@ impl Fixture {
         }
     }
 
+    /// What a plan of the state `repo-labels` answers Alice.
+    async fn plan(&self) -> Value {
+        let person = alice();
+        let answer = self
+            .svc
+            .invoke_aegis_provider_state_tool(
+                "aegis.provider_state.plan",
+                &mut json!({ "name": "repo-labels" }),
+                ExecutionId::new(),
+                AgentId(Uuid::nil()),
+                Some(&person),
+                &TenantScope::new(tenant(), alice().identity_kind),
+                None,
+            )
+            .await;
+        match answer {
+            Ok(ToolInvocationResult::Direct(v)) => v,
+            other => panic!("the plan was answered {other:?}"),
+        }
+    }
+
     async fn stored_and_confirmed() -> Self {
         let f = fixture();
         let put = f.put(labels("get_label")).await;
@@ -518,6 +539,41 @@ async fn a_plan_without_a_yes_names_the_card_to_answer() {
     }
 }
 
+const LABELS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: repo-labels }
+spec:
+  provider: gh-labels
+  resources:
+    - { id: bug, kind: label, owner: acme, repo: web, name: bug }
+"#;
+
+/// A state keeps the version of its provider it was stored with, so its plan
+/// asks for the read tools of that version, also while a later one stands.
+#[tokio::test]
+async fn a_plan_asks_for_the_read_tools_of_its_states_own_version() {
+    let f = Fixture::stored_and_confirmed().await;
+    let states = f.svc.provider_states().unwrap();
+    states
+        .register(&tenant(), LABELS_STATE, ALICE)
+        .await
+        .unwrap();
+    f.put(labels("read_label")).await;
+
+    let plan = f.plan().await;
+    let card = f
+        .approvals
+        .get_for_user(card_of(&plan["reads"]), &tenant(), ALICE)
+        .await
+        .unwrap();
+    assert_eq!(card.arguments["reads"][0]["tool"], "get_label");
+    assert_eq!(card.arguments["provider_version"], 1);
+    f.yes(&plan["reads"]).await.expect("the yes is stored");
+    let plan = f.plan().await;
+    assert!(plan.get("not_checked").is_none(), "{plan}");
+}
+
 /// The card of an apply on an own server names the server as it is stored, and
 /// its yes is for that one: another address, credential or secret is not what
 /// its person read.
@@ -525,8 +581,14 @@ async fn a_plan_without_a_yes_names_the_card_to_answer() {
 async fn an_applys_yes_is_for_the_own_server_its_card_named() {
     type Change = fn(&mut OwnServer);
     const APPLY: &str = "aegis.provider_state.apply";
-    let changes: [(&str, Option<Change>); 5] = [
+    let changes: [(&str, Option<Change>); 6] = [
         ("nothing", None),
+        (
+            "template",
+            Some(|o| {
+                o.template = Some(crate::domain::own_mcp::CredentialTemplate { apply: Vec::new() })
+            }),
+        ),
         (
             "secret",
             Some(|o| o.secret_replaced_at = Some(chrono::Utc::now())),

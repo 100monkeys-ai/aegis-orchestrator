@@ -42,7 +42,7 @@ use crate::domain::manifest_reading::{self, Field, Holds, Shape};
 use crate::domain::provider_api::ApiKind;
 use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
 use crate::domain::provider_registration::{
-    KindVia, ProviderCall, ProviderRegistrationSpec, ToolConverge, ToolShape,
+    KindVia, ProviderCall, ProviderRegistrationSpec, RegistrationPin, ToolConverge, ToolShape,
 };
 
 /// DNS record types a `dns_record` may declare.
@@ -1491,6 +1491,9 @@ pub struct ProviderState {
     pub status: ProviderStateStatus,
     pub manifest_yaml: String,
     pub manifest: ProviderStateManifest,
+    /// The registration it was stored with; `None` for one stored before
+    /// states kept it whose registration was gone.
+    pub registration: Option<RegistrationPin>,
     pub created_by: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -1498,12 +1501,14 @@ pub struct ProviderState {
 #[async_trait::async_trait]
 pub trait ProviderStateRepository: Send + Sync {
     /// Store `manifest` as the next version of its name in `tenant`, the new
-    /// version active and the previous one archived.
+    /// version active and the previous one archived. It keeps `registration`,
+    /// the one it was checked against.
     async fn save_version(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         manifest_yaml: &str,
         manifest: &ProviderStateManifest,
+        registration: &RegistrationPin,
         created_by: &str,
     ) -> Result<ProviderState, crate::domain::repository::RepositoryError>;
     async fn get_active(
@@ -1583,6 +1588,7 @@ impl ProviderStateRepository for InMemoryProviderStateRepository {
         tenant: &crate::domain::shared_kernel::TenantId,
         manifest_yaml: &str,
         manifest: &ProviderStateManifest,
+        registration: &RegistrationPin,
         created_by: &str,
     ) -> Result<ProviderState, crate::domain::repository::RepositoryError> {
         let mut rows = self.rows.lock();
@@ -1603,6 +1609,7 @@ impl ProviderStateRepository for InMemoryProviderStateRepository {
             status: ProviderStateStatus::Active,
             manifest_yaml: manifest_yaml.to_string(),
             manifest: manifest.clone(),
+            registration: Some(registration.clone()),
             created_by: created_by.to_string(),
             created_at: chrono::Utc::now(),
         };

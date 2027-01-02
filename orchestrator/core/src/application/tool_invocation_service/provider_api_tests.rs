@@ -359,6 +359,33 @@ async fn a_card_names_each_resource_it_has_no_plan_for() {
     );
 }
 
+/// The calls of a platform's API carry a connection of the person's, which the
+/// card names and its yes is for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_covers_the_connection_the_calls_of_an_api_carry() {
+    let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
+    let chosen = t.connect(USER, "chosen-value").await;
+    let other = t.connect(USER, "other-value").await;
+    t.h.choose(PROVIDER, chosen);
+    let card = t.card().await;
+    let named = card["credential"].as_str().unwrap();
+    assert!(!named.starts_with("none"), "{card}");
+    let looked = t.calls().len();
+
+    t.h.choose(PROVIDER, other);
+    let refused = t.act("apply", card.clone()).await;
+    assert_eq!(
+        refused["error"],
+        crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED,
+        "{refused}"
+    );
+    assert_eq!(t.calls().len(), looked);
+
+    t.h.choose(PROVIDER, chosen);
+    let applied = t.act("apply", card).await;
+    assert_eq!(applied["changed"], 1, "{applied}");
+}
+
 /// A yes is to the calls its card was made for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approved_apply_makes_only_the_calls_it_was_approved_for() {

@@ -20,7 +20,7 @@ use crate::domain::provider_read_confirmation::{
 };
 use crate::domain::provider_registration::{
     calls_sha256, ProviderCall, ProviderRegistration, ProviderRegistrationRepository,
-    ProviderRegistrationSpec,
+    ProviderRegistrationSpec, RegistrationPin,
 };
 use crate::domain::provider_state::{
     ProviderState, ProviderStateManifest, ProviderStateRepository,
@@ -156,12 +156,13 @@ impl ProviderStateService {
     }
 
     /// Parse `yaml` and validate it against the registration its
-    /// `spec.provider` names in `tenant`'s workspace.
+    /// `spec.provider` names in `tenant`'s workspace now, which is answered
+    /// with it.
     async fn parse(
         &self,
         tenant: &TenantId,
         yaml: &str,
-    ) -> Result<ProviderStateManifest, ProviderStateError> {
+    ) -> Result<(ProviderStateManifest, ProviderRegistration), ProviderStateError> {
         let manifest = ProviderStateManifest::from_yaml(yaml)
             .map_err(|e| ProviderStateError::Invalid(vec![e]))?;
         let provider = self
@@ -169,10 +170,9 @@ impl ProviderStateService {
             .get(tenant, &manifest.spec.provider)
             .await?;
         let problems = Self::problems(&manifest, provider.as_ref());
-        if problems.is_empty() {
-            Ok(manifest)
-        } else {
-            Err(ProviderStateError::Invalid(problems))
+        match provider {
+            Some(provider) if problems.is_empty() => Ok((manifest, provider)),
+            _ => Err(ProviderStateError::Invalid(problems)),
         }
     }
 
@@ -185,17 +185,18 @@ impl ProviderStateService {
         }
     }
 
-    /// Store a manifest as the next active version of its name.
+    /// Store a manifest as the next active version of its name. It keeps the
+    /// registration it was checked against, as that stands now.
     pub async fn register(
         &self,
         tenant: &TenantId,
         yaml: &str,
         actor: &str,
     ) -> Result<ProviderState, ProviderStateError> {
-        let manifest = self.parse(tenant, yaml).await?;
+        let (manifest, provider) = self.parse(tenant, yaml).await?;
         Ok(self
             .repo
-            .save_version(tenant, yaml, &manifest, actor)
+            .save_version(tenant, yaml, &manifest, &provider.pin(), actor)
             .await?)
     }
 
@@ -258,9 +259,9 @@ impl ProviderStateService {
     }
 
     /// The server and the calls of a plan (`check`) or an apply of `state`,
-    /// each kind resolved through the registration as it stands now, with
-    /// every `((platform.NAME))` replaced by its value. A state that no
-    /// longer validates against it is refused, and so is one naming a
+    /// each kind resolved through the registration it was stored with, with
+    /// every `((platform.NAME))` replaced by its value. A state that does
+    /// not validate against it is refused, and so is one naming a
     /// platform value this orchestrator does not have. A plan calls what a
     /// platform registration names; through one of the workspace's own it
     /// calls only what `plan_may_call` allows `person`, for whom the
@@ -289,7 +290,57 @@ impl ProviderStateService {
         self.calls_through(tenant, state, person, check, true).await
     }
 
-    /// The registration an apply of `state` goes through now, and the calls it
+    /// The registration `state` was stored with. A later version of it changes
+    /// nothing the state does (ADR-157 M11).
+    pub async fn registration_of(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        let pin = state.registration.as_ref().ok_or_else(|| {
+            ProviderStateError::NotFound(format!(
+                "the provider state {} names no provider that is registered here; register the provider and store the state again",
+                state.name
+            ))
+        })?;
+        self.registration_at(tenant, pin).await
+    }
+
+    /// The version of a registration that `pin` names, where it is what it was.
+    pub async fn registration_at(
+        &self,
+        tenant: &TenantId,
+        pin: &RegistrationPin,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        let found = self.provider_version(tenant, pin.id, pin.version).await?;
+        if found.sha256 == pin.sha256 {
+            Ok(found)
+        } else {
+            Err(ProviderStateError::Conflict(format!(
+                "version {} of the provider {} is not what it was when the state was stored; store the state again",
+                found.version, found.spec.name
+            )))
+        }
+    }
+
+    /// The version `version` of the registration `id`.
+    pub async fn provider_version(
+        &self,
+        tenant: &TenantId,
+        id: uuid::Uuid,
+        version: i32,
+    ) -> Result<ProviderRegistration, ProviderStateError> {
+        self.registrations
+            .get_version(tenant, id, version)
+            .await?
+            .ok_or_else(|| {
+                ProviderStateError::NotFound(
+                    "the version of the provider that this goes through is not registered here; register the provider and store the state again".into(),
+                )
+            })
+    }
+
+    /// The registration an apply of `state` goes through, and the calls it
     /// makes through it: both of one read.
     pub async fn apply_calls(
         &self,
@@ -307,13 +358,11 @@ impl ProviderStateService {
         state: &ProviderState,
         check: bool,
     ) -> Result<(ProviderRegistration, Vec<(String, ProviderCall)>), ProviderStateError> {
-        let name = &state.manifest.spec.provider;
-        let provider = self.registrations.get(tenant, name).await?;
-        let problems = Self::problems(&state.manifest, provider.as_ref());
-        let provider = match provider {
-            Some(provider) if problems.is_empty() => provider,
-            _ => return Err(ProviderStateError::Invalid(problems)),
-        };
+        let provider = self.registration_of(tenant, state).await?;
+        let problems = Self::problems(&state.manifest, Some(&provider));
+        if !problems.is_empty() {
+            return Err(ProviderStateError::Invalid(problems));
+        }
         // Also of a row that was written by hand.
         let owner = provider.api_owner();
         let mut refused = provider.spec.owner_problems(owner);
@@ -343,6 +392,7 @@ impl ProviderStateService {
             if let ProviderCall::Converge(converge) = call {
                 if let Some(api) = &mut converge.api {
                     api.owner = owner;
+                    api.pin = Some(provider.pin());
                 }
             }
         }

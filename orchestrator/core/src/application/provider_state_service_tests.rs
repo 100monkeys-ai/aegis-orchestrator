@@ -254,6 +254,9 @@ async fn an_api_of_a_workspace_is_read_only_after_an_approved_apply() {
     *update = Some("put".into());
     svc.save_provider(&a, changed, "alice").await.unwrap();
     let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
+    assert!(!waits(&plan), "the state keeps its version: {plan:?}");
+    let state = svc.register(&a, SITES, "alice").await.unwrap();
+    let (_, plan) = svc.calls(&a, &state, Some("alice"), true).await.unwrap();
     assert!(waits(&plan), "{plan:?}");
 }
 
@@ -277,21 +280,33 @@ async fn a_registration_in_use_cannot_be_removed() {
     ));
 }
 
-/// A state registered while its registration had a kind is refused at the
-/// run once the registration no longer has it.
+/// A changed mapping changes nothing that a stored state does: it takes effect
+/// for a state once that is stored again (ADR-157 M11).
 #[tokio::test]
-async fn a_run_revalidates_against_the_registration_as_it_stands() {
+async fn a_state_keeps_the_registration_it_was_stored_with() {
     let svc = service();
     let a = tenant("a");
     svc.save_provider(&a, labels("gh-labels"), "alice")
         .await
         .unwrap();
     let state = svc.register(&a, LABELS, "alice").await.unwrap();
-    let mut changed = labels("gh-labels");
-    changed.kinds[0].kind = "tag".into();
-    svc.save_provider(&a, changed, "alice").await.unwrap();
+    let before = svc.calls(&a, &state, None, false).await.unwrap();
+
+    let mut moved = labels("gh-labels");
+    moved.server = "github-ef56ab78".into();
+    svc.save_provider(&a, moved, "bob").await.unwrap();
+    assert_eq!(svc.calls(&a, &state, None, false).await.unwrap(), before);
+    let again = svc.register(&a, LABELS, "alice").await.unwrap();
+    let (server, _) = svc.calls(&a, &again, None, false).await.unwrap();
+    assert_eq!(server, "github-ef56ab78");
+
+    // One whose kind is gone goes on as it was, and is not stored again.
+    let mut renamed = labels("gh-labels");
+    renamed.kinds[0].kind = "tag".into();
+    svc.save_provider(&a, renamed, "bob").await.unwrap();
+    assert_eq!(svc.calls(&a, &state, None, false).await.unwrap(), before);
     assert!(matches!(
-        svc.calls(&a, &state, None, true).await,
+        svc.register(&a, LABELS, "alice").await,
         Err(ProviderStateError::Invalid(_))
     ));
 }

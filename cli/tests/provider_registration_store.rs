@@ -14,12 +14,16 @@
 //! workspace's registration is seen by that workspace alone, and its name
 //! may be reused by another; a registration is replaced in place; a
 //! workspace removes only its own; a registration tells who wrote it last,
-//! or that it is not known; and a state stored before migration 074 still
-//! validates against the seeded registration.
+//! or that it is not known; a state stored before migration 074 still
+//! validates against the seeded registration; and a state keeps the version
+//! of its registration it was stored with, also one stored before
+//! registrations had versions.
 
 use std::sync::Arc;
 
-use aegis_orchestrator_core::application::provider_state_service::ProviderStateService;
+use aegis_orchestrator_core::application::provider_state_service::{
+    ProviderStateError, ProviderStateService,
+};
 use aegis_orchestrator_core::domain::provider_registration::{
     KindVia, ProviderRegistration, ProviderRegistrationRepository, ProviderRegistrationSpec,
     CLOUDFLARE_KINDS,
@@ -603,6 +607,194 @@ async fn an_apply_is_recorded_for_exactly_its_version_and_calls() {
         let was = repo.was_applied(tenant, person, name, version, calls).await;
         assert_eq!(was.unwrap(), applied, "{person} {name} {version} {calls}");
     }
+    db.remove().await;
+}
+
+const LABELS: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: repo-labels }
+spec:
+  provider: gh-labels
+  resources:
+    - { id: bug, kind: label, owner: acme, repo: web, name: bug }
+"#;
+
+fn service_on(db: &TestDb) -> ProviderStateService {
+    ProviderStateService::new(
+        Arc::new(PgProviderStateRepository::new(db.pool.clone())),
+        Arc::new(PgProviderRegistrationRepository::new(db.pool.clone())),
+    )
+}
+
+/// The server an apply of the active state `name` is made on.
+async fn server_of(svc: &ProviderStateService, t: &TenantId, name: &str) -> String {
+    let state = svc.get(t, name).await.unwrap();
+    svc.calls(t, &state, None, false).await.unwrap().0
+}
+
+/// Whoever writes the next version of a registration, the store or a statement
+/// that names none, a stored state keeps its own.
+#[tokio::test]
+async fn a_state_keeps_the_version_of_its_registration() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let (svc, a) = (service_on(&db), tenant("a"));
+    for server in ["github-aaaa1111", "github-bbbb2222"] {
+        svc.save_provider(&a, labels(server), "alice")
+            .await
+            .unwrap();
+        if server == "github-aaaa1111" {
+            svc.register(&a, LABELS, "alice").await.unwrap();
+        }
+    }
+    assert_eq!(server_of(&svc, &a, "repo-labels").await, "github-aaaa1111");
+
+    // As a migration changes a row.
+    sqlx::query(
+        "UPDATE provider_registrations SET server = 'github-cccc3333', updated_at = now() \
+         WHERE tenant_id = $1 AND name = 'gh-labels'",
+    )
+    .bind(a.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(svc.get_provider(&a, "gh-labels").await.unwrap().version, 3);
+    assert_eq!(server_of(&svc, &a, "repo-labels").await, "github-aaaa1111");
+    svc.register(&a, LABELS, "alice").await.unwrap();
+    assert_eq!(server_of(&svc, &a, "repo-labels").await, "github-cccc3333");
+
+    // A kept version that is not what the state was stored with is not used.
+    sqlx::query(
+        "UPDATE provider_registration_versions SET server = 'github-dddd4444' \
+         WHERE tenant_id = $1 AND version = 3",
+    )
+    .bind(a.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let state = svc.get(&a, "repo-labels").await.unwrap();
+    let refused = svc.calls(&a, &state, None, false).await;
+    assert!(
+        matches!(refused, Err(ProviderStateError::Conflict(_))),
+        "{refused:?}"
+    );
+
+    // A removed registration is used by nothing, and its versions are kept.
+    svc.archive(&a, "repo-labels").await.unwrap();
+    svc.remove_provider(&a, "gh-labels").await.unwrap();
+    let first = svc.version(&a, "repo-labels", 1).await.unwrap();
+    let refused = svc.calls(&a, &first, None, false).await;
+    assert!(
+        matches!(refused, Err(ProviderStateError::NotFound(_))),
+        "{refused:?}"
+    );
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provider_registration_versions WHERE tenant_id = $1",
+    )
+    .bind(a.as_str())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 3);
+    db.remove().await;
+}
+
+/// A state row as a release that knows of no versions writes it.
+async fn insert_older_state(db: &TestDb, t: &TenantId, name: &str, provider: &str, yaml: &str) {
+    sqlx::query(
+        "INSERT INTO provider_states \
+         (id, tenant_id, name, version, status, manifest_yaml, spec, created_by) \
+         VALUES ($1, $2, $3, 1, 'active', $4, $5, 'alice')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(t.as_str())
+    .bind(name)
+    .bind(yaml)
+    .bind(json!({ "provider": provider, "resources": [] }))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// What was stored before registrations had versions: each registration becomes
+/// version 1, each state is pinned to its own as it stands, and none is lost.
+#[tokio::test]
+async fn a_state_stored_before_registrations_had_versions_is_pinned() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    // The tables as they were.
+    sqlx::raw_sql(
+        "DROP TRIGGER provider_states_pin_registration ON provider_states; \
+         DROP TRIGGER provider_registrations_next_version ON provider_registrations; \
+         DROP TRIGGER provider_registrations_keep_version ON provider_registrations; \
+         DROP TABLE provider_registration_versions; \
+         ALTER TABLE provider_states DROP COLUMN registration_id, \
+             DROP COLUMN registration_version, DROP COLUMN registration_sha256; \
+         ALTER TABLE provider_registrations DROP COLUMN version;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (a, b) = (tenant("a"), tenant("b"));
+    for (t, server) in [(&a, "github-aaaa1111"), (&b, "github-bbbb2222")] {
+        let kinds = serde_json::to_value(labels(server).kinds).unwrap();
+        sqlx::query(
+            "INSERT INTO provider_registrations (id, tenant_id, name, server, kinds, created_by) \
+             VALUES ($1, $2, 'gh-labels', $3, $4, 'alice')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(t.as_str())
+        .bind(server)
+        .bind(kinds)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        insert_older_state(&db, t, "repo-labels", "gh-labels", LABELS).await;
+    }
+    let gone = LABELS.replace("gh-labels", "gone");
+    insert_older_state(&db, &a, "gone", "gone", &gone).await;
+
+    // Running them again changes nothing.
+    for _ in 0..2 {
+        for part in [
+            "ADD COLUMN IF NOT EXISTS version INTEGER",
+            "provider_registration_versions",
+        ] {
+            let migration = MIGRATOR
+                .iter()
+                .find(|m| m.sql.contains(part))
+                .unwrap_or_else(|| panic!("the migration with {part}"));
+            sqlx::raw_sql(&migration.sql)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    let svc = service_on(&db);
+    assert_eq!(svc.get_provider(&a, "gh-labels").await.unwrap().version, 1);
+    for (t, server) in [(&a, "github-aaaa1111"), (&b, "github-bbbb2222")] {
+        svc.save_provider(t, labels("github-cccc3333"), "alice")
+            .await
+            .unwrap();
+        assert_eq!(server_of(&svc, t, "repo-labels").await, server);
+    }
+    // One with no registration is kept, and refused when it is used.
+    let state = svc.get(&a, "gone").await.unwrap();
+    assert_eq!(state.manifest_yaml, gone);
+    let refused = svc.calls(&a, &state, None, false).await;
+    assert!(
+        matches!(refused, Err(ProviderStateError::NotFound(_))),
+        "{refused:?}"
+    );
+
+    // A server of the release before goes on writing rows without a pin.
+    let later = LABELS.replace("repo-labels", "later");
+    insert_older_state(&db, &a, "later", "gh-labels", &later).await;
+    assert_eq!(server_of(&svc, &a, "later").await, "github-cccc3333");
     db.remove().await;
 }
 

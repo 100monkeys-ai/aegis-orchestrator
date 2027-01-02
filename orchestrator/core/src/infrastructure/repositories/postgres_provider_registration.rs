@@ -1,7 +1,8 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! PostgreSQL store of provider registrations (AEGIS ADR-157 D11, the
-//! Update of 2026-12-07; migrations 074, 175 and 230).
+//! Update of 2026-12-07; migrations 074, 175, 230 and 232). The tables keep
+//! every version themselves.
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -12,11 +13,13 @@ use crate::domain::provider_registration::{
 use crate::domain::repository::RepositoryError;
 use crate::domain::shared_kernel::TenantId;
 
-/// `updated_by` is answered only for the write it was stored with: a later
-/// one that did not say whose it was leaves the last writer unknown.
+/// Of a registration's row and of a kept version's alike. `updated_by` is
+/// answered only for the write it was stored with: a later one that did not say
+/// whose it was leaves the last writer unknown.
 const SELECT_COLUMNS: &str =
     "id, tenant_id, name, server, connection, rights, description, kinds, version, created_by, \
      created_at, updated_at, \
+     provider_registration_sha256(name, server, connection, rights, kinds) AS sha256, \
      CASE WHEN updated_by_at = updated_at THEN updated_by END AS updated_by";
 
 pub struct PgProviderRegistrationRepository {
@@ -58,6 +61,7 @@ fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration
             kinds,
         },
         version: r.get("version"),
+        sha256: r.get("sha256"),
         created_by: r.get("created_by"),
         updated_by: r.get("updated_by"),
         created_at: r.get("created_at"),
@@ -92,6 +96,26 @@ impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
         ))
         .bind(tenant.as_str())
         .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.as_ref().map(row_to_registration).transpose()
+    }
+
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        id: uuid::Uuid,
+        version: i32,
+    ) -> Result<Option<ProviderRegistration>, RepositoryError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM provider_registration_versions \
+             WHERE id = $2 AND version = $3 AND (tenant_id IS NULL OR tenant_id = $1) \
+             AND EXISTS (SELECT 1 FROM provider_registrations AS r WHERE r.id = $2)"
+        ))
+        .bind(tenant.as_str())
+        .bind(id)
+        .bind(version)
         .fetch_optional(&self.pool)
         .await
         .map_err(db)?;

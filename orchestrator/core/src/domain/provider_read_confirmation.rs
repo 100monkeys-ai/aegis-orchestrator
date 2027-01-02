@@ -59,6 +59,9 @@ pub struct GrantedRead {
 pub struct ReadGrant {
     pub registration_id: Uuid,
     pub registration: String,
+    /// The version whose tools these are. A yes is to the tools, so it also
+    /// covers another version that names the same ones.
+    pub registration_version: i32,
     pub server: String,
     pub own: OwnServer,
     pub reads: Vec<GrantedRead>,
@@ -103,6 +106,7 @@ impl ReadGrant {
         Ok(Self {
             registration_id: registration.id,
             registration: name.clone(),
+            registration_version: registration.version,
             server: registration.spec.server.clone(),
             own,
             reads,
@@ -133,6 +137,7 @@ impl ReadGrant {
     pub fn card(&self) -> Value {
         json!({
             "provider": self.registration,
+            "provider_version": self.registration_version,
             "server": self.server,
             "address": shown_address(&self.own.address),
             "credential": self.own.label,

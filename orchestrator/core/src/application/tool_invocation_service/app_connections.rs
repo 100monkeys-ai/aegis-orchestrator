@@ -26,10 +26,7 @@ impl ToolInvocationService {
             return false;
         };
         // One that cannot be read is refused where its calls are made out.
-        let Ok(provider) = service
-            .get_provider(tenant, &state.manifest.spec.provider)
-            .await
-        else {
+        let Ok(provider) = service.registration_of(tenant, state).await else {
             return false;
         };
         provider.spec.connection.as_deref() == Some(APP_CONNECTION)

@@ -61,6 +61,7 @@ fn state_view(s: &ProviderState) -> Value {
         "status": s.status.as_str(),
         "description": s.manifest.metadata.description,
         "provider": s.manifest.spec.provider,
+        "provider_version": s.registration.as_ref().map(|r| r.version),
         "resources": s.manifest.spec.resources.len(),
         "manifest_yaml": s.manifest_yaml,
         "created_by": s.created_by,
@@ -274,8 +275,9 @@ impl ToolInvocationService {
 
     /// Whether the version of the provider state that `args` names is the
     /// active one and was stored by a person who is an active owner or admin
-    /// of the team `tenant`, and so was the last write of the registration
-    /// it names, unless that is the platform's. What cannot be read is not.
+    /// of the team `tenant`, and so was the version of the registration it
+    /// goes through, unless that is the platform's. What cannot be read is
+    /// not.
     async fn a_manager_stored(&self, tenant: &TenantId, args: &Value) -> bool {
         let (Some(service), Some(name)) = (
             self.provider_state_service.as_ref(),
@@ -289,8 +291,7 @@ impl ToolInvocationService {
         if args.get("version").and_then(Value::as_i64) != Some(i64::from(state.version)) {
             return false;
         }
-        let provider = &state.manifest.spec.provider;
-        let Ok(registration) = service.get_provider(tenant, provider).await else {
+        let Ok(registration) = service.registration_of(tenant, &state).await else {
             return false;
         };
         let mut writers = vec![state.created_by];

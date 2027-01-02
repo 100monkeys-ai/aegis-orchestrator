@@ -1,10 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! PostgreSQL store of provider states (ADR-157 D11; migration 067).
+//! PostgreSQL store of provider states (ADR-157 D11; migrations 067 and 232).
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 
+use crate::domain::provider_registration::RegistrationPin;
 use crate::domain::provider_state::{
     ProviderState, ProviderStateManifest, ProviderStateRepository, ProviderStateStatus,
 };
@@ -16,11 +17,13 @@ pub const ARCHIVE_ACTIVE_SQL: &str = "UPDATE provider_states SET status = 'archi
 pub const NEXT_VERSION_SQL: &str =
     "SELECT COALESCE(MAX(version), 0) + 1 FROM provider_states WHERE tenant_id = $1 AND name = $2";
 pub const INSERT_SQL: &str = "INSERT INTO provider_states \
-     (id, tenant_id, name, version, status, manifest_yaml, spec, created_by, created_at) \
-     VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, now()) \
+     (id, tenant_id, name, version, status, manifest_yaml, spec, created_by, created_at, \
+      registration_id, registration_version, registration_sha256) \
+     VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, now(), $8, $9, $10) \
      RETURNING created_at";
 const SELECT_COLUMNS: &str =
-    "id, tenant_id, name, version, status, manifest_yaml, created_by, created_at";
+    "id, tenant_id, name, version, status, manifest_yaml, created_by, created_at, \
+     registration_id, registration_version, registration_sha256";
 
 pub struct PgProviderStateRepository {
     pool: PgPool,
@@ -41,6 +44,19 @@ fn row_to_state(r: &sqlx::postgres::PgRow) -> Result<ProviderState, RepositoryEr
     let manifest: ProviderStateManifest =
         ProviderStateManifest::from_yaml(&yaml).map_err(RepositoryError::Serialization)?;
     let tenant: String = r.get("tenant_id");
+    let pinned: (Option<uuid::Uuid>, Option<i32>, Option<String>) = (
+        r.get("registration_id"),
+        r.get("registration_version"),
+        r.get("registration_sha256"),
+    );
+    let registration = match pinned {
+        (Some(id), Some(version), Some(sha256)) => Some(RegistrationPin {
+            id,
+            version,
+            sha256,
+        }),
+        _ => None,
+    };
     Ok(ProviderState {
         id: r.get("id"),
         tenant_id: TenantId::from_string(&tenant)
@@ -54,6 +70,7 @@ fn row_to_state(r: &sqlx::postgres::PgRow) -> Result<ProviderState, RepositoryEr
         },
         manifest_yaml: yaml,
         manifest,
+        registration,
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
     })
@@ -66,6 +83,7 @@ impl ProviderStateRepository for PgProviderStateRepository {
         tenant: &TenantId,
         manifest_yaml: &str,
         manifest: &ProviderStateManifest,
+        registration: &RegistrationPin,
         created_by: &str,
     ) -> Result<ProviderState, RepositoryError> {
         let name = &manifest.metadata.name;
@@ -93,6 +111,9 @@ impl ProviderStateRepository for PgProviderStateRepository {
             .bind(manifest_yaml)
             .bind(spec)
             .bind(created_by)
+            .bind(registration.id)
+            .bind(registration.version)
+            .bind(&registration.sha256)
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
@@ -105,6 +126,7 @@ impl ProviderStateRepository for PgProviderStateRepository {
             status: ProviderStateStatus::Active,
             manifest_yaml: manifest_yaml.to_string(),
             manifest: manifest.clone(),
+            registration: Some(registration.clone()),
             created_by: created_by.to_string(),
             created_at,
         })

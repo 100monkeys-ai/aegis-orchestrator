@@ -12,7 +12,7 @@ use crate::domain::app_connection::AppRights;
 use crate::domain::provider_lists::{list_operations, unseen};
 use crate::domain::provider_registration::{
     placed_field, KindMapping, KindVia, ProviderRegistration, ProviderRegistrationSpec,
-    ToolConverge,
+    RegistrationPin, ToolConverge,
 };
 use crate::domain::shared_kernel::TenantId;
 
@@ -83,6 +83,8 @@ pub struct ApiKind {
     /// The registration's name, and the kind's in it.
     pub registration: String,
     pub kind: String,
+    /// The version of the registration these calls are made out through.
+    pub pin: Option<RegistrationPin>,
     /// The provider whose connection each call carries.
     pub connection: Option<String>,
     /// The rights of an App's tokens, where the connection holds its key.
@@ -115,6 +117,7 @@ impl ApiKind {
             owner: ApiOwner::default(),
             registration: registration.name.clone(),
             kind: kind.kind.clone(),
+            pin: None,
             connection: registration.connection.clone(),
             rights: registration.rights.clone(),
             slash: slash.clone(),

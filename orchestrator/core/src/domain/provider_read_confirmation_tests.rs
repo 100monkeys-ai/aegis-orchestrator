@@ -26,6 +26,7 @@ fn registration(spec: Value) -> ProviderRegistration {
         tenant_id: Some(TenantId::new("t-a").unwrap()),
         spec,
         version: 1,
+        sha256: "0".repeat(64),
         created_by: "alice".into(),
         updated_by: Some("alice".into()),
         created_at: Utc::now(),

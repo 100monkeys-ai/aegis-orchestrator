@@ -287,9 +287,13 @@ impl ToolInvocationService {
             .as_ref()
             .ok_or("provider states are not available on this node")?;
         // An apply may have waited days for its approval since its calls were
-        // made out, so the registration and the API are read as they are now.
+        // made out, so its version of the registration, which may be removed
+        // since, and the API are read as they are now.
+        let pin = api.pin.as_ref().ok_or(
+            "these calls do not say which version of their provider they are made through",
+        )?;
         let now = service
-            .get_provider(tenant, &api.registration)
+            .registration_at(tenant, pin)
             .await
             .map_err(|e| e.to_string())?;
         let kind = api.still_in(&now).ok_or_else(|| {

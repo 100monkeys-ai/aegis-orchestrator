@@ -640,7 +640,16 @@ impl ProviderRegistrationSpec {
     }
 }
 
-/// One stored registration.
+/// The version of a registration that a stored state goes through (ADR-157
+/// M11): a later version of it changes nothing the state does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistrationPin {
+    pub id: uuid::Uuid,
+    pub version: i32,
+    pub sha256: String,
+}
+
+/// One version of a stored registration.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderRegistration {
     pub id: uuid::Uuid,
@@ -649,6 +658,8 @@ pub struct ProviderRegistration {
     pub spec: ProviderRegistrationSpec,
     /// 1 when it was stored first, one more with each replacement.
     pub version: i32,
+    /// The digest of what it maps, as its store makes it from what is stored.
+    pub sha256: String,
     /// Who stored the name first; a replacement keeps them.
     pub created_by: String,
     /// Who wrote it last; `None` when that is not known.
@@ -666,6 +677,15 @@ impl ProviderRegistration {
             "platform"
         }
     }
+
+    /// What a state stored through this version keeps of it.
+    pub fn pin(&self) -> RegistrationPin {
+        RegistrationPin {
+            id: self.id,
+            version: self.version,
+            sha256: self.sha256.clone(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -678,8 +698,16 @@ pub trait ProviderRegistrationRepository: Send + Sync {
         tenant: &TenantId,
         name: &str,
     ) -> Result<Option<ProviderRegistration>, RepositoryError>;
+    /// The version `version` of the registration `id`, where that is still
+    /// registered and is the workspace's own or the platform's.
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        id: uuid::Uuid,
+        version: i32,
+    ) -> Result<Option<ProviderRegistration>, RepositoryError>;
     /// Store the workspace's registration of `spec.name`, in place of one of
-    /// that name and as its next version.
+    /// that name and as its next version. The earlier versions are kept.
     async fn upsert(
         &self,
         tenant: &TenantId,
@@ -695,27 +723,42 @@ pub trait ProviderRegistrationRepository: Send + Sync {
 #[derive(Default)]
 pub struct InMemoryProviderRegistrationRepository {
     rows: parking_lot::Mutex<Vec<ProviderRegistration>>,
+    /// Every version of each, in the order they were stored.
+    versions: parking_lot::Mutex<Vec<ProviderRegistration>>,
+}
+
+/// The digest the store without a database makes of what `spec` maps.
+fn mapping_sha256(spec: &ProviderRegistrationSpec) -> String {
+    let maps = json!([
+        spec.name,
+        spec.server,
+        spec.connection,
+        spec.rights,
+        spec.kinds
+    ]);
+    crate::domain::run_tree::sha256_hex(maps.to_string().as_bytes())
 }
 
 impl InMemoryProviderRegistrationRepository {
     pub fn with_platform(specs: Vec<ProviderRegistrationSpec>) -> Self {
         let now = chrono::Utc::now();
+        let rows: Vec<ProviderRegistration> = specs
+            .into_iter()
+            .map(|spec| ProviderRegistration {
+                id: uuid::Uuid::new_v4(),
+                tenant_id: None,
+                version: 1,
+                sha256: mapping_sha256(&spec),
+                spec,
+                created_by: "platform".into(),
+                updated_by: Some("platform".into()),
+                created_at: now,
+                updated_at: now,
+            })
+            .collect();
         Self {
-            rows: parking_lot::Mutex::new(
-                specs
-                    .into_iter()
-                    .map(|spec| ProviderRegistration {
-                        id: uuid::Uuid::new_v4(),
-                        tenant_id: None,
-                        spec,
-                        version: 1,
-                        created_by: "platform".into(),
-                        updated_by: Some("platform".into()),
-                        created_at: now,
-                        updated_at: now,
-                    })
-                    .collect(),
-            ),
+            versions: parking_lot::Mutex::new(rows.clone()),
+            rows: parking_lot::Mutex::new(rows),
         }
     }
 }
@@ -756,6 +799,24 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
         Ok(own.or_else(platform).cloned())
     }
 
+    async fn get_version(
+        &self,
+        tenant: &TenantId,
+        id: uuid::Uuid,
+        version: i32,
+    ) -> Result<Option<ProviderRegistration>, RepositoryError> {
+        if !self.rows.lock().iter().any(|r| r.id == id) {
+            return Ok(None);
+        }
+        let versions = self.versions.lock();
+        let found = versions.iter().find(|r| {
+            r.id == id
+                && r.version == version
+                && r.tenant_id.as_ref().is_none_or(|owner| owner == tenant)
+        });
+        Ok(found.cloned())
+    }
+
     async fn upsert(
         &self,
         tenant: &TenantId,
@@ -770,8 +831,10 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
         {
             r.spec = spec.clone();
             r.version += 1;
+            r.sha256 = mapping_sha256(spec);
             r.updated_by = Some(actor.to_string());
             r.updated_at = now;
+            self.versions.lock().push(r.clone());
             return Ok(r.clone());
         }
         let r = ProviderRegistration {
@@ -779,11 +842,13 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
             tenant_id: Some(tenant.clone()),
             spec: spec.clone(),
             version: 1,
+            sha256: mapping_sha256(spec),
             created_by: actor.to_string(),
             updated_by: Some(actor.to_string()),
             created_at: now,
             updated_at: now,
         };
+        self.versions.lock().push(r.clone());
         rows.push(r.clone());
         Ok(r)
     }

@@ -666,10 +666,10 @@ async fn a_plan_calls_a_workspaces_own_tools_only_for_an_approved_version() {
     assert_not_checked(&act(&svc, ALICE, "plan").await);
 }
 
-/// The state's version stays; what it is planned and applied through does
-/// not, so the approval was for other calls.
+/// A saved state is planned and applied through the registration it was stored
+/// with. Stored again, it goes through what stands then, which nobody approved.
 #[tokio::test]
-async fn a_changed_registration_is_not_what_was_approved() {
+async fn a_changed_registration_reaches_a_state_only_when_it_is_stored_again() {
     for (field, value) in [
         ("read", json!("read_label")),
         ("create", json!("make_label")),
@@ -688,12 +688,16 @@ async fn a_changed_registration_is_not_what_was_approved() {
             changed["kinds"][0][field] = value;
         }
         put(&svc, ALICE, changed).await;
+        assert_called(&act(&svc, ALICE, "plan").await);
+        let got = act(&svc, ALICE, "get").await;
+        assert_eq!(got["provider_state"]["provider_version"], 1, "{got}");
+
+        let args = json!({ "name": "repo-labels", "manifest_yaml": LABELS });
+        let updated = call(&svc, ALICE, "aegis.provider_state.update", args).await;
+        let stored = &updated["provider_state"];
+        assert_eq!(stored["provider_version"], 2, "{updated}");
         let plan = act(&svc, ALICE, "plan").await;
         assert_eq!(plan["resources"][0]["status"], "not_checked", "{field}");
-
-        // The registration it was approved through is approved again.
-        put(&svc, ALICE, labels()).await;
-        assert_called(&act(&svc, ALICE, "plan").await);
     }
 }
 
