@@ -54,6 +54,21 @@ use thiserror::Error;
 #[serde(transparent)]
 pub struct SensitiveString(String);
 
+/// In a schema it is the text it is written as.
+impl schemars::JsonSchema for SensitiveString {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        "SensitiveString".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        String::json_schema(generator)
+    }
+}
+
 impl Serialize for SensitiveString {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if in_redacted_view() {
@@ -319,6 +334,21 @@ fn render_redacted(parsed: &url::Url, with_scheme: bool) -> String {
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct SensitiveUrl(String);
+
+/// In a schema it is the text it is written as.
+impl schemars::JsonSchema for SensitiveUrl {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        "SensitiveUrl".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        String::json_schema(generator)
+    }
+}
 
 impl Serialize for SensitiveUrl {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

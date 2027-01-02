@@ -404,7 +404,7 @@ pub(crate) fn create_router(
         },
     ));
 
-    // The configuration layers, for operators to read and write (AEGIS
+    // The configuration layers, for operators to read and edit (AEGIS
     // ADR-073, clauses 7 and 13), over their own narrow state.
     let router = router.merge(crate::daemon::handlers::config_layers::admin_config_router(
         crate::daemon::handlers::config_layers::AdminConfigState {

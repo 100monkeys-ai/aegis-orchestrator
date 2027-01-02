@@ -63,6 +63,7 @@ pub mod carbon_pipelines;
 pub mod client_address;
 pub mod cluster;
 pub mod cluster_membership;
+pub mod config_layer;
 pub mod credential;
 pub mod deploy_environment;
 pub mod discovery;

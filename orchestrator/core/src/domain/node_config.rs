@@ -28,6 +28,7 @@
 // - LLM selection strategies
 // - Network and observability settings
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -89,12 +90,12 @@ pub struct ManifestMetadata {
     pub labels: Option<HashMap<String, String>>,
 }
 
-/// Credentials for pulling container images from a private container registry (ADR-045).
+/// Credentials for pulling container images from a private container registry.
 ///
 /// Sourced from `spec.registry_credentials` in `aegis-config.yaml`.
 /// The `registry` field is compared with the resolved image reference by whole
 /// parts (`"ghcr.io"` matches `"ghcr.io/myorg/agent:v1.0"`, and no longer host name).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegistryCredentials {
     /// The registry's host name with its port, alone or with a path in it
     /// (e.g. `"ghcr.io"`, `"registry.example.com:5000"`).
@@ -107,7 +108,7 @@ pub struct RegistryCredentials {
 }
 
 /// Node configuration specification (content under spec:)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NodeConfigSpec {
     /// Node identity and capabilities
     pub node: NodeIdentity,
@@ -143,18 +144,17 @@ pub struct NodeConfigSpec {
     pub storage: Option<StorageConfig>,
 
     /// What the approval gate knows of tools the orchestrator does not serve
-    /// itself, such as the SEAL gateway's, keyed by tool name pattern (AEGIS
-    /// ADR-126 D1 and its Update of 2026-10-04 clause 1; ADR-132's Update).
-    /// The orchestrator runs no MCP server of its own: an external tool comes
-    /// through the SEAL gateway (ADR-132 G1, G4).
+    /// itself, such as the SEAL gateway's, keyed by tool name pattern. The
+    /// orchestrator runs no MCP server of its own: an external tool comes
+    /// through the SEAL gateway.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_capabilities: Option<Vec<ToolCapabilityConfig>>,
 
-    /// Built-in dispatchers configurations (e.g. cmd.run) (ADR-040)
+    /// Built-in dispatchers configurations (e.g. cmd.run)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builtin_dispatchers: Option<Vec<BuiltinDispatcherConfig>>,
 
-    /// Private container registry credentials for pulling images (ADR-045).
+    /// Private container registry credentials for pulling images.
     /// Each entry covers one registry host prefix.
     #[serde(default)]
     pub registry_credentials: Vec<RegistryCredentials>,
@@ -164,46 +164,46 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<DatabaseConfig>,
 
-    /// Temporal workflow engine configuration (ADR-022)
+    /// Temporal workflow engine configuration
     /// If omitted, Temporal connection uses defaults (address: "temporal:7233").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporal: Option<TemporalConfig>,
 
-    /// Cortex (Learning & Memory) gRPC service configuration (ADR-042)
+    /// Cortex (Learning & Memory) gRPC service configuration
     /// If omitted, the orchestrator runs in memoryless mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cortex: Option<CortexConfig>,
 
-    /// Secrets management configuration (ADR-034).
+    /// Secrets management configuration.
     /// Placed at `spec.secrets` in `aegis-config.yaml`.
     /// If omitted, the orchestrator uses `MockSecretStore` (dev/test only, logs a warning).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets: Option<SecretsConfig>,
 
-    /// SEAL protocol configuration (ADR-035)
+    /// SEAL protocol configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seal: Option<SealConfig>,
 
-    /// Cluster configuration (ADR-059)
+    /// Cluster configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
 
     /// The platform listener: mutual TLS between AEGIS's own services, under
-    /// the platform CA (AEGIS ADR-171). The daemon does not start without it.
+    /// the platform CA. The daemon does not start without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<PlatformConfig>,
 
-    /// Named security contexts for SEAL (ADR-035)
+    /// Named security contexts for SEAL
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_contexts: Option<Vec<SecurityContextDefinition>>,
 
-    /// The network layer of this node's runs (AEGIS ADR-169 D5, D7, D8).
+    /// The network layer of this node's runs.
     /// Absent: a run's containers are given no network layer, and a step
     /// is refused at its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_layer: Option<NetworkLayerConfig>,
 
-    /// The in-process event bus (AEGIS ADR-030). Absent: its defaults.
+    /// The in-process event bus. Absent: its defaults.
     #[serde(default)]
     pub event_bus: EventBusConfig,
 
@@ -211,41 +211,40 @@ pub struct NodeConfigSpec {
     #[serde(default)]
     pub request_bodies: RequestBodyLimits,
 
-    /// Limits on the pipelines this node runs (AEGIS ADR-050, Update of
-    /// 2026-12-21, E7 item 7). Absent: the defaults.
+    /// Limits on the pipelines this node runs. Absent: the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiConfig>,
 
-    /// The harness children this node runs (AEGIS ADR-172 D2): the profiles
+    /// The harness children this node runs: the profiles
     /// it adds to the built-in `claude-code`, `grok` and `codex`. Absent: the
     /// built-in ones alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<crate::domain::harness::HarnessConfig>,
 
-    /// OIDC IAM configuration (ADR-041)
+    /// OIDC IAM configuration
     /// If omitted, all auth middleware is disabled (pass-through for local development).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iam: Option<IamConfig>,
 
-    /// gRPC authentication configuration (ADR-041)
+    /// gRPC authentication configuration
     /// If omitted, gRPC endpoints are unauthenticated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_auth: Option<GrpcAuthConfig>,
 
-    /// External SEAL tooling gateway configuration (ADR-053).
+    /// External SEAL tooling gateway configuration.
     /// If omitted, orchestrator does not forward unknown tools to the gateway.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seal_gateway: Option<SealGatewayConfig>,
 
-    /// Where workflow runs' code trees live (AEGIS ADR-147): the
+    /// Where workflow runs' code trees live: the
     /// `seal_gateway.remote_servers` entry a run's tree calls go to. If
     /// omitted, the one entry grounded with `cortex.ground` is used, when
-    /// exactly one is ([`crate::domain::run_tree::RunTreeServer`]).
+    /// exactly one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trees: Option<TreesConfig>,
 
     /// This node is a build host for `image.build` states, for the one
-    /// tenant it names (AEGIS ADR-174 D1, D2). Absent: the node builds no
+    /// tenant it names. Absent: the node builds no
     /// image, and such a state is refused before any work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_builds: Option<ImageBuildsConfig>,
@@ -287,15 +286,14 @@ pub struct NodeConfigSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zaru: Option<ZaruConfig>,
 
-    /// OAuth 2.0 providers users may connect a credential through (ADR-078,
-    /// AEGIS ADR-125 D2). Each entry becomes one provider of the credential
+    /// OAuth 2.0 providers users may connect a credential through. Each entry becomes one provider of the credential
     /// service's registry; an absent block leaves the registry empty and
     /// every initiate answers that the provider is not configured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oauth_providers: Vec<OAuthProviderEntry>,
 
-    /// `spec.goals` (AEGIS ADR-131 D7): the bounds of a goal and the
-    /// thresholds its verdicts are read by. Absent, the record's values.
+    /// `spec.goals`: the bounds of a goal and the thresholds its verdicts are
+    /// read by. Absent, the defaults.
     #[serde(default)]
     pub goals: GoalsConfig,
 
@@ -303,26 +301,25 @@ pub struct NodeConfigSpec {
     #[serde(default)]
     pub http_connections: HttpConnectionLimits,
 
-    /// `spec.vault` (AEGIS ADR-150 V10): which confidential clients may keep
+    /// `spec.vault`: which confidential clients may keep
     /// the secrets of their own sessions in the vault. Absent, none may.
     #[serde(default)]
     pub vault: VaultConfig,
-    /// `spec.workload_identity` (AEGIS ADR-164 W1): the deployment's public
+    /// `spec.workload_identity`: the deployment's public
     /// API origin, which also names this deployment as the issuer of its SEAL
     /// security tokens (the JWKS roll). A trusted issuer's tokens must carry
     /// the audience `<api_origin>/tenants/<tenant id>`. Absent: no public origin,
     /// and no issuer can be trusted.
     #[serde(default)]
     pub workload_identity: WorkloadIdentityConfig,
-    /// `spec.app_connections` (AEGIS ADR-157, Update of 2026-12-30, R12):
-    /// where the short-lived tokens of a connection that holds an App's key
+    /// `spec.app_connections`: where the short-lived tokens of a connection that holds an App's key
     /// are fetched. No connection names that address itself.
     #[serde(default)]
     pub app_connections: AppConnectionsConfig,
 }
 
 /// `spec.app_connections`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppConnectionsConfig {
     /// The https address of the provider's API; an App's signature is sent
@@ -364,7 +361,7 @@ impl AppConnectionsConfig {
 
 /// `spec.http_connections`: the connections the daemon's HTTP server holds
 /// open.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConnectionLimits {
     /// The most one address holds at a time, an IPv6 address counted with
@@ -402,9 +399,8 @@ impl HttpConnectionLimits {
     }
 }
 
-/// `spec.vault` (AEGIS ADR-150 V10). Node configuration, never a client id
-/// in code.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `spec.vault`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VaultConfig {
     /// The Keycloak client ids whose service accounts may write, read and
@@ -420,17 +416,17 @@ impl VaultConfig {
     }
 }
 
-/// One entry of `spec.oauth_providers` (AEGIS ADR-125 D2).
+/// One entry of `spec.oauth_providers`.
 ///
 /// `client_id` and `client_secret` take the `env:VAR_NAME` form, resolved
-/// when the daemon builds its registry; `client_secret` is held as a
-/// [`SensitiveString`] so the configuration prints it redacted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// when the daemon builds its registry; the configuration prints
+/// `client_secret` redacted.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OAuthProviderEntry {
     /// The provider's name as credential bindings carry it, e.g. `google`.
     pub provider: String,
     /// The name a client shows for this provider, e.g. `Google`; absent,
-    /// the provider string (AEGIS ADR-125, Update of 2026-10-04, clause 2).
+    /// the provider string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// The provider's authorization endpoint; HTTPS. A URL can carry a
@@ -542,7 +538,7 @@ impl OAuthProviderEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NodeIdentity {
     /// Unique stable node identifier (UUID recommended)
     /// Note: Human-readable name is in metadata.name
@@ -565,7 +561,7 @@ pub struct NodeIdentity {
     pub resources: Option<NodeResources>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeType {
     Edge,
@@ -573,10 +569,10 @@ pub enum NodeType {
     Hybrid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NodeResources {
-    /// The CPUs this node lends to workflow steps, beside what else it runs
-    /// (AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P1). Named together
+    /// The CPUs this node lends to workflow steps, beside what else it runs.
+    /// Named together
     /// with `memory_gb`; with neither, core reads the machine when it starts
     /// and keeps a reserve. `0` in both takes no step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,7 +616,7 @@ impl NodeResources {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LLMProviderConfig {
     /// Unique provider name (e.g., "ollama-local", "openai")
     pub name: String,
@@ -637,7 +633,7 @@ pub struct LLMProviderConfig {
     pub api_key: Option<SensitiveString>,
 
     /// Request headers sent on every request to this provider, beside
-    /// `Authorization` (AEGIS ADR-124 D3), e.g. `cf-aig-gateway-id`, which
+    /// `Authorization`, e.g. `cf-aig-gateway-id`, which
     /// routes a Workers AI request through a Cloudflare AI Gateway. Sent by
     /// the `openai` and `openai-compatible` adapters. A header value is
     /// configuration, not a secret; the key has its own field, so a header
@@ -674,7 +670,7 @@ impl ModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelConfig {
     /// Model alias used in agent manifests (e.g., "default", "fast", "smart")
     pub alias: String,
@@ -685,11 +681,10 @@ pub struct ModelConfig {
     /// Model capabilities: `chat`, `embedding`, `reasoning`, `vision`,
     /// `code`, `structured_output`, or `image_generation`. An alias with
     /// `image_generation` is an image generation model, bound to an image
-    /// provider and never to a language model (AEGIS ADR-143 I1). An alias
+    /// provider and never to a language model. An alias
     /// with `structured_output` is sent a judge's verdict schema as
     /// `response_format` `json_schema` on an `openai` or `openai-compatible`
-    /// provider; declare it only for a model measured to honour it (zaru
-    /// ITEM-666).
+    /// provider; declare it only for a model measured to honour it.
     pub capabilities: Vec<String>,
 
     /// Maximum context window size in tokens
@@ -715,19 +710,17 @@ pub struct ModelConfig {
     /// code 3046), with the named alias's own `max_output_tokens` and
     /// `temperature`. Every other failure behaves as it does without it, and
     /// an alias that names one never reaches `llm_selection.fallback_provider`.
-    /// The per-alias fallback decision of 2026-10-04, after AEGIS ADR-124's
-    /// measured 120 s limit of `smart`. One level only: `validate` refuses a
+    /// One level only: `validate` refuses a
     /// name no enabled provider maps, the alias itself, and an alias that
     /// itself names a fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_alias: Option<String>,
 
-    /// Bound in seconds on one attempt of a model call on this alias (AEGIS
-    /// ADR-124, Update of 2026-12-17 `update-2026-12-17-bounds-per-alias`,
-    /// clause 1). An attempt not answered when it elapses ends the call with
-    /// the timeout error and is not sent again to the same model (clause 2).
+    /// Bound in seconds on one attempt of a model call on this alias. An
+    /// attempt not answered when it elapses ends the call with the timeout
+    /// error and is not sent again to the same model.
     /// It is also the per-call bound of an agent on this alias that writes no
-    /// `llm_timeout_seconds` (clause 4). Required, and a positive number, on
+    /// `llm_timeout_seconds`. Required, and a positive number, on
     /// every entry but an image generation one: `validate` refuses a chat
     /// entry without it, because an unbounded model call is how a run hangs
     /// forever. An image generation entry refuses it: its calls go to the
@@ -738,9 +731,9 @@ pub struct ModelConfig {
 }
 
 /// `spec.llm_selection`. A model call's bounds are its alias's
-/// (`ModelConfig::attempt_timeout_secs`), so no key here bounds a call, and
-/// an unknown key is refused (AEGIS ADR-124, Update of 2026-12-17).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// (`attempt_timeout_secs`), so no key here bounds a call, and an unknown key
+/// is refused.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LLMSelection {
     /// Selection strategy when multiple providers match
@@ -765,7 +758,7 @@ pub struct LLMSelection {
     pub retry_delay_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum LLMSelectionStrategy {
     #[default]
@@ -775,7 +768,7 @@ pub enum LLMSelectionStrategy {
     LatencyOptimized,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeConfig {
     /// Path to bootstrap script for agent containers
     /// Default: "assets/bootstrap.py" (relative to orchestrator binary)
@@ -801,7 +794,7 @@ pub struct RuntimeConfig {
     #[serde(default = "default_orchestrator_url")]
     pub orchestrator_url: SensitiveUrl,
 
-    /// NFS server hostname/IP for volume mounts (ADR-036)
+    /// NFS server hostname/IP for volume mounts
     /// Used by the Docker daemon on the host operating system to mount NFS volumes.
     /// CRITICAL: Must be resolvable from the Host Environment where the Docker daemon runs, NOT the container network.
     /// Supports env:VAR_NAME syntax for environment variable substitution.
@@ -815,28 +808,28 @@ pub struct RuntimeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nfs_server_host: Option<String>,
 
-    /// NFS server port (ADR-036)
+    /// NFS server port
     /// Default: 2049
     #[serde(default = "default_nfs_port")]
     pub nfs_port: u16,
 
-    /// NFS server mountport (ADR-036)
+    /// NFS server mountport
     /// Default: 2049
     #[serde(default = "default_nfs_port")]
     pub nfs_mountport: u16,
 
-    /// Path to the StandardRuntime registry YAML file (ADR-043).
+    /// Path to the StandardRuntime registry YAML file.
     /// Resolves language+version pairs to deterministic Docker images.
     /// Default: "runtime-registry.yaml" (relative to daemon working directory)
     #[serde(default = "default_runtime_registry_path")]
     pub runtime_registry_path: String,
 
-    /// Host directory prefix for FUSE mountpoints (ADR-107).
+    /// Host directory prefix for FUSE mountpoints.
     /// Each volume gets a FUSE mount at `{fuse_mount_prefix}/{volume_id}`.
     /// Default: `/tmp/aegis-fuse-mounts`
     pub fuse_mount_prefix: Option<String>,
 
-    /// gRPC endpoint for the host-side FUSE daemon's FuseMountService (ADR-107).
+    /// gRPC endpoint for the host-side FUSE daemon's FuseMountService.
     /// When set, the orchestrator delegates FUSE mount/unmount operations to
     /// this endpoint rather than managing them in-process. The daemon's socket
     /// file is named as `unix:///path`.
@@ -846,7 +839,7 @@ pub struct RuntimeConfig {
     pub fuse_daemon_endpoint: Option<SensitiveUrl>,
 
     /// Socket file on which the orchestrator serves `FsalService` to its
-    /// host's FUSE daemon, beside the gRPC port (ADR-107). Its directory must
+    /// host's FUSE daemon, beside the gRPC port. Its directory must
     /// be closed to the host's other users; the orchestrator does not start
     /// otherwise. Supports env:VAR_NAME syntax.
     /// Default: None (served on the gRPC port alone)
@@ -854,12 +847,11 @@ pub struct RuntimeConfig {
     pub file_service_socket: Option<String>,
 
     /// How long a container kept by `keep_container_on_failure` is kept
-    /// after its execution ends, in hours (zaru ITEM-1464). After it the
+    /// after its execution ends, in hours. After it the
     /// reaper removes the container, with its execution's dispatch token and
     /// SEAL material. Default 24, the 24 h of the webhook dedup window and of
     /// the handoff tokens. Retention is never unbounded: a value below 1 is
-    /// read as 1, and one above 8760 (a year, ADR-164 V3's longest default
-    /// lifetime) as 8760.
+    /// read as 1, and one above 8760 (a year) as 8760.
     #[serde(default = "default_retained_container_ttl_hours")]
     pub retained_container_ttl_hours: u64,
 }
@@ -911,7 +903,7 @@ impl Default for RuntimeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NetworkConfig {
     /// Orchestrator endpoint (WebSocket URL for edge nodes)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -929,8 +921,7 @@ pub struct NetworkConfig {
     #[serde(default = "default_bind_address")]
     pub bind_address: String,
 
-    /// Operator-acknowledged opt-out of the security audit 002 §4.27 gate
-    /// that refuses to start when `bind_address` is non-loopback and `tls`
+    /// Operator-acknowledged opt-out of the gate that refuses to start when `bind_address` is non-loopback and `tls`
     /// is unset.
     ///
     /// Set `true` only when TLS is terminated UPSTREAM of this pod by a
@@ -952,7 +943,7 @@ pub struct NetworkConfig {
     pub grpc_port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TlsConfig {
     /// Path to TLS certificate
     pub cert_path: String,
@@ -965,7 +956,7 @@ pub struct TlsConfig {
     pub ca_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ObservabilityConfig {
     /// Logging configuration
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -976,7 +967,7 @@ pub struct ObservabilityConfig {
     pub metrics: Option<MetricsConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LoggingConfig {
     /// The daemon's log level: error, warn, info, debug or trace. `RUST_LOG`,
     /// then `--log-level` or `AEGIS_LOG_LEVEL`, go before it.
@@ -1040,7 +1031,7 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum OtlpProtocol {
     #[default]
@@ -1048,7 +1039,7 @@ pub enum OtlpProtocol {
     Http,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OtlpBatchConfig {
     /// Maximum number of log records held in memory before the oldest are dropped.
     #[serde(default = "default_otlp_queue_size")]
@@ -1091,7 +1082,7 @@ fn default_otlp_export_timeout_ms() -> u64 {
     10000
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OtlpTlsConfig {
     /// Verify the collector's TLS certificate. Default: true.
     #[serde(default = "default_true")]
@@ -1110,7 +1101,7 @@ impl Default for OtlpTlsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MetricsConfig {
     /// Enable metrics exposition
     #[serde(default = "default_true")]
@@ -1118,12 +1109,10 @@ pub struct MetricsConfig {
 
     /// Metrics endpoint bind address.
     ///
-    /// Security audit 002 finding 4.37.18: defaults to `127.0.0.1` (loopback)
-    /// to prevent unauthenticated network exposure of the Prometheus scrape
+    /// Defaults to `127.0.0.1` (loopback) to prevent unauthenticated network exposure of the Prometheus scrape
     /// endpoint. Operators who need to expose metrics off-host MUST set this
     /// explicitly to a non-loopback address (e.g. `0.0.0.0`) AND front the
-    /// endpoint with an authenticating reverse proxy. The value is consumed
-    /// by `infrastructure::telemetry::init_metrics`.
+    /// endpoint with an authenticating reverse proxy.
     #[serde(default = "default_metrics_bind_address")]
     pub bind_address: String,
 
@@ -1135,7 +1124,7 @@ pub struct MetricsConfig {
     #[serde(default = "default_metrics_path")]
     pub path: String,
 
-    /// The cluster Prometheus the operator graphs are read from (ADR-152),
+    /// The cluster Prometheus the operator graphs are read from,
     /// e.g. `http://10.201.0.1:9090`; `env:VAR` resolves at use. Absent: the
     /// metrics endpoint answers that no metrics source is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,15 +1132,14 @@ pub struct MetricsConfig {
 }
 
 /// Storage configuration for distributed agent file systems
-/// Related: ADR-032 Unified Storage via SeaweedFS, ADR-036 NFS Server Gateway
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StorageConfig {
     /// Storage backend: "seaweedfs", "local_host", or "opendal_memory"
     /// Default: "seaweedfs"
     #[serde(default = "default_storage_backend")]
     pub backend: String,
 
-    /// NFS Server Gateway port (ADR-036)
+    /// NFS Server Gateway port
     /// Default: 2049 (standard NFS port)
     #[serde(default = "default_storage_nfs_port")]
     pub nfs_port: Option<u16>,
@@ -1186,42 +1174,40 @@ impl Default for StorageConfig {
     }
 }
 
-/// The network layer of a node's runs (`spec.network_layer`, AEGIS ADR-169
-/// D5, D7, D8 and its Updates of 2026-12-19).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The network layer of a node's runs (`spec.network_layer`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkLayerConfig {
     /// The pool each run takes a /26 and a /28 from, as `a.b.c.d/n`: a /25 or
     /// larger.
     pub subnet_pool: String,
     /// How the network layer joins a run's networks: a one-key map naming
-    /// the attachment, as ADR-169 D8 writes it (`{container: {...}}`), not
-    /// a YAML tag.
+    /// the attachment (`{container: {...}}`), not a YAML tag.
     #[serde(with = "serde_yaml::with::singleton_map")]
+    #[schemars(with = "NalAttachConfig")]
     pub attach: NalAttachConfig,
     /// The operator's presets, by name: exact hosts on 443 `tls`, added to
-    /// and overriding the built-in ones (D5).
+    /// and overriding the built-in ones.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub presets: HashMap<String, Vec<String>>,
     /// Names the network layer may dial although they resolve to a private
-    /// address, for a rule that names the host exactly (D7).
+    /// address, for a rule that names the host exactly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internal_hosts: Vec<String>,
     /// The public addresses of the operator's own servers, which a rule for
-    /// any public host, or a wildcard, does not reach (D7, Update of
-    /// 2026-12-24, item 5).
+    /// any public host, or a wildcard, does not reach.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_addresses: Vec<std::net::IpAddr>,
     /// The hosts that are told which run a request comes from, by name: the
     /// network layer adds the run's SEAL attestation to each request it
     /// carries to one of them under a `tls: terminate` rule, and to no other
-    /// host (D12).
+    /// host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seal_audiences: Vec<String>,
 }
 
-/// How the network layer joins a run's networks (D8, Amended 2026-12-19).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How the network layer joins a run's networks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NalAttachConfig {
     /// A containerised orchestrator: this container (or its pod's infra
@@ -1284,12 +1270,12 @@ impl NetworkLayerConfig {
 }
 
 /// How the git steps of repository bindings run (`spec.storage.git`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GitStorageConfig {
     /// The container network every git step (clone, fetch, commit, push,
     /// diff on a volume that is not a host directory) runs on. Supports
     /// `env:VAR_NAME`. Absent or empty, a git step has no network and reaches
-    /// no git host (AEGIS ADR-136 G12).
+    /// no git host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_network: Option<String>,
 }
@@ -1297,7 +1283,7 @@ pub struct GitStorageConfig {
 /// The certificate shown to the SeaweedFS filer's gRPC
 /// (`spec.storage.seaweedfs.grpc_tls`). The files are read again when they are
 /// renewed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FilerGrpcTlsConfig {
     /// Path to the certificate, PEM.
     pub cert_path: String,
@@ -1312,7 +1298,7 @@ pub struct FilerGrpcTlsConfig {
 }
 
 /// SeaweedFS distributed storage configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SeaweedFSConfig {
     /// Filer endpoint URL (e.g., "http://seaweedfs-filer:8888")
     pub filer_url: SensitiveUrl,
@@ -1349,8 +1335,7 @@ pub struct SeaweedFSConfig {
     #[serde(default = "default_max_size_limit_mb")]
     pub max_size_limit_mb: u64,
 
-    /// The longest TTL a workflow's workspace volume may ask for (hours),
-    /// checked by `CreateWorkspaceVolume` (aegis-architecture ITEM-73).
+    /// The longest TTL a workflow's workspace volume may ask for (hours)
     /// Default: 24, the longest built-in TTL
     #[serde(default = "default_max_ttl_hours")]
     pub max_ttl_hours: u32,
@@ -1389,7 +1374,7 @@ impl Default for SeaweedFSConfig {
 }
 
 /// Local host filesystem storage configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LocalHostStorageConfig {
     /// Host filesystem mount point
     /// Default: platform-specific local-host volume directory
@@ -1406,17 +1391,17 @@ impl Default for LocalHostStorageConfig {
 }
 
 /// OpenDAL unified storage configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OpenDalConfig {
     /// Scheme provider (e.g. "s3", "gcs", "memory", "fs")
     pub provider: String,
 
-    /// Provider options. Held as [`SensitiveString`] because they name the
-    /// provider's credentials (e.g. an S3 `secret_access_key`). A credential
+    /// Provider options. They name the provider's credentials too (e.g. an S3
+    /// `secret_access_key`), so they print redacted. A credential
     /// is an OpenBao reference, `secret:engine/path#field` (or
     /// `secret:engine/path`, reading the field named like the option), read
     /// by the orchestrator when it builds the backend; `env:` values and
-    /// literal credentials are refused (ADR-047 clause 2, ITEM-70).
+    /// literal credentials are refused.
     #[serde(default)]
     pub options: std::collections::HashMap<String, SensitiveString>,
 }
@@ -1433,7 +1418,7 @@ impl Default for OpenDalConfig {
 /// Per-tool capability configuration, including operator-level judge optimization flags.
 ///
 /// The capabilities of a `BuiltinDispatcherConfig`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilityConfig {
     /// Tool name exposed to agents (e.g. `"fs.read"`, `"cmd.run"`, `"gmail.send"`)
     pub name: String,
@@ -1451,8 +1436,7 @@ pub struct CapabilityConfig {
     pub skip_judge: bool,
 
     /// When `true`, an agent's call of this tool waits for its user's answer
-    /// (approve once, always allow, deny) at the approval gate (AEGIS
-    /// ADR-126 D1): the call returns `approval_pending` and the tool runs
+    /// (approve once, always allow, deny) at the approval gate: the call returns `approval_pending` and the tool runs
     /// only on approval. Defaults to `false`.
     ///
     /// **Security note**: like `skip_judge`, an operator-level flag of the
@@ -1462,21 +1446,20 @@ pub struct CapabilityConfig {
     pub requires_approval: bool,
 
     /// The argument naming the credential binding a call of this tool acts
-    /// through; the approval gate keys a user's "always allow" on its value
-    /// (AEGIS ADR-126, Update of 2026-10-04, clause 1). For a gateway or MCP
+    /// through; the approval gate keys a user's "always allow" on its value.
+    /// For a gateway or MCP
     /// tool, which has no input contract of its own. Absent: no binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_argument: Option<String>,
 
     /// The arguments, in order, the approval gate shows its user before an
-    /// answer, each cut at 2,000 characters (the same clause). Absent: the
+    /// answer, each cut at 2,000 characters. Absent: the
     /// tool's name and its arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<Vec<String>>,
 
     /// The argument holding the version of what a call of this tool changes;
-    /// the approval gate stores its value with the held call (AEGIS ADR-151
-    /// P1). It must name an argument of the tool's input schema, or the
+    /// the approval gate stores its value with the held call. It must name an argument of the tool's input schema, or the
     /// configuration is refused when it loads. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_argument: Option<String>,
@@ -1493,8 +1476,8 @@ impl CapabilityConfig {
     }
 }
 
-/// Built-in tools configured directly inside the Orchestrator via Dispatch Protocol (ADR-040)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Built-in tools configured directly inside the Orchestrator via Dispatch Protocol
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BuiltinDispatcherConfig {
     /// Dispatcher name (e.g. "cmd.run")
     pub name: String,
@@ -1518,20 +1501,19 @@ pub struct BuiltinDispatcherConfig {
 
 /// One entry of `spec.tool_capabilities`: what the approval gate knows of a
 /// tool the orchestrator does not serve itself (a SEAL gateway tool), keyed
-/// by a tool name pattern rather than by a server entry (AEGIS ADR-126 D1 and
-/// its Update of 2026-10-04 clause 1; ADR-132's Update).
+/// by a tool name pattern rather than by a server entry.
 ///
 /// `tool_pattern` is an exact tool name, `<prefix>.*` for every tool whose
 /// name starts with `<prefix>.`, or `*` for every tool. An unknown key is
 /// refused when the configuration loads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCapabilityConfig {
     /// The tools this entry speaks for.
     pub tool_pattern: String,
 
     /// When `true`, an agent's call of a matching tool waits for its user's
-    /// answer at the approval gate (ADR-126 D1). Defaults to `false`; it
+    /// answer at the approval gate. Defaults to `false`; it
     /// cannot clear a mark the tool catalogue or another entry sets.
     #[serde(default)]
     pub requires_approval: bool,
@@ -1548,8 +1530,7 @@ pub struct ToolCapabilityConfig {
 
     /// The argument holding the version of what a matching tool's call
     /// changes (a revision id, an ETag); the gate stores its value with the
-    /// held call, and the approved run sends it unchanged (AEGIS ADR-151
-    /// P1). Absent: none.
+    /// held call, and the approved run sends it unchanged. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_argument: Option<String>,
 }
@@ -1584,9 +1565,8 @@ impl ToolCapabilityConfig {
 /// If this section is omitted from the node config, the orchestrator uses
 /// InMemory repositories (suitable for development / testing only).
 ///
-/// The `url` field supports the `env:VAR_NAME` credential resolution pattern
-/// (see §Credential Resolution Patterns in NODE_CONFIGURATION_SPEC_V1.md).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The `url` field supports the `env:VAR_NAME` credential resolution pattern.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DatabaseConfig {
     /// PostgreSQL connection URL.
     /// Supports `env:VAR_NAME` for environment variable resolution
@@ -1606,7 +1586,7 @@ pub struct DatabaseConfig {
 /// TLS to the Temporal server (`spec.temporal.tls`). The certificate shown is
 /// the orchestrator's own from the platform CA (`spec.platform.ca_key`), so
 /// none is named here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TemporalTlsConfig {
     /// Path to the CA the Temporal server's certificate is checked against,
     /// PEM.
@@ -1617,13 +1597,13 @@ pub struct TemporalTlsConfig {
     pub server_name: Option<String>,
 }
 
-/// Temporal workflow engine configuration (ADR-022).
+/// Temporal workflow engine configuration.
 ///
 /// Configures the connection to the Temporal server used for durable workflow
 /// execution. If this section is omitted, the orchestrator uses default values.
 ///
 /// All string fields support the `env:VAR_NAME` credential resolution pattern.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TemporalConfig {
     /// Temporal server address (host:port).
     /// Example: `"temporal:7233"` (Docker), `"localhost:7233"` (local dev)
@@ -1631,7 +1611,7 @@ pub struct TemporalConfig {
     pub address: SensitiveUrl,
 
     /// Speak TLS to the Temporal server, showing the orchestrator's platform
-    /// certificate (ADR-171). Absent, the connection is plaintext.
+    /// certificate. Absent, the connection is plaintext.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TemporalTlsConfig>,
 
@@ -1668,7 +1648,7 @@ impl Default for TemporalConfig {
     }
 }
 
-/// Cortex (Learning & Memory) gRPC service configuration (ADR-042).
+/// Cortex (Learning & Memory) gRPC service configuration.
 ///
 /// Configures the connection to the standalone Cortex service for pattern
 /// storage and semantic search. If this section is omitted (or `grpc_url`
@@ -1676,7 +1656,7 @@ impl Default for TemporalConfig {
 /// no retry, patterns are simply not stored.
 ///
 /// Both fields support the `env:VAR_NAME` credential resolution pattern.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CortexConfig {
     /// gRPC URL of the Cortex service.
     /// Example: `"http://cortex:50052"`, `"env:CORTEX_GRPC_URL"`
@@ -1693,11 +1673,9 @@ pub struct CortexConfig {
     pub api_key: Option<SensitiveString>,
 }
 
-/// Top-level secrets configuration wrapper (ADR-034).
-///
-/// Placed at `spec.secrets` in `aegis-config.yaml` and deserialized into
-/// [`NodeConfigSpec::secrets`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Top-level secrets configuration, placed at `spec.secrets` in
+/// `aegis-config.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SecretsConfig {
     /// Secret backend configuration.
     /// If `None`, the orchestrator uses `MockSecretStore` (dev/test only).
@@ -1705,8 +1683,8 @@ pub struct SecretsConfig {
     pub backend: Option<SecretBackendConfig>,
 }
 
-/// Secret backend configuration (ADR-034).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Secret backend configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SecretBackendConfig {
     /// Backend API address (e.g. "<https://secrets.internal:8200>")
     pub address: SensitiveUrl,
@@ -1727,7 +1705,7 @@ pub struct SecretBackendConfig {
     pub tls: SecretBackendTlsConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SecretBackendAppRoleConfig {
     /// The public Role ID assigned to this orchestrator node
     pub role_id: String,
@@ -1737,7 +1715,7 @@ pub struct SecretBackendAppRoleConfig {
     pub secret_id_env_var: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct SecretBackendTlsConfig {
     /// Path to a custom CA certificate PEM file to trust
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1760,13 +1738,13 @@ fn default_secret_backend_secret_id_env_var() -> String {
     "OPENBAO_SECRET_ID".to_string()
 }
 
-/// SEAL protocol configuration (ADR-035 §6): the audiences and lifetime of
+/// SEAL protocol configuration: the audiences and lifetime of
 /// the SecurityTokens the orchestrator issues.
 ///
 /// The token issuer is `spec.workload_identity.api_origin`. The signing key
 /// is the `AEGIS_SEAL_PRIVATE_KEY` secret from the environment, unless
-/// [`Self::vault_key`] is set.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `vault_key` is set.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SealConfig {
     /// The `aud` every SecurityToken names. Default: `["aegis-agents"]`.
@@ -1783,9 +1761,9 @@ pub struct SealConfig {
 }
 
 /// The steps by which the SEAL signing key moves from the environment into
-/// OpenBao (zaru ITEM-1553), in their order. Every orchestrator of a
+/// OpenBao, in their order. Every orchestrator of a
 /// deployment takes a step before any takes the next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SealVaultKey {
     /// `AEGIS_SEAL_PRIVATE_KEY` signs. OpenBao's key is published beside it,
@@ -1826,12 +1804,12 @@ fn default_node_role() -> NodeRole {
     NodeRole::default()
 }
 
-/// The platform listener (AEGIS ADR-171): the port platform services such as
+/// The platform listener: the port platform services such as
 /// the temporal worker call with their platform certificates, and where the
 /// platform CA's key is. The key's place is named, never inferred: a
 /// configured Transit key that cannot be read stops the start with the
 /// reason, and nothing falls back to a key file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlatformConfig {
     /// The listener's port on `spec.network.bind_address`.
     #[serde(default = "default_platform_port")]
@@ -1840,7 +1818,7 @@ pub struct PlatformConfig {
     /// How a platform service gets its first certificate.
     pub first_certificates: FirstCertificatesConfig,
     /// The role each platform service's certificate is attested as at
-    /// `/v1/seal/service-attest`, by service name (AEGIS ADR-167 D2).
+    /// `/v1/seal/service-attest`, by service name.
     /// Default: `temporal-worker: worker`.
     #[serde(default = "default_service_roles")]
     pub service_roles: std::collections::BTreeMap<String, String>,
@@ -1851,7 +1829,7 @@ pub struct PlatformConfig {
 
 /// The address alerts go to and the one workspace whose provider states may
 /// name it. Each may be `env:NAME`. Without an address nothing is set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AlertReceiverConfig {
     pub address: String,
@@ -1904,9 +1882,9 @@ pub fn default_service_roles() -> std::collections::BTreeMap<String, String> {
     std::collections::BTreeMap::from([("temporal-worker".to_string(), "worker".to_string())])
 }
 
-/// How a platform service gets its first certificate (ADR-171 Update U3).
+/// How a platform service gets its first certificate.
 /// Renewals always come over the service's own mutual-TLS session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FirstCertificatesConfig {
     /// Kubernetes: the service presents its pod's service-account token,
@@ -1966,7 +1944,7 @@ impl FirstCertificatesConfig {
 }
 
 /// Where the platform CA's key is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlatformCaKeyConfig {
     /// The OpenBao Transit key `platform-ca` (ecdsa-p256), through
@@ -1981,12 +1959,12 @@ fn default_platform_port() -> u16 {
     50057
 }
 
-/// Cluster configuration (ADR-059).
+/// Cluster configuration.
 ///
 /// Defines the node's role in a multi-node cluster (Controller, Worker, Hybrid).
 /// Controllers manage routing and config sync; Workers execute agents and report
 /// heartbeats. Hybrid nodes act as both (single-node default).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClusterConfig {
     /// Master switch. false (default) = standalone mode; all other fields ignored.
     #[serde(default)]
@@ -2019,13 +1997,13 @@ pub struct ClusterConfig {
     pub sweep_interval_secs: Option<u64>,
     /// TLS configuration for NodeClusterService.
     pub tls: Option<ClusterTlsConfig>,
-    /// ADR-117: edge-mode block. Required when `role = edge`.
+    /// Edge-mode block. Required when `role = edge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeConfig>,
-    /// ADR-117: ingress config for `role = relay-coordinator`.
+    /// Ingress config for `role = relay-coordinator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress: Option<RelayIngressConfig>,
-    /// ADR-117 SaaS topology. Set on a Controller pod that sits next to
+    /// SaaS topology. Set on a Controller pod that sits next to
     /// a separate Relay Coordinator pod. When present, the core
     /// orchestrator's `POST /v1/edge/enrollment-tokens` handler calls
     /// `NodeClusterService.IssueEnrollmentToken` on this endpoint over
@@ -2035,17 +2013,17 @@ pub struct ClusterConfig {
     /// e.g. `http://aegis-relay-coordinator:50056`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_coordinator_endpoint: Option<SensitiveUrl>,
-    /// ADR-152: active-active membership (leases, duties, probes).
+    /// Active-active membership (leases, duties, probes).
     #[serde(default)]
     pub membership: ClusterMembershipConfig,
 }
 
-/// Active-active membership of a peer node (ADR-152 D1, D2). Applies to an
+/// Active-active membership of a peer node. Applies to an
 /// enabled cluster node with role controller, worker or hybrid and a
 /// database: such a node joins `cluster_nodes` under a new incarnation at
 /// start, renews its lease, holds its singleton duties under leases in
 /// `cluster_duties`, and probes its peers.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterMembershipConfig {
     /// This node's address on the private network (vRack); peers dial its
@@ -2069,21 +2047,20 @@ pub struct ClusterMembershipConfig {
     #[serde(default = "default_probe_failures_to_suspect")]
     pub probe_failures_to_suspect: u32,
     /// How long a stopping node lets the executions it runs end before it
-    /// ends the rest as failed, `node_drained` (ADR-152 D5.9). The stop takes
-    /// up to 8 s more after it ([`END_LEFT_WITHIN`], [`STORE_WITHIN`],
-    /// [`HAND_OVER_WITHIN`]). Keep both together under the process's stop
+    /// ends the rest as failed, `node_drained`. The stop takes up to 8 s more
+    /// after it. Keep both together under the process's stop
     /// grace period, or the kill loses files not yet stored.
     #[serde(default = "default_drain_timeout_secs")]
     pub drain_timeout_secs: u64,
     /// How many executions this node runs before new ones go to the peer
-    /// with the most headroom (ADR-152 D5.3). Absent: this node never
+    /// with the most headroom. Absent: this node never
     /// forwards a new execution and is never chosen for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_executions: Option<u32>,
     /// On a Relay Coordinator replica: the cluster member it serves, the
     /// UUID that member's orchestrator joins as (`env:VAR` is read from the
     /// environment). Each edge stream the replica holds is recorded as that
-    /// member's (ADR-152 D8), so an execution on any member reaches the edge
+    /// member's, so an execution on any member reaches the edge
     /// through it. Absent: no stream is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_node_id: Option<String>,
@@ -2091,8 +2068,7 @@ pub struct ClusterMembershipConfig {
     /// (`env:VAR` is read from the environment). A host-state apply, or a
     /// workflow's fleet invoke, whose targets include it is refused here with
     /// the reason, so a step that rolls a host is never run from that host
-    /// (ADR-157 D6, Placement); a workflow's step is then placed on another
-    /// member. Absent: no host is this node's own, and nothing is refused on
+    /// itself; a workflow's step is then placed on another member. Absent: no host is this node's own, and nothing is refused on
     /// that ground.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_edge: Option<String>,
@@ -2172,7 +2148,7 @@ impl ClusterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClusterControllerConfig {
     /// gRPC endpoint of the cluster controller (required for workers)
     pub endpoint: SensitiveUrl,
@@ -2180,23 +2156,23 @@ pub struct ClusterControllerConfig {
     pub token: Option<SensitiveString>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum NodeRole {
     Controller,
     Worker,
     #[default]
     Hybrid,
-    /// ADR-117: User-installed daemon that connects via long-lived ConnectEdge
+    /// User-installed daemon that connects via long-lived ConnectEdge
     /// stream and is excluded from worker selection.
     Edge,
-    /// ADR-117: Multi-tenant SaaS deployment of NodeClusterService specialized
+    /// Multi-tenant SaaS deployment of NodeClusterService specialized
     /// for edge enrollment and routing (e.g. relay.myzaru.com).
     RelayCoordinator,
 }
 
-/// ADR-117 edge-mode configuration. Required when `cluster.role = edge`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Edge-mode configuration. Required when `cluster.role = edge`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EdgeConfig {
     /// Tenant id binding written by `aegis edge enroll`. Immutable post-enrollment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2209,8 +2185,7 @@ pub struct EdgeConfig {
     pub stream_reconnect_backoff_secs: Vec<u64>,
     #[serde(default)]
     pub capabilities: EdgeCapabilitiesConfig,
-    /// This host runs containers for its tenant's isolated runs (ADR-117,
-    /// Update of 2026-12-30). `aegis edge enroll` turns it on for a token made
+    /// This host runs containers for its tenant's isolated runs. `aegis edge enroll` turns it on for a token made
     /// for a machine that runs builds, and its owner turns it off here:
     /// nothing the controller sends after that changes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2238,7 +2213,7 @@ fn default_stream_reconnect_backoff() -> Vec<u64> {
     vec![1, 2, 5, 15, 60]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct EdgeCapabilitiesConfig {
     /// Detected OS identifier ("linux", "macos", "windows"). Populated by
     /// `aegis edge enroll` at bootstrap time via host detection
@@ -2256,7 +2231,7 @@ pub struct EdgeCapabilitiesConfig {
     pub mount_points: Vec<String>,
     #[serde(default)]
     pub custom_labels: std::collections::HashMap<String, String>,
-    /// ADR-157 D10: this edge is a **hub**, reaching spokes over SSH
+    /// This edge is a **hub**, reaching spokes over SSH
     /// (`ssh.host.apply`). Advertised to the controller as the local tool
     /// `ssh-hub`; a daemon whose configuration does not declare it refuses
     /// every `ssh.*` tool, whatever its security contexts allow.
@@ -2264,14 +2239,14 @@ pub struct EdgeCapabilitiesConfig {
     pub ssh_hub: bool,
 }
 
-/// ADR-117 ingress configuration — required for `role = relay-coordinator`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Ingress configuration, required for `role = relay-coordinator`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RelayIngressConfig {
     /// Public endpoint advertised in enrollment tokens via the `cep` claim.
     pub public_endpoint: SensitiveUrl,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClusterTlsConfig {
     /// TLS for NodeClusterService. Strongly recommended in production.
     #[serde(default = "default_true")]
@@ -2284,14 +2259,14 @@ pub struct ClusterTlsConfig {
     pub ca_cert: String,
 }
 
-/// Declarative security context definition for YAML configuration (ADR-035 §2).
+/// Declarative security context definition for YAML configuration.
 ///
 /// Allows security contexts to be defined in `aegis-config.yaml` and loaded
 /// into the node's `SecurityContextRepository` at startup. Each definition
 /// specifies a named permission boundary with capabilities and deny lists.
 /// An unknown key is refused: ignored, a misspelt limit would leave the
 /// context wider than its operator wrote it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityContextDefinition {
     /// Unique context name (e.g. `"research-safe"`, `"coder-unrestricted"`).
@@ -2306,12 +2281,12 @@ pub struct SecurityContextDefinition {
     #[serde(default)]
     pub deny_list: Vec<String>,
     /// When true, this context may call a person's, a team's, or the
-    /// tenant's own MCP server (AEGIS ADR-137 R9). Absent means false, so a
+    /// tenant's own MCP server. Absent means false, so a
     /// context keeps the tools it already had.
     #[serde(default)]
     pub own_servers: bool,
     /// What a run under this context may declare to reach through the
-    /// network layer (AEGIS ADR-169 D2). Absent: no egress at all.
+    /// network layer. Absent: no egress at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::domain::network_decision::NetworkCeiling>,
 }
@@ -2377,7 +2352,7 @@ impl SecurityContextDefinition {
 
 /// YAML-serializable capability definition within a `SecurityContextDefinition`.
 /// An unknown key is refused, as in the context itself.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityDefinition {
     /// Tool name pattern (e.g. `"fs.*"`, `"web-search.search"`, `"*"`).
@@ -2408,7 +2383,7 @@ pub struct CapabilityDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_size: Option<u64>,
     /// Environment variables a `cmd.run` env addition never sets, on top of
-    /// the default denylist (ADR-040; zaru ITEM-1482).
+    /// the default denylist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_var_denylist: Option<Vec<String>>,
     /// How many `cmd.run` calls one run may have open at once. A run sends
@@ -2419,18 +2394,18 @@ pub struct CapabilityDefinition {
 }
 
 /// YAML-serializable rate limit for a capability definition.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RateLimitDefinition {
     pub calls: u32,
     pub per_seconds: u32,
 }
 
-/// OIDC IAM configuration (ADR-041 §Node Configuration).
+/// OIDC IAM configuration.
 ///
 /// Defines the trusted identity realms, JWKS cache TTL, and custom claim names.
 /// When this section is present in `aegis-config.yaml`, all HTTP and gRPC
 /// auth middleware is enabled. When absent, auth is disabled (local dev mode).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IamConfig {
     /// All known realms — determines which JWKS endpoints to trust and cache.
     /// The platform validates JWTs against the realm matching the JWT's "iss" claim.
@@ -2445,30 +2420,29 @@ pub struct IamConfig {
     #[serde(default)]
     pub claims: IamClaimsConfig,
 
-    /// Keycloak Admin REST API credentials for tenant provisioning (ADR-097).
+    /// Keycloak Admin REST API credentials for tenant provisioning.
     /// If omitted, automatic tenant provisioning on user signup is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keycloak_admin: Option<KeycloakAdminConfig>,
 
-    /// The operator escalation's bounds (AEGIS ADR-129 D12):
-    /// `spec.iam.operator_escalation`.
+    /// The operator escalation's bounds: `spec.iam.operator_escalation`.
     #[serde(default)]
     pub operator_escalation: OperatorEscalationConfig,
 }
 
-/// `spec.iam.operator_escalation` (AEGIS ADR-129 D5, D7, D8, D12): how long
+/// `spec.iam.operator_escalation`: how long
 /// an escalation lasts after redemption, how long a minted code stays
 /// redeemable, and how many failed redemptions invalidate it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorEscalationConfig {
-    /// Seconds an escalation lasts from its redemption. Default 1800 (D5).
+    /// Seconds an escalation lasts from its redemption. Default 1800.
     #[serde(default = "default_operator_escalation_ttl")]
     pub ttl_seconds: u64,
-    /// Seconds a minted code stays redeemable. Default 300 (D7).
+    /// Seconds a minted code stays redeemable. Default 300.
     #[serde(default = "default_operator_escalation_code_validity")]
     pub code_validity_seconds: u64,
-    /// Failed redemptions that invalidate a code. Default 5 (D8).
+    /// Failed redemptions that invalidate a code. Default 5.
     #[serde(default = "default_operator_escalation_max_failed_attempts")]
     pub code_max_failed_attempts: u32,
 }
@@ -2495,26 +2469,25 @@ fn default_operator_escalation_max_failed_attempts() -> u32 {
     5
 }
 
-/// `spec.goals` (AEGIS ADR-131 D7, D5): how many continuations a goal may be
-/// granted, how long it stays open, and the thresholds its judge's verdict
-/// is read by. Node configuration, never a manifest or a prompt.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `spec.goals`: how many continuations a goal may be granted, how long it
+/// stays open, and the thresholds its judge's verdict is read by.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalsConfig {
-    /// Continuations granted at most per goal. Default 3 (D7).
+    /// Continuations granted at most per goal. Default 3.
     #[serde(default = "default_goals_max_continuations")]
     pub max_continuations: u32,
-    /// Seconds a goal stays open from its creation. Default 1800 (D7).
+    /// Seconds a goal stays open from its creation. Default 1800.
     #[serde(default = "default_goals_lifetime_seconds")]
     pub lifetime_seconds: u64,
-    /// A verdict meets the goal at this score or above... Default 0.85 (D5).
+    /// A verdict meets the goal at this score or above... Default 0.85.
     #[serde(default = "default_goals_met_min_score")]
     pub met_min_score: f64,
-    /// ...and at this confidence or above. Default 0.75 (D5).
+    /// ...and at this confidence or above. Default 0.75.
     #[serde(default = "default_goals_met_min_confidence")]
     pub met_min_confidence: f64,
     /// A verdict not met whose `feasibility` signal scores at or below this
-    /// cannot be met. Default 0.2 (D5).
+    /// cannot be met. Default 0.2.
     #[serde(default = "default_goals_cannot_be_met_max_feasibility")]
     pub cannot_be_met_max_feasibility: f64,
 }
@@ -2575,7 +2548,7 @@ fn default_goals_cannot_be_met_max_feasibility() -> f64 {
 }
 
 /// Individual realm configuration entry within `spec.iam.realms`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IamRealmConfig {
     /// Realm identifier: "aegis-system", "zaru-consumer", or "tenant-{slug}"
     pub slug: String,
@@ -2589,36 +2562,32 @@ pub struct IamRealmConfig {
     /// entry whose slug is `tenant-*` stands for every team realm: its
     /// `issuer_url` and `jwks_uri` hold `tenant-*` where the realm's name
     /// goes, and such a realm's token is accepted only as an MCP
-    /// connection's (Zaru ADR-0088 Q4).
+    /// connection's.
     pub kind: String,
     /// The realm's own clients (`azp`). When set, a token of any other
     /// client is accepted only as an MCP connection's (`scope` holding
     /// `zaru-mcp`): anonymous dynamic registration lets any client obtain a
     /// person's token, and one registered without the connection scope must
-    /// not act as the person's own session (Zaru ADR-0088 O3). The realm
-    /// grants every client named here at least one of the scopes core
-    /// defines (`domain::api_scope`), such as `agent:list`, and grants those
+    /// not act as the person's own session. The realm grants every client
+    /// named here at least one of the scopes core defines, such as `agent:list`, and grants those
     /// to no other client: a session's token without one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub first_party_clients: Vec<String>,
 }
 
 /// Custom claim names for OIDC attribute mappers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IamClaimsConfig {
     /// Role attribute name in aegis-system realm. Default: "aegis_role"
     #[serde(default = "default_aegis_role_claim")]
     pub aegis_role: String,
-    /// Custom claim mapper name for per-user tenant ID (ADR-097). Default: "tenant_id"
+    /// Custom claim mapper name for per-user tenant ID. Default: "tenant_id"
     #[serde(default = "default_tenant_id_claim")]
     pub tenant_id: String,
 }
 
-/// Keycloak Admin REST API credentials (ADR-097).
-///
-/// Used by [`crate::application::tenant_provisioning::TenantProvisioningService`]
-/// to stamp `tenant_id` user attributes on newly registered consumer users.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Keycloak Admin REST API credentials, used to stamp `tenant_id` user attributes on newly registered consumer users.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct KeycloakAdminConfig {
     /// Keycloak base URL (e.g. `https://auth.aegis.local`). Supports `env:VAR` syntax.
     pub host: SensitiveUrl,
@@ -2649,11 +2618,11 @@ fn default_tenant_id_claim() -> String {
     "tenant_id".to_string()
 }
 
-/// gRPC authentication configuration (ADR-041 §gRPC Authentication Amendment).
+/// gRPC authentication configuration.
 ///
 /// When enabled, a `OIDCAuthInterceptor` is installed on the gRPC server
 /// that validates Bearer JWTs on every call except exempted methods.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GrpcAuthConfig {
     /// Whether gRPC JWT auth is enabled.
     #[serde(default)]
@@ -2664,18 +2633,17 @@ pub struct GrpcAuthConfig {
     pub exempt_methods: Vec<String>,
 }
 
-/// Standalone SEAL tooling gateway endpoint configuration (ADR-053).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Standalone SEAL tooling gateway endpoint configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SealGatewayConfig {
     /// gRPC endpoint URL of the gateway invocation service.
     /// Example: "https://aegis-seal-gateway:50055". An `https` address is
     /// dialled over TLS and the gateway's certificate verified; a call that
-    /// would carry a person's credential is never sent to an `http` address
-    /// (AEGIS ADR-132 H8).
+    /// would carry a person's credential is never sent to an `http` address.
     pub url: SensitiveUrl,
 
     /// The PEM file of the CA the gateway's TLS certificate is verified
-    /// against (AEGIS ADR-132 H8). Absent: the system's root certificates.
+    /// against. Absent: the system's root certificates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<std::path::PathBuf>,
 
@@ -2683,34 +2651,33 @@ pub struct SealGatewayConfig {
     /// gateway registers it under (its `spec.mcp_servers[].name`): a tool
     /// `<name>.<tool>` is called with the acting user's credential for their
     /// binding whose provider is `<name>`, granted to the calling agent, its
-    /// workflow or all their agents (AEGIS ADR-132 H1, H4). A name is checked
-    /// by the gateway's own rule ([`Self::remote_server_names`]). Empty: no
+    /// workflow or all their agents. A name is checked by the gateway's own
+    /// rule: lowercase letters, digits and hyphens. Empty: no
     /// remote server, and no person's credential is ever resolved.
     ///
-    /// Each entry is a bare name or `{name, grounding_tool?, former_names?}`
-    /// (AEGIS ADR-136 G14, G14a): `grounding_tool` names the server's tool a
+    /// Each entry is a bare name or `{name, grounding_tool?, former_names?}`:
+    /// `grounding_tool` names the server's tool a
     /// person's token is grounded with when it is stored, rotated or
     /// introspected; a bare name, or an entry without it, means the server
-    /// has none. `former_names` are names the server was known by before
-    /// (Carbon Forge ADR-0198, Update of 2026-10-21, R2 and R3 step 1): a
+    /// has none. `former_names` are names the server was known by before: a
     /// tool, a contexts key, a manifest's service, a pattern or a binding's
     /// provider naming one of them is read as naming the entry, and nothing
-    /// lists or offers a former name ([`FormerNames`]).
+    /// lists or offers a former name.
     #[serde(default, skip_serializing_if = "RemoteServers::is_empty")]
+    #[schemars(with = "Vec<RemoteServerEntry>")]
     pub remote_servers: RemoteServers,
 }
 
-/// `spec.image_builds` (AEGIS ADR-174 D1, D2): this node builds images
+/// `spec.image_builds`: this node builds images
 /// through its own rootless engine, for one tenant only, because the
 /// engine's image store is a layer cache every build on the host shares.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageBuildsConfig {
     /// The tenant whose `image.build` states this node runs, by its slug.
     pub tenant: String,
-    /// The most memory a build may use here, a whole number of `Mi` or `Gi`
-    /// (D7, Update of 2026-12-24, second). `None`: 2 GiB
-    /// ([`crate::domain::image_build::BuildLimits`]).
+    /// The most memory a build may use here, a whole number of `Mi` or `Gi`.
+    /// Absent: 2 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
     /// The most CPU a build may use here, in thousandths of a CPU. `None`:
@@ -2720,9 +2687,9 @@ pub struct ImageBuildsConfig {
 }
 
 /// `spec.step_images`: the registry paths kept for the platform's own
-/// workspaces ([`crate::domain::step_image`]). A path is a registry's host
+/// workspaces. A path is a registry's host
 /// name, alone or with a path in it, and holds everything under it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepImagesConfig {
     /// The paths only a workspace in `tenants`, or the platform itself, may
@@ -2738,8 +2705,8 @@ pub struct StepImagesConfig {
 }
 
 /// `spec.carbon_pipelines`: the workspaces whose Carbon pipelines this node
-/// runs ([`crate::domain::carbon_pipelines`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CarbonPipelinesConfig {
     /// The workspaces, by their tenants' slugs. Empty: nobody's run. It is
@@ -2747,8 +2714,8 @@ pub struct CarbonPipelinesConfig {
     pub tenants: Vec<String>,
 }
 
-/// `spec.trees` (AEGIS ADR-147): where workflow runs' code trees live.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `spec.trees`: where workflow runs' code trees live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TreesConfig {
     /// The `seal_gateway.remote_servers` entry, by its name or a former
@@ -2757,21 +2724,19 @@ pub struct TreesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     /// The origin of the Carbon Forge deployment that server is, such as
-    /// `https://carbonforge.dev` (AEGIS ADR-147 Update
-    /// `issuer-mint-2026-12-22`): a run a workload starts is granted its
+    /// `https://carbonforge.dev`: a run a workload starts is granted its
     /// token at `<origin>/api/oauth/token`, and its SEAL mint attestation is
     /// addressed to it. `None`: `https://carbonforge.dev`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    /// The hosts of that deployment's store, such as `store.example.com`
-    /// (AEGIS ADR-147 Update `tree-by-signed-links-2026-12-23`): a run's
+    /// The hosts of that deployment's store, such as `store.example.com`: a run's
     /// start reads its tree's files from the signed `https` links to these
     /// hosts that the listing gives. Empty: every file is read with
     /// `blobs.get`, under the run's token's call limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blob_hosts: Vec<String>,
     /// How many files of one tree are copied from those links at once.
-    /// `None`: 32 (`TREE_FILES_AT_ONCE` of the tool invocation service).
+    /// Absent: 32.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_at_once: Option<std::num::NonZeroUsize>,
 }
@@ -2781,10 +2746,9 @@ pub struct TreesConfig {
 /// tenant whose people may bind it.
 pub const PRIVATE_REMOTE_SERVER: &str = "openbao";
 
-/// One remote server as `seal_gateway.remote_servers` names it (AEGIS
-/// ADR-136 G14): its name and, if it has one, the tool a person's token is
+/// One remote server as `seal_gateway.remote_servers` names it: its name and, if it has one, the tool a person's token is
 /// grounded with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteServer {
     /// The name the gateway registers the server under.
@@ -2794,8 +2758,7 @@ pub struct RemoteServer {
     /// binding to the server is stored with no reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding_tool: Option<String>,
-    /// The names the server was known by before `name` (Carbon Forge
-    /// ADR-0198, Update of 2026-10-21, R2): each is read as naming this
+    /// The names the server was known by before `name`: each is read as naming this
     /// server, and none is listed. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_names: Vec<String>,
@@ -2804,7 +2767,7 @@ pub struct RemoteServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// The one tenant, by its slug, whose people may bind the server.
-    /// `None`: every tenant's. [`PRIVATE_REMOTE_SERVER`] must name one.
+    /// Absent: every tenant's. The private server `openbao` must name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
 }
@@ -2872,7 +2835,7 @@ impl RemoteServer {
 
 /// An entry of `seal_gateway.remote_servers` as written: a bare name or
 /// the object form.
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 enum RemoteServerEntry {
     Name(String),
@@ -3373,7 +3336,7 @@ fn default_web_client_id() -> String {
 }
 
 /// Configuration for the Zaru consumer product service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ZaruConfig {
     /// Base URL for the zaru-client service. Supports `env:VAR_NAME` syntax.
     pub public_url: SensitiveUrl,
@@ -3382,7 +3345,7 @@ pub struct ZaruConfig {
     /// The client a person's session on Zaru Web is signed in with: its
     /// tokens name it as `azp`. An API key has no claims, and the CLI and
     /// each connected client name their own, so a yes that only the web may
-    /// give is told by it (AEGIS DEC-137 c10).
+    /// give is told by it.
     #[serde(default = "default_web_client_id")]
     pub web_client_id: String,
 }
@@ -3392,7 +3355,7 @@ pub struct ZaruConfig {
 ///
 /// Price IDs are fetched dynamically from Stripe at runtime via `GET /v1/billing/prices`
 /// rather than being hardcoded in configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BillingConfig {
     /// Stripe API secret key. Supports `env:VAR_NAME` syntax.
     pub stripe_secret_key: SensitiveString,
@@ -3401,8 +3364,7 @@ pub struct BillingConfig {
     #[serde(default)]
     pub stripe_webhook_secret: Option<SensitiveString>,
 
-    /// HMAC-SHA256 key used to sign team invitation tokens (ADR-111
-    /// §Invitation Flow). Supports `env:VAR_NAME` syntax. If absent, team
+    /// HMAC-SHA256 key used to sign team invitation tokens. Supports `env:VAR_NAME` syntax. If absent, team
     /// invitations are disabled and the invitation endpoint returns 501.
     #[serde(default)]
     pub invitation_hmac_key: Option<SensitiveString>,
@@ -3590,8 +3552,8 @@ impl Default for LLMSelection {
     }
 }
 
-/// `spec.workload_identity` (AEGIS ADR-164 W1, W10).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `spec.workload_identity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkloadIdentityConfig {
     /// The deployment's public API origin, e.g. `https://api.myzaru.com`:
     /// an https origin with no path. Literal or `env:VAR_NAME`. It is the
@@ -3609,13 +3571,13 @@ pub struct WorkloadIdentityConfig {
     pub trusted_proxies: Vec<String>,
 }
 
-/// `spec.event_bus` (AEGIS ADR-030, ADR-152 D3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `spec.event_bus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EventBusConfig {
     /// How many events the bus holds for its slowest live subscriber before
-    /// that one misses the oldest. Default 1000, which is also the least
-    /// (ADR-152 D3); at most 100000, since the ring is allocated whole.
+    /// that one misses the oldest. Default 1000, which is also the least; at
+    /// most 100000, since the ring is allocated whole.
     #[serde(default = "default_event_bus_capacity")]
     pub capacity: usize,
 }
@@ -3645,7 +3607,7 @@ impl EventBusConfig {
 }
 
 /// `spec.request_bodies`: how the bodies of HTTP requests arrive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestBodyLimits {
     /// The most a body may have without a place. Default 65536.
@@ -3728,17 +3690,17 @@ impl RequestBodyLimits {
     }
 }
 
-/// `spec.ci` (AEGIS ADR-050, Update of 2026-12-21).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `spec.ci`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CiConfig {
     #[serde(default)]
     pub cache: CiCacheConfig,
 }
 
-/// `spec.ci.cache` (E7 item 7): each limit's default when absent is 10 GB
+/// `spec.ci.cache`: each limit's default when absent is 10 GB
 /// and 7 days.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CiCacheConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]

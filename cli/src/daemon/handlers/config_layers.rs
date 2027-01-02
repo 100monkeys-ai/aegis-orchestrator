@@ -8,15 +8,25 @@
 //!   `scope` is `global`, `tenant` or `node`; `scope_key` (or `target_id`)
 //!   is the tenant's id or the node's id and is left out for `global`;
 //!   `config_type` is `aegis_config` (when left out) or `runtime_registry`.
-//! - `PUT /v1/admin/config/layers` `{scope, scope_key, config_type, payload}`
-//!   stores the layer whole and answers it. The store writes the change's
-//!   `admin_audit_log` row in the same transaction.
+//! - `PATCH /v1/admin/config/layers`
+//!   `{scope, scope_key, config_type, version, set, unset}` changes some
+//!   fields of the layer and answers it. `version` is the one the edit was
+//!   made on, left out for a layer nobody made yet; when it is not the one
+//!   stored now the edit is refused 409 `version_changed`, so no edit undoes
+//!   another. `set` is a list of `{path, value}`, `unset` a list of paths,
+//!   and a path is the list of names that lead to a field. The store writes
+//!   the change's `admin_audit_log` row in the same transaction.
+//! - The layer as it would be stored is checked against the schema of its
+//!   type (`domain::config_layer`). One that does not fit is refused 400
+//!   `invalid_layer`, with each place in `faults` and no value repeated.
+//! - `GET /v1/admin/config/schema?config_type=` answers that schema,
+//!   `{config_type, schema}`.
 //! - `GET /v1/admin/config/effective?node_id=&tenant_id=&config_type=`
 //!   answers `{payload, version}`: global, then the tenant's layer when one
 //!   is named, then the node's.
 //! - Every operator role reads (ADR-073 §3e); a caller of any other kind is
 //!   refused 403, one with no identity 401. `aegis:admin` and
-//!   `aegis:operator` write a tenant's and a node's layer, `aegis:admin`
+//!   `aegis:operator` change a tenant's and a node's layer, `aegis:admin`
 //!   alone the global one (§5b), `aegis:readonly` none.
 //! - A layer is free JSON and may hold a credential. `aegis:admin` and
 //!   `aegis:operator` are answered what is stored, because they store it
@@ -37,6 +47,7 @@ use serde_json::{json, Value};
 use aegis_orchestrator_core::domain::cluster::{
     ConfigLayerRepository, ConfigScope, ConfigSnapshot, ConfigType, MergedConfig, NodeId,
 };
+use aegis_orchestrator_core::domain::config_layer::{self, FieldChange, LayerChange};
 use aegis_orchestrator_core::domain::iam::{AegisRole, IdentityKind, UserIdentity};
 use aegis_orchestrator_core::domain::node_config::{
     check_node_layer_sets_no_contexts, check_stored_security_contexts,
@@ -55,16 +66,19 @@ pub(crate) trait ConfigLayerStore: Send + Sync {
         scope_key: &str,
         config_type: &ConfigType,
     ) -> anyhow::Result<Option<ConfigSnapshot>>;
-    /// Store the layer for `actor`, with the change's `admin_audit_log` row
-    /// (AEGIS ADR-073, clause 10).
-    async fn put(
+    /// Store the layer for `actor` in the place of its version `over`, or as
+    /// the first when `over` is `None`, with the change's `admin_audit_log`
+    /// row (AEGIS ADR-073, clause 10). `None`, and nothing stored, when that
+    /// is not the version held.
+    async fn replace(
         &self,
         scope: &ConfigScope,
         scope_key: &str,
         config_type: &ConfigType,
         payload: Value,
+        over: Option<&str>,
         actor: &str,
-    ) -> anyhow::Result<ConfigSnapshot>;
+    ) -> anyhow::Result<Option<ConfigSnapshot>>;
     /// The configuration `node` runs: global, then `tenant`'s, then its own.
     async fn effective(
         &self,
@@ -85,15 +99,16 @@ impl ConfigLayerStore for PgConfigLayerRepository {
         self.get_layer(scope, scope_key, config_type).await
     }
 
-    async fn put(
+    async fn replace(
         &self,
         scope: &ConfigScope,
         scope_key: &str,
         config_type: &ConfigType,
         payload: Value,
+        over: Option<&str>,
         actor: &str,
-    ) -> anyhow::Result<ConfigSnapshot> {
-        self.upsert_layer_as(scope, scope_key, config_type, payload, actor)
+    ) -> anyhow::Result<Option<ConfigSnapshot>> {
+        self.replace_layer_as(scope, scope_key, config_type, payload, over, actor)
             .await
     }
 
@@ -118,8 +133,9 @@ pub(crate) fn admin_config_router(state: AdminConfigState) -> Router {
     Router::new()
         .route(
             "/v1/admin/config/layers",
-            get(read_layer_handler).put(write_layer_handler),
+            get(read_layer_handler).patch(edit_layer_handler),
         )
+        .route("/v1/admin/config/schema", get(read_schema_handler))
         .route("/v1/admin/config/effective", get(read_effective_handler))
         .with_state(state)
 }
@@ -135,11 +151,21 @@ pub(crate) struct LayerParams {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct LayerWrite {
+pub(crate) struct LayerEdit {
     scope: String,
     scope_key: Option<String>,
     config_type: Option<String>,
-    payload: Value,
+    version: Option<String>,
+    #[serde(default)]
+    set: Vec<FieldChange>,
+    #[serde(default)]
+    unset: Vec<Vec<String>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SchemaParams {
+    config_type: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -156,6 +182,30 @@ fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
 
 fn bad_request(message: String) -> Response {
     refusal(StatusCode::BAD_REQUEST, "bad_request", &message)
+}
+
+fn version_changed() -> Response {
+    refusal(
+        StatusCode::CONFLICT,
+        "version_changed",
+        "The layer was changed since it was read, and nothing of this edit was stored. Read the layer again and make the edit on it.",
+    )
+}
+
+/// The refusal of a layer that does not fit its schema.
+fn invalid_layer(faults: Vec<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "invalid_layer",
+            "message": format!(
+                "The configuration cannot hold this layer: {}",
+                faults.join("; ")
+            ),
+            "faults": faults,
+        })),
+    )
+        .into_response()
 }
 
 fn no_database() -> Response {
@@ -293,8 +343,8 @@ fn names_a_secret(field: &str) -> bool {
 ///   ([`names_a_secret`]) is hidden.
 /// - An address is shown without its user info and its secret parameters.
 ///
-/// A layer has no schema here, so a literal secret in a field of any other
-/// name is shown as it is stored.
+/// A field is known by its name alone, so a literal secret in a field of any
+/// other name is shown as it is stored.
 pub(crate) fn without_secrets(value: Value, beneath_a_secret: bool) -> Value {
     match value {
         Value::Object(fields) => Value::Object(
@@ -381,10 +431,30 @@ pub(crate) async fn read_layer_handler(
     }
 }
 
-pub(crate) async fn write_layer_handler(
+pub(crate) async fn read_schema_handler(
+    identity: Option<Extension<UserIdentity>>,
+    params: Result<Query<SchemaParams>, QueryRejection>,
+) -> Response {
+    if let Err(refusal) = operator_of(identity.as_ref().map(|Extension(id)| id)) {
+        return refusal;
+    }
+    let config_type = match params {
+        Ok(Query(params)) => config_type_of(params.config_type.as_deref()),
+        Err(rejection) => Err(rejection.body_text()),
+    };
+    match config_type {
+        Ok(config_type) => no_store(json!({
+            "config_type": config_type.to_string(),
+            "schema": config_layer::schema(&config_type),
+        })),
+        Err(message) => bad_request(message),
+    }
+}
+
+pub(crate) async fn edit_layer_handler(
     State(state): State<AdminConfigState>,
     identity: Option<Extension<UserIdentity>>,
-    body: Result<Json<LayerWrite>, JsonRejection>,
+    body: Result<Json<LayerEdit>, JsonRejection>,
 ) -> Response {
     let (operator, role) = match operator_of(identity.as_ref().map(|Extension(id)| id)) {
         Ok(operator) => operator,
@@ -397,14 +467,14 @@ pub(crate) async fn write_layer_handler(
             "aegis:readonly changes no configuration layer.",
         );
     }
-    let Json(write) = match body {
+    let Json(edit) = match body {
         Ok(body) => body,
         Err(rejection) => return bad_request(rejection.body_text()),
     };
     let place = match place_of(
-        Some(&write.scope),
-        write.scope_key.as_deref(),
-        write.config_type.as_deref(),
+        Some(&edit.scope),
+        edit.scope_key.as_deref(),
+        edit.config_type.as_deref(),
     ) {
         Ok(place) => place,
         Err(message) => return bad_request(message),
@@ -416,37 +486,64 @@ pub(crate) async fn write_layer_handler(
             "Only aegis:admin changes the global layer.",
         );
     }
-    if !write.payload.is_object() {
-        return bad_request(
-            "payload must be a JSON object: the fields this layer sets".to_string(),
-        );
-    }
-    // A node would refuse every call under a security context it cannot read.
-    let contexts = match (&place.config_type, &place.scope) {
-        (ConfigType::RuntimeRegistry, _) => Ok(()),
-        (ConfigType::AegisConfig, ConfigScope::Node) => {
-            check_stored_security_contexts(&write.payload)
-                .and_then(|()| check_node_layer_sets_no_contexts(&write.payload))
-        }
-        (ConfigType::AegisConfig, _) => check_stored_security_contexts(&write.payload),
+    let change = LayerChange {
+        set: edit.set,
+        unset: edit.unset,
     };
-    if let Err(e) = contexts {
-        return bad_request(e.to_string());
+    if change.is_empty() {
+        return bad_request("set or unset must name a field to change".to_string());
     }
     let Some(layers) = &state.layers else {
         return no_database();
     };
+    let held = match layers
+        .layer(&place.scope, &place.scope_key, &place.config_type)
+        .await
+    {
+        Ok(held) => held,
+        Err(e) => return store_failed("The configuration layer could not be read.", e),
+    };
+    if held.as_ref().map(|layer| &layer.version) != edit.version.as_ref() {
+        return version_changed();
+    }
+    let none = json!({});
+    let before = held.as_ref().map_or(&none, |layer| &layer.payload);
+    let payload = match change.applied_to(before) {
+        Ok(payload) => payload,
+        Err(message) => return bad_request(message),
+    };
+    // A node would refuse every call under a security context it cannot read.
+    let contexts = match (&place.config_type, &place.scope) {
+        (ConfigType::RuntimeRegistry, _) => Ok(()),
+        (ConfigType::AegisConfig, ConfigScope::Node) => check_stored_security_contexts(&payload)
+            .and_then(|()| check_node_layer_sets_no_contexts(&payload)),
+        (ConfigType::AegisConfig, _) => check_stored_security_contexts(&payload),
+    };
+    if let Err(e) = contexts {
+        return bad_request(e.to_string());
+    }
+    if let Err(faults) = config_layer::check(&place.config_type, &payload) {
+        return invalid_layer(faults);
+    }
+    if payload == *before {
+        return match held {
+            Some(layer) => no_store(shown(role, layer)),
+            None => bad_request("a first layer must set a field".to_string()),
+        };
+    }
     match layers
-        .put(
+        .replace(
             &place.scope,
             &place.scope_key,
             &place.config_type,
-            write.payload,
+            payload,
+            edit.version.as_deref(),
             &operator.sub,
         )
         .await
     {
-        Ok(layer) => no_store(shown(role, layer)),
+        Ok(Some(layer)) => no_store(shown(role, layer)),
+        Ok(None) => version_changed(),
         Err(e) => store_failed("The configuration layer could not be stored.", e),
     }
 }

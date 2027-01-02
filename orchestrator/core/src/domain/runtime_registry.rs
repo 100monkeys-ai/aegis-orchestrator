@@ -26,6 +26,7 @@
 //! See Also: ADR-043 (AEGIS Agent Runtimes), ADR-045 (Container Registry & Image Management),
 //! ADR-143 (non-language models)
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -131,8 +132,8 @@ fn is_pinned_by_digest(image: &str) -> bool {
     has_tag && digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// A model image of the registry (ADR-143 M4).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A model image of the registry.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelEntry {
     /// The image, by tag and digest
     /// (`ghcr.io/org/image:tag@sha256:<64 hex>`).
@@ -149,7 +150,7 @@ pub struct ModelEntry {
 }
 
 /// Runtime metadata from the registry (optional bootstrapping info, etc.)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeMetadata {
     /// Additional environment variables to inject at spawn time.
     /// Used for cases like TypeScript requiring global npm installs.
@@ -165,7 +166,7 @@ pub struct RuntimeMetadata {
 }
 
 /// A single language+version mapping in the registry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeEntry {
     /// Fully-qualified Docker image reference (e.g., "python:3.11-slim").
     pub image: String,
@@ -175,7 +176,7 @@ pub struct RuntimeEntry {
 }
 
 /// Root structure for the StandardRuntime registry YAML.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegistryManifest {
     /// Kubernetes-style API version.
     #[serde(rename = "apiVersion")]
@@ -183,24 +184,27 @@ pub struct RegistryManifest {
     /// Kubernetes-style kind.
     pub kind: String,
     /// Metadata section.
+    #[schemars(with = "HashMap<String, serde_json::Value>")]
     pub metadata: serde_yaml::Mapping,
     /// Spec section containing the registry data.
     pub spec: RegistrySpec,
 }
 
 /// Spec section of the registry manifest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegistrySpec {
     /// Global registry URL (typically "docker.io" for Phase 1).
     /// Phase 2+ may support custom registry proxy.
     pub registry_url: String,
     /// Language → version → RuntimeEntry mappings.
     pub runtimes: HashMap<String, HashMap<String, RuntimeEntry>>,
-    /// Model class → name → ModelEntry mappings (ADR-143 M4).
+    /// Model class → name → ModelEntry mappings. Each image is named by a tag
+    /// and an `@sha256:` digest.
     #[serde(default)]
     pub models: HashMap<String, HashMap<String, ModelEntry>>,
     /// Optional metadata (version constraints, supported isolation modes, etc.).
     #[serde(default)]
+    #[schemars(with = "HashMap<String, serde_json::Value>")]
     pub metadata: serde_yaml::Mapping,
 }
 

@@ -226,19 +226,24 @@ impl ConfigLayerRepository for PgConfigLayerRepository {
 }
 
 impl PgConfigLayerRepository {
-    /// Store a layer for `actor`, an operator, and write the change's
-    /// `admin_audit_log` row in the same transaction (AEGIS ADR-073, clause
-    /// 10), so neither is kept without the other. The row holds each version
-    /// and the names of the fields that differ, never a value: a layer may
-    /// hold a credential, and every operator role reads the log.
-    pub async fn upsert_layer_as(
+    /// Store a layer for `actor`, an operator, in the place of its version
+    /// `over`, or as the first when `over` is `None`. Answers `None`, with
+    /// nothing stored, when that is not the version held.
+    ///
+    /// The change's `admin_audit_log` row is written in the same transaction
+    /// (AEGIS ADR-073, clause 10), so neither is kept without the other. The
+    /// row holds each version and the names of the fields that differ, never
+    /// a value: a layer may hold a credential, and every operator role reads
+    /// the log.
+    pub async fn replace_layer_as(
         &self,
         scope: &ConfigScope,
         scope_key: &str,
         config_type: &ConfigType,
         payload: serde_json::Value,
+        over: Option<&str>,
         actor: &str,
-    ) -> anyhow::Result<ConfigSnapshot> {
+    ) -> anyhow::Result<Option<ConfigSnapshot>> {
         let version = Self::compute_version(&payload);
         let mut tx = self.pool.begin().await?;
         let held = sqlx::query(
@@ -256,7 +261,13 @@ impl PgConfigLayerRepository {
         .await?;
         let before: Option<(serde_json::Value, String)> =
             held.map(|row| (row.get("config_payload"), row.get("config_version")));
-        let row = sqlx::query(
+        if before.as_ref().map(|(_, version)| version.as_str()) != over {
+            return Ok(None);
+        }
+        // A layer that is held is locked. One that is not can still be made by
+        // another transaction first; with no version to replace, the update
+        // then changes no row.
+        let stored = sqlx::query(
             r#"
             INSERT INTO config_layers (scope, scope_key, config_type, config_payload, config_version, updated_at)
             VALUES ($1, $2, $3, $4, $5, NOW())
@@ -264,6 +275,7 @@ impl PgConfigLayerRepository {
                 config_payload = EXCLUDED.config_payload,
                 config_version = EXCLUDED.config_version,
                 updated_at = NOW()
+            WHERE config_layers.config_version = $6
             RETURNING scope, scope_key, config_type, config_payload, config_version, updated_at
             "#,
         )
@@ -272,8 +284,12 @@ impl PgConfigLayerRepository {
         .bind(Self::type_to_str(config_type))
         .bind(&payload)
         .bind(&version)
-        .fetch_one(&mut *tx)
+        .bind(over)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(row) = stored else {
+            return Ok(None);
+        };
         let changed = changed_fields(before.as_ref().map(|(held, _)| held), &payload);
         append_admin_audit(
             &mut tx,
@@ -295,14 +311,14 @@ impl PgConfigLayerRepository {
 
         let scope_str: String = row.get("scope");
         let type_str: String = row.get("config_type");
-        Ok(ConfigSnapshot {
+        Ok(Some(ConfigSnapshot {
             scope: Self::str_to_scope(&scope_str),
             scope_key: row.get("scope_key"),
             config_type: Self::str_to_type(&type_str),
             payload: row.get("config_payload"),
             version: row.get("config_version"),
             updated_at: row.get("updated_at"),
-        })
+        }))
     }
 }
 

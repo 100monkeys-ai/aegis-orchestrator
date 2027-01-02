@@ -1,8 +1,11 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! `/v1/admin/config/*` (AEGIS ADR-073, clauses 7 and 13): who reads and
-//! writes a configuration layer, what a role that only reads is shown, and
-//! what the routes refuse.
+//! changes a configuration layer, what a role that only reads is shown, what
+//! an edit leaves alone, and what the routes refuse.
+//!
+//! One test runs on a real PostgreSQL. CI sets `AEGIS_TEST_POSTGRES_URL`;
+//! without it that test says it was skipped and passes.
 
 use std::sync::Arc;
 
@@ -16,12 +19,15 @@ use super::test_support::{
     consumer, identity_provider, operator, send, send_with_headers, serve, service_account,
     tenant_user,
 };
+use super::usage_meter_tests::TestDb;
 use aegis_orchestrator_core::domain::cluster::{
     ConfigScope, ConfigSnapshot, ConfigType, MergedConfig, NodeId,
 };
 use aegis_orchestrator_core::domain::iam::AegisRole;
+use aegis_orchestrator_core::infrastructure::cluster::PgConfigLayerRepository;
 
 const LAYERS: &str = "/v1/admin/config/layers";
+const SCHEMA: &str = "/v1/admin/config/schema";
 const EFFECTIVE: &str = "/v1/admin/config/effective";
 const NODE: &str = "7b0c4a7e-2f0b-4d57-9a43-0c1d2e3f4a5b";
 
@@ -51,14 +57,35 @@ fn shown_to_readonly() -> Value {
 }
 
 type Asked = (String, String, String);
-type Written = (String, String, String, Value, String);
+/// The layer, its payload, the version it takes the place of, and for whom.
+type Written = (Asked, Value, Option<String>, String);
 
-/// Holds the global layer only, and keeps what it was asked.
-#[derive(Default)]
+/// Holds the global layer only, as `v1`, and keeps what it was asked.
 struct Layers {
+    global: Value,
+    /// Somebody else stores a layer between an edit's read and its write.
+    overtaken: bool,
     read: Mutex<Vec<Asked>>,
     written: Mutex<Vec<Written>>,
     merged: Mutex<Vec<(String, Option<String>, String)>>,
+}
+
+impl Layers {
+    fn holding(global: Value) -> Self {
+        Self {
+            global,
+            overtaken: false,
+            read: Mutex::default(),
+            written: Mutex::default(),
+            merged: Mutex::default(),
+        }
+    }
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self::holding(stored())
+    }
 }
 
 #[async_trait::async_trait]
@@ -78,35 +105,38 @@ impl ConfigLayerStore for Layers {
             scope: scope.clone(),
             scope_key: scope_key.to_string(),
             config_type: config_type.clone(),
-            payload: stored(),
+            payload: self.global.clone(),
             version: "v1".to_string(),
             updated_at: at("2026-12-25T10:00:00Z"),
         }))
     }
 
-    async fn put(
+    async fn replace(
         &self,
         scope: &ConfigScope,
         scope_key: &str,
         config_type: &ConfigType,
         payload: Value,
+        over: Option<&str>,
         actor: &str,
-    ) -> anyhow::Result<ConfigSnapshot> {
+    ) -> anyhow::Result<Option<ConfigSnapshot>> {
+        if self.overtaken {
+            return Ok(None);
+        }
         self.written.lock().push((
-            scope.to_string(),
-            scope_key.to_string(),
-            config_type.to_string(),
+            asked(&scope.to_string(), scope_key, &config_type.to_string()),
             payload.clone(),
+            over.map(str::to_string),
             actor.to_string(),
         ));
-        Ok(ConfigSnapshot {
+        Ok(Some(ConfigSnapshot {
             scope: scope.clone(),
             scope_key: scope_key.to_string(),
             config_type: config_type.clone(),
             payload,
             version: "v2".to_string(),
             updated_at: at("2026-12-31T20:00:00Z"),
-        })
+        }))
     }
 
     async fn effective(
@@ -274,36 +304,54 @@ async fn a_readonly_operator_is_shown_no_secret() {
     );
 }
 
-/// AEGIS ADR-073 §3e and §5b: `aegis:admin` alone writes the global layer,
-/// `aegis:admin` and `aegis:operator` write a tenant's and a node's, and
-/// `aegis:readonly` writes none. The store is told who writes.
+/// An edit of the global layer as `version`, when it is given.
+fn global_edit(version: Option<&str>, set: Value, unset: Value) -> Option<Value> {
+    Some(json!({
+        "scope": "global",
+        "version": version,
+        "set": set,
+        "unset": unset,
+    }))
+}
+
+/// AEGIS ADR-073 §3e and §5b: `aegis:admin` alone changes the global layer,
+/// `aegis:admin` and `aegis:operator` change a tenant's and a node's, and
+/// `aegis:readonly` changes none. A layer nobody made yet is made by its first
+/// edit. The store is told who writes.
 #[tokio::test]
-async fn only_an_admin_writes_the_global_layer_and_no_readonly_operator_writes_any() {
-    let layers = Arc::new(Layers::default());
+async fn only_an_admin_changes_the_global_layer_and_no_readonly_operator_changes_any() {
+    let layers = Arc::new(Layers::holding(json!({ "deploy_builtins": true })));
     let base = served(Some(layers.clone())).await;
     let payload = json!({ "deploy_builtins": false });
+    let set = json!([{ "path": ["deploy_builtins"], "value": false }]);
     let global = Some(json!({
         "scope": "global",
         "scope_key": "global",
         "config_type": "aegis_config",
-        "payload": payload,
+        "version": "v1",
+        "set": set,
     }));
-    let tenant = Some(json!({ "scope": "tenant", "scope_key": "acme", "payload": payload }));
+    let tenant = Some(json!({
+        "scope": "tenant",
+        "scope_key": "acme",
+        "version": null,
+        "set": set,
+    }));
 
     for body in [&global, &tenant] {
-        let (status, _) = send(&base, &Method::PUT, LAYERS, body, None).await;
+        let (status, _) = send(&base, &Method::PATCH, LAYERS, body, None).await;
         assert_eq!(status, 401);
         for caller in ["readonly", "consumer", "tenant", "service"] {
-            let (status, answer) = send(&base, &Method::PUT, LAYERS, body, Some(caller)).await;
+            let (status, answer) = send(&base, &Method::PATCH, LAYERS, body, Some(caller)).await;
             assert_eq!(status, 403, "{caller}: {answer}");
         }
     }
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &global, Some("operator")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &global, Some("operator")).await;
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"], "admin_required", "{answer}");
     assert!(layers.written.lock().is_empty(), "a refused caller wrote");
 
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &tenant, Some("operator")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &tenant, Some("operator")).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(
         answer,
@@ -316,48 +364,248 @@ async fn only_an_admin_writes_the_global_layer_and_no_readonly_operator_writes_a
             "updated_at": "2026-12-31T20:00:00Z",
         })
     );
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &global, Some("admin")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &global, Some("admin")).await;
     assert_eq!(status, 200, "{answer}");
     let node = Some(json!({
         "scope": "node",
         "scope_key": NODE,
         "config_type": "runtime-registry",
-        "payload": {},
+        "set": [{ "path": ["runtime-registry", "spec", "registry_url"], "value": "docker.io" }],
     }));
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &node, Some("admin")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &node, Some("admin")).await;
     assert_eq!(status, 200, "{answer}");
 
     let by = |role: AegisRole| operator(role).sub;
-    let written = |scope: &str, key: &str, config_type: &str, payload: &Value, by: String| {
-        (
-            scope.to_string(),
-            key.to_string(),
-            config_type.to_string(),
-            payload.clone(),
-            by,
-        )
-    };
     assert_eq!(
         *layers.written.lock(),
         [
-            written(
-                "tenant",
-                "acme",
-                "aegis-config",
-                &payload,
+            (
+                asked("tenant", "acme", "aegis-config"),
+                payload.clone(),
+                None,
                 by(AegisRole::Operator)
             ),
             // The global layer has one key, the empty one.
-            written("global", "", "aegis-config", &payload, by(AegisRole::Admin)),
-            written(
-                "node",
-                NODE,
-                "runtime-registry",
-                &json!({}),
+            (
+                asked("global", "", "aegis-config"),
+                payload,
+                Some("v1".to_string()),
+                by(AegisRole::Admin)
+            ),
+            (
+                asked("node", NODE, "runtime-registry"),
+                json!({ "runtime-registry": { "spec": { "registry_url": "docker.io" } } }),
+                None,
                 by(AegisRole::Admin)
             ),
         ]
     );
+}
+
+/// An edit names the fields it changes; every other stays as it is stored.
+#[tokio::test]
+async fn an_edit_of_one_field_leaves_the_others_as_they_are_stored() {
+    let layers = Arc::new(Layers::holding(json!({
+        "runtime": { "nfs_port": 2050, "bootstrap_script": "own.py" },
+        "image_tag": "0.1.0",
+        "deploy_builtins": true,
+    })));
+    let base = served(Some(layers.clone())).await;
+    let edit = global_edit(
+        Some("v1"),
+        json!([{ "path": ["runtime", "nfs_port"], "value": 2051 }]),
+        json!([["image_tag"]]),
+    );
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &edit, Some("admin")).await;
+    assert_eq!(status, 200, "{answer}");
+    let after = json!({
+        "runtime": { "nfs_port": 2051, "bootstrap_script": "own.py" },
+        "deploy_builtins": true,
+    });
+    assert_eq!(answer["payload"], after, "{answer}");
+    assert_eq!(layers.written.lock()[0].1, after);
+
+    // What is stored already is not stored again.
+    let same = global_edit(
+        Some("v1"),
+        json!([{ "path": ["deploy_builtins"], "value": true }]),
+        json!([]),
+    );
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &same, Some("admin")).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["version"], "v1", "{answer}");
+    assert_eq!(layers.written.lock().len(), 1);
+}
+
+/// An edit of a layer that somebody else changed since it was read, or made
+/// meanwhile, is refused and changes nothing.
+#[tokio::test]
+async fn an_edit_of_an_old_version_is_refused() {
+    let set = json!([{ "path": ["deploy_builtins"], "value": false }]);
+    let layers = Arc::new(Layers::holding(json!({ "deploy_builtins": true })));
+    let base = served(Some(layers.clone())).await;
+    let gone = Some(json!({
+        "scope": "tenant", "scope_key": "acme", "version": "v1", "set": set,
+    }));
+    for edit in [
+        global_edit(Some("v0"), set.clone(), json!([])),
+        global_edit(None, set.clone(), json!([])),
+        gone,
+    ] {
+        let (status, answer) = send(&base, &Method::PATCH, LAYERS, &edit, Some("admin")).await;
+        assert_eq!(status, 409, "{edit:?}: {answer}");
+        assert_eq!(answer["error"], "version_changed", "{answer}");
+    }
+    assert!(layers.written.lock().is_empty());
+
+    let overtaken = Arc::new(Layers {
+        overtaken: true,
+        ..Layers::holding(json!({ "deploy_builtins": true }))
+    });
+    let base = served(Some(overtaken)).await;
+    let edit = global_edit(Some("v1"), set, json!([]));
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &edit, Some("admin")).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"], "version_changed", "{answer}");
+}
+
+/// A wrong type, or a field nobody reads, is refused with its name, and the
+/// value that was sent is not repeated.
+#[tokio::test]
+async fn a_value_the_configuration_cannot_hold_is_refused_with_its_field() {
+    let layers = Arc::new(Layers::holding(json!({ "deploy_builtins": true })));
+    let base = served(Some(layers.clone())).await;
+    for (path, named) in [
+        (json!(["runtime", "nfs_port"]), "/runtime/nfs_port"),
+        (json!(["runtime", "nfs_prt"]), "nfs_prt"),
+        (json!(["llm"]), "llm"),
+    ] {
+        let edit = global_edit(
+            Some("v1"),
+            json!([{ "path": path, "value": "cornerstone" }]),
+            json!([]),
+        );
+        let (status, answer) = send(&base, &Method::PATCH, LAYERS, &edit, Some("admin")).await;
+        assert_eq!(status, 400, "{named}: {answer}");
+        assert_eq!(answer["error"], "invalid_layer", "{named}: {answer}");
+        let faults = answer["faults"].to_string();
+        assert!(faults.contains(named), "{named}: {answer}");
+        assert!(!answer.to_string().contains("cornerstone"), "{answer}");
+    }
+    assert!(
+        layers.written.lock().is_empty(),
+        "a refused layer was stored"
+    );
+}
+
+/// The page's form is made from the schema an edit is checked against.
+#[tokio::test]
+async fn every_operator_role_reads_the_schema_and_no_one_else_does() {
+    let base = served(Some(Arc::new(Layers::default()))).await;
+    for role in ["admin", "operator", "readonly"] {
+        let (status, body) = send(&base, &Method::GET, SCHEMA, &None, Some(role)).await;
+        assert_eq!(status, 200, "{role}: {body}");
+        assert_eq!(body["config_type"], "aegis-config", "{role}");
+        assert!(
+            body["schema"]["properties"]["runtime"].is_object(),
+            "{role}: {body}"
+        );
+    }
+    let path = format!("{SCHEMA}?config_type=runtime_registry");
+    let (status, body) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["schema"]["properties"]["runtime-registry"].is_object(),
+        "{body}"
+    );
+    for caller in ["consumer", "tenant", "service"] {
+        let (status, body) = send(&base, &Method::GET, SCHEMA, &None, Some(caller)).await;
+        assert_eq!(status, 403, "{caller}: {body}");
+    }
+    let (status, _) = send(&base, &Method::GET, SCHEMA, &None, None).await;
+    assert_eq!(status, 401);
+    let path = format!("{SCHEMA}?config_type=node-config");
+    let (status, _) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+    assert_eq!(status, 400);
+}
+
+/// On PostgreSQL: of two edits over one version one is stored, a first layer
+/// is made once, and each change that is stored has its audit row, which holds
+/// no value.
+#[tokio::test]
+async fn of_two_edits_over_one_version_one_is_stored() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    let base = serve(
+        admin_config_router(AdminConfigState {
+            layers: Some(
+                Arc::new(PgConfigLayerRepository::new(Arc::new(db.pool.clone())))
+                    as Arc<dyn ConfigLayerStore>,
+            ),
+        }),
+        Some(identity_provider(&[(
+            "admin",
+            operator(AegisRole::Admin),
+            "",
+        )])),
+        None,
+    )
+    .await;
+    let edit = |version: Option<&str>, field: &str, value: Value| {
+        Some(json!({
+            "scope": "node",
+            "scope_key": NODE,
+            "version": version,
+            "set": [{ "path": ["runtime", field], "value": value }],
+        }))
+    };
+    let one_wins = |first: (u16, Value), second: (u16, Value)| {
+        let mut statuses = [first.0, second.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409], "{} {}", first.1, second.1);
+        if first.0 == 200 {
+            first.1
+        } else {
+            second.1
+        }
+    };
+
+    let port = edit(None, "nfs_port", json!(2050));
+    let script = edit(None, "bootstrap_script", json!("own.py"));
+    let (first, second) = tokio::join!(
+        send(&base, &Method::PATCH, LAYERS, &port, Some("admin")),
+        send(&base, &Method::PATCH, LAYERS, &script, Some("admin")),
+    );
+    let made = one_wins(first, second);
+
+    let version = made["version"].as_str();
+    let port = edit(version, "nfs_port", json!(2051));
+    let script = edit(version, "bootstrap_script", json!("other.py"));
+    let (first, second) = tokio::join!(
+        send(&base, &Method::PATCH, LAYERS, &port, Some("admin")),
+        send(&base, &Method::PATCH, LAYERS, &script, Some("admin")),
+    );
+    let changed = one_wins(first, second);
+
+    let path = format!("{LAYERS}?scope=node&scope_key={NODE}");
+    let (_, held) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
+    assert_eq!(held[0]["payload"], changed["payload"], "{held}");
+    assert_eq!(held[0]["version"], changed["version"], "{held}");
+
+    let rows: Vec<(String, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT actor_id, before_state, after_state FROM admin_audit_log \
+         WHERE target_resource LIKE 'config_layer:%' ORDER BY created_at, id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the audit log");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, operator(AegisRole::Admin).sub);
+    assert_eq!(rows[0].1, None);
+    assert_eq!(rows[1].1, Some(json!({ "version": made["version"] })));
+    assert!(!format!("{rows:?}").contains(".py"), "{rows:?}");
+    db.remove().await;
 }
 
 /// A request that names no layer, or a layer no node would read, is refused
@@ -366,28 +614,30 @@ async fn only_an_admin_writes_the_global_layer_and_no_readonly_operator_writes_a
 async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
     let layers = Arc::new(Layers::default());
     let base = served(Some(layers.clone())).await;
-    let payload = json!({ "deploy_builtins": false });
+    let set = json!([{ "path": ["deploy_builtins"], "value": false }]);
     for body in [
-        json!({ "scope": "cluster", "scope_key": "acme", "payload": payload }),
-        json!({ "scope": "tenant", "payload": payload }),
-        json!({ "scope": "tenant", "scope_key": "", "payload": payload }),
-        json!({ "scope": "tenant", "scope_key": "Not A Tenant", "payload": payload }),
-        json!({ "scope": "node", "scope_key": "worker-7", "payload": payload }),
-        json!({ "scope": "global", "scope_key": "acme", "payload": payload }),
+        json!({ "scope": "cluster", "scope_key": "acme", "set": set }),
+        json!({ "scope": "tenant", "set": set }),
+        json!({ "scope": "tenant", "scope_key": "", "set": set }),
+        json!({ "scope": "tenant", "scope_key": "Not A Tenant", "set": set }),
+        json!({ "scope": "node", "scope_key": "worker-7", "set": set }),
+        json!({ "scope": "global", "scope_key": "acme", "set": set }),
         json!({ "scope": "tenant", "scope_key": "acme" }),
-        json!({ "scope": "tenant", "scope_key": "acme", "payload": [payload] }),
-        json!({ "scope": "tenant", "scope_key": "acme", "payload": "deploy_builtins" }),
+        json!({ "scope": "tenant", "scope_key": "acme", "set": { "deploy_builtins": false } }),
+        json!({ "scope": "tenant", "scope_key": "acme", "set": [{ "path": ["deploy_builtins"] }] }),
         json!({
             "scope": "tenant",
             "scope_key": "acme",
             "config_type": "node-config",
-            "payload": payload,
+            "set": set,
         }),
-        json!({ "scope": "tenant", "scope_key": "acme", "payload": payload, "force": true }),
+        json!({ "scope": "tenant", "scope_key": "acme", "set": set, "force": true }),
+        // A layer is not sent whole.
+        json!({ "scope": "tenant", "scope_key": "acme", "payload": { "deploy_builtins": false } }),
     ] {
         let (status, answer) = send(
             &base,
-            &Method::PUT,
+            &Method::PATCH,
             LAYERS,
             &Some(body.clone()),
             Some("admin"),
@@ -395,13 +645,20 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         .await;
         assert_eq!(status, 400, "{body}: {answer}");
     }
+    assert!(
+        layers.read.lock().is_empty(),
+        "a refused request read a layer"
+    );
     // A layer whose security contexts no node could read (zaru ITEM-2125).
     let unreadable = Some(json!({
         "scope": "tenant",
         "scope_key": "acme",
-        "payload": { "security_contexts": [{ "name": "npm-only", "denylist": ["cmd.run"] }] },
+        "set": [{
+            "path": ["security_contexts"],
+            "value": [{ "name": "npm-only", "denylist": ["cmd.run"] }],
+        }],
     }));
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &unreadable, Some("admin")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &unreadable, Some("admin")).await;
     assert_eq!(status, 400, "{answer}");
     assert!(
         answer["message"].as_str().unwrap().contains("npm-only"),
@@ -411,9 +668,9 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
     let for_one_node = Some(json!({
         "scope": "node",
         "scope_key": "7b0c6f0e-3c0c-4f43-9a51-0f4a0d1f7a11",
-        "payload": { "security_contexts": [{ "name": "npm-only" }] },
+        "set": [{ "path": ["security_contexts"], "value": [{ "name": "npm-only" }] }],
     }));
-    let (status, answer) = send(&base, &Method::PUT, LAYERS, &for_one_node, Some("admin")).await;
+    let (status, answer) = send(&base, &Method::PATCH, LAYERS, &for_one_node, Some("admin")).await;
     assert_eq!(status, 400, "{answer}");
     assert!(
         answer["message"].as_str().unwrap().contains("global layer"),
@@ -424,6 +681,7 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         "a refused layer was stored"
     );
 
+    let read = layers.read.lock().len();
     for query in [
         "",
         "scope=cluster",
@@ -437,16 +695,17 @@ async fn a_request_the_routes_cannot_serve_as_asked_is_refused() {
         let (status, answer) = send(&base, &Method::GET, &path, &None, Some("admin")).await;
         assert_eq!(status, 400, "{query}: {answer}");
     }
-    assert!(
-        layers.read.lock().is_empty(),
+    assert_eq!(
+        layers.read.lock().len(),
+        read,
         "a refused request read a layer"
     );
 }
 
 #[tokio::test]
-async fn a_layer_is_read_and_written_only_and_a_node_without_a_database_says_so() {
+async fn a_layer_is_read_and_edited_only_and_a_node_without_a_database_says_so() {
     let base = served(Some(Arc::new(Layers::default()))).await;
-    for method in [Method::POST, Method::PATCH, Method::DELETE] {
+    for method in [Method::POST, Method::PUT, Method::DELETE] {
         let (status, _) = send(&base, &method, LAYERS, &None, Some("admin")).await;
         assert_eq!(status, 405, "{method}");
     }
@@ -465,9 +724,9 @@ async fn a_layer_is_read_and_written_only_and_a_node_without_a_database_says_so(
     let tenant = Some(json!({
         "scope": "tenant",
         "scope_key": "acme",
-        "payload": { "deploy_builtins": false },
+        "set": [{ "path": ["deploy_builtins"], "value": false }],
     }));
-    let (status, _) = send(&base, &Method::PUT, LAYERS, &tenant, Some("admin")).await;
+    let (status, _) = send(&base, &Method::PATCH, LAYERS, &tenant, Some("admin")).await;
     assert_eq!(status, 503);
     let (status, _) = send(&base, &Method::GET, &path, &None, Some("consumer")).await;
     assert_eq!(status, 403, "the role is checked first");

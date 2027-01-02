@@ -20,8 +20,9 @@
 //!   no use of `internal_hosts` and reaches none of `own_addresses`.
 
 use crate::domain::network_policy::{
-    EgressRule, EgressTarget, HostPattern, NetworkPolicy, Protocol, TlsMode,
+    EgressRule, EgressRuleSpec, EgressTarget, HostPattern, NetworkPolicy, Protocol, TlsMode,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -29,15 +30,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // ─── D2: the security context's ceiling ─────────────────────────────────────
 
-/// What a security context lets its runs declare (ADR-169 D2).
+/// What a security context lets its runs declare.
 ///
 /// A context with no `network` admits no egress at all: deny by default
-/// (R2) holds at the ceiling as it does in the manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// holds at the ceiling as it does in the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkCeiling {
     /// The widest rules a run may declare, or `any`.
     #[serde(default)]
+    #[schemars(with = "MaxEgressWritten")]
     pub max_egress: MaxEgress,
     /// Whether a run may declare `any_public_host`.
     #[serde(default)]
@@ -60,6 +62,22 @@ pub enum AnyPublicHostGrant {
 pub enum MaxEgress {
     Any,
     Rules(Vec<EgressRule>),
+}
+
+/// The forms [`MaxEgress`] is written in, for its schema alone.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum MaxEgressWritten {
+    Any(AnyEgress),
+    Rules(Vec<EgressRuleSpec>),
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)]
+enum AnyEgress {
+    Any,
 }
 
 impl Default for MaxEgress {

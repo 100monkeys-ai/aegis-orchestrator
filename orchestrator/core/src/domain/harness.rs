@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -271,8 +272,8 @@ pub trait HarnessRepository: Send + Sync {
 
 // ─── The profile (D2) ───────────────────────────────────────────────────────
 
-/// A standard runtime (ADR-043), as a profile names one for its image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A standard runtime, as a profile names one for its image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessRuntime {
     pub language: String,
@@ -280,7 +281,7 @@ pub struct HarnessRuntime {
 }
 
 /// How the task reaches the harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "via", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskDelivery {
     /// On the harness's standard input.
@@ -292,8 +293,8 @@ pub enum TaskDelivery {
 }
 
 /// A model API the harness calls. The network layer ends its host's TLS and
-/// adds the key to each request; the harness never holds it (D3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// adds the key to each request; the harness never holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessModelApi {
     /// The name of one of the built-in model APIs, e.g. `anthropic`.
@@ -318,7 +319,7 @@ fn known_model_api(name: &str) -> Result<&'static ModelApi, String> {
 }
 
 /// Where the harness reads its MCP configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessMcpConfig {
     /// The file, in the container.
@@ -329,7 +330,7 @@ pub struct HarnessMcpConfig {
 }
 
 /// How a harness's token usage is read from what it prints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageReader {
     /// Claude Code's `--output-format json` result.
@@ -399,18 +400,18 @@ fn default_volume_size_mb() -> u64 {
     10 * 1024
 }
 
-/// What a harness needs (D2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a harness needs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessProfile {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// A custom runtime's image (ADR-044). Exactly one of `image` and
+    /// A custom runtime's image. Exactly one of `image` and
     /// `runtime` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// A standard runtime (ADR-043), whose image the node's registry names.
+    /// A standard runtime, whose image the node's registry names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<HarnessRuntime>,
     pub command: Vec<String>,
@@ -552,8 +553,8 @@ impl HarnessProfile {
     }
 }
 
-/// `spec.harness`: this node's harness children (ADR-172 D2).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// `spec.harness`: this node's harness children.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessConfig {
     /// Profiles added to the built-in ones; one with a built-in's name
