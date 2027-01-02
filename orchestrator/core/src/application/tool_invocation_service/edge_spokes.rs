@@ -830,8 +830,10 @@ impl ToolInvocationService {
                     )
                 })?;
                 let release = release_arg(args)?;
+                let stored = args.get(super::host_states::APPROVED_HOSTS);
+                let card = super::fleet_contexts::card_of(scope.card_answered, stored)?;
                 let run = host_states()?
-                    .release_daemons(tenant, &target, &release, &principal)
+                    .release_daemons_on(tenant, &target, &release, &principal, card.as_deref())
                     .await
                     .map_err(refused_by)?;
                 serde_json::to_value(run).map_err(|e| e.to_string())

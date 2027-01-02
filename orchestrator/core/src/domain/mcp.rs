@@ -532,6 +532,35 @@ pub const APPROVAL_DECLARATIONS: &[ApprovalDeclaration] = &[
             "manifest_yaml",
         ]),
     },
+    // A fleet call and a daemon release show the hosts they reach, read before
+    // the gate: a yes is for those and no other (AEGIS ADR-117). A workflow's
+    // step names its tool `tool`, and its release by `url` and `sha256`.
+    ApprovalDeclaration {
+        tool: "aegis.edge.fleet.invoke",
+        binding_argument: None,
+        approval_summary: Some(&[
+            "asked_from",
+            "tool_name",
+            "tool",
+            "args",
+            "hosts",
+            "hosts_that_may_refuse",
+            "target",
+            "security_context",
+            "mode",
+            "batch",
+            "max_concurrency",
+            "failure_policy",
+            "stop_after",
+            "require_min_targets",
+            "deadline_secs",
+        ]),
+    },
+    ApprovalDeclaration {
+        tool: "aegis.edge.daemon.release",
+        binding_argument: None,
+        approval_summary: Some(&["asked_from", "release", "url", "sha256", "hosts", "target"]),
+    },
     ApprovalDeclaration {
         tool: "aegis.provider_state.apply",
         // The App's connection the apply names, where its provider takes one;

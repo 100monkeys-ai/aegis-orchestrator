@@ -3031,6 +3031,31 @@ impl ToolInvocationService {
             }
         }
 
+        // --- The hosts of a fleet call and of a daemon release, read before
+        // the gate (AEGIS ADR-117) ---
+        // Its person reads which hosts they are, and the approved call keeps
+        // to them.
+        let tool_key = match tool_name.as_str() {
+            super::fleet_contexts::FLEET_INVOKE => Some(Some("tool_name")),
+            super::edge_spokes::DAEMON_RELEASE_TOOL => Some(None),
+            _ => None,
+        };
+        if let Some(tool_key) = tool_key.filter(|_| self.tool_router.requires_approval(&tool_name))
+        {
+            let shown = self
+                .show_hosts_of_call(tenant_id, tool_key, &mut args)
+                .await;
+            if let Err(sentence) = shown {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    sentence.clone(),
+                );
+                return Err(SealSessionError::InvalidArguments(sentence));
+            }
+        }
+
         // The person who is asked reads whether the call's run is a lane's.
         self.show_lane_on_card(tenant_scope, execution_id, &tool_name, &mut args)
             .await;
@@ -6073,11 +6098,18 @@ impl ToolInvocationService {
         let tenant = &tenant_scope.authenticated_tenant;
         // ADR-157 clause 29: a command or a checkout on a host whose own edge
         // is away goes through the host's live hub; any other tool runs only
-        // on a host's own edge.
-        let reach = resolver
-            .reach(tenant, &target, &tool_name)
+        // on a host's own edge. A call its person approved reaches only the
+        // hosts its card named.
+        use crate::application::host_state_service::{reach_on_card, CardRefusal};
+        let stored = args.get(super::host_states::APPROVED_HOSTS);
+        let card = super::fleet_contexts::card_of(tenant_scope.card_answered, stored)
+            .map_err(SealSessionError::InvalidArguments)?;
+        let reach = reach_on_card(resolver, tenant, &target, &tool_name, card.as_deref())
             .await
-            .map_err(unreached_refusal)?;
+            .map_err(|e| match e {
+                CardRefusal::Unreached(why) => unreached_refusal(why),
+                CardRefusal::NotApproved(why) => SealSessionError::InvalidArguments(why),
+            })?;
         let host_states = self.host_state_service.as_ref();
         if host_states.is_none() && !reach.through.is_empty() {
             return Err(SealSessionError::InternalError(

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{HostStateError, HostStateService};
-use crate::application::edge::fleet::resolver::{NamedHost, ResolvedHost};
+use crate::application::edge::fleet::resolver::{EdgeFleetResolver, NamedHost, ResolvedHost};
 use crate::domain::host_state::HostStateSpec;
 use crate::domain::shared_kernel::{NodeId, TenantId};
 use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
@@ -19,7 +19,8 @@ use crate::domain::tool_approval::SUMMARY_ARGUMENT_CHARS;
 pub(super) const NAME_CHARS: usize = 80;
 const LINE_CHARS: usize = 400;
 
-/// One host an apply's card named, as the stored call carries it.
+/// One host the card of an apply, a fleet call or a daemon release named, as
+/// the stored call carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedHost {
     pub id: NodeId,
@@ -43,7 +44,11 @@ pub struct ApprovedSpoke {
 }
 
 impl ApprovedHost {
-    fn covers(&self, target: &ResolvedHost, enrolled: &HashMap<NodeId, DateTime<Utc>>) -> bool {
+    pub(super) fn covers(
+        &self,
+        target: &ResolvedHost,
+        enrolled: &HashMap<NodeId, DateTime<Utc>>,
+    ) -> bool {
         let then = match target {
             ResolvedHost::Daemon(id) if self.id == *id => self.enrolled_at.as_ref(),
             ResolvedHost::Daemon(_) => None,
@@ -64,7 +69,7 @@ impl ApprovedHost {
     }
 
     /// Whether the card named `target`, whatever happened to its edge since.
-    fn names(&self, target: &ResolvedHost) -> bool {
+    pub(super) fn names(&self, target: &ResolvedHost) -> bool {
         match target {
             ResolvedHost::Daemon(id) => self.id == *id,
             ResolvedHost::Spoke(spoke) => self.spokes.iter().any(|s| s.id == spoke.id),
@@ -109,7 +114,8 @@ impl HostStateService {
             .enrolments(tenant)
             .await
             .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
-        let hosts: Vec<String> = named.iter().map(|host| self.host_line(host)).collect();
+        let hosts = named.iter().map(|host| host_line(&self.resolver, host));
+        let hosts: Vec<String> = hosts.collect();
         let secrets: Vec<String> = spec
             .secret_uses()
             .into_iter()
@@ -132,45 +138,8 @@ impl HostStateService {
             } else {
                 counted("secret", &secrets)
             },
-            approved: named
-                .iter()
-                .map(|host| ApprovedHost {
-                    id: host.id,
-                    enrolled_at: host.enrolled_at,
-                    spokes: host
-                        .spokes
-                        .iter()
-                        .map(|s| ApprovedSpoke {
-                            id: s.id,
-                            hub: s.hub,
-                            hub_enrolled_at: enrolled.get(&s.hub).copied(),
-                        })
-                        .collect(),
-                })
-                .collect(),
+            approved: approved(&named, &enrolled),
         })
-    }
-
-    fn host_line(&self, host: &NamedHost) -> String {
-        let mut line = format!("{} ({})", cut(&host.name, NAME_CHARS), host.id);
-        if host.enrolled_at.is_some() && !self.resolver.registry().is_connected(&host.id) {
-            line.push_str("; its own edge is away");
-        }
-        match &host.reached {
-            Some(ResolvedHost::Spoke(spoke)) => {
-                line.push_str(&format!("; reached over SSH through hub {}", spoke.hub));
-            }
-            Some(ResolvedHost::Daemon(_)) => {}
-            None => line.push_str("; away: nothing reaches it now"),
-        }
-        if !host.spokes.is_empty() {
-            let spokes = host.spokes.iter();
-            let spokes: Vec<String> = spokes
-                .map(|s| format!("{} ({}) on hub {}", cut(&s.name, NAME_CHARS), s.id, s.hub))
-                .collect();
-            line.push_str(&format!("; spokes: {}", spokes.join(", ")));
-        }
-        one_line(&line)
     }
 
     /// `targets` without those that `card` did not name, and those, each
@@ -222,6 +191,55 @@ impl HostStateService {
         }
         Ok((kept, left))
     }
+}
+
+/// The hosts `named`, as the stored call carries them.
+pub(super) fn approved(
+    named: &[NamedHost],
+    enrolled: &HashMap<NodeId, DateTime<Utc>>,
+) -> Vec<ApprovedHost> {
+    let spokes = |host: &NamedHost| {
+        host.spokes
+            .iter()
+            .map(|s| ApprovedSpoke {
+                id: s.id,
+                hub: s.hub,
+                hub_enrolled_at: enrolled.get(&s.hub).copied(),
+            })
+            .collect()
+    };
+    named
+        .iter()
+        .map(|host| ApprovedHost {
+            id: host.id,
+            enrolled_at: host.enrolled_at,
+            spokes: spokes(host),
+        })
+        .collect()
+}
+
+/// The line of a card about `host`: its name and id, and how it is reached
+/// now.
+pub(super) fn host_line(resolver: &EdgeFleetResolver, host: &NamedHost) -> String {
+    let mut line = format!("{} ({})", cut(&host.name, NAME_CHARS), host.id);
+    if host.enrolled_at.is_some() && !resolver.registry().is_connected(&host.id) {
+        line.push_str("; its own edge is away");
+    }
+    match &host.reached {
+        Some(ResolvedHost::Spoke(spoke)) => {
+            line.push_str(&format!("; reached over SSH through hub {}", spoke.hub));
+        }
+        Some(ResolvedHost::Daemon(_)) => {}
+        None => line.push_str("; away: nothing reaches it now"),
+    }
+    if !host.spokes.is_empty() {
+        let spokes = host.spokes.iter();
+        let spokes: Vec<String> = spokes
+            .map(|s| format!("{} ({}) on hub {}", cut(&s.name, NAME_CHARS), s.id, s.hub))
+            .collect();
+        line.push_str(&format!("; spokes: {}", spokes.join(", ")));
+    }
+    one_line(&line)
 }
 
 /// The values each host is given, one line for each. All of them are shown,

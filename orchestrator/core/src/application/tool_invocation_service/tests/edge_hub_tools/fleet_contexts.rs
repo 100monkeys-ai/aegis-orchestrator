@@ -61,7 +61,7 @@ async fn step(
 
 /// `w`, whose tools an agent of ALICE's in no run may call, and that agent's
 /// execution.
-async fn with_an_agent(mut w: World) -> (World, Execution) {
+pub(super) async fn with_an_agent(mut w: World) -> (World, Execution) {
     let agent = test_agent_with_tools(&[]);
     let mut execution = Execution::new_with_id(
         ExecutionId::new(),
@@ -92,7 +92,7 @@ async fn with_an_agent(mut w: World) -> (World, Execution) {
 }
 
 /// The direct call of `host.facts` on every host, as the agent makes it.
-async fn call_all(w: &World, execution: &Execution) -> Result<Value, String> {
+pub(super) async fn call_all(w: &World, execution: &Execution) -> Result<Value, String> {
     let args = json!({ "target": "All", "tool_name": "host.facts", MAY_REFUSE: "none" });
     let answer = w
         .service

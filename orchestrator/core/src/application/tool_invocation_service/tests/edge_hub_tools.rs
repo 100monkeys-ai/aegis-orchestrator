@@ -9,6 +9,7 @@
 
 use super::*;
 
+mod fleet_card;
 mod fleet_contexts;
 mod host_state_card;
 mod route_refusals;

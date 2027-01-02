@@ -5,6 +5,7 @@
 //! `/v1/host-states` routes use.
 
 use super::app_connections::{named_in, NAMED_CONNECTION};
+use super::fleet_contexts::{card_of, NO_FLEET_HOSTS_KEPT};
 use super::gateway::GatewayActing;
 use super::host_state_compare::Compared;
 use super::*;
@@ -145,7 +146,7 @@ pub(super) fn approved_objects<'a>(
 
 /// The stored call's own list of the hosts its card named. The underscore
 /// keeps it off the card, which shows them as text.
-const APPROVED_HOSTS: &str = "_approved_hosts";
+pub(super) const APPROVED_HOSTS: &str = "_approved_hosts";
 
 /// The version the card of a step with `vars` was made from, kept the same
 /// way; null for a step whose version comes from its tree's file.
@@ -181,12 +182,12 @@ pub(super) fn wants_detail(verbosity: Option<&Value>) -> Result<bool, String> {
     }
 }
 
-/// The hosts an apply's card named; none for a call that had no card.
-fn approved_hosts(stored: Option<&Value>) -> Result<Option<Vec<ApprovedHost>>, String> {
+/// The hosts a call's card named; none for a call that had no card.
+pub(super) fn approved_hosts(stored: Option<&Value>) -> Result<Option<Vec<ApprovedHost>>, String> {
     stored
         .map(|hosts| serde_json::from_value(hosts.clone()))
         .transpose()
-        .map_err(|e| format!("the hosts this apply was approved for cannot be read: {e}"))
+        .map_err(|e| format!("the hosts this call was approved for cannot be read: {e}"))
 }
 
 /// Write `card` into `args`, over anything the caller gave.
@@ -878,6 +879,11 @@ pub(super) fn arg_json(args: &serde_json::Map<String, Value>, key: &str) -> Opti
     }
 }
 
+/// The actions beside an apply whose card names the hosts its yes is for.
+fn names_hosts_on_its_card(action: &str) -> bool {
+    matches!(action, "edge_fleet_invoke" | "edge_daemon_release")
+}
+
 /// The security context a fleet step's command runs under on each host: the
 /// one it names, else `host-admin`.
 fn fleet_step_context(args: &serde_json::Map<String, Value>) -> &str {
@@ -1472,6 +1478,15 @@ impl ToolInvocationService {
                         return HostActionAnswer::refused(sentence);
                     }
                 }
+                if names_hosts_on_its_card(action) {
+                    let tool_key = (action == "edge_fleet_invoke").then_some("tool");
+                    if let Err(sentence) = self
+                        .show_hosts_of_call(tenant, tool_key, &mut arguments)
+                        .await
+                    {
+                        return HostActionAnswer::refused(sentence);
+                    }
+                }
                 // A step that sets `vars` makes the version it applies, so its
                 // card shows those instead of the version and the manifest;
                 // one that names its tree's file carries that file's text and
@@ -1887,6 +1902,9 @@ impl ToolInvocationService {
         if action == "host_state_apply" && !args.contains_key(APPROVED_HOSTS) {
             return Some(HostActionAnswer::refused(NO_HOSTS_KEPT));
         }
+        if names_hosts_on_its_card(action) && !args.contains_key(APPROVED_HOSTS) {
+            return Some(HostActionAnswer::refused(NO_FLEET_HOSTS_KEPT));
+        }
         self.refuse_team_apply(tenant, run.0, action, &request.user_sub)
             .await
     }
@@ -2216,12 +2234,18 @@ impl ToolInvocationService {
                     Some("parallel") => crate::domain::edge_fleet::FleetMode::Parallel,
                     _ => crate::domain::edge_fleet::FleetMode::Sequential,
                 };
-                let target = &target;
+                let card = match card_of(approval.is_some(), args.get(APPROVED_HOSTS)) {
+                    Ok(card) => card,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
+                let (target, card) = (&target, card.as_deref());
                 in_order(calls, |tool_args| {
                     let mode = mode.clone();
                     async move {
                         match service
-                            .invoke_fleet(tenant, target, tool, tool_args, context, mode, principal)
+                            .invoke_fleet_on(
+                                tenant, target, tool, tool_args, context, mode, principal, card,
+                            )
                             .await
                         {
                             Ok(f) => HostActionAnswer {
@@ -2257,8 +2281,12 @@ impl ToolInvocationService {
                     url: url.trim().to_string(),
                     sha256: sha256.trim().to_string(),
                 };
+                let card = match card_of(approval.is_some(), args.get(APPROVED_HOSTS)) {
+                    Ok(card) => card,
+                    Err(sentence) => return HostActionAnswer::refused(sentence),
+                };
                 match service
-                    .release_daemons(tenant, &target, &release, principal)
+                    .release_daemons_on(tenant, &target, &release, principal, card.as_deref())
                     .await
                 {
                     Ok(r) => HostActionAnswer {

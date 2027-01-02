@@ -46,6 +46,8 @@ pub use compare::Comparison;
 mod context_check;
 mod errors_told;
 mod facts_reads;
+mod fleet_card;
+pub use fleet_card::{fleet_card, reach_on_card, CardRefusal, FleetCard};
 mod named_servers;
 mod per_host;
 mod taken_up;
@@ -80,8 +82,8 @@ pub enum HostStateError {
     /// `host-state-from-the-cut-2026-12-22`, H4). The sentence names both.
     #[error("{0}")]
     Moved(String),
-    /// No host of the target was on the card the apply was approved by. The
-    /// sentence names each.
+    /// No host of the target was on the card the apply, the fleet call or the
+    /// release was approved by. The sentence names each.
     #[error("{0}")]
     NotApproved(String),
 }
@@ -1686,6 +1688,21 @@ impl HostStateService {
         release: &DaemonRelease,
         principal: &HostStatePrincipal,
     ) -> Result<HubRun, HostStateError> {
+        self.release_daemons_on(tenant, target, release, principal, None)
+            .await
+    }
+
+    /// [`Self::release_daemons`], on the hosts `card` named and no other when
+    /// a person approved it. Every other host is named with the reason it got
+    /// nothing; refused when no host of the card is left.
+    pub async fn release_daemons_on(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        release: &DaemonRelease,
+        principal: &HostStatePrincipal,
+        card: Option<&[ApprovedHost]>,
+    ) -> Result<HubRun, HostStateError> {
         let problems = release.problems();
         if !problems.is_empty() {
             return Err(HostStateError::Invalid(problems));
@@ -1698,8 +1715,9 @@ impl HostStateService {
                  SSH, so register its host as a spoke of another hub"
             )
         };
-        let mut hosts: Vec<Result<Spoke, String>> = Vec::new();
-        let mut skipped: Vec<(String, String)> = Vec::new();
+        // Each host by its own id, with the spoke it is released through.
+        let mut hosts: Vec<(NodeId, Result<Spoke, String>)> = Vec::new();
+        let mut skipped: Vec<(NodeId, String)> = Vec::new();
         match target {
             // A named host is released even while its daemon is down: that
             // is when a release is most needed.
@@ -1711,15 +1729,16 @@ impl HostStateService {
                     },
                     None => self.route(tenant, id).await?,
                 };
-                hosts.push(named.ok_or_else(|| no_entry(id)));
+                let host = named.as_ref().map_or(*id, |s| s.daemon.unwrap_or(s.id));
+                hosts.push((host, named.ok_or_else(|| no_entry(id))));
             }
             _ => {
-                for host in self
-                    .resolver
-                    .resolve_hosts(tenant, target)
-                    .await
-                    .map_err(|e| HostStateError::NoTargets(e.to_string()))?
-                {
+                let resolved = match self.resolver.resolve_hosts(tenant, target).await {
+                    // The hosts of the card are named one by one below.
+                    Err(EdgeRouterError::NoMatchingEdges) if card.is_some() => Vec::new(),
+                    resolved => resolved.map_err(|e| HostStateError::NoTargets(e.to_string()))?,
+                };
+                for host in resolved {
                     match host {
                         // A release over a target replaces live daemons: a
                         // host whose daemon is down is released by naming
@@ -1730,28 +1749,36 @@ impl HostStateService {
                         {
                             let d = s.daemon.unwrap_or(s.id);
                             skipped.push((
-                                d.to_string(),
+                                d,
                                 format!(
                                     "daemon {d} is not connected: a release over a target replaces \
                                      live daemons; name it alone to release it while it is down"
                                 ),
                             ));
                         }
-                        ResolvedHost::Spoke(s) => hosts.push(Ok(*s)),
+                        ResolvedHost::Spoke(s) => {
+                            hosts.push((s.daemon.unwrap_or(s.id), Ok(*s)));
+                        }
                         ResolvedHost::Daemon(id) => {
-                            hosts.push(self.route(tenant, &id).await?.ok_or_else(|| no_entry(&id)))
+                            let route = self.route(tenant, &id).await?;
+                            hosts.push((id, route.ok_or_else(|| no_entry(&id))));
                         }
                     }
                 }
             }
         }
+        if let Some(card) = card {
+            self.keep_to_card(tenant, target, card, &mut hosts, &mut skipped)
+                .await?;
+        }
+        let skipped = skipped.into_iter().map(|(id, why)| (id.to_string(), why));
         let mut run = HubRun {
-            skipped,
+            skipped: skipped.collect(),
             ..HubRun::default()
         };
         let mut seen = std::collections::HashSet::new();
         let mut released = std::collections::HashSet::new();
-        for host in hosts {
+        for (_, host) in hosts {
             if run.hosts.iter().any(|h| !h.ok) {
                 break;
             }
@@ -1798,6 +1825,48 @@ impl HostStateService {
         }
         run.failed_hosts = run.hosts.iter().filter(|h| !h.ok).count();
         Ok(run)
+    }
+
+    /// Leave in `hosts`, those of a release, only the ones `card` named, and
+    /// name every other host in `skipped`. Refused when none is left.
+    async fn keep_to_card(
+        &self,
+        tenant: &TenantId,
+        target: &EdgeTarget,
+        card: &[ApprovedHost],
+        hosts: &mut Vec<(NodeId, Result<Spoke, String>)>,
+        skipped: &mut Vec<(NodeId, String)>,
+    ) -> Result<(), HostStateError> {
+        let unread = |e: EdgeRouterError| HostStateError::NoTargets(e.to_string());
+        let enrolled = self.resolver.enrolments(tenant).await.map_err(unread)?;
+        // One that is not connected is named as off the card when it is.
+        for (id, why) in skipped.iter_mut() {
+            let host = ResolvedHost::Daemon(*id);
+            if let Some(off) = fleet_card::off_card(card, &enrolled, &host) {
+                *why = off.to_string();
+            }
+        }
+        hosts.retain(|(id, route)| {
+            let host = match route {
+                Ok(spoke) => ResolvedHost::Spoke(Box::new(spoke.clone())),
+                Err(_) => ResolvedHost::Daemon(*id),
+            };
+            let off = fleet_card::off_card(card, &enrolled, &host);
+            skipped.extend(off.map(|why| (*id, why.to_string())));
+            off.is_none()
+        });
+        let told = hosts.iter().map(|(id, _)| *id);
+        let told = told.chain(skipped.iter().map(|(id, _)| *id)).collect();
+        let rest = fleet_card::not_told(&self.resolver, tenant, target, card, &told, false);
+        skipped.extend(rest.await.map_err(unread)?);
+        if hosts.is_empty() {
+            let left: Vec<(String, String)> = skipped
+                .iter()
+                .map(|(id, why)| (id.to_string(), why.clone()))
+                .collect();
+            return Err(HostStateError::NotApproved(fleet_card::nothing_sent(&left)));
+        }
+        Ok(())
     }
 
     /// Wait until `hub`, whose daemon was just replaced, takes a command that
@@ -2295,11 +2364,31 @@ impl HostStateService {
         mode: FleetMode,
         principal: &HostStatePrincipal,
     ) -> Result<FleetRun, HostStateError> {
-        let reach = self
-            .resolver
-            .reach(tenant, target, tool)
+        self.invoke_fleet_on(tenant, target, tool, args, context, mode, principal, None)
             .await
-            .map_err(|e| HostStateError::NoTargets(e.to_string()))?;
+    }
+
+    /// [`Self::invoke_fleet`], on the hosts `card` named and no other when a
+    /// person approved it. Every other host is named with the reason it got
+    /// nothing; refused when no host of the card is left.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_fleet_on(
+        &self,
+        tenant: &TenantId,
+        target: &crate::domain::edge::EdgeTarget,
+        tool: &str,
+        args: Value,
+        context: &str,
+        mode: FleetMode,
+        principal: &HostStatePrincipal,
+        card: Option<&[ApprovedHost]>,
+    ) -> Result<FleetRun, HostStateError> {
+        let reach = reach_on_card(&self.resolver, tenant, target, tool, card)
+            .await
+            .map_err(|e| match e {
+                CardRefusal::Unreached(why) => HostStateError::NoTargets(why.to_string()),
+                CardRefusal::NotApproved(why) => HostStateError::NotApproved(why),
+            })?;
         if reach.own.is_empty() && reach.through.is_empty() {
             return Err(HostStateError::NoTargets(format!("{target:?}")));
         }
