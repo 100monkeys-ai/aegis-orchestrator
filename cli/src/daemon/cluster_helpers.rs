@@ -28,6 +28,17 @@ pub(crate) fn cluster_repository(
     Some(Arc::new(PgNodeClusterRepository::new(pool)))
 }
 
+/// This node, when it is in no cluster: the one its step room is kept under.
+pub(crate) fn node_alone(
+    config: &NodeConfigManifest,
+) -> Option<aegis_orchestrator_core::domain::cluster::NodeId> {
+    if config.spec.cluster.as_ref().is_some_and(|c| c.enabled) {
+        return None;
+    }
+    let id = uuid::Uuid::parse_str(&config.spec.node.id).unwrap_or_default();
+    Some(aegis_orchestrator_core::domain::cluster::NodeId(id))
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ClusterNodeView {
     pub(crate) node_id: String,
@@ -101,8 +112,8 @@ pub(crate) fn fallback_cluster_node(config: &NodeConfigManifest) -> NodePeer {
             (
                 resources.gpu_count,
                 resources.vram_gb,
-                resources.cpu_cores,
-                resources.memory_gb,
+                resources.cpu_cores.unwrap_or(0),
+                resources.memory_gb.unwrap_or(0),
                 config.spec.node.tags.clone(),
             )
         })

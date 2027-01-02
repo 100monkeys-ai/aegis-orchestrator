@@ -25,6 +25,7 @@ use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::{
     node_cluster_service_client::NodeClusterServiceClient, AttestNodeRequest, ChallengeNodeRequest,
     ListPeersRequest, NodeCapabilities, NodeRole,
 };
+use aegis_orchestrator_core::infrastructure::cluster::overview::PgClusterOverview;
 use aegis_orchestrator_core::infrastructure::cluster::PgClusterEnrolmentTokenRepository;
 
 /// The role an enrolment token admits its node under.
@@ -66,6 +67,9 @@ pub enum NodeCommand {
     Leave,
     /// Queries the controller for the list of registered cluster peers
     Peers,
+    /// Shows what each server lends to workflow steps, what is taken of it,
+    /// and how many steps wait for room. Reads this node's database.
+    Room,
     /// Issues a single-use enrolment token for a node (DEC-59 clause 8).
     /// Run on the controller: it stores the SHA-256 of a fresh secret, bound
     /// to the node and its role, with its expiry, and prints
@@ -103,6 +107,7 @@ pub async fn handle_command(
         NodeCommand::Init { dev: _ } => init_node(&config, output_format).await,
         NodeCommand::Join { endpoint } => join_cluster(&config, endpoint, output_format).await,
         NodeCommand::Peers => list_peers(&config, output_format).await,
+        NodeCommand::Room => show_step_room(&config, output_format).await,
         NodeCommand::EnrolToken {
             node_id,
             role,
@@ -123,7 +128,10 @@ struct NodeStorageRootOutput {
 }
 
 /// `aegis node take-storage-root` (ADR-047, Update of 2026-12-31).
-async fn take_storage_root(config: &NodeConfigManifest, output_format: OutputFormat) -> Result<()> {
+pub(super) async fn take_storage_root(
+    config: &NodeConfigManifest,
+    output_format: OutputFormat,
+) -> Result<()> {
     use aegis_orchestrator_core::infrastructure::repositories::postgres_storage_root_mark::PgStorageRootMarks;
     use aegis_orchestrator_core::infrastructure::storage::root_mark::{
         take_root, volumes_root, StorageRootMarks,
@@ -146,11 +154,9 @@ async fn take_storage_root(config: &NodeConfigManifest, output_format: OutputFor
         .as_ref()
         .map(|l| l.mount_point.clone())
         .unwrap_or_else(crate::daemon::server::default_local_host_mount_point);
-    let pool = crate::daemon::server::connect_postgres(config)
-        .await?
-        .context(
-            "This node has no database (spec.database): the id of its volumes' root is kept there",
-        )?;
+    let pool = crate::daemon::server::connect_postgres_as_it_is(config)
+        .await
+        .context("The id of the volumes' root is kept in the node's database")?;
 
     let root = std::path::Path::new(&mount_point);
     let root_id = take_root(root)
@@ -289,22 +295,55 @@ async fn init_node(config: &NodeConfigManifest, output_format: OutputFormat) -> 
     Ok(())
 }
 
+/// `aegis node room`: what each server lends to workflow steps (zaru
+/// ITEM-2313).
+async fn show_step_room(config: &NodeConfigManifest, output_format: OutputFormat) -> Result<()> {
+    let pool = crate::daemon::server::connect_postgres_as_it_is(config).await?;
+    let alone = crate::daemon::cluster_helpers::node_alone(config);
+    let view = PgClusterOverview::new(pool, alone)
+        .step_room()
+        .await
+        .context("Failed to read what the servers lend to workflow steps")?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &view);
+    }
+    println!(
+        "{:<36} {:<24} {:<24} {}",
+        "NODE ID".bold(),
+        "LENDS TO STEPS".bold(),
+        "TAKEN".bold(),
+        "TAKES STEPS NOW".bold()
+    );
+    for server in &view.servers {
+        let lends = match &server.lends {
+            Some(room) => room.to_string(),
+            None => "not said yet".to_string(),
+        };
+        println!(
+            "{:<36} {:<24} {:<24} {}",
+            server.node_id,
+            lends,
+            server.taken.to_string(),
+            if server.takes_steps { "yes" } else { "no" }
+        );
+    }
+    println!("Waiting for room: {}", view.waiting);
+    Ok(())
+}
+
 /// `aegis node enrol-token`: issue one admission token for `node_id`, under
 /// `role`, into this controller's `cluster_enrolment_tokens`
 /// (aegis-architecture ITEM-76).
-async fn issue_enrolment_token(
+pub(super) async fn issue_enrolment_token(
     config: &NodeConfigManifest,
     node_id: uuid::Uuid,
     role: EnrolRole,
     ttl_hours: u32,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let pool = crate::daemon::server::connect_postgres(config)
-        .await?
-        .context(
-            "This node has no database (spec.database): enrolment tokens are issued on the \
-             controller, into its database",
-        )?;
+    let pool = crate::daemon::server::connect_postgres_as_it_is(config)
+        .await
+        .context("Enrolment tokens are issued on the controller, into its database")?;
     let repo = PgClusterEnrolmentTokenRepository::new(pool);
     let issued = repo
         .issue(
@@ -442,14 +481,14 @@ async fn join_cluster(
                 .node
                 .resources
                 .as_ref()
-                .map(|r| r.cpu_cores)
+                .and_then(|r| r.cpu_cores)
                 .unwrap_or(0),
             available_memory_gb: config
                 .spec
                 .node
                 .resources
                 .as_ref()
-                .map(|r| r.memory_gb)
+                .and_then(|r| r.memory_gb)
                 .unwrap_or(0),
             supported_runtimes: vec!["docker".to_string()], // Single-node baseline runtime
             tags: config.spec.node.tags.clone(),

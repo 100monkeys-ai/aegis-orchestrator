@@ -1189,7 +1189,7 @@ async fn an_operator_reads_a_nodes_hardware_load_and_runs() {
         .await
         .unwrap();
 
-    let overview = PgClusterOverview::new(db.pool.clone());
+    let overview = PgClusterOverview::new(db.pool.clone(), None);
     let view = overview.overview().await.unwrap();
     let member = |node: NodeId| {
         view.members

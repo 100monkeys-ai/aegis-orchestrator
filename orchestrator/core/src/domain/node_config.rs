@@ -575,13 +575,19 @@ pub enum NodeType {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeResources {
-    /// CPU cores available
-    pub cpu_cores: u32,
+    /// The CPUs this node lends to workflow steps, beside what else it runs
+    /// (AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P1). Named together
+    /// with `memory_gb`; with neither, core reads the machine when it starts
+    /// and keeps a reserve. `0` in both takes no step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
 
-    /// Memory in GB
-    pub memory_gb: u32,
+    /// The GiB of memory it lends to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
 
     /// Disk space in GB
+    #[serde(default)]
     pub disk_gb: u32,
 
     /// Number of GPUs available
@@ -604,6 +610,14 @@ pub struct NodeResources {
     /// nothing is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_reserve_gb: Option<u32>,
+}
+
+impl NodeResources {
+    /// The CPUs and the GiB this node lends to workflow steps, or `None` when
+    /// it leaves them to its machine.
+    pub fn lends(&self) -> Option<(u32, u32)> {
+        self.cpu_cores.zip(self.memory_gb)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4600,6 +4614,14 @@ impl NodeConfigManifest {
             anyhow::bail!("metadata.name cannot be empty");
         }
 
+        if let Some(resources) = &self.spec.node.resources {
+            if resources.cpu_cores.is_some() != resources.memory_gb.is_some() {
+                anyhow::bail!(
+                    "spec.node.resources names only one of cpu_cores and memory_gb. Name both, as what this node lends to workflow steps, or neither: the node then reads its machine when it starts"
+                );
+            }
+        }
+
         if let Some(network_layer) = &self.spec.network_layer {
             network_layer.validate()?;
         }
@@ -5245,8 +5267,8 @@ mod tests {
                     region: Some("us-east-1".to_string()),
                     tags: vec!["production".to_string()],
                     resources: Some(NodeResources {
-                        cpu_cores: 4,
-                        memory_gb: 16,
+                        cpu_cores: Some(4),
+                        memory_gb: Some(16),
                         disk_gb: 100,
                         gpu_count: 0,
                         vram_gb: 0,
@@ -5399,6 +5421,26 @@ mod tests {
             paths.last().map(|path| path.as_path()),
             Some(Path::new("/etc/aegis/aegis-config.yaml"))
         );
+    }
+
+    /// AEGIS ADR-152, Update `steps-by-size-2026-12-23`, P1 (zaru ITEM-2313).
+    #[test]
+    fn a_node_names_what_it_lends_to_steps_whole_or_leaves_it_to_its_machine() {
+        let resources = |yaml: &str| serde_yaml::from_str::<NodeResources>(yaml).unwrap();
+        for (yaml, lends, valid) in [
+            ("{ cpu_cores: 7, memory_gb: 16 }", Some((7, 16)), true),
+            ("{ cpu_cores: 0, memory_gb: 0 }", Some((0, 0)), true),
+            ("{ gpu_count: 1, vram_gb: 24 }", None, true),
+            ("{ cpu_cores: 7 }", None, false),
+            ("{ memory_gb: 16 }", None, false),
+        ] {
+            let mut manifest = NodeConfigManifest::default();
+            manifest.spec.node.resources = Some(resources(yaml));
+            let named = manifest.spec.node.resources.as_ref().unwrap();
+            assert_eq!(named.lends(), lends, "{yaml}");
+            let checked = manifest.validate();
+            assert_eq!(checked.is_ok(), valid, "{yaml}: {checked:?}");
+        }
     }
 
     #[test]

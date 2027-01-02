@@ -106,10 +106,14 @@ fn own_record(config: &NodeConfigManifest, node_id: NodeId, role: NodeRole) -> R
         registered_at: chrono::Utc::now(),
         decommissioned_at: None,
         region: node.region.clone().filter(|region| !region.is_empty()),
-        hardware: node
-            .resources
-            .as_ref()
-            .and_then(|r| NodeHardware::reported(r.cpu_cores, r.memory_gb, r.gpu_count, r.vram_gb)),
+        hardware: node.resources.as_ref().and_then(|r| {
+            NodeHardware::reported(
+                r.cpu_cores.unwrap_or(0),
+                r.memory_gb.unwrap_or(0),
+                r.gpu_count,
+                r.vram_gb,
+            )
+        }),
         tags: node.tags.clone(),
     }
 }
@@ -247,6 +251,10 @@ mod tests {
         assert_eq!(told.hardware, NodeHardware::reported(8, 32, 0, 0));
         assert!(told.hardware.is_some());
         assert_eq!(told.tags, ["ssd"]);
+
+        config.spec.node.resources = Some(serde_yaml::from_str("disk_gb: 100\n").unwrap());
+        let unnamed = own_record(&config, id, NodeRole::Hybrid);
+        assert_eq!(unnamed.hardware, None, "it names no CPU, memory or GPU");
     }
 
     #[test]

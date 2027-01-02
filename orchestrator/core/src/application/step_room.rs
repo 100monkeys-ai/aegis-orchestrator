@@ -367,8 +367,15 @@ impl StepRooms {
         machine: Option<Machine>,
     ) -> anyhow::Result<()> {
         let lent = match (named, machine) {
-            (Some(named), _) => {
+            (Some(named), machine) => {
                 tracing::info!(%node, "This node lends {named} to workflow steps, as spec.node.resources says");
+                if let Some(machine) = machine.filter(|machine| !machine.total.holds(&named)) {
+                    tracing::warn!(
+                        %node,
+                        "spec.node.resources lends {named} to workflow steps, and this machine has {} in all: lower it, or leave it out and the node lends what it can spare",
+                        machine.total
+                    );
+                }
                 named
             }
             (None, Some(machine)) => {

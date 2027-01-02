@@ -14,14 +14,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_orchestrator::daemon::migrations::{apply_migrations, MIGRATOR};
+use aegis_orchestrator::daemon::server::connect_postgres_as_it_is;
 use aegis_orchestrator_core::application::step_room::{DeclaredStates, NoRoomForBuild, StepRooms};
 use aegis_orchestrator_core::domain::cluster::NodeId;
 use aegis_orchestrator_core::domain::cluster_membership::{NodeJoin, NodeLeaseRepository};
+use aegis_orchestrator_core::domain::node_config::{DatabaseConfig, NodeConfigManifest};
 use aegis_orchestrator_core::domain::step_room::{
     Choice, Room, ShortOfDisk, StepAsk, StepRoomRepository,
 };
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::WorkflowState;
+use aegis_orchestrator_core::infrastructure::cluster::overview::PgClusterOverview;
 use aegis_orchestrator_core::infrastructure::cluster::step_room_repo::{
     PgStepRoomRepository, SHORT_OF_DISK_SQL, STATEMENTS,
 };
@@ -1026,6 +1029,136 @@ async fn a_build_and_the_steps_of_its_server_never_take_more_than_it_lends() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     db.drop().await;
+}
+
+/// zaru ITEM-2313: `aegis node room` and Zaru's cluster page read this.
+#[tokio::test]
+async fn the_overview_shows_what_each_server_lends_what_is_taken_and_how_many_states_wait() {
+    let Some(db) = Db::new().await else { return };
+    let large = db.member(Some(gib(16, 7))).await;
+    let none = db.member(Some(gib(0, 0))).await;
+    let silent = db.member(None).await;
+    let rooms = db.rooms();
+    let run = db.run().await;
+    rooms.take(&ask(run, "CHECK", gib(8, 4))).await.unwrap();
+    rooms.take(&ask(run, "TEST", gib(8, 4))).await.unwrap();
+
+    let view = PgClusterOverview::new(db.pool.clone(), None)
+        .step_room()
+        .await
+        .unwrap();
+    assert_eq!(view.waiting, 1);
+    let of = |node: NodeId| {
+        let server = view
+            .servers
+            .iter()
+            .find(|server| server.node_id == node.0.to_string())
+            .unwrap();
+        assert!(server.takes_steps);
+        (server.lends, server.taken)
+    };
+    assert_eq!(of(large), (Some(gib(16, 7)), gib(8, 4)));
+    assert_eq!(of(none), (Some(gib(0, 0)), gib(0, 0)));
+    assert_eq!(of(silent), (None, gib(0, 0)));
+
+    rooms.short_of_disk(large, true).await.unwrap();
+    let view = PgClusterOverview::new(db.pool.clone(), None)
+        .step_room()
+        .await
+        .unwrap();
+    for server in &view.servers {
+        let short = server.node_id == large.0.to_string();
+        assert_eq!(server.takes_steps, !short, "{server:?}");
+    }
+
+    let me = NodeId::new();
+    let alone = PgClusterOverview::new(db.pool.clone(), Some(me));
+    PgStepRoomRepository::new(db.pool.clone(), Some(me))
+        .lend(me, gib(8, 4))
+        .await
+        .unwrap();
+    let servers = alone.overview().await.unwrap().step_room.servers;
+    assert_eq!(servers.len(), 1, "a node in no cluster shows itself alone");
+    assert_eq!(servers[0].lends, Some(gib(8, 4)));
+    db.drop().await;
+}
+
+fn config_with_database(url: &str) -> NodeConfigManifest {
+    let database: DatabaseConfig = serde_json::from_value(serde_json::json!({ "url": url }))
+        .expect("a database section with only a url");
+    let mut config = NodeConfigManifest::default();
+    config.spec.database = Some(database);
+    config
+}
+
+/// A command never changes the schema of the orchestrator that is running, and
+/// does not work on one it does not know.
+#[tokio::test]
+async fn a_command_applies_no_migration_and_refuses_an_older_or_a_newer_database() {
+    let Some(db) = Db::new().await else { return };
+    let bouncer = url("AEGIS_TEST_PGBOUNCER_URL").unwrap();
+    let (server, _) = bouncer.rsplit_once('/').unwrap();
+    let config = config_with_database(&format!("{server}/{}", db.name));
+    connect_postgres_as_it_is(&config).await.unwrap();
+
+    let newest = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ''::bytea WHERE version = $1")
+        .bind(newest)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let refused = connect_postgres_as_it_is(&config).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("with another text"),
+        "{refused:#}"
+    );
+
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES ($1, 'of a later release', true, ''::bytea, 0)",
+    )
+    .bind(newest + 1)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let refused = connect_postgres_as_it_is(&config).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("newer than this aegis"),
+        "{refused:#}"
+    );
+
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= $1")
+        .bind(newest)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let refused = connect_postgres_as_it_is(&config).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("older than this aegis"),
+        "{refused:#}"
+    );
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = $1)")
+            .bind(newest)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!applied, "the command applied migration {newest}");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_database_that_does_not_answer_is_not_called_a_node_without_one() {
+    let nowhere = config_with_database("postgres://aegis:pw@aegis-test.invalid:5432/aegis");
+    let refused = connect_postgres_as_it_is(&nowhere).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("did not answer"),
+        "{refused:#}"
+    );
+    let refused = connect_postgres_as_it_is(&NodeConfigManifest::default())
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("no database"), "{refused:#}");
 }
 
 #[tokio::test]

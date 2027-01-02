@@ -11,6 +11,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::cluster::{NodeHardware, NodeId};
+use crate::domain::step_room::Room;
+use crate::infrastructure::cluster::step_room_repo::MEMBERS_SQL as STEP_ROOM_MEMBERS_SQL;
 
 pub const MEMBERS_SQL: &str = r#"
 SELECT n.node_id, n.display_name, n.role, n.status, n.incarnation, n.vrack_address,
@@ -56,6 +58,34 @@ SELECT status, count(*) AS n FROM executions
 WHERE started_at > now() - interval '24 hours'
 GROUP BY status
 "#;
+
+/// The states of unfinished runs that wait for room on a server.
+pub const STEP_ROOM_WAITING_SQL: &str = r#"
+SELECT count(*) AS n
+FROM step_room r
+JOIN workflow_executions w ON w.id = r.execution_id
+WHERE r.node_id IS NULL AND w.status IN ('pending', 'running')
+"#;
+
+/// What one server lends to workflow steps (AEGIS ADR-152, Update
+/// `steps-by-size-2026-12-23`; zaru ITEM-2313).
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerRoomView {
+    pub node_id: String,
+    /// Whether it takes a new step now: not while it drains, is away, cannot
+    /// run a container or is short of disk space.
+    pub takes_steps: bool,
+    /// `None` for a server that has not said what it lends yet.
+    pub lends: Option<Room>,
+    pub taken: Room,
+}
+
+/// The room of every server, and how many states wait for some.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepRoomView {
+    pub servers: Vec<ServerRoomView>,
+    pub waiting: i64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MemberView {
@@ -115,15 +145,47 @@ pub struct ClusterOverview {
     pub duties: Vec<DutyView>,
     /// Executions started in the last 24 h, by status.
     pub executions_24h: std::collections::BTreeMap<String, i64>,
+    pub step_room: StepRoomView,
 }
 
 pub struct PgClusterOverview {
     pool: PgPool,
+    /// The one node there is, when this node is in no cluster.
+    alone: Option<NodeId>,
 }
 
 impl PgClusterOverview {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, alone: Option<NodeId>) -> Self {
+        Self { pool, alone }
+    }
+
+    /// What each server lends to workflow steps, what is taken of it, and how
+    /// many states wait.
+    pub async fn step_room(&self) -> Result<StepRoomView> {
+        let amount = |cpu_millis: i64, memory_bytes: i64| Room {
+            cpu_millis: cpu_millis.max(0) as u64,
+            memory_bytes: memory_bytes.max(0) as u64,
+        };
+        let servers = sqlx::query(STEP_ROOM_MEMBERS_SQL)
+            .bind(self.alone.map(|node| node.0))
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|r| ServerRoomView {
+                node_id: r.get::<uuid::Uuid, _>("node_id").to_string(),
+                takes_steps: r.get::<bool, _>("takes_steps") && !r.get::<bool, _>("short_of_disk"),
+                lends: r
+                    .get::<Option<i64>, _>("lent_cpu_millis")
+                    .zip(r.get::<Option<i64>, _>("lent_memory_bytes"))
+                    .map(|(cpu, memory)| amount(cpu, memory)),
+                taken: amount(r.get("taken_cpu_millis"), r.get("taken_memory_bytes")),
+            })
+            .collect();
+        let waiting = sqlx::query(STEP_ROOM_WAITING_SQL)
+            .fetch_one(&self.pool)
+            .await?
+            .get("n");
+        Ok(StepRoomView { servers, waiting })
     }
 
     pub async fn overview(&self) -> Result<ClusterOverview> {
@@ -181,6 +243,7 @@ impl PgClusterOverview {
             members,
             duties,
             executions_24h,
+            step_room: self.step_room().await?,
         })
     }
 

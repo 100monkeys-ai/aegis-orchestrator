@@ -770,6 +770,53 @@ async fn security_context_store(
     Ok(Arc::new(repo))
 }
 
+/// The node's database for a command beside the running orchestrator, which
+/// alone applies migrations. A database with another schema than the one this
+/// program ships is refused: older, newer, or made with another text.
+pub async fn connect_postgres_as_it_is(config: &NodeConfigManifest) -> Result<PgPool> {
+    let database = config.spec.database.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("This node has no database: its configuration has no spec.database")
+    })?;
+    let url = SensitiveUrl::new(
+        resolve_env_value(database.url.expose())
+            .map_err(|e| anyhow::anyhow!("Failed to resolve spec.database.url: {e}"))?,
+    );
+    let connected = match pg_connect_options(&url) {
+        Ok(options) => {
+            core_pool_options(database.max_connections)
+                .connect_with(options)
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    let pool = connected.map_err(|e| anyhow::anyhow!("The node's database did not answer: {e}"))?;
+    let schema = crate::daemon::migrations::migration_status(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read the database's migrations: {e}"))?;
+    if !schema.unknown.is_empty() {
+        anyhow::bail!(
+            "The database is newer than this aegis: it has migrations {:?}, which this aegis \
+             does not know. Nothing was changed. Use the aegis of the release that applied them",
+            schema.unknown
+        );
+    }
+    if !schema.changed.is_empty() {
+        anyhow::bail!(
+            "Migrations {:?} were applied to the database with another text than this aegis \
+             ships. Nothing was changed. Use the aegis of the running orchestrator",
+            schema.changed
+        );
+    }
+    if !schema.pending.is_empty() {
+        anyhow::bail!(
+            "The database is older than this aegis: migrations {:?} are not applied yet. Nothing \
+             was changed. Use the aegis of the running orchestrator, or update that first",
+            schema.pending
+        );
+    }
+    Ok(pool)
+}
+
 pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Option<PgPool>> {
     // Initialize repositories — resolve database URL from config (spec.database)
     let database_url: Option<SensitiveUrl> =
@@ -4088,10 +4135,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             }),
             member.is_none(),
         ));
-        let named = config.spec.node.resources.as_ref().map(|r| Room {
-            cpu_millis: u64::from(r.cpu_cores) * 1_000,
-            memory_bytes: u64::from(r.memory_gb) * 1_073_741_824,
-        });
+        let named = config
+            .spec
+            .node
+            .resources
+            .as_ref()
+            .and_then(|r| r.lends())
+            .map(|(cpus, gib)| Room {
+                cpu_millis: u64::from(cpus) * 1_000,
+                memory_bytes: u64::from(gib) * 1_073_741_824,
+            });
         let machine = step_room_repo::read_machine(
             &connect_container_runtime(config.spec.runtime.container_socket_path.as_deref())
                 .context("Failed to connect container runtime to read what this node has")?,
@@ -5573,6 +5626,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             Arc::new(
                 aegis_orchestrator_core::infrastructure::cluster::overview::PgClusterOverview::new(
                     pool.clone(),
+                    crate::daemon::cluster_helpers::node_alone(&config),
                 ),
             )
         }),
@@ -6816,14 +6870,14 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                                                 .node
                                                 .resources
                                                 .as_ref()
-                                                .map(|r| r.cpu_cores)
+                                                .and_then(|r| r.cpu_cores)
                                                 .unwrap_or(0),
                                             available_memory_gb: config
                                                 .spec
                                                 .node
                                                 .resources
                                                 .as_ref()
-                                                .map(|r| r.memory_gb)
+                                                .and_then(|r| r.memory_gb)
                                                 .unwrap_or(0),
                                             supported_runtimes: vec!["docker".to_string()],
                                             tags: config.spec.node.tags.clone(),

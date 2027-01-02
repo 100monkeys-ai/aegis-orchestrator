@@ -400,7 +400,7 @@ fn format_duration(secs: u64) -> String {
 
 /// `aegis daemon vault-orphans`: walk the vault with this node's own
 /// database and secret store (ADR-164, Update of 2026-12-10).
-async fn vault_orphans(
+pub(super) async fn vault_orphans(
     config_path: Option<PathBuf>,
     apply: bool,
     output_format: OutputFormat,
@@ -419,9 +419,9 @@ async fn vault_orphans(
         .as_ref()
         .and_then(|s| s.backend.as_ref())
         .context("This node has no spec.secrets.backend: there is no vault to reconcile")?;
-    let pool = crate::daemon::server::connect_postgres(&config)
-        .await?
-        .context("This node has no database: the owners of vault entries cannot be read")?;
+    let pool = crate::daemon::server::connect_postgres_as_it_is(&config)
+        .await
+        .context("The owners of vault entries cannot be read")?;
     let secrets = SecretsManager::from_config(backend, Arc::new(EventBus::new(16)))
         .await
         .context("Failed to open the secret store")?;

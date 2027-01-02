@@ -13,6 +13,8 @@ pub mod builtins;
 pub mod config;
 pub mod credential;
 pub mod daemon;
+#[cfg(test)]
+mod database_schema_tests;
 pub mod db;
 pub mod down;
 pub mod edge;

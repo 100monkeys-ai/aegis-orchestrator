@@ -85,7 +85,7 @@ impl Machine {
 }
 
 /// An amount of CPU and memory.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Room {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
