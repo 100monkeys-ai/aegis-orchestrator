@@ -20,9 +20,11 @@ use uuid::Uuid;
 /// How many runs are read from a call's own up to its root.
 const MAX_LEVELS: usize = 32;
 
-const OWN_RUN: &str = "A run cannot archive itself or a run it is part of. A person can, once it has ended.";
+const OWN_RUN: &str =
+    "A run cannot archive itself or a run it is part of. A person can, once it has ended.";
 const NO_ARCHIVE: &str = "This node keeps no archive of runs.";
-const NO_PERSON: &str = "Only a person can archive a run or bring it back, and this call names none.";
+const NO_PERSON: &str =
+    "Only a person can archive a run or bring it back, and this call names none.";
 
 /// Whether a list tool's call asks for the archived runs.
 pub(super) fn asks_archived(args: &Value) -> bool {
@@ -85,8 +87,8 @@ impl ToolInvocationService {
                 refused(CallerAnswer::InvalidArguments, &sentence)
             })?;
         let runs = self.run_archive()?;
-        let caller = caller_identity
-            .ok_or_else(|| refused(CallerAnswer::InvalidArguments, NO_PERSON))?;
+        let caller =
+            caller_identity.ok_or_else(|| refused(CallerAnswer::InvalidArguments, NO_PERSON))?;
         let own = self
             .works_in_run(&tenant_id, execution_id, id)
             .await
@@ -120,7 +122,8 @@ impl ToolInvocationService {
         let tenant_id = Self::enforce_tenant_arg(args, scope)?;
         for filter in ["agent_id", "workflow_id"] {
             if args.get(filter).is_some_and(|value| !value.is_null()) {
-                let sentence = format!("'archived' lists every archived run: leave out '{filter}'.");
+                let sentence =
+                    format!("'archived' lists every archived run: leave out '{filter}'.");
                 return Err(refused(CallerAnswer::InvalidArguments, &sentence));
             }
         }

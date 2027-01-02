@@ -113,7 +113,10 @@ fn all_usable() -> Vec<Option<bool>> {
 /// The lists of archived runs are read by these.
 #[test]
 fn the_indexes_of_the_archived_runs_are_among_them() {
-    for name in ["idx_executions_archived", "idx_workflow_executions_archived"] {
+    for name in [
+        "idx_executions_archived",
+        "idx_workflow_executions_archived",
+    ] {
         assert!(names().contains(&name), "{name}");
     }
 }

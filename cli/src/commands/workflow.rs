@@ -434,11 +434,25 @@ async fn handle_executions_command(
     match command {
         ExecutionsCommand::Archive { execution_id } => {
             let client = crate::auth::api_client(host, port).await?;
-            set_archived(&client, RunKind::Workflow, execution_id, true, output_format).await
+            set_archived(
+                &client,
+                RunKind::Workflow,
+                execution_id,
+                true,
+                output_format,
+            )
+            .await
         }
         ExecutionsCommand::Unarchive { execution_id } => {
             let client = crate::auth::api_client(host, port).await?;
-            set_archived(&client, RunKind::Workflow, execution_id, false, output_format).await
+            set_archived(
+                &client,
+                RunKind::Workflow,
+                execution_id,
+                false,
+                output_format,
+            )
+            .await
         }
         ExecutionsCommand::List {
             limit,

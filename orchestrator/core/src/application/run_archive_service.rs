@@ -54,9 +54,8 @@ impl RunArchiveService {
         id: Uuid,
         archive: bool,
     ) -> Result<bool, RunArchiveError> {
-        let store = |e: crate::domain::repository::RepositoryError| {
-            RunArchiveError::Store(e.to_string())
-        };
+        let store =
+            |e: crate::domain::repository::RepositoryError| RunArchiveError::Store(e.to_string());
         let run = self
             .runs
             .find(tenant_id, kind, id)
@@ -365,7 +364,12 @@ mod tests {
                 .list(&runs.tenant_id, caller.as_ref(), kind, 20, 0)
                 .await
                 .unwrap();
-            assert_eq!(listed.len(), shown, "{}: {caller:?} {kind:?}", runs.tenant_id);
+            assert_eq!(
+                listed.len(),
+                shown,
+                "{}: {caller:?} {kind:?}",
+                runs.tenant_id
+            );
         }
     }
 
@@ -373,7 +377,13 @@ mod tests {
     async fn a_run_that_has_not_ended_says_to_cancel_it_first() {
         let (runs, service) = one_run(team(), Some("ada"), false);
         let refused = service
-            .set(&runs.tenant_id, &person("ada"), RunKind::Agent, runs.id, true)
+            .set(
+                &runs.tenant_id,
+                &person("ada"),
+                RunKind::Agent,
+                runs.id,
+                true,
+            )
             .await
             .unwrap_err();
         assert!(refused.to_string().contains("Cancel it first"), "{refused}");
@@ -386,6 +396,9 @@ mod tests {
         let answer = service
             .set(&team(), &person("ada"), RunKind::Agent, runs.id, true)
             .await;
-        assert!(matches!(answer, Err(RunArchiveError::NotFound)), "{answer:?}");
+        assert!(
+            matches!(answer, Err(RunArchiveError::NotFound)),
+            "{answer:?}"
+        );
     }
 }

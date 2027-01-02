@@ -352,7 +352,12 @@ mod tests {
     async fn a_run_is_archived_listed_and_brought_back() {
         for (kind, name, runs, other) in [
             (RunKind::Agent, "agent", "executions", "workflow"),
-            (RunKind::Workflow, "workflow", "workflows/executions", "agent"),
+            (
+                RunKind::Workflow,
+                "workflow",
+                "workflows/executions",
+                "agent",
+            ),
         ] {
             let (base, id) = one_run(kind, true).await;
             let archive = format!("/v1/{runs}/{id}/archive");
@@ -409,7 +414,12 @@ mod tests {
     #[tokio::test]
     async fn a_list_names_its_kind_and_a_limit_in_range() {
         let (base, _) = one_run(RunKind::Agent, true).await;
-        for query in ["", "?kind=swarm", "?kind=agent&limit=0", "?kind=agent&limit=101"] {
+        for query in [
+            "",
+            "?kind=swarm",
+            "?kind=agent&limit=0",
+            "?kind=agent&limit=101",
+        ] {
             let path = format!("/v1/archived-runs{query}");
             let (status, body) = send(&base, &Method::GET, &path, &None, Some("ada")).await;
             assert_eq!(status, 400, "{query}: {body}");

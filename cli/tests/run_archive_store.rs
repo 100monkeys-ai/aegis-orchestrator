@@ -20,7 +20,9 @@ use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::repository::{
     ExecutionRepository, ExecutionsOf, WorkflowExecutionRepository, WorkflowRunsOf,
 };
-use aegis_orchestrator_core::domain::run_archive::{ArchiveChange, RunArchive, RunKind, SetArchived};
+use aegis_orchestrator_core::domain::run_archive::{
+    ArchiveChange, RunArchive, RunKind, SetArchived,
+};
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_execution::PostgresExecutionRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_run_archive::PostgresRunArchive;

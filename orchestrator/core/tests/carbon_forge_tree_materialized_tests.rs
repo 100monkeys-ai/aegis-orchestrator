@@ -3464,7 +3464,10 @@ async fn a_release_carbon_forge_did_not_dispatch_is_refused_before_any_grant() {
         let started = start_release_run(&forge, input, pages).await;
         let text = refusal_before_any_step(&started).await;
         assert!(text.contains(named), "{text}");
-        assert!(forge.forms().is_empty(), "a refused run was granted a token");
+        assert!(
+            forge.forms().is_empty(),
+            "a refused run was granted a token"
+        );
     }
 }
 

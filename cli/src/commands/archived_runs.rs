@@ -34,9 +34,7 @@ pub(super) async fn set_archived(
     archived: bool,
     output_format: OutputFormat,
 ) -> Result<()> {
-    let changed = client
-        .set_run_archived(kind, execution_id, archived)
-        .await?;
+    let changed = client.set_run_archived(kind, execution_id, archived).await?;
     if output_format.is_structured() {
         return render_serialized(
             output_format,
