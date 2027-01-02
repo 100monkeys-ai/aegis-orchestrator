@@ -94,6 +94,7 @@ pub mod host_state;
 pub mod host_state_compared;
 pub mod iam;
 pub mod image_build;
+pub mod kv_entry;
 pub mod left_behind_repository;
 pub mod llm;
 pub mod local_config;

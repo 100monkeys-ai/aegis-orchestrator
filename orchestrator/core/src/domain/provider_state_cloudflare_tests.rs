@@ -645,6 +645,106 @@ spec:
     assert!(p.iter().any(|x| x.contains("account_id")), "{p:?}");
 }
 
+const SETTINGS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: app-settings }
+spec:
+  provider: cloudflare
+  account_id: 0123456789abcdef0123456789abcdef
+  resources:
+    - { id: store, kind: kv_namespace, title: app-settings }
+    - { id: signup, kind: kv_entry, namespace: app-settings, key: switch/signup, value: "on" }
+"#;
+
+/// A namespace is found by its title and created; it is never renamed or
+/// deleted, because it holds data. An entry names its namespace by that title,
+/// since Cloudflare gives the id only when the namespace is made.
+#[test]
+fn a_kv_namespace_is_found_by_title_and_an_entry_names_it_so() {
+    for kind in ["kv_namespace", "kv_entry"] {
+        assert!(CLOUDFLARE_KINDS.contains(&kind), "{kind}");
+    }
+    let m = parse(SETTINGS_STATE).expect("valid");
+    let all = wants(&m, true);
+    let space = &all[0].1;
+    assert_eq!(space["scope"], "account");
+    assert_eq!(space["account"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(space["list"], "storage/kv/namespaces");
+    assert_eq!(space["key"], json!({ "title": "app-settings" }));
+    assert_eq!(space["body"], json!({ "title": "app-settings" }));
+    assert_eq!(space["create"], json!({ "method": "POST", "path": "" }));
+    assert_eq!(space["update"], Value::Null);
+    assert_eq!(space["delete"], Value::Null);
+    assert_eq!(
+        all[1].1,
+        json!({
+            "account": "0123456789abcdef0123456789abcdef",
+            "namespace": "app-settings",
+            "key": "switch/signup",
+            "value": "on",
+            "present": true,
+            "check": true,
+        })
+    );
+}
+
+/// A value that YAML read as something other than text is refused: an unquoted
+/// `on` may arrive as true, and the app would read another word than was meant.
+#[test]
+fn a_bad_kv_namespace_or_entry_is_refused_with_every_problem() {
+    let bad = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: bad-settings }
+spec:
+  provider: cloudflare
+  account_id: 0123456789abcdef0123456789abcdef
+  resources:
+    - { id: a, kind: kv_namespace }
+    - { id: b, kind: kv_namespace, title: "../app" }
+    - { id: c, kind: kv_namespace, title: app, state: absent }
+    - { id: d, kind: kv_namespace, title: app, colour: red }
+    - { id: e, kind: kv_entry, key: a, value: "1" }
+    - { id: f, kind: kv_entry, namespace: "../app", key: a, value: "1" }
+    - { id: g, kind: kv_entry, namespace: app, value: "1" }
+    - { id: h, kind: kv_entry, namespace: app, key: "a b", value: "1" }
+    - { id: i, kind: kv_entry, namespace: app, key: "..", value: "1" }
+    - { id: j, kind: kv_entry, namespace: app, key: a }
+    - { id: k, kind: kv_entry, namespace: app, key: a, value: true }
+    - { id: l, kind: kv_entry, namespace: app, key: a, value: "" }
+    - { id: m, kind: kv_entry, namespace: app, key: a, value: "1", ttl: 60 }
+    - { id: n, kind: kv_entry, namespace: app, key: a, value: "1", state: absent }
+"#;
+    let p = parse(bad).unwrap_err();
+    for needle in [
+        "[0] (kv_namespace): needs title",
+        "[1] (kv_namespace): title must be a KV namespace's title",
+        "[2] (kv_namespace): cannot be absent",
+        "[3] (kv_namespace): takes only title",
+        "[4] (kv_entry): needs namespace",
+        "[5] (kv_entry): namespace must be a KV namespace's title",
+        "[6] (kv_entry): needs key",
+        "[7] (kv_entry): key must be",
+        "[8] (kv_entry): key must be",
+        "[9] (kv_entry): needs value",
+        "[10] (kv_entry): needs value",
+        "[11] (kv_entry): needs value",
+        "[12] (kv_entry): takes only namespace, key and value",
+        "[13] (kv_entry): an absent entry takes no value",
+    ] {
+        assert!(p.iter().any(|x| x.contains(needle)), "{needle}: {p:?}");
+    }
+    let no_account = SETTINGS_STATE.replace("  account_id: 0123456789abcdef0123456789abcdef\n", "");
+    let p = parse(&no_account).unwrap_err();
+    for at in ["[0] (kv_namespace)", "[1] (kv_entry)"] {
+        assert!(
+            p.iter().any(|x| x.contains(at) && x.contains("account_id")),
+            "{at}: {p:?}"
+        );
+    }
+}
+
 #[test]
 fn bad_workers_and_pages_resources_are_refused_with_every_problem() {
     let bad = r#"

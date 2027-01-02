@@ -406,6 +406,18 @@ fn each_cloudflare_kind_tells_the_place_and_no_value() {
             "takes only name and max_instances",
         ),
         (
+            "kind: kv_namespace, title: held-1f9c!",
+            "title must be a KV namespace's title",
+        ),
+        (
+            "kind: kv_entry, namespace: app, key: \"held-1f9c \", value: a",
+            "key must be",
+        ),
+        (
+            "kind: kv_entry, namespace: app, key: a, value: a, held-1f9c: 1",
+            "takes only namespace, key and value",
+        ),
+        (
             "kind: spectrum_application, zone: example.com, name: held-1f9c, protocol: tcp/22, script: a",
             "name must be in its zone",
         ),

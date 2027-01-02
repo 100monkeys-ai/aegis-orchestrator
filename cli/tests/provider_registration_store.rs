@@ -170,9 +170,9 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
         // Migration 074 seeds the Load Balancing and DNS kinds; 075 adds the
         // Workers and Pages kinds, 130 the zone's settings, 162 the D1
         // databases and R2 buckets, 197 the Spectrum applications, 200 the
-        // notification policies, 202 the R2 buckets' lifecycle, 219 their lock
-        // and 226 the container applications, so every kind the generator
-        // writes is offered.
+        // notification policies, 202 the R2 buckets' lifecycle, 219 their lock,
+        // 226 the container applications and 233 the KV namespaces and their
+        // entries, so every kind the generator writes is offered.
         assert_eq!(
             kinds,
             [
@@ -192,7 +192,9 @@ async fn the_platform_cloudflare_registration_maps_every_generated_kind() {
                 "notification_policy",
                 "r2_bucket_lifecycle",
                 "r2_bucket_lock",
-                "container_application"
+                "container_application",
+                "kv_namespace",
+                "kv_entry"
             ]
         );
         assert_eq!(kinds, CLOUDFLARE_KINDS);

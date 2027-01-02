@@ -46,6 +46,8 @@ pub const CLOUDFLARE_KINDS: &[&str] = &[
     "r2_bucket_lifecycle",
     "r2_bucket_lock",
     "container_application",
+    "kv_namespace",
+    "kv_entry",
 ];
 
 /// The code generators built into the orchestrator, with the kinds each
@@ -1021,8 +1023,9 @@ impl Found {
     }
 
     /// What a `code` kind's answer says of it: `object`, added or removed, or
-    /// `differs`, each field by name, and `equal`. Only a DNS record's and a
-    /// zone setting's code answers values too: both are public anyway.
+    /// `differs`, each field by name, and `equal`. Values are answered only for
+    /// what is a setting and no secret: a DNS record, a zone's setting, a
+    /// container application's limit and a KV entry.
     pub fn answered(answer: &Value) -> Self {
         if let Some(change @ ("added" | "removed")) = answer.get("object").and_then(Value::as_str) {
             return Self::whole(change);

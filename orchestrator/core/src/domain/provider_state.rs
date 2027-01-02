@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 
 use crate::domain::bucket_lifecycle::BucketLifecycle;
 use crate::domain::bucket_lock::BucketLock;
+use crate::domain::kv_entry::KvEntry;
 use crate::domain::manifest_reading::{self, Field, Holds, Shape};
 use crate::domain::provider_api::ApiKind;
 use crate::domain::provider_lists::{take_sets, unordered, DeclaredSet, Lists, SetRule};
@@ -327,12 +328,14 @@ fn generate(
             | "d1_database"
             | "r2_bucket"
             | "spectrum_application"
-            | "container_application",
+            | "container_application"
+            | "kv_namespace",
         ) => Ok(CfObject::from_resource(r, spec)?.code(check)),
         ("cloudflare", "r2_bucket_lifecycle") => {
             Ok(BucketLifecycle::from_resource(r, spec)?.code(check))
         }
         ("cloudflare", "r2_bucket_lock") => Ok(BucketLock::from_resource(r, spec)?.code(check)),
+        ("cloudflare", "kv_entry") => Ok(KvEntry::from_resource(r, spec)?.code(check)),
         _ => Err(format!(
             "generator {generator:?} does not generate {kind:?}"
         )),
@@ -762,11 +765,12 @@ const ZONE_SETTINGS: &[(&str, &[&str])] = &[
 const LOCATION_HINTS: &[&str] = &["wnam", "enam", "weur", "eeur", "apac", "oc"];
 
 /// A Workers or Pages object, a zone's setting, a D1 database, an R2 bucket,
-/// a Spectrum application whose origin is a Worker or the limit of a container
-/// application, as a state declares it
+/// a Spectrum application whose origin is a Worker, the limit of a container
+/// application or a Workers KV namespace, as a state declares it
 /// (`worker_route`, `worker_domain`, `worker_settings`, `pages_project`,
 /// `pages_domain`, `zone_setting`, `d1_database`, `r2_bucket`,
-/// `spectrum_application`, `container_application`): read from its collection
+/// `spectrum_application`, `container_application`, `kv_namespace`): read from
+/// its collection
 /// (every page of it) by
 /// the fields that name it, or, for a Worker's settings and a zone's setting,
 /// read as one object. Only the declared fields
@@ -816,8 +820,8 @@ fn script_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// A D1 database's name: letters, digits, '-' or '_'.
-fn database_ok(s: &str) -> bool {
+/// A D1 database's name or a KV namespace's title: letters, digits, '-' or '_'.
+pub(crate) fn database_ok(s: &str) -> bool {
     s.len() <= 63
         && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && s.chars()
@@ -1201,8 +1205,39 @@ impl CfObject {
                     present,
                 })
             }
+            "kv_namespace" => {
+                let title = str_field(r, "title").ok_or("needs title, the KV namespace's title")?;
+                if !database_ok(title) {
+                    return Err(
+                        "title must be a KV namespace's title: letters, digits, '-' or '_'".into(),
+                    );
+                }
+                if !present {
+                    return Err("cannot be absent: it holds data, which no state deletes".into());
+                }
+                let body = declared(&[]);
+                if body.as_object().is_some_and(|o| o.len() > 1) {
+                    return Err("takes only title".into());
+                }
+                Ok(Self {
+                    scope: "account",
+                    account: Some(account()?),
+                    zone: None,
+                    list: "storage/kv/namespaces".into(),
+                    single: false,
+                    key: json!({ "title": title }),
+                    filter: json!({ "per_page": "100" }),
+                    id_field: "id",
+                    body,
+                    create_only: json!({}),
+                    create: Some(("POST", "")),
+                    update: None,
+                    delete: None,
+                    present,
+                })
+            }
             _ => Err(
-                "kind must be a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket, a Spectrum application or a container application"
+                "kind must be a Workers or Pages object, a zone's setting, a D1 database, an R2 bucket, a Spectrum application, a container application or a KV namespace"
                     .into(),
             ),
         }
@@ -1238,8 +1273,9 @@ impl CfObject {
             "create_only": self.create_only,
             // R2 answers its list of buckets under this field of the result.
             "items": (self.list == "r2/buckets").then_some("buckets"),
-            // A Worker's configuration names its database by this id.
-            "show_id": self.id_field == "uuid",
+            // A Worker's configuration names its database, and its KV
+            // namespace, by this id.
+            "show_id": self.id_field == "uuid" || self.list == "storage/kv/namespaces",
             "create": request(self.create),
             "update": request(self.update),
             "delete": self.delete,

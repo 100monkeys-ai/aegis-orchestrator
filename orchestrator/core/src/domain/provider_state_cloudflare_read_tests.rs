@@ -1121,6 +1121,216 @@ fn a_container_application_that_is_missing_or_refused_fails() {
     }
 }
 
+const NAMESPACE: &str = "{ id: store, kind: kv_namespace, title: app-settings }";
+const ENTRY: &str =
+    "{ id: signup, kind: kv_entry, namespace: app-settings, key: switch/signup, value: \"on\" }";
+
+/// The account's KV namespaces.
+fn namespaces() -> Value {
+    json!([
+        { "id": "kv-0", "title": "app-settings-old" },
+        { "id": "kv-1", "title": "app-settings" },
+    ])
+}
+
+/// The namespaces, what the entry holds, and what a write answers. Cloudflare
+/// answers null for a key that is not there.
+fn entry_rules(held: Value, written: Value) -> Value {
+    let path = format!("/accounts/{ACCOUNT}/storage/kv/namespaces");
+    json!([
+        { "path": path, "answer": ok(namespaces()) },
+        { "method": "POST", "path": format!("{path}/kv-1/bulk/get"),
+          "answer": ok(json!({ "values": { "switch/signup": held } })) },
+        { "method": "PUT", "path": format!("{path}/kv-1/bulk"), "answer": written },
+        { "method": "DELETE", "path": format!("{path}/kv-1/values/switch%2Fsignup"), "answer": written },
+    ])
+}
+
+/// The requests that change something: reading an entry is a POST too.
+fn kv_writes(ran: &Ran) -> Vec<&String> {
+    ran.sent
+        .iter()
+        .filter(|s| !s.starts_with("GET ") && !s.ends_with("/bulk/get"))
+        .collect()
+}
+
+/// A namespace that is there is told with its id, which a Worker's
+/// configuration needs; one that is not is created by its title.
+#[test]
+fn a_kv_namespace_is_in_place_or_created_and_told_with_its_id() {
+    let path = format!("/accounts/{ACCOUNT}/storage/kv/namespaces");
+    let held = run(
+        &code_of(NAMESPACE, true),
+        json!([{ "path": path, "answer": ok(namespaces()) }]),
+    );
+    assert_eq!(
+        (held.status(), held.diff()),
+        ("ok", "in place, id kv-1"),
+        "{}",
+        held.out
+    );
+
+    let rules = json!([
+        { "path": path, "answer": ok(json!([])) },
+        { "method": "POST", "path": path, "answer": ok(json!({ "id": "kv-2", "title": "app-settings" })) },
+    ]);
+    let plan = run(&code_of(NAMESPACE, true), rules.clone());
+    assert_eq!(plan.diff(), "would create app-settings", "{}", plan.out);
+    assert!(!plan.wrote(), "a plan wrote {:?}", plan.sent);
+    let apply = run(&code_of(NAMESPACE, false), rules);
+    assert_eq!(
+        (apply.status(), apply.diff()),
+        ("changed", "created app-settings, id kv-2"),
+        "{}",
+        apply.out
+    );
+    assert_eq!(apply.bodies, [json!({ "title": "app-settings" })]);
+}
+
+/// An entry that holds its value is in place.
+#[test]
+fn a_kv_entry_with_its_value_is_in_place() {
+    for check in [true, false] {
+        let ran = run(&code_of(ENTRY, check), entry_rules(json!("on"), refused()));
+        assert_eq!(
+            (ran.status(), ran.diff()),
+            ("ok", "in place"),
+            "{}",
+            ran.out
+        );
+        assert!(kv_writes(&ran).is_empty(), "wrote {:?}", ran.sent);
+    }
+}
+
+/// A plan names the value before and after and writes nothing; an apply writes
+/// this one key, so every other entry stays.
+#[test]
+fn a_kv_entry_says_from_what_to_what_it_changes() {
+    let taken = ok(json!({ "successful_key_count": 1, "unsuccessful_keys": [] }));
+    let rules = entry_rules(json!("off"), taken);
+    let plan = run(&code_of(ENTRY, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        ("changed", r#"would set switch/signup from "off" to "on""#),
+        "{}",
+        plan.out
+    );
+    assert!(kv_writes(&plan).is_empty(), "a plan wrote {:?}", plan.sent);
+
+    let apply = run(&code_of(ENTRY, false), rules);
+    assert_eq!(
+        (apply.status(), apply.diff()),
+        ("changed", r#"set switch/signup from "off" to "on""#),
+        "{}",
+        apply.out
+    );
+    let differs = json!([{ "name": "switch/signup", "from": "off", "to": "on" }]);
+    assert_eq!(apply.out["differs"], differs);
+    assert_eq!(
+        kv_writes(&apply),
+        [&format!(
+            "PUT /accounts/{ACCOUNT}/storage/kv/namespaces/kv-1/bulk"
+        )]
+    );
+    assert_eq!(
+        apply.bodies,
+        [
+            json!({ "keys": ["switch/signup"] }),
+            json!([{ "key": "switch/signup", "value": "on" }]),
+        ]
+    );
+}
+
+/// An entry that is not there is added, and one declared absent is taken away.
+#[test]
+fn a_kv_entry_is_added_and_removed() {
+    let added = run(&code_of(ENTRY, true), entry_rules(Value::Null, refused()));
+    assert_eq!(
+        added.diff(),
+        r#"would set switch/signup to "on"; it has no value"#,
+        "{}",
+        added.out
+    );
+    assert_eq!(added.out["object"], "added");
+
+    let absent = "{ id: signup, kind: kv_entry, namespace: app-settings, key: switch/signup, state: absent }";
+    let none = run(&code_of(absent, false), entry_rules(Value::Null, refused()));
+    assert_eq!((none.status(), none.diff()), ("ok", "absent"));
+    let rules = entry_rules(json!("off"), ok(json!({})));
+    let plan = run(&code_of(absent, true), rules.clone());
+    assert_eq!(plan.diff(), r#"would delete switch/signup, now "off""#);
+    assert!(kv_writes(&plan).is_empty(), "a plan wrote {:?}", plan.sent);
+    let gone = run(&code_of(absent, false), rules);
+    assert_eq!(gone.out["object"], "removed", "{}", gone.out);
+    assert_eq!(
+        kv_writes(&gone),
+        [&format!(
+            "DELETE /accounts/{ACCOUNT}/storage/kv/namespaces/kv-1/values/switch%2Fsignup"
+        )]
+    );
+}
+
+/// A state may declare the namespace and its entry together: the plan says the
+/// namespace is not there yet, and an apply without it fails.
+#[test]
+fn a_kv_entry_of_a_namespace_that_is_not_there_yet() {
+    let path = format!("/accounts/{ACCOUNT}/storage/kv/namespaces");
+    let rules = json!([{ "path": path, "answer": ok(json!([])) }]);
+    let plan = run(&code_of(ENTRY, true), rules.clone());
+    assert_eq!(
+        (plan.status(), plan.diff()),
+        (
+            "changed",
+            r#"no namespace app-settings yet; would set switch/signup to "on""#
+        ),
+        "{}",
+        plan.out
+    );
+    let apply = run(&code_of(ENTRY, false), rules);
+    assert_eq!(apply.status(), "failed", "{}", apply.out);
+    assert!(
+        apply.diff().contains("no namespace app-settings"),
+        "{}",
+        apply.out
+    );
+    assert!(!apply.wrote(), "wrote {:?}", apply.sent);
+}
+
+/// What cannot be read is never taken for an empty entry, two namespaces of one
+/// title are not chosen between, and a write that is refused, whole or for this
+/// key, is not answered as set.
+#[test]
+fn a_kv_entry_that_cannot_be_read_or_written_fails() {
+    let path = format!("/accounts/{ACCOUNT}/storage/kv/namespaces");
+    let read = |answer: Value| {
+        json!([
+            { "path": path, "answer": ok(namespaces()) },
+            { "method": "POST", "path": format!("{path}/kv-1/bulk/get"), "answer": answer },
+        ])
+    };
+    for (check, rules) in [
+        (true, json!([{ "path": path, "answer": refused() }])),
+        (true, read(refused())),
+        (false, read(refused())),
+        (false, entry_rules(json!("off"), refused())),
+    ] {
+        let ran = run(&code_of(ENTRY, check), rules);
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+        assert!(ran.diff().contains("Authentication error"), "{}", ran.out);
+    }
+    let twice = json!([{ "id": "kv-1", "title": "app-settings" }, { "id": "kv-2", "title": "app-settings" }]);
+    let partly = ok(json!({ "successful_key_count": 0, "unsuccessful_keys": ["switch/signup"] }));
+    for rules in [
+        read(ok(json!({}))),
+        read(ok(Value::Null)),
+        json!([{ "path": path, "answer": ok(twice) }]),
+        entry_rules(json!("off"), partly),
+    ] {
+        let ran = run(&code_of(ENTRY, false), rules);
+        assert_eq!(ran.status(), "failed", "{}", ran.out);
+    }
+}
+
 /// A write Cloudflare refuses is the object's failure, not a change.
 #[test]
 fn a_refused_load_balancing_write_fails_with_cloudflares_errors() {
