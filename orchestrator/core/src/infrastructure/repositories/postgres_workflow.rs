@@ -102,8 +102,10 @@ impl PostgresWorkflowRepository {
 
 /// The columns every workflow read selects: the aggregate's JSON, and the
 /// columns that win over it (AEGIS ADR-148: `status` is the
-/// column's, never the JSON's).
-const WORKFLOW_COLUMNS: &str = "domain_json, updated_at, status";
+/// column's, never the JSON's). So are `tenant_id` and `scope`: a scope
+/// change writes the columns alone, and the JSON goes on naming the tenant
+/// the workflow was registered by.
+const WORKFLOW_COLUMNS: &str = "domain_json, updated_at, status, tenant_id, scope";
 
 /// A workflow from a row of [`WORKFLOW_COLUMNS`].
 fn workflow_of_row(row: &sqlx::postgres::PgRow) -> Result<Workflow, RepositoryError> {
@@ -118,7 +120,20 @@ fn workflow_of_row(row: &sqlx::postgres::PgRow) -> Result<Workflow, RepositoryEr
         .ok()
         .and_then(|s| WorkflowStatus::from_db_str(&s))
         .unwrap_or_default();
+    let tenant_id: String = row
+        .try_get("tenant_id")
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+    let tenant_id = TenantId::from_string(&tenant_id)
+        .map_err(|e| RepositoryError::Serialization(format!("Invalid tenant_id in row: {e}")))?;
+    let scope: String = row
+        .try_get("scope")
+        .map_err(|e| RepositoryError::Database(e.to_string()))?;
+    let scope = scope
+        .parse::<WorkflowScope>()
+        .map_err(|e| RepositoryError::Serialization(e.to_string()))?;
     Ok(Workflow {
+        tenant_id,
+        scope,
         updated_at,
         status,
         ..workflow

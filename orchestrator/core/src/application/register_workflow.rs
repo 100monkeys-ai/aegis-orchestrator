@@ -118,6 +118,23 @@ pub trait RegisterWorkflowUseCase: Send + Sync {
     }
 }
 
+/// The definition a workflow run starts on (zaru ITEM-2063).
+///
+/// The temporal worker asks for it at the start of each run, and it is made
+/// from the stored workflow record then. Nothing keeps a second copy of the
+/// record, so a run never starts on a text the record no longer says.
+#[async_trait]
+pub trait RunnableWorkflowDefinitions: Send + Sync {
+    /// The worker's definition of the workflow `workflow_id` as a run of
+    /// `tenant_id` sees it: the tenant's own workflow or a global one, named
+    /// or ephemeral. `None` when the tenant sees no such workflow.
+    async fn runnable_definition(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: WorkflowId,
+    ) -> Result<Option<crate::application::temporal_mapper::TemporalWorkflowDefinition>>;
+}
+
 /// Standard implementation of RegisterWorkflowUseCase
 pub struct StandardRegisterWorkflowUseCase {
     workflow_repository: Arc<dyn WorkflowRepository>,
@@ -202,7 +219,7 @@ impl StandardRegisterWorkflowUseCase {
 /// an inline spec is told the registry was unavailable, never that it is
 /// invalid. Shown as the sentence it carries.
 #[derive(Debug)]
-struct RegistryReadFailed(String);
+pub struct RegistryReadFailed(pub String);
 
 impl std::fmt::Display for RegistryReadFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -752,6 +769,37 @@ impl EphemeralWorkflowVersions for StandardRegisterWorkflowUseCase {
     }
 }
 
+#[async_trait]
+impl RunnableWorkflowDefinitions for StandardRegisterWorkflowUseCase {
+    async fn runnable_definition(
+        &self,
+        tenant_id: &TenantId,
+        workflow_id: WorkflowId,
+    ) -> Result<Option<crate::application::temporal_mapper::TemporalWorkflowDefinition>> {
+        let Some(workflow) = self
+            .workflow_repository
+            .find_by_id_visible(tenant_id, workflow_id)
+            .await
+            .with_context(|| {
+                RegistryReadFailed("Failed to read the workflow record".to_string())
+            })?
+        else {
+            return Ok(None);
+        };
+        // Mapped under the record's own tenant, as its registration mapped
+        // it: a global workflow's agents, judges and subworkflows are the
+        // global ones, whichever tenant runs it. One made global after its
+        // registration is refused here while it names an agent, a judge or a
+        // child that only its old tenant has.
+        let owner = workflow.tenant_id.clone();
+        let judge_ids = self.resolve_judges(&owner, &workflow).await?;
+        let definition = self
+            .temporal_definition(&owner, &workflow, &judge_ids)
+            .await?;
+        Ok(Some(definition))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,6 +1174,184 @@ spec:
                 .unwrap_err();
             assert_eq!(refused.code_and_sentence().0, code, "{refused:?}");
         }
+    }
+
+    /// zaru ITEM-2063: the definition a run starts on is made from the stored
+    /// record when it is asked for. The record has changed since it was first
+    /// stored; the answer is what it says now, and nothing is asked of a
+    /// workflow engine for it.
+    #[tokio::test]
+    async fn the_definition_a_run_starts_on_is_what_the_stored_record_says() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(None)),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let tenant = TenantId::consumer();
+        let stored = stored_child(&repo, &tenant).await;
+        let id = || WorkflowId::from_string(&stored).expect("an id");
+        let first = service
+            .runnable_definition(&tenant, id())
+            .await
+            .expect("answers")
+            .expect("the workflow is found");
+        assert_eq!(first.version, "1.2.3");
+
+        let mut changed =
+            WorkflowParser::parse_yaml(&VALID_WORKFLOW_YAML.replace("1.2.3", "9.9.9"))
+                .expect("parses");
+        changed.id = id();
+        changed.tenant_id = tenant.clone();
+        repo.save_for_tenant(&tenant, &changed)
+            .await
+            .expect("the changed record is stored");
+
+        let definition = service
+            .runnable_definition(&tenant, id())
+            .await
+            .expect("answers")
+            .expect("the workflow is found");
+
+        assert_eq!(definition.workflow_id, stored);
+        assert_eq!(definition.version, "9.9.9");
+        assert_eq!(definition.tenant_id, tenant.to_string());
+        assert_eq!(
+            definition.states["START"].agent.as_deref(),
+            Some(KNOWN_AGENT_ID)
+        );
+
+        let unknown =
+            WorkflowId::from_string("00000000-0000-0000-0000-0000000000ff").expect("an id");
+        let absent = service
+            .runnable_definition(&tenant, unknown)
+            .await
+            .expect("answers");
+        assert!(absent.is_none(), "a workflow nobody stored was answered");
+    }
+
+    /// zaru ITEM-2063: a record whose agent is gone cannot be run, and that
+    /// is told apart from a store that cannot be read: only a failed read
+    /// carries `RegistryReadFailed`.
+    #[tokio::test]
+    async fn a_record_whose_agent_is_gone_is_not_a_failed_read() {
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(None)),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        let tenant = TenantId::consumer();
+        let yaml = VALID_WORKFLOW_YAML.replace("coder-v1", "nonexistent-agent");
+        let mut gone = WorkflowParser::parse_yaml(&yaml).expect("parses");
+        gone.tenant_id = tenant.clone();
+        repo.save_for_tenant(&tenant, &gone)
+            .await
+            .expect("the record is stored");
+        let id = WorkflowId::from_string(&gone.id.to_string()).expect("an id");
+
+        let refused = service
+            .runnable_definition(&tenant, id)
+            .await
+            .expect_err("a record whose agent is gone was answered");
+
+        assert!(
+            refused.to_string().contains("nonexistent-agent"),
+            "{refused:#}"
+        );
+        assert!(
+            refused.downcast_ref::<RegistryReadFailed>().is_none(),
+            "a missing agent read as a store that cannot be reached: {refused:#}"
+        );
+    }
+
+    /// zaru ITEM-2063: a workflow made global is the system tenant's from
+    /// then on, in the definition a run starts on too, so its agents are the
+    /// system tenant's. While only its old tenant has an agent it names, it
+    /// cannot run, and the refusal names the agent.
+    #[tokio::test]
+    async fn on_postgres_a_workflow_made_global_names_the_system_tenants_agents() {
+        use crate::domain::agent::AgentScope;
+        use crate::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
+        use crate::infrastructure::repositories::test_db::TestDb;
+        use crate::infrastructure::repositories::InMemoryAgentRepository;
+        let Some(db) = TestDb::migrated().await else {
+            return;
+        };
+        let manifest: AgentManifest = serde_yaml::from_str(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: coder-v1
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+    isolation: inherit
+"#,
+        )
+        .unwrap();
+        let (tenant, system) = (TenantId::consumer(), TenantId::system());
+        let agents = Arc::new(InMemoryAgentRepository::new());
+        let tenants_agent = agents
+            .deploy_agent_for_tenant(&tenant, manifest.clone(), false, AgentScope::Tenant, None)
+            .await
+            .unwrap();
+        let repo = Arc::new(PostgresWorkflowRepository::new_with_pool(db.pool.clone()));
+        let service = StandardRegisterWorkflowUseCase::new(
+            repo.clone(),
+            Arc::new(tokio::sync::RwLock::new(None)),
+            Arc::new(EventBus::new(8)),
+            agents.clone(),
+        );
+        let mut workflow = WorkflowParser::parse_yaml(VALID_WORKFLOW_YAML).expect("parses");
+        workflow.tenant_id = tenant.clone();
+        repo.save_for_tenant(&tenant, &workflow).await.unwrap();
+        let before = service
+            .runnable_definition(&tenant, workflow.id)
+            .await
+            .expect("answers")
+            .expect("the workflow is found");
+        assert_eq!(
+            before.states["START"].agent,
+            Some(tenants_agent.0.to_string())
+        );
+
+        repo.update_scope(workflow.id, WorkflowScope::Global, &system)
+            .await
+            .unwrap();
+        let read = repo
+            .find_by_id_for_tenant(&tenant, workflow.id)
+            .await
+            .unwrap()
+            .expect("a global workflow is seen by every tenant");
+        assert_eq!(read.tenant_id, system);
+        assert_eq!(read.scope, WorkflowScope::Global);
+        let refused = service
+            .runnable_definition(&tenant, workflow.id)
+            .await
+            .expect_err("a global workflow was given a tenant's own agent");
+        assert!(refused.to_string().contains("coder-v1"), "{refused:#}");
+
+        let global_agent = agents
+            .deploy_agent_for_tenant(&system, manifest, false, AgentScope::Global, None)
+            .await
+            .unwrap();
+        let after = service
+            .runnable_definition(&tenant, workflow.id)
+            .await
+            .expect("answers")
+            .expect("the workflow is found");
+        assert_eq!(after.tenant_id, system.to_string());
+        assert_eq!(
+            after.states["START"].agent,
+            Some(global_agent.0.to_string())
+        );
+        db.drop().await;
     }
 
     struct SaveFailRepo;
