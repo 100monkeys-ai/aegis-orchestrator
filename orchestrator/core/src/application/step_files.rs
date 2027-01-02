@@ -21,6 +21,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// The longest rendered cache key (E7 item 1).
@@ -31,6 +32,16 @@ pub const CACHE_VOLUME: &str = "ci-cache";
 
 /// The volume a tenant's run artifacts are kept in (E8 item 3).
 pub const ARTIFACTS_VOLUME: &str = "run-artifacts";
+
+/// How long a step's cache may take once its command has ended: to be read out
+/// of the container, to be stored, and to have older entries make room for it.
+/// The step's result and its server wait for that, so a cache that takes longer
+/// is not saved (E7 item 5). The temporal worker holds a state open for the
+/// three and what ending a save takes (`CACHE_MINUTES` in its step-time.ts):
+/// change them together.
+pub const CACHE_READ_WITHIN: Duration = Duration::from_secs(5 * 60);
+pub const CACHE_STORED_WITHIN: Duration = Duration::from_secs(10 * 60);
+pub const CACHE_EVICTED_WITHIN: Duration = Duration::from_secs(2 * 60);
 
 /// The node's limits on a tenant's cache (E7 item 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,13 +159,16 @@ pub trait StepFileIndex: Send + Sync {
 /// volume.
 #[async_trait::async_trait]
 pub trait StepFileStore: Send + Sync {
-    /// Copy `local` to `rel` in `tenant`'s `volume`.
+    /// Copy `local` to `rel` in `tenant`'s `volume`. After `until`, if it is
+    /// given, nothing more is sent and the copy fails. It is not dropped then:
+    /// what the storage took would belong to no file and never be removed.
     async fn put(
         &self,
         tenant: &TenantId,
         volume: &str,
         rel: &str,
         local: &Path,
+        until: Option<Instant>,
     ) -> Result<u64, String>;
     /// Copy `rel` of `tenant`'s `volume` to `local`.
     async fn get(
@@ -493,6 +507,7 @@ impl StepFilesUseCase {
         volume: &str,
         location: &str,
         archives: &[CollectedArchive],
+        until: Option<Instant>,
     ) -> Result<(Vec<KeptPath>, u64), String> {
         let mut kept = Vec::new();
         let mut size = 0;
@@ -500,7 +515,13 @@ impl StepFilesUseCase {
             let file = format!("{index}.tar");
             size += self
                 .store
-                .put(tenant, volume, &format!("{location}/{file}"), &archive.tar)
+                .put(
+                    tenant,
+                    volume,
+                    &format!("{location}/{file}"),
+                    &archive.tar,
+                    until,
+                )
                 .await?;
             kept.push(KeptPath {
                 path: archive.path.clone(),
@@ -520,9 +541,10 @@ impl StepFilesUseCase {
         // Each save has its own directory, so two saves of one key never
         // write the same files; the index keeps the first (E7 item 4).
         let location = format!("entries/{}", uuid::Uuid::new_v4());
-        let began = std::time::Instant::now();
+        let began = Instant::now();
+        let until = Some(began + CACHE_STORED_WITHIN);
         let written = self
-            .put_all(tenant, CACHE_VOLUME, &location, archives)
+            .put_all(tenant, CACHE_VOLUME, &location, archives, until)
             .await;
         let (paths, size_bytes) = match written {
             Ok(written) => written,
@@ -549,7 +571,11 @@ impl StepFilesUseCase {
         }
         let seconds = began.elapsed().as_secs();
         info!(tenant = %tenant, key = %key, size_bytes, seconds, "a cache entry is saved");
-        self.evict(tenant, now).await;
+        // An eviction that is cut short leaves its entries to the next one.
+        let evicted = tokio::time::timeout(CACHE_EVICTED_WITHIN, self.evict(tenant, now)).await;
+        if evicted.is_err() {
+            warn!(tenant = %tenant, "evicting cache entries took too long; the next save or sweep goes on with it");
+        }
         Ok(true)
     }
 
@@ -569,7 +595,7 @@ impl StepFilesUseCase {
             uuid::Uuid::new_v4()
         );
         let (paths, size_bytes) = match self
-            .put_all(step.tenant, ARTIFACTS_VOLUME, &location, archives)
+            .put_all(step.tenant, ARTIFACTS_VOLUME, &location, archives, None)
             .await
         {
             Ok(written) => written,
@@ -1299,6 +1325,10 @@ mod tests {
         fails: AtomicBool,
         /// While set, nothing is removed.
         refuses_removal: AtomicBool,
+        /// While set, a removal is never answered.
+        hangs_on_removal: AtomicBool,
+        /// The volume of each put, and how long it was given.
+        given: parking_lot::Mutex<Vec<(String, Option<Duration>)>>,
     }
 
     impl DirStore {
@@ -1307,6 +1337,8 @@ mod tests {
                 root: tempfile::tempdir().unwrap(),
                 fails: AtomicBool::new(false),
                 refuses_removal: AtomicBool::new(false),
+                hangs_on_removal: AtomicBool::new(false),
+                given: parking_lot::Mutex::new(Vec::new()),
             }
         }
         /// How many files it holds, of every tenant and volume.
@@ -1337,7 +1369,10 @@ mod tests {
             volume: &str,
             rel: &str,
             local: &Path,
+            until: Option<Instant>,
         ) -> Result<u64, String> {
+            let given = until.map(|until| until.saturating_duration_since(Instant::now()));
+            self.given.lock().push((volume.to_string(), given));
             if self.fails.load(SeqCst) {
                 return Err("the store is down".to_string());
             }
@@ -1360,6 +1395,9 @@ mod tests {
                 .map_err(|e| e.to_string())
         }
         async fn remove(&self, tenant: &TenantId, volume: &str, rel: &str) -> Result<(), String> {
+            if self.hangs_on_removal.load(SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if self.refuses_removal.load(SeqCst) {
                 return Err("the store removes nothing".to_string());
             }
@@ -1564,6 +1602,65 @@ mod tests {
         let left = leave(&plan, 0, "x");
         let outcome = files.keep(&step(&t, run), plan, &left).await;
         assert_eq!(outcome, StepFileOutcome::default());
+    }
+
+    /// ITEM-759: a step's result waits for its cache, so storing that has a
+    /// limit. An artifact is the step's own and has none here.
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_is_stored_within_a_limit_of_its_own() {
+        let store = Arc::new(DirStore::new());
+        let files = use_case(store.clone(), Arc::new(InMemoryStepFileIndex::default()));
+        let t = tenant();
+        let run = uuid::Uuid::new_v4();
+        let report = StepArtifacts {
+            name: "report".into(),
+            paths: vec!["/out/report".into()],
+            expire_in: None,
+        };
+        let plan = files
+            .plan(&step(&t, run), Some(&npm("npm-a")), Some(&report))
+            .await
+            .unwrap();
+        let left = leave(&plan, 0, "one");
+        let outcome = files.keep(&step(&t, run), plan, &left).await;
+        assert!(outcome.cache_saved && outcome.artifacts_kept);
+        assert_eq!(
+            *store.given.lock(),
+            [
+                (CACHE_VOLUME.to_string(), Some(CACHE_STORED_WITHIN)),
+                (ARTIFACTS_VOLUME.to_string(), None),
+            ]
+        );
+    }
+
+    /// ITEM-759: what an eviction leaves, the next one finds.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_does_not_wait_for_an_eviction_that_hangs() {
+        let store = Arc::new(DirStore::new());
+        store.hangs_on_removal.store(true, SeqCst);
+        let files = StepFilesUseCase::new(
+            store,
+            Arc::new(InMemoryStepFileIndex::default()),
+            Arc::new(AllTrusted),
+            CacheLimits {
+                max_bytes_per_tenant: 0,
+                evict_after_days: 7,
+            },
+        );
+        let t = tenant();
+        let run = uuid::Uuid::new_v4();
+        let plan = files
+            .plan(&step(&t, run), Some(&npm("npm-a")), None)
+            .await
+            .unwrap();
+        let left = leave(&plan, 0, "one");
+        let outcome = tokio::time::timeout(
+            CACHE_EVICTED_WITHIN * 2,
+            files.keep(&step(&t, run), plan, &left),
+        )
+        .await
+        .expect("the step is answered");
+        assert!(outcome.cache_saved);
     }
 
     #[tokio::test]
@@ -2250,7 +2347,13 @@ mod tests {
         let tar = archive_of(made.path(), names);
         let location = format!("entries/{key}");
         store
-            .put(tenant, CACHE_VOLUME, &format!("{location}/0.tar"), &tar)
+            .put(
+                tenant,
+                CACHE_VOLUME,
+                &format!("{location}/0.tar"),
+                &tar,
+                None,
+            )
             .await
             .unwrap();
         let now = Utc::now();

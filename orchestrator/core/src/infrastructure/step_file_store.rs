@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 use tracing::warn;
 
 /// The owner every step-file volume is made under.
@@ -162,33 +163,46 @@ impl VolumeStepFileStore {
     }
 }
 
-/// Copy `local` to the new file `path` of `storage`.
-async fn put_file(storage: &dyn StorageProvider, path: &str, local: &Path) -> Result<u64, String> {
+/// What a copy that is not done at its limit fails with.
+const OUT_OF_TIME: &str = "storing it took longer than it may";
+
+fn is_over(until: Option<Instant>) -> bool {
+    until.is_some_and(|until| Instant::now() >= until)
+}
+
+/// Copy `local` to the new file `path` of `storage`, sending nothing more after
+/// `until`.
+async fn put_file(
+    storage: &dyn StorageProvider,
+    path: &str,
+    local: &Path,
+    until: Option<Instant>,
+) -> Result<u64, String> {
     let file = tokio::fs::File::open(local)
         .await
         .map_err(|e| e.to_string())?;
     if storage.takes_pieces(path) {
-        put_in_pieces(storage, path, file).await
+        put_in_pieces(storage, path, file, until).await
     } else {
-        put_in_order(storage, path, file).await
+        put_in_order(storage, path, file, until).await
     }
 }
 
 /// What the storage answers to `ask`, asked again while it fails, for
-/// [`ASKED_AGAIN_FOR`] at most.
-async fn asked_again<T, F>(ask: impl Fn() -> F) -> Result<T, String>
+/// [`ASKED_AGAIN_FOR`] at most and not after `limit`.
+async fn asked_again<T, F>(limit: Option<Instant>, ask: impl Fn() -> F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, StorageError>>,
 {
-    let until = tokio::time::Instant::now() + ASKED_AGAIN_FOR;
+    let asked_until = Instant::now() + ASKED_AGAIN_FOR;
+    let until = limit.map_or(asked_until, |limit| limit.min(asked_until));
     let mut pause = FIRST_PAUSE;
     loop {
         let e = match ask().await {
             Ok(answer) => return Ok(answer),
             Err(e) => e,
         };
-        if matches!(e, StorageError::InvalidPath(_)) || tokio::time::Instant::now() + pause >= until
-        {
+        if matches!(e, StorageError::InvalidPath(_)) || Instant::now() + pause >= until {
             return Err(e.to_string());
         }
         warn!(error = %e, "the storage did not take a step's file; it is asked again");
@@ -202,8 +216,9 @@ async fn send_piece(
     path: &str,
     offset: u64,
     piece: Vec<u8>,
+    until: Option<Instant>,
 ) -> Result<UploadedChunk, String> {
-    asked_again(|| storage.store_piece(path, offset, piece.clone())).await
+    asked_again(until, || storage.store_piece(path, offset, piece.clone())).await
 }
 
 /// Store `file` in pieces, a few side by side, and make them the file `path`
@@ -213,6 +228,7 @@ async fn put_in_pieces(
     storage: &dyn StorageProvider,
     path: &str,
     mut file: tokio::fs::File,
+    until: Option<Instant>,
 ) -> Result<u64, String> {
     let mut stored: Vec<UploadedChunk> = Vec::new();
     let mut size = 0u64;
@@ -220,6 +236,9 @@ async fn put_in_pieces(
     let mut all_read = false;
     let mut under_way = FuturesUnordered::new();
     loop {
+        if failed.is_none() && !all_read && is_over(until) {
+            failed = Some(OUT_OF_TIME.to_string());
+        }
         // After a failure nothing more is sent, but what is under way is
         // waited for: the storage may have taken it.
         while failed.is_none() && !all_read && under_way.len() < PIECES_AT_ONCE {
@@ -231,7 +250,7 @@ async fn put_in_pieces(
                 Ok(_) => {
                     let offset = size;
                     size += piece.len() as u64;
-                    under_way.push(send_piece(storage, path, offset, piece));
+                    under_way.push(send_piece(storage, path, offset, piece, until));
                 }
             }
         }
@@ -242,9 +261,9 @@ async fn put_in_pieces(
         }
     }
     stored.sort_by_key(|piece| piece.offset);
-    // Also after a failure: the caller removes the file, and with it its
-    // pieces. A piece no file holds would stay for ever.
-    let made = asked_again(|| storage.make_of_pieces(path, 0o644, stored.clone())).await;
+    // Also after a failure, and past the limit: the caller removes the file,
+    // and with it its pieces. A piece no file holds would stay for ever.
+    let made = asked_again(None, || storage.make_of_pieces(path, 0o644, stored.clone())).await;
     if let Some(e) = failed {
         return Err(e);
     }
@@ -257,6 +276,7 @@ async fn put_in_order(
     storage: &dyn StorageProvider,
     path: &str,
     mut file: tokio::fs::File,
+    until: Option<Instant>,
 ) -> Result<u64, String> {
     let handle = storage
         .create_file(path, 0o644)
@@ -269,6 +289,9 @@ async fn put_in_order(
             let read = file.read(&mut buffer).await.map_err(|e| e.to_string())?;
             if read == 0 {
                 return Ok(());
+            }
+            if is_over(until) {
+                return Err(OUT_OF_TIME.to_string());
             }
             let mut done = 0;
             while done < read {
@@ -298,11 +321,12 @@ impl StepFileStore for VolumeStepFileStore {
         volume: &str,
         rel: &str,
         local: &Path,
+        until: Option<Instant>,
     ) -> Result<u64, String> {
         let volume = self.volume(tenant, volume).await?;
         let path = Self::path_in(&volume, rel)?;
         self.make_parents(&path).await;
-        put_file(self.storage.as_ref(), &path, local).await
+        put_file(self.storage.as_ref(), &path, local, until).await
     }
 
     async fn get(
@@ -498,7 +522,7 @@ mod tests {
     async fn an_archive_goes_in_pieces_side_by_side_and_is_made_a_file_once() {
         let storage = InPieces::default();
         let (local, bytes) = archive();
-        let size = put_file(&storage, "/v/0.tar", local.path()).await;
+        let size = put_file(&storage, "/v/0.tar", local.path(), None).await;
         assert_eq!(size, Ok(bytes.len() as u64));
         assert_eq!(storage.asked.load(SeqCst), 7);
         assert!(storage.most_at_once.load(SeqCst) > 1);
@@ -517,7 +541,7 @@ mod tests {
             ..Default::default()
         };
         let (local, bytes) = archive();
-        let size = put_file(&storage, "/v/0.tar", local.path()).await;
+        let size = put_file(&storage, "/v/0.tar", local.path(), None).await;
         assert_eq!(size, Ok(bytes.len() as u64));
         let made = storage.made.lock();
         assert!(made.len() == 1 && made[0].1 == bytes);
@@ -534,7 +558,7 @@ mod tests {
         };
         let (local, bytes) = archive();
         let began = tokio::time::Instant::now();
-        let size = put_file(&storage, "/v/0.tar", local.path()).await;
+        let size = put_file(&storage, "/v/0.tar", local.path(), None).await;
         assert_eq!(size, Err(StorageError::Timeout.to_string()));
         assert!(began.elapsed() < Duration::from_secs(180));
         let made = storage.made.lock();
@@ -551,7 +575,7 @@ mod tests {
             ..Default::default()
         };
         let (local, bytes) = archive();
-        let size = put_file(&storage, "/v/0.tar", local.path()).await;
+        let size = put_file(&storage, "/v/0.tar", local.path(), None).await;
         assert!(size.is_err(), "{size:?}");
         assert_eq!(storage.asked.load(SeqCst), 4, "no new piece is sent");
         let made = storage.made.lock();
@@ -560,13 +584,53 @@ mod tests {
         assert!(made[0].1[CHUNK..] == bytes[CHUNK..4 * CHUNK]);
     }
 
+    /// ITEM-759: a put that has a limit sends nothing after it. What is under
+    /// way is waited for and is in the file, so that it can be removed.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_past_its_limit_sends_no_new_piece_and_leaves_no_loose_one() {
+        let storage = InPieces::default();
+        let (local, bytes) = archive();
+        let until = tokio::time::Instant::now() + Duration::from_millis(200);
+        let size = put_file(&storage, "/v/0.tar", local.path(), Some(until)).await;
+        assert!(size.is_err(), "{size:?}");
+        assert_eq!(storage.asked.load(SeqCst), PIECES_AT_ONCE);
+        let made = storage.made.lock();
+        assert_eq!(made.len(), 1);
+        assert!(made[0].1 == bytes[..PIECES_AT_ONCE * CHUNK]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_storage_is_not_asked_again_past_the_puts_limit() {
+        let storage = InPieces {
+            silent: usize::MAX,
+            ..Default::default()
+        };
+        let (local, _) = archive();
+        let began = tokio::time::Instant::now();
+        let until = began + Duration::from_secs(5);
+        let size = put_file(&storage, "/v/0.tar", local.path(), Some(until)).await;
+        assert!(size.is_err(), "{size:?}");
+        assert!(began.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn a_put_in_order_ends_at_its_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let storage =
+            crate::infrastructure::storage::LocalHostStorageProvider::new(root.path()).unwrap();
+        let (local, _) = archive();
+        let until = Some(tokio::time::Instant::now());
+        let size = put_file(&storage, "/0.tar", local.path(), until).await;
+        assert!(size.is_err(), "{size:?}");
+    }
+
     #[tokio::test]
     async fn a_storage_that_takes_no_pieces_is_written_in_order() {
         let root = tempfile::tempdir().unwrap();
         let storage =
             crate::infrastructure::storage::LocalHostStorageProvider::new(root.path()).unwrap();
         let (local, bytes) = archive();
-        let size = put_file(&storage, "/0.tar", local.path()).await;
+        let size = put_file(&storage, "/0.tar", local.path(), None).await;
         assert_eq!(size, Ok(bytes.len() as u64));
         assert!(std::fs::read(root.path().join("0.tar")).unwrap() == bytes);
     }

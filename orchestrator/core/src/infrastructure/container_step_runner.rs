@@ -2632,9 +2632,15 @@ impl ContainerStepRunnerImpl {
                 all.push(kept);
                 continue;
             }
+            // Only a cache is kept on success alone. The step waits for it, so
+            // all its paths together have a limit.
+            let until = request.only_on_success.then(|| {
+                tokio::time::Instant::now() + crate::application::step_files::CACHE_READ_WITHIN
+            });
             for (index, path) in request.paths.iter().enumerate() {
                 let tar = request.into.join(format!("{index}.tar"));
-                match self.download_path(container_id, path, &tar).await {
+                let read = self.download_path(container_id, path, &tar);
+                match read_within(until, read).await {
                     Ok(true) => kept.push(crate::domain::runtime::CollectedArchive {
                         path: path.clone(),
                         tar,
@@ -2705,6 +2711,20 @@ impl ContainerStepRunnerImpl {
             }
             None => Ok(false),
         }
+    }
+}
+
+/// What `read` answers, or that it took too long once `until`, if it is given,
+/// is over.
+async fn read_within(
+    until: Option<tokio::time::Instant>,
+    read: impl std::future::Future<Output = Result<bool, String>>,
+) -> Result<bool, String> {
+    match until {
+        None => read.await,
+        Some(until) => tokio::time::timeout_at(until, read)
+            .await
+            .unwrap_or_else(|_| Err("reading it took longer than it may".to_string())),
     }
 }
 
@@ -3009,6 +3029,31 @@ impl ContainerStepRunnerImpl {
                 tail.chars().take(800).collect::<String>()
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod read_within_tests {
+    use super::read_within;
+    use std::time::Duration;
+
+    /// ITEM-759: an engine that never ends its answer holds no step.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_with_a_limit_ends_at_it() {
+        let began = tokio::time::Instant::now();
+        let until = began + Duration::from_secs(5);
+        let read = read_within(Some(until), std::future::pending()).await;
+        assert!(read.is_err(), "{read:?}");
+        assert!(began.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_without_a_limit_is_waited_for() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(true)
+        };
+        assert_eq!(read_within(None, slow).await, Ok(true));
     }
 }
 
