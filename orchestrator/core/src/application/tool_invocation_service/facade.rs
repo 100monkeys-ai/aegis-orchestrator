@@ -4882,7 +4882,8 @@ impl ToolInvocationService {
     /// no produced file is recorded, there being no agent execution to
     /// record it on; the answer's `files` are the record. A refusal the tool
     /// would answer its caller (no image generation model, the count, the
-    /// size, an empty prompt), a run whose record has ended, and a run with
+    /// size, an empty prompt), a run whose record has ended, a run that
+    /// carries the scopes of an API key without the tool's, and a run with
     /// no volume where none can be made are the answer's `sentence`, with no
     /// file written; a run with no record is
     /// [`ImageGenerateError::RunNotFound`]; a provider failure is
@@ -4937,6 +4938,14 @@ impl ToolInvocationService {
                 | crate::domain::execution::ExecutionStatus::Cancelled
         ) {
             return Ok(refused(STEP_RUN_HAS_ENDED.to_string()));
+        }
+        // aa ITEM-417: the step is held to the scopes the run carries.
+        if let Some(held) = record.key_scopes.as_deref() {
+            if let Err(sentence) =
+                crate::domain::api_scope::ApiScope::run_may_call(held, "aegis.image.generate")
+            {
+                return Ok(refused(sentence));
+            }
         }
 
         // Where the files go is settled before the provider is called.

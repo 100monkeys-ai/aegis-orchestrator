@@ -2896,6 +2896,57 @@ spec:
         );
     }
 
+    /// aa ITEM-417: the step is held to the scopes its run carries, as
+    /// `aegis.image.generate` is. A run that carries none is not limited.
+    #[tokio::test]
+    async fn a_step_is_held_to_the_scopes_its_run_carries() {
+        for (held, may) in [
+            (Some(vec!["workflow:run".to_string()]), false),
+            (Some(Vec::new()), false),
+            (Some(vec!["agent:execute".to_string()]), true),
+            (None, true),
+        ] {
+            let f = fixture(FakeImages::default(), true).await;
+            let mut record = f
+                .workflow_runs
+                .find_by_id_for_tenant(&TenantId::default(), ExecutionId(f.workflow))
+                .await
+                .unwrap()
+                .unwrap();
+            record.key_scopes = held.clone();
+            f.workflow_runs
+                .save_for_tenant(&TenantId::default(), &record)
+                .await
+                .unwrap();
+
+            let answer = f
+                .step(ImageGenerateStep {
+                    prompt: "a cat".to_string(),
+                    ..Default::default()
+                })
+                .await;
+
+            let calls = f.images.calls.lock().unwrap().len();
+            if may {
+                assert_eq!(answer.sentence, None, "{held:?}: {answer:?}");
+                assert_eq!(answer.files.len(), 1, "{held:?}: {answer:?}");
+                assert_eq!(calls, 1, "{held:?}");
+                continue;
+            }
+            let sentence = answer.sentence.unwrap_or_default();
+            assert!(
+                sentence.contains("does not hold the scope agent:execute"),
+                "{held:?}: {sentence}"
+            );
+            assert!(answer.files.is_empty(), "{held:?}");
+            assert_eq!(calls, 0, "{held:?}: a refused step reached the provider");
+            assert!(
+                f.workflow_volumes().await.is_empty(),
+                "{held:?}: a refused step made a volume"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_step_in_a_run_with_an_agent_execution_writes_into_its_volume_as_a_produced_file() {
         let f = workflow_fixture(FakeImages::default(), true).await;
