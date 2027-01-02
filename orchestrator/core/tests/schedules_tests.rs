@@ -1421,6 +1421,7 @@ mod postgres {
     const MIGRATION_089: &str = include_str!("../../../cli/migrations/089_profile_bounds.sql");
     const MIGRATION_144: &str =
         include_str!("../../../cli/migrations/144_schedule_input_chooser.sql");
+    const MIGRATION_229: &str = include_str!("../../../cli/migrations/229_run_key_scopes.sql");
 
     /// The two run tables as migration 001 made them, in the columns this
     /// migration touches.
@@ -1526,7 +1527,8 @@ mod postgres {
 
         // The store reads and writes the columns of every migration it
         // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8), 089
-        // its `profile_bounds`, 144 its `input_chooser_unknown`.
+        // its `profile_bounds`, 144 its `input_chooser_unknown`, 229 its
+        // `key_scopes`.
         pool.execute(MIGRATION_050).await.expect("migration 050");
         pool.execute(MIGRATION_089).await.expect("migration 089");
         pool.execute(MIGRATION_089)
@@ -1536,6 +1538,7 @@ mod postgres {
         pool.execute(MIGRATION_144)
             .await
             .expect("migration 144 applied a second time");
+        pool.execute(MIGRATION_229).await.expect("migration 229");
         let store = PostgresScheduleRepository::new(pool.clone());
         // Times at a whole second, as PostgreSQL keeps microseconds.
         let mut schedule = scheduled("agent", "mail-triage");

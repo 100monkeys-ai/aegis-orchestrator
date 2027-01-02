@@ -869,7 +869,7 @@ fn resource_type_to_db_str(rt: &RateLimitResourceType) -> String {
 
 #[cfg(test)]
 #[path = "usage_meter_tests.rs"]
-mod usage_meter_tests;
+pub(crate) mod usage_meter_tests;
 
 #[cfg(test)]
 #[path = "admin_change_record_tests.rs"]

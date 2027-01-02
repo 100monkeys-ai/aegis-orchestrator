@@ -219,14 +219,14 @@ fn a_runner_group_is_always_limited_to_repositories_and_workflows() {
         "needs workflows",
     );
     for (more, needle) in [
-        ("visibility: all", "visibility is not a field"),
+        ("visibility: all", "a field its kind does not take"),
         (
             "allows_public_repositories: true",
-            "allows_public_repositories is not a field",
+            "a field its kind does not take",
         ),
         (
             "restricted_to_workflows: false",
-            "restricted_to_workflows is not a field",
+            "a field its kind does not take",
         ),
         ("state: absent", "no delete tool"),
     ] {

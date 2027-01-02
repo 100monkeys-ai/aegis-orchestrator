@@ -3233,7 +3233,7 @@ spec:
 
         const SUB: &str = "11110000-2222-4333-8444-555500001111";
         let own = TenantId::for_consumer_user(SUB).unwrap();
-        let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+        let team = TenantId::new("t-3f2a9c1e-7b4d-4e8a-9c5f-1d2e3f4a5b6c").unwrap();
         let company = TenantId::from_realm_slug("acme").unwrap();
         let consumer = |tenant: &TenantId| IdentityKind::ConsumerUser {
             zaru_tier: ZaruTier::Free,

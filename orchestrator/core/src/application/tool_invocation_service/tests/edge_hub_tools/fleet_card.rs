@@ -250,7 +250,7 @@ async fn member(
 
 /// A release of the hosts tagged as [`registration`] tags them.
 fn release_step() -> Value {
-    let target = json!({ "Selector": { "tags": ["appliance"] } });
+    let target = json!({ "Selector": { "tags": [{ "Has": "appliance" }] } });
     json!({
         "target": target.to_string(),
         "url": "https://releases.example/aegis-x86_64",

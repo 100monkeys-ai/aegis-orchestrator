@@ -111,6 +111,21 @@ async fn insert_workflow(pool: &PgPool) -> Uuid {
     workflow
 }
 
+async fn insert_agent(pool: &PgPool) -> AgentId {
+    let id = AgentId::new();
+    sqlx::query(
+        "INSERT INTO agents (id, tenant_id, name, manifest_yaml, manifest_json, runtime, security_policy) \
+         VALUES ($1, $2, $3, '', '{}'::jsonb, 'python:3.11', '{}'::jsonb)",
+    )
+    .bind(id.0)
+    .bind(TENANT)
+    .bind(format!("scopes-agent-{}", &id.0.simple().to_string()[..8]))
+    .execute(pool)
+    .await
+    .expect("insert an agent");
+    id
+}
+
 /// The migration adds one nullable list to each of the four tables, and run
 /// again changes nothing.
 #[tokio::test]
@@ -153,9 +168,10 @@ async fn a_runs_key_scopes_round_trip_and_are_never_cleared() {
     let executions = PostgresExecutionRepository::new(db.pool.clone());
     let runs = PostgresWorkflowExecutionRepository::new(db.pool.clone());
     let workflow = insert_workflow(&db.pool).await;
+    let agent = insert_agent(&db.pool).await;
     for scopes in [held(&["agent:execute", "agent:read"]), held(&[]), None] {
         let mut execution = Execution::new(
-            AgentId::new(),
+            agent,
             ExecutionInput {
                 intent: None,
                 input: json!({ "tenant_id": TENANT }),

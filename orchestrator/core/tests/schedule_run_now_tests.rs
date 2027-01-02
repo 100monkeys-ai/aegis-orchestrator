@@ -128,6 +128,7 @@ mod postgres {
 
     const MIGRATION_224: &str =
         include_str!("../../../cli/migrations/224_schedule_skipped_suspended.sql");
+    const MIGRATION_229: &str = include_str!("../../../cli/migrations/229_run_key_scopes.sql");
 
     /// The two run tables, in the columns migration 048 touches.
     const RUN_TABLES: &str = "
@@ -192,6 +193,7 @@ mod postgres {
         pool.execute(MIGRATION_051).await.expect("migration 051");
         pool.execute(MIGRATION_089).await.expect("migration 089");
         pool.execute(MIGRATION_144).await.expect("migration 144");
+        pool.execute(MIGRATION_229).await.expect("migration 229");
         let once = scheduled_time_nullable(&pool, &schema).await;
         pool.execute(MIGRATION_051)
             .await
@@ -233,6 +235,7 @@ mod postgres {
             MIGRATION_144,
             MIGRATION_224,
             MIGRATION_224,
+            MIGRATION_229,
         ] {
             pool.execute(sql).await.expect("migration");
         }

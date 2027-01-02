@@ -141,7 +141,7 @@ mod postgres {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    const MIGRATIONS: [(&str, &str); 11] = [
+    const MIGRATIONS: [(&str, &str); 12] = [
         (
             "036",
             include_str!("../../../cli/migrations/036_tool_approvals.sql"),
@@ -185,6 +185,10 @@ mod postgres {
         (
             "195",
             include_str!("../../../cli/migrations/195_tool_approval_precondition.sql"),
+        ),
+        (
+            "229",
+            include_str!("../../../cli/migrations/229_run_key_scopes.sql"),
         ),
     ];
     const MIGRATION_053: &str = MIGRATIONS[6].1;
