@@ -289,14 +289,24 @@ impl ProviderStateService {
         self.calls_through(tenant, state, person, check, true).await
     }
 
-    async fn calls_through(
+    /// The registration an apply of `state` goes through now, and the calls it
+    /// makes through it: both of one read.
+    pub async fn apply_calls(
         &self,
         tenant: &TenantId,
         state: &ProviderState,
-        person: Option<&str>,
+    ) -> Result<(ProviderRegistration, Vec<(String, ProviderCall)>), ProviderStateError> {
+        self.made_out(tenant, state, false).await
+    }
+
+    /// `state`'s registration and every call of a plan (`check`) or an apply
+    /// through it, whether or not a plan may make it.
+    async fn made_out(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
         check: bool,
-        own_server: bool,
-    ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
+    ) -> Result<(ProviderRegistration, Vec<(String, ProviderCall)>), ProviderStateError> {
         let name = &state.manifest.spec.provider;
         let provider = self.registrations.get(tenant, name).await?;
         let problems = Self::problems(&state.manifest, provider.as_ref());
@@ -328,7 +338,6 @@ impl ProviderStateService {
             .iter()
             .map(|r| platform_values::render(r, &platform))
             .collect();
-        let server = provider.spec.server.clone();
         let mut calls = manifest.calls(&provider.spec, check);
         for (_, call) in &mut calls {
             if let ProviderCall::Converge(converge) = call {
@@ -337,6 +346,18 @@ impl ProviderStateService {
                 }
             }
         }
+        Ok((provider, calls))
+    }
+
+    async fn calls_through(
+        &self,
+        tenant: &TenantId,
+        state: &ProviderState,
+        person: Option<&str>,
+        check: bool,
+        own_server: bool,
+    ) -> Result<(String, Vec<(String, ProviderCall)>), ProviderStateError> {
+        let (provider, mut calls) = self.made_out(tenant, state, check).await?;
         if check {
             let tools = self
                 .plan_may_call(&provider, tenant, person, state, &calls, own_server)
@@ -355,7 +376,7 @@ impl ProviderStateService {
                 }
             }
         }
-        Ok((server, calls))
+        Ok((provider.spec.server, calls))
     }
 
     /// The digest of what an apply of `state` calls now, where any of it is
@@ -533,8 +554,8 @@ impl ProviderStateService {
         }
     }
 
-    /// Store the workspace's registration of `spec.name`, replacing one of
-    /// that name. A platform registration's name is not taken.
+    /// Store the workspace's registration of `spec.name`, as the next version
+    /// of one of that name. A platform registration's name is not taken.
     pub async fn save_provider(
         &self,
         tenant: &TenantId,

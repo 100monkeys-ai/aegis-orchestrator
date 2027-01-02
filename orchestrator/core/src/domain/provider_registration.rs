@@ -647,6 +647,8 @@ pub struct ProviderRegistration {
     /// `None`: a platform registration, offered to every workspace.
     pub tenant_id: Option<TenantId>,
     pub spec: ProviderRegistrationSpec,
+    /// 1 when it was stored first, one more with each replacement.
+    pub version: i32,
     /// Who stored the name first; a replacement keeps them.
     pub created_by: String,
     /// Who wrote it last; `None` when that is not known.
@@ -676,8 +678,8 @@ pub trait ProviderRegistrationRepository: Send + Sync {
         tenant: &TenantId,
         name: &str,
     ) -> Result<Option<ProviderRegistration>, RepositoryError>;
-    /// Store the workspace's registration of `spec.name`, replacing one of
-    /// that name in place.
+    /// Store the workspace's registration of `spec.name`, in place of one of
+    /// that name and as its next version.
     async fn upsert(
         &self,
         tenant: &TenantId,
@@ -706,6 +708,7 @@ impl InMemoryProviderRegistrationRepository {
                         id: uuid::Uuid::new_v4(),
                         tenant_id: None,
                         spec,
+                        version: 1,
                         created_by: "platform".into(),
                         updated_by: Some("platform".into()),
                         created_at: now,
@@ -766,6 +769,7 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
             .find(|r| r.tenant_id.as_ref() == Some(tenant) && r.spec.name == spec.name)
         {
             r.spec = spec.clone();
+            r.version += 1;
             r.updated_by = Some(actor.to_string());
             r.updated_at = now;
             return Ok(r.clone());
@@ -774,6 +778,7 @@ impl ProviderRegistrationRepository for InMemoryProviderRegistrationRepository {
             id: uuid::Uuid::new_v4(),
             tenant_id: Some(tenant.clone()),
             spec: spec.clone(),
+            version: 1,
             created_by: actor.to_string(),
             updated_by: Some(actor.to_string()),
             created_at: now,

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! PostgreSQL store of provider registrations (AEGIS ADR-157 D11, the
-//! Update of 2026-12-07; migrations 074 and 175).
+//! Update of 2026-12-07; migrations 074, 175 and 230).
 
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
@@ -15,7 +15,7 @@ use crate::domain::shared_kernel::TenantId;
 /// `updated_by` is answered only for the write it was stored with: a later
 /// one that did not say whose it was leaves the last writer unknown.
 const SELECT_COLUMNS: &str =
-    "id, tenant_id, name, server, connection, rights, description, kinds, created_by, \
+    "id, tenant_id, name, server, connection, rights, description, kinds, version, created_by, \
      created_at, updated_at, \
      CASE WHEN updated_by_at = updated_at THEN updated_by END AS updated_by";
 
@@ -57,6 +57,7 @@ fn row_to_registration(r: &sqlx::postgres::PgRow) -> Result<ProviderRegistration
             description: r.get("description"),
             kinds,
         },
+        version: r.get("version"),
         created_by: r.get("created_by"),
         updated_by: r.get("updated_by"),
         created_at: r.get("created_at"),
@@ -120,6 +121,7 @@ impl ProviderRegistrationRepository for PgProviderRegistrationRepository {
              server = EXCLUDED.server, description = EXCLUDED.description, \
              kinds = EXCLUDED.kinds, connection = EXCLUDED.connection, \
              rights = EXCLUDED.rights, updated_at = now(), \
+             version = provider_registrations.version + 1, \
              updated_by = EXCLUDED.updated_by, updated_by_at = now() \
              RETURNING {SELECT_COLUMNS}"
         ))

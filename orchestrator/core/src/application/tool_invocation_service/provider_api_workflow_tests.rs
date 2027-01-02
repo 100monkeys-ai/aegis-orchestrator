@@ -572,7 +572,8 @@ async fn the_card_of_an_apply_step_says_that_its_run_is_a_lanes() {
     }
 }
 
-/// The card of a step is for the version it shows.
+/// The card of a step is for the version it shows. What stands now is asked
+/// about on a card of its own, and a no to that ends the step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workflows_apply_of_a_state_that_changed_since_its_card_writes_nothing() {
     let t = Hosting::new(hosting(PROVIDER, 404, None), registration(Some(PROVIDER))).await;
@@ -598,6 +599,19 @@ async fn a_workflows_apply_of_a_state_that_changed_since_its_card_writes_nothing
             .await
             .unwrap();
         run.say_yes().await;
+        let again = run.card().await;
+        assert_eq!(again.arguments["version"], 2, "{}", again.arguments);
+        run.approvals
+            .0
+            .decide(
+                again.id,
+                &run.t.h.tenant,
+                USER,
+                crate::domain::tool_approval::ToolApprovalDecision::Deny,
+                &run.t.h.service,
+            )
+            .await
+            .unwrap();
     };
     let step = run.t.h.service.run_host_action(
         &run.t.h.tenant,

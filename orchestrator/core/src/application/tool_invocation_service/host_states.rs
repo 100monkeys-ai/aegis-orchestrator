@@ -279,10 +279,11 @@ impl ToolInvocationService {
         Ok(())
     }
 
-    /// Plan the apply `args` ask for, where [`Self::show_state_to_apply`] found
-    /// operations of a stored API in it, and write the plan and what it found
-    /// into `args`: its person reads which objects a yes changes, and the
-    /// approved call changes no others.
+    /// Write into `args` what the apply they ask for is made through
+    /// ([`super::provider_applies`]). Where [`Self::show_state_to_apply`] found
+    /// operations of a stored API in it, plan it too, and write the plan and
+    /// what it found into `args`: its person reads which objects a yes changes,
+    /// and the approved call changes no others.
     pub(super) async fn show_plan_to_apply(
         &self,
         tenant: &TenantId,
@@ -290,9 +291,6 @@ impl ToolInvocationService {
         acting: &GatewayActing,
         args: &mut Value,
     ) -> Result<(), String> {
-        if args.get(APPROVED_CALLS).is_none() {
-            return Ok(());
-        }
         let name = args.get("name").and_then(Value::as_str);
         let (Some(service), Some(name)) = (self.provider_state_service.as_ref(), name) else {
             return Ok(());
@@ -310,6 +308,11 @@ impl ToolInvocationService {
             app,
             ..acting.clone()
         };
+        let through = self.apply_through(tenant, acting, &state).await?;
+        through.show(&state, acting.app.as_ref(), args);
+        if args.get(APPROVED_CALLS).is_none() {
+            return Ok(());
+        }
         let (server, mut calls) = service
             .calls(tenant, &state, acting.user_id.as_deref(), true)
             .await
@@ -345,6 +348,7 @@ impl ToolInvocationService {
                 None,
                 calls,
                 true,
+                None,
                 None,
             )
             .await;
@@ -2749,18 +2753,43 @@ impl ToolInvocationService {
         if request.tool_name != "aegis.provider_state.apply" {
             return None;
         }
-        let run = self
-            .workflow_execution_repo
-            .as_ref()?
-            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
-            .await;
-        match run {
-            Ok(Some(run))
-                if run.initiating_user_sub.as_deref() == Some(request.user_sub.as_str()) => {}
-            Ok(_) => return None,
-            Err(e) => return Some(Err(e.to_string())),
+        match self.is_a_steps_apply(request).await {
+            Ok(true) => Some(self.approved_provider_state_of_run(request).await),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         }
-        Some(self.approved_provider_state_of_run(request).await)
+    }
+
+    /// Whether the apply `request` is a workflow run's own step, not an
+    /// agent's call: its execution is a run of its person.
+    pub(super) async fn is_a_steps_apply(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Result<bool, String> {
+        let Some(runs) = self.workflow_execution_repo.as_ref() else {
+            return Ok(false);
+        };
+        let run = runs
+            .find_by_id_for_tenant(&request.tenant_id, request.execution_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let person = Some(request.user_sub.as_str());
+        Ok(run.is_some_and(|run| run.initiating_user_sub.as_deref() == person))
+    }
+
+    /// Whom the step of the answered card `request` acts for now, or why it may
+    /// not go on.
+    pub(super) async fn acting_of_step(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Result<GatewayActing, String> {
+        let args = &request.arguments;
+        let (tenant, run) = (&request.tenant_id, request.execution_id.0);
+        let (name, named) = (text_arg(args, "name")?, named_in(args));
+        let this = self
+            .provider_state_of_run(tenant, run, name, named, false, StepGate::Approved)
+            .await?;
+        Ok(this.acting)
     }
 
     async fn approved_provider_state_of_run(
@@ -2793,6 +2822,7 @@ impl ToolInvocationService {
                 this.calls,
                 false,
                 approved,
+                Some(args),
             )
             .await;
         if !detailed {
@@ -2851,8 +2881,10 @@ impl ToolInvocationService {
         if detailed {
             card["verbosity"] = json!("detailed");
         }
-        if !check && calls.iter().any(|(_, call)| call.on_api()) {
-            card[APPROVED_CALLS] = json!(calls_sha256(&server, &calls));
+        if !check {
+            if calls.iter().any(|(_, call)| call.on_api()) {
+                card[APPROVED_CALLS] = json!(calls_sha256(&server, &calls));
+            }
             if let Some(named) = named {
                 card[NAMED_CONNECTION] = json!(named);
             }
@@ -2864,6 +2896,7 @@ impl ToolInvocationService {
             }
         }
         let approved = card.get(APPROVED_OBJECTS).cloned();
+        let shown = card.clone();
         let go = || async {
             Ok(self
                 .provider_state_in_turn(
@@ -2877,6 +2910,7 @@ impl ToolInvocationService {
                     calls,
                     check,
                     approved.as_ref(),
+                    Some(&shown),
                 )
                 .await)
         };
@@ -2922,7 +2956,8 @@ impl ToolInvocationService {
     /// registration when `server` is an own MCP server: each read then needs
     /// its person's standing yes (AEGIS DEC-137 c10), and an apply that may
     /// not look has failed. `approved` is what the plan on an apply's card
-    /// found of each resource of a stored API, none without a card.
+    /// found of each resource of a stored API, none without a card. `on_card`
+    /// is the own server that card named: no call goes to another.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn provider_state_report(
         &self,
@@ -2936,6 +2971,7 @@ impl ToolInvocationService {
         calls: Vec<(String, ProviderCall)>,
         check: bool,
         approved: Option<&Value>,
+        on_card: Option<&crate::domain::provider_read_confirmation::OwnServer>,
     ) -> Value {
         let service = self.provider_state_service.as_ref().filter(|_| !check);
         if let Some((service, person)) = service.zip(acting.user_id.as_deref()) {
@@ -2959,7 +2995,7 @@ impl ToolInvocationService {
             let mut leaves_out = None;
             let (status, diff) = match call {
                 ProviderCall::Execute { tool, args } => match self
-                    .call_provider_tool(execution, tenant, acting, server, &tool, args, None)
+                    .call_provider_tool(execution, tenant, acting, server, &tool, args, on_card)
                     .await
                 {
                     Ok(answer) => {
@@ -3002,7 +3038,7 @@ impl ToolInvocationService {
                         Some(own) => self
                             .own_read(tenant, acting, own, &converge.read)
                             .await
-                            .map(Some),
+                            .and_then(|now| super::provider_applies::same_server(on_card, now)),
                         None => Ok(None),
                     };
                     match confirmed {

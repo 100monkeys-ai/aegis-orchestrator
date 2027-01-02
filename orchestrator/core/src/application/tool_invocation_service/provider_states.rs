@@ -72,6 +72,7 @@ fn registration_view(r: &ProviderRegistration) -> Value {
     let mut v = serde_json::to_value(&r.spec).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("scope".into(), json!(r.scope()));
+        o.insert("version".into(), json!(r.version));
         o.insert("created_by".into(), json!(r.created_by));
         o.insert("created_at".into(), json!(r.created_at.to_rfc3339()));
         o.insert("updated_at".into(), json!(r.updated_at.to_rfc3339()));
@@ -569,6 +570,7 @@ impl ToolInvocationService {
                         calls,
                         check,
                         found,
+                        Some(args),
                     )
                     .await;
                 // A person at a screen is asked; a run is only told.

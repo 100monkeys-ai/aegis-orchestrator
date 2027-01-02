@@ -593,7 +593,22 @@ impl ToolApprovalService {
                 approval_id: request.id,
             });
         }
-        self.repo.insert_request(&request).await?;
+        self.ask(&request).await?;
+        Ok(GateOutcome::Pending {
+            // The tenant the call will act in, so the caller sees which
+            // workspace its session is in before anyone answers (ITEM-1306).
+            result: serde_json::json!({
+                "status": "approval_pending",
+                "approval_id": request.id.to_string(),
+                "summary": request.summary,
+                "tenant": request.tenant_id.as_str(),
+            }),
+        })
+    }
+
+    /// Store the pending `request` and say that it waits.
+    async fn ask(&self, request: &ToolApprovalRequest) -> Result<(), ToolApprovalError> {
+        self.repo.insert_request(request).await?;
         tracing::info!(
             approval_id = %request.id,
             tool_name = %request.tool_name,
@@ -609,18 +624,39 @@ impl ToolApprovalService {
                 user_sub: request.user_sub.clone(),
                 tool_name: request.tool_name.clone(),
                 summary: request.summary.clone(),
-                requested_at: now,
+                requested_at: request.created_at,
             });
-        Ok(GateOutcome::Pending {
-            // The tenant the call will act in, so the caller sees which
-            // workspace its session is in before anyone answers (ITEM-1306).
-            result: serde_json::json!({
-                "status": "approval_pending",
-                "approval_id": request.id.to_string(),
-                "summary": request.summary,
-                "tenant": request.tenant_id.as_str(),
-            }),
-        })
+        Ok(())
+    }
+
+    /// Ask about the call of `answered` once more, with `arguments` as they
+    /// stand now: what its yes was for has changed, so that call was not made.
+    /// The new request waits for an answer of its own. No standing choice is
+    /// looked at, because the person is being told of a change.
+    pub async fn ask_again(
+        &self,
+        answered: &ToolApprovalRequest,
+        arguments: Value,
+        contract: &ApprovalContract,
+    ) -> Result<ToolApprovalId, ToolApprovalError> {
+        let request = ToolApprovalRequest {
+            id: ToolApprovalId::new(),
+            summary: contract.summarize(&answered.tool_name, &arguments),
+            binding_id: contract.binding_of(&arguments),
+            precondition: contract.precondition_of(&arguments),
+            arguments,
+            policy_id: None,
+            admitted_by: None,
+            status: ToolApprovalStatus::Pending,
+            created_at: Utc::now(),
+            decided_at: None,
+            decided_by: None,
+            result: None,
+            error: None,
+            ..answered.clone()
+        };
+        self.ask(&request).await?;
+        Ok(request.id)
     }
 
     /// Record what an allowed call returned.

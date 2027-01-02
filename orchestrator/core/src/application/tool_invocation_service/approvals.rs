@@ -9,15 +9,14 @@ use crate::application::tool_approval_service::{ApprovedCallRunner, ToolApproval
 use crate::domain::iam::{IdentityKind, TenantScope, UserIdentity};
 use crate::domain::tool_approval::{ToolApprovalId, ToolApprovalRequest};
 
-#[async_trait::async_trait]
-impl ApprovedCallRunner for ToolInvocationService {
+impl ToolInvocationService {
     /// Run a stored call through the dispatch stages after the gate (the
     /// inner-loop judge, then dispatch), with the stored arguments, as the
     /// request's user, under the security context the call was evaluated
     /// under, looked up by name now, and under the stored choice of bindings
     /// (its profile, else its contexts). The agent's iteration has ended, so
     /// the run carries iteration 0 and no tool history, as a SEAL call does.
-    async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String> {
+    async fn run_stored_call(&self, request: &ToolApprovalRequest) -> Result<Value, String> {
         // AEGIS ADR-157 D4, D6: a workflow's own host action runs here as
         // that run's step, with its arguments and under its placement, never
         // as the MCP tool of the same name; the run's authority (ADR-142),
@@ -244,6 +243,16 @@ impl ApprovedCallRunner for ToolInvocationService {
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+#[async_trait::async_trait]
+impl ApprovedCallRunner for ToolInvocationService {
+    /// Run the stored call. An apply of a provider state that is no longer
+    /// what its card showed makes no call, and its person is asked again.
+    async fn run_approved_call(&self, request: &ToolApprovalRequest) -> Result<Value, String> {
+        let outcome = self.run_stored_call(request).await;
+        self.or_asked_again(request, outcome).await
+    }
 
     /// A workflow's own fleet step that names this member's own host is run
     /// by a member on another host (AEGIS ADR-157 D6, Placement).
@@ -318,7 +327,9 @@ impl ApprovedCallRunner for ToolInvocationService {
 }
 
 /// The profiles a stored call was made on.
-fn stored_chain(request: &ToolApprovalRequest) -> crate::domain::execution::ProfileChain {
+pub(super) fn stored_chain(
+    request: &ToolApprovalRequest,
+) -> crate::domain::execution::ProfileChain {
     crate::domain::execution::ProfileChain::of(
         request.profile_id,
         request.profile_bounds.iter().copied(),
@@ -333,7 +344,7 @@ impl ToolInvocationService {
     /// person's own active one is refused at dispatch with D15's sentence,
     /// and so is a server its profiles name no usable binding of; a call
     /// that stored neither takes the grant path.
-    async fn stored_choice(
+    pub(super) async fn stored_choice(
         &self,
         request: &ToolApprovalRequest,
         chain: &crate::domain::execution::ProfileChain,

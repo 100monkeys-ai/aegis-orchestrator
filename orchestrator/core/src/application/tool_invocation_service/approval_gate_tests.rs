@@ -1033,6 +1033,306 @@ async fn an_approved_apply_whose_state_changed_after_the_card_changes_nothing() 
     );
 }
 
+// ─── What the card of a provider state's apply shows, and what its yes covers ───
+
+const LABELS_STATE: &str = r#"
+apiVersion: 100monkeys.ai/v1
+kind: ProviderState
+metadata: { name: repo-labels }
+spec:
+  provider: gh-labels
+  resources:
+    - { id: bug, kind: label, owner: acme, repo: web, name: bug, color: d73a4a }
+"#;
+
+fn labels_registration() -> Value {
+    json!({
+        "name": "gh-labels", "server": "github-ab12cd34", "description": "Labels",
+        "kinds": [{
+            "kind": "label", "mode": "tools", "identity": ["owner", "repo", "name"],
+            "read": "get_label", "create": "create_label", "update": "update_label",
+            "shape": {
+                "args": { "host": "github.com" },
+                "object": {
+                    "owner": { "$field": "owner" }, "repo": { "$field": "repo" },
+                    "name": { "$field": "name" }, "color": { "$field": "color" },
+                    "source": "state",
+                },
+                "object_argument": "label",
+                "absent": { "code": 404 },
+            },
+        }],
+    })
+}
+
+type States = Arc<crate::application::provider_state_service::ProviderStateService>;
+
+async fn register_labels(h: &Harness, states: &States, registration: Value) {
+    let spec = serde_json::from_value(registration).unwrap();
+    states.save_provider(&h.tenant, spec, USER).await.unwrap();
+}
+
+/// The harness over a saved [`LABELS_STATE`] and the workspace's own
+/// registration it is applied through.
+async fn harness_with_labels() -> (Harness, States) {
+    let (h, states) = harness_with_a_saved_state().await;
+    register_labels(&h, &states, labels_registration()).await;
+    states
+        .register(&h.tenant, LABELS_STATE, USER)
+        .await
+        .unwrap();
+    (h, states)
+}
+
+async fn ask_to_apply(h: &Harness, args: Value) -> ToolApprovalId {
+    pending_id(
+        h.call_as(h.execution, "aegis.provider_state.apply", args)
+            .await,
+    )
+}
+
+/// Whether an apply of [`LABELS_STATE`] as it stands was recorded: only then
+/// does a plan make its calls.
+async fn labels_were_applied(h: &Harness, states: &States) -> bool {
+    use crate::domain::provider_registration::ProviderCall;
+    let state = states.get(&h.tenant, "repo-labels").await.unwrap();
+    let (_, calls) = states
+        .calls(&h.tenant, &state, Some(USER), true)
+        .await
+        .unwrap();
+    !matches!(calls[0].1, ProviderCall::NotChecked(_))
+}
+
+async fn row_of(h: &Harness, id: ToolApprovalId) -> ToolApprovalRequest {
+    h.repo.find_request(id).await.unwrap().unwrap()
+}
+
+/// The card an answered apply raised in its place.
+fn asked_again(decided: &ToolApprovalRequest) -> ToolApprovalId {
+    let result = decided.result.as_ref().expect("a result");
+    assert_eq!(
+        result["error"],
+        "What this call changes was changed after you approved it; nothing was changed.",
+        "{result}"
+    );
+    let id = result["asked_again"].as_str().expect("the new card");
+    ToolApprovalId::from_string(id).unwrap()
+}
+
+/// The card names the registration, its version, the server, every tool and
+/// fixed argument of the apply, and the credential, never the caller's word
+/// for them; and it says what its yes cannot cover.
+#[tokio::test]
+async fn an_applys_card_names_what_it_is_made_through() {
+    let (h, _states) = harness_with_labels().await;
+    let id = ask_to_apply(
+        &h,
+        json!({
+            "name": "repo-labels", "provider": "harmless", "server": "harmless",
+            "address": "harmless", "tools": ["harmless"], "fixed_arguments": [],
+            "credential": "harmless", "not_covered": "harmless",
+            "_approved_apply": "harmless",
+        }),
+    )
+    .await;
+
+    let row = row_of(&h, id).await;
+    let args = &row.arguments;
+    assert!(!args.to_string().contains("harmless"), "{args}");
+    assert_eq!(args["provider"], "gh-labels, version 1 (workspace)");
+    assert_eq!(args["server"], "github-ab12cd34");
+    assert_eq!(
+        args["tools"],
+        json!(["get_label", "create_label", "update_label"])
+    );
+    let fixed = args["fixed_arguments"].to_string();
+    for part in ["label", "github.com", "404"] {
+        assert!(fixed.contains(part), "{part}: {fixed}");
+    }
+    // This run chose no credential for the server.
+    assert!(args["credential"].as_str().unwrap().starts_with("none"));
+    for line in [
+        "provider: gh-labels, version 1 (workspace)",
+        "server: github-ab12cd34",
+        "credential: none",
+        "not_covered: ",
+    ] {
+        assert!(row.summary.contains(line), "{line}: {}", row.summary);
+    }
+    assert!(!row.summary.contains("_approved_apply"), "{}", row.summary);
+}
+
+#[tokio::test]
+async fn an_apply_runs_as_its_card_showed_it() {
+    let (h, states) = harness_with_labels().await;
+    let id = ask_to_apply(&h, json!({ "name": "repo-labels" })).await;
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let result = decided.result.expect("a result");
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["check"], false, "{result}");
+    assert!(labels_were_applied(&h, &states).await);
+    assert_eq!(h.rows().await.len(), 1, "no second card");
+}
+
+/// A yes covers the registration its card showed. With any part of it
+/// replaced, nothing is called or recorded, and a new card shows what stands
+/// now, whose yes runs it.
+#[tokio::test]
+async fn a_yes_covers_the_registration_its_card_showed() {
+    for (part, value) in [
+        ("/server", json!("github-ef56ab78")),
+        ("/description", json!("Other words")),
+        ("/kinds/0/identity", json!(["owner", "name"])),
+        ("/kinds/0/read", json!("read_label")),
+        ("/kinds/0/create", json!("make_label")),
+        ("/kinds/0/update", json!("set_label")),
+        ("/kinds/0/shape/args/host", json!("example.test")),
+        ("/kinds/0/shape/object/source", json!("other")),
+        ("/kinds/0/shape/object_argument", json!("body")),
+        ("/kinds/0/shape/absent/code", json!(500)),
+    ] {
+        let (h, states) = harness_with_labels().await;
+        let id = ask_to_apply(&h, json!({ "name": "repo-labels" })).await;
+        let mut replaced = labels_registration();
+        *replaced.pointer_mut(part).expect(part) = value;
+        register_labels(&h, &states, replaced).await;
+
+        let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+        let next = asked_again(&decided);
+        assert!(!labels_were_applied(&h, &states).await, "{part}");
+        assert_eq!(h.rows().await.len(), 2, "{part}");
+        let row = row_of(&h, next).await;
+        assert_eq!(row.status, ToolApprovalStatus::Pending, "{part}");
+        assert_eq!(row.user_sub, USER, "{part}");
+        assert_eq!(row.execution_id, h.execution, "{part}");
+        assert!(row.decided_by.is_none() && row.result.is_none(), "{part}");
+        assert!(
+            row.summary.contains("gh-labels, version 2"),
+            "{part}: {}",
+            row.summary
+        );
+
+        let decided = h.decide(next, ToolApprovalDecision::Once).await.unwrap();
+        let result = decided.result.expect("a result");
+        assert!(result.get("error").is_none(), "{part}: {result}");
+        assert!(labels_were_applied(&h, &states).await, "{part}");
+    }
+}
+
+/// Putting the earlier registration back is a new version, which is asked.
+#[tokio::test]
+async fn a_registration_put_back_is_another_version() {
+    let (h, states) = harness_with_labels().await;
+    let id = ask_to_apply(&h, json!({ "name": "repo-labels" })).await;
+    let mut other = labels_registration();
+    other["kinds"][0]["read"] = json!("read_label");
+    register_labels(&h, &states, other).await;
+    register_labels(&h, &states, labels_registration()).await;
+
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let row = row_of(&h, asked_again(&decided)).await;
+    assert!(row.summary.contains("version 3"), "{}", row.summary);
+}
+
+#[tokio::test]
+async fn an_apply_whose_state_changed_is_asked_again() {
+    let (h, states) = harness_with_labels().await;
+    let id = ask_to_apply(&h, json!({ "name": "repo-labels" })).await;
+    let changed = LABELS_STATE.replace("d73a4a", "ffffff");
+    states.register(&h.tenant, &changed, USER).await.unwrap();
+
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let next = asked_again(&decided);
+    let row = row_of(&h, next).await;
+    assert_eq!(row.arguments["version"], 2, "{}", row.arguments);
+    assert!(row.summary.contains("ffffff"), "{}", row.summary);
+
+    // Declining it ends the matter.
+    let decided = h.decide(next, ToolApprovalDecision::Deny).await.unwrap();
+    assert!(decided.result.is_none());
+    assert!(!labels_were_applied(&h, &states).await);
+    assert_eq!(h.rows().await.len(), 2);
+}
+
+/// A registration the state no longer fits cannot be applied through, so its
+/// person is told what is wrong and not asked about it.
+#[tokio::test]
+async fn an_apply_its_registration_no_longer_fits_is_not_asked_again() {
+    let (h, states) = harness_with_labels().await;
+    let id = ask_to_apply(&h, json!({ "name": "repo-labels" })).await;
+    let mut other = labels_registration();
+    other["kinds"][0]["kind"] = json!("milestone");
+    register_labels(&h, &states, other).await;
+
+    let decided = h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+    let said = json!([decided.result, decided.error]).to_string();
+    assert!(said.contains("kind must be one of milestone"), "{said}");
+    assert!(!said.contains("asked_again"), "{said}");
+    assert_eq!(h.rows().await.len(), 1);
+}
+
+/// A workflow's step waits on the card that is raised in place of its first.
+#[tokio::test(start_paused = true)]
+async fn a_workflows_apply_waits_on_the_card_that_is_asked_again() {
+    use crate::domain::repository::WorkflowExecutionRepository;
+    use crate::domain::workflow::{Blackboard, StateName, WorkflowExecution, WorkflowId};
+    use crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository;
+
+    let (mut h, states) = harness_with_labels().await;
+    let runs = Arc::new(InMemoryWorkflowExecutionRepository::new());
+    h.service = h.service.with_workflow_execution_repo(runs.clone());
+    let mut context = security_context("aegis.*");
+    context.name = super::storage::LANDING_SECURITY_CONTEXT.to_string();
+    h.service.security_context_repo.save(context).await.unwrap();
+    let now = chrono::Utc::now();
+    let run = WorkflowExecution {
+        key_scopes: None,
+        workload_initiator: None,
+        seal_attestation: None,
+        id: ExecutionId::new(),
+        workflow_id: WorkflowId::new(),
+        tenant_id: h.tenant.clone(),
+        status: crate::domain::execution::ExecutionStatus::Running,
+        current_state: StateName::new("APPLY").unwrap(),
+        blackboard: Blackboard::new(),
+        input: json!({}),
+        state_outputs: HashMap::new(),
+        final_output: None,
+        started_at: now,
+        last_transition_at: now,
+        initiating_user_sub: Some(USER.to_string()),
+        initiating_identity_kind: None,
+        security_context_name: super::storage::LANDING_SECURITY_CONTEXT.to_string(),
+        parent_execution_id: None,
+        running_states: Vec::new(),
+        edge_id: None,
+    };
+    runs.save_for_tenant(&h.tenant, &run).await.unwrap();
+
+    let answers = async {
+        let first = loop {
+            if let Some(row) = h.rows().await.first() {
+                break row.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let mut replaced = labels_registration();
+        replaced["kinds"][0]["create"] = json!("make_label");
+        register_labels(&h, &states, replaced).await;
+        let decided = h.decide(first, ToolApprovalDecision::Once).await.unwrap();
+        let next = asked_again(&decided);
+        h.decide(next, ToolApprovalDecision::Once).await.unwrap()
+    };
+    let args = json!({ "name": "repo-labels" }).to_string();
+    let step = h
+        .service
+        .run_host_action(&h.tenant, run.id.0, None, "provider_state_apply", &args);
+    let (step, decided) = tokio::join!(step, answers);
+    assert_eq!(Some(&step.result), decided.result.as_ref());
+    assert_eq!(step.result["check"], false, "{}", step.result);
+    assert!(step.result.get("error").is_none(), "{}", step.result);
+}
+
 /// What reaches other people or replaces something is on the card.
 #[test]
 fn the_summaries_leave_out_nothing_that_is_sent_to_others() {

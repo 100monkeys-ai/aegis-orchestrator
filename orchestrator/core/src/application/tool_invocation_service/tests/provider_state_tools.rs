@@ -1739,6 +1739,152 @@ async fn a_role_that_cannot_be_read_is_said_to_be_that() {
     }
 }
 
+// ─── The credential an apply's card names ───────────────────────────────────
+
+/// A person's connections to the labels' server, oldest first, and whether
+/// their newest was asked for.
+#[derive(Default)]
+struct Connections(
+    std::sync::Mutex<Vec<(u128, &'static str)>>,
+    std::sync::atomic::AtomicBool,
+);
+
+#[async_trait]
+impl crate::application::credential_service::ToolCredentialSource for Connections {
+    async fn tool_server_credential(
+        &self,
+        _: &crate::application::credential_service::ToolCallActor<'_>,
+        _: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        Ok(None)
+    }
+
+    async fn own_server_credential(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Option<SensitiveString>> {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
+    }
+
+    async fn context_bindings(
+        &self,
+        _: &TenantId,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::application::credential_service::ContextBinding>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(
+                |(id, name)| crate::application::credential_service::ContextBinding {
+                    id: crate::domain::credential::CredentialBindingId(uuid::Uuid::from_u128(*id)),
+                    name: name.to_string(),
+                    reach: None,
+                },
+            )
+            .collect())
+    }
+}
+
+async fn service_connected_as(
+    connections: Vec<(u128, &'static str)>,
+) -> (ToolInvocationService, Arc<Connections>) {
+    let connected = Arc::new(Connections::default());
+    *connected.0.lock().unwrap() = connections;
+    let svc = service().with_tool_credentials(connected.clone());
+    save_labels(&svc, ALICE).await;
+    (svc, connected)
+}
+
+/// The arguments the card of `ALICE`'s apply keeps, for a call of no run.
+async fn card_of_an_apply(svc: &ToolInvocationService) -> Value {
+    let tenant = TenantId::for_consumer_user(ALICE).unwrap();
+    let (call, nobody) = (ExecutionId::new(), AgentId(uuid::Uuid::nil()));
+    let mut card = json!({ "name": "repo-labels" });
+    svc.show_state_to_apply(APPLY, &tenant, &mut card)
+        .await
+        .unwrap();
+    let acting = svc
+        .gateway_acting(nobody, call, &tenant, Some(&identity(ALICE)), None)
+        .await;
+    svc.show_plan_to_apply(&tenant, call.0, &acting, &mut card)
+        .await
+        .unwrap();
+    card
+}
+
+#[tokio::test]
+async fn a_yes_covers_the_credential_its_card_named() {
+    let (svc, connected) = service_connected_as(vec![(1, "Home"), (2, "Work")]).await;
+    let card = card_of_an_apply(&svc).await;
+    // A call that belongs to no run uses the person's newest.
+    assert_eq!(card["credential"], "Work", "{card}");
+    let applied = call(&svc, ALICE, APPLY, card.clone()).await;
+    assert!(applied.get("error").is_none(), "{applied}");
+
+    for now in [
+        vec![(1, "Home"), (2, "Work"), (3, "New")],
+        vec![(1, "Home"), (2, "Renamed")],
+        vec![(1, "Home"), (4, "Work")],
+        vec![],
+    ] {
+        *connected.0.lock().unwrap() = now.clone();
+        let answer = call(&svc, ALICE, APPLY, card.clone()).await;
+        assert_eq!(
+            answer["error"],
+            crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED,
+            "{now:?}"
+        );
+        assert_eq!(answer["resources"], json!([]), "{answer}");
+    }
+}
+
+/// A card that says its apply carries no credential stays true: one the person
+/// connects while the apply runs is not looked for.
+#[tokio::test]
+async fn an_apply_whose_card_named_no_credential_looks_for_none() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (svc, connected) = service_connected_as(vec![(1, "Home")]).await;
+    connected.0.lock().unwrap().clear();
+    let card = card_of_an_apply(&svc).await;
+    let named = card["credential"].as_str().unwrap_or_default();
+    assert!(named.starts_with("none"), "{card}");
+
+    let applied = call(&svc, ALICE, APPLY, card).await;
+    assert!(applied.get("error").is_none(), "{applied}");
+    assert_eq!(applied["failed"], 1, "{applied}");
+    assert!(!connected.1.load(SeqCst), "the newest was asked for");
+}
+
+/// A card that does not say which calls it is for covers none.
+#[tokio::test]
+async fn a_card_without_its_calls_has_to_be_asked_again() {
+    let (svc, _connected) = service_connected_as(vec![(1, "Home")]).await;
+    let mut card = card_of_an_apply(&svc).await;
+    let fields = card.as_object_mut().unwrap();
+    fields.retain(|name, _| !name.starts_with('_'));
+    let answer = call(&svc, ALICE, APPLY, card).await;
+    let error = answer["error"].as_str().unwrap_or_default();
+    assert!(error.contains("ask for the apply again"), "{answer}");
+}
+
+/// Each write of a registration is its next version, which its reads name.
+#[tokio::test]
+async fn a_registration_names_its_version() {
+    let svc = service();
+    for version in 1..=3 {
+        put(&svc, ALICE, labels()).await;
+        let args = json!({ "name": "gh-labels" });
+        let got = call(&svc, ALICE, "aegis.provider_state.provider.get", args).await;
+        assert_eq!(got["provider"]["version"], version, "{got}");
+    }
+}
+
 /// An unattended apply asks who wrote the registration its state names last,
 /// as it asks who stored the state: whoever wrote it first does not count.
 #[tokio::test]

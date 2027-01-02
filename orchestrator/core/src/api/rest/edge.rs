@@ -2277,6 +2277,8 @@ struct ProviderRegistrationView {
     spec: crate::domain::provider_registration::ProviderRegistrationSpec,
     /// `platform` or `workspace`.
     scope: &'static str,
+    /// Counts its writes, from 1.
+    version: i32,
     created_by: String,
     created_at: String,
     updated_at: String,
@@ -2288,6 +2290,7 @@ fn provider_registration_view(
     ProviderRegistrationView {
         spec: r.spec.clone(),
         scope: r.scope(),
+        version: r.version,
         created_by: r.created_by.clone(),
         created_at: r.created_at.to_rfc3339(),
         updated_at: r.updated_at.to_rfc3339(),

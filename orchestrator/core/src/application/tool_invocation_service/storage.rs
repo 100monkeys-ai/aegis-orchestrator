@@ -2277,7 +2277,7 @@ impl ToolInvocationService {
                 )))
             }
             Some(GateOutcome::Pending { result }) => {
-                let approval_id = result
+                let mut approval_id = result
                     .get("approval_id")
                     .and_then(Value::as_str)
                     .and_then(|id| {
@@ -2303,7 +2303,15 @@ impl ToolInvocationService {
                         | ToolApprovalStatus::ApprovedAlways
                         | ToolApprovalStatus::AutoAllowed => {
                             if let Some(result) = request.result {
-                                break Ok(result);
+                                // The step goes on waiting, on the card that
+                                // was asked in place of this one.
+                                match super::provider_applies::asked_in_its_place(tool, &result) {
+                                    Some(next) => {
+                                        approval_id = next;
+                                        continue;
+                                    }
+                                    None => break Ok(result),
+                                }
                             }
                             if let Some(error) = request.error {
                                 break Err(RepositoryActionError::Failed(error));

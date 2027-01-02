@@ -518,6 +518,72 @@ async fn a_plan_without_a_yes_names_the_card_to_answer() {
     }
 }
 
+/// The card of an apply on an own server names the server as it is stored, and
+/// its yes is for that one: another address, credential or secret is not what
+/// its person read.
+#[tokio::test]
+async fn an_applys_yes_is_for_the_own_server_its_card_named() {
+    type Change = fn(&mut OwnServer);
+    const APPLY: &str = "aegis.provider_state.apply";
+    let changes: [(&str, Option<Change>); 5] = [
+        ("nothing", None),
+        (
+            "secret",
+            Some(|o| o.secret_replaced_at = Some(chrono::Utc::now())),
+        ),
+        (
+            "address",
+            Some(|o| o.address = "https://other.example.com/".into()),
+        ),
+        ("name", Some(|o| o.label = "Home".into())),
+        ("credential", Some(|o| o.binding_id = Uuid::from_u128(3))),
+    ];
+    let manifest = "apiVersion: 100monkeys.ai/v1\nkind: ProviderState\nmetadata: { name: repo-labels }\nspec:\n  provider: gh-labels\n  resources:\n    - { id: bug, kind: label, owner: acme, repo: web, name: bug }\n";
+    for (what, change) in changes {
+        let f = Fixture::stored_and_confirmed().await;
+        let states = f.svc.provider_states().unwrap();
+        states.register(&tenant(), manifest, ALICE).await.unwrap();
+        let (person, call) = (alice(), ExecutionId::new());
+        let mut card = json!({ "name": "repo-labels" });
+        f.svc
+            .show_state_to_apply(APPLY, &tenant(), &mut card)
+            .await
+            .unwrap();
+        let acting = f
+            .svc
+            .gateway_acting(AgentId(Uuid::nil()), call, &tenant(), Some(&person), None)
+            .await;
+        f.svc
+            .show_plan_to_apply(&tenant(), call.0, &acting, &mut card)
+            .await
+            .unwrap();
+        assert_eq!(card["address"], "https://mcp.example.com/", "{card}");
+        assert_eq!(card["credential"], "Work", "{card}");
+
+        if let Some(change) = change {
+            change(&mut f.vault.0.lock());
+        }
+        let answer = f
+            .svc
+            .invoke_aegis_provider_state_tool(
+                APPLY,
+                &mut card,
+                call,
+                AgentId(Uuid::nil()),
+                Some(&person),
+                &TenantScope::new(tenant(), alice().identity_kind),
+                None,
+            )
+            .await;
+        let Ok(ToolInvocationResult::Direct(answer)) = answer else {
+            panic!("{what}: the apply was not answered")
+        };
+        let refused =
+            answer["error"] == crate::application::tools::builtin_calendar::CHANGED_SINCE_APPROVED;
+        assert_eq!(refused, change.is_some(), "{what}: {answer}");
+    }
+}
+
 /// In a team's workspace each member answers for themselves, and one who has
 /// left has no yes there.
 #[tokio::test]

@@ -2966,8 +2966,9 @@ impl ToolInvocationService {
             let mut shown = self
                 .show_state_to_apply(&tool_name, &tenant, &mut args)
                 .await;
-            // Of a stored API's objects its person also reads the plan.
-            if shown.is_ok() && args.get(super::host_states::APPROVED_CALLS).is_some() {
+            // Of a provider state its person also reads what it is applied
+            // through, and of a stored API's objects the plan.
+            if shown.is_ok() && tool_name == super::provider_states::PROVIDER_STATE_APPLY {
                 let acting = self
                     .gateway_acting(
                         *agent_id,

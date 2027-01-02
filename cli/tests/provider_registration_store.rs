@@ -260,6 +260,17 @@ async fn a_workspace_registration_is_its_own_and_replaced_in_place() {
         .await
         .unwrap();
     assert_eq!(replaced.id, saved.id);
+    // Each write is its registration's next version, and no other's.
+    let version = |r: &ProviderRegistration| serde_json::to_value(r).unwrap()["version"].clone();
+    assert_eq!((version(&saved), version(&replaced)), (json!(1), json!(2)));
+    for (tenant, name, stands) in [
+        (&a, "gh-labels", 2),
+        (&b, "gh-labels", 1),
+        (&a, "cloudflare", 1),
+    ] {
+        let read = repo.get(tenant, name).await.unwrap().unwrap();
+        assert_eq!(version(&read), stands, "{name}");
+    }
     assert_eq!(
         repo.get(&a, "gh-labels")
             .await

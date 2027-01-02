@@ -42,6 +42,7 @@ mod person_listings;
 mod profile_aegis_tests;
 mod provider_api_objects;
 mod provider_apis;
+mod provider_applies;
 mod provider_reads;
 mod provider_states;
 mod provider_turns;
