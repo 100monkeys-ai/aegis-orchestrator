@@ -3669,6 +3669,324 @@ pub(in crate::application::tool_invocation_service) async fn with_a_connected_ma
     (service, machine.node_id.to_string(), guard, calls)
 }
 
+// ─── aegis-architecture ITEM-513: a tool sent to a host by its `target` ───
+
+/// A person's agent behind the approval gate, and one connected host of
+/// theirs that runs `cmd.run`.
+async fn gated_host_world() -> (
+    crate::application::tool_invocation_service::approval_gate_tests::Harness,
+    World,
+    NodeId,
+    crate::infrastructure::edge::EdgeConnectionGuard,
+    HubCalls,
+) {
+    use crate::application::tool_invocation_service::approval_gate_tests::harness_gating;
+    let mut h = harness_gating(
+        "*",
+        Arc::new(
+            crate::infrastructure::repositories::postgres_tool_approval::InMemoryToolApprovalRepository::new(),
+        ),
+        crate::domain::tool_approval::ApprovalContract::default(),
+        "aegis.task.execute",
+    )
+    .await;
+    let w = world();
+    let host = edge(&h.tenant, &["cmd.run"]);
+    w.edges.upsert(&host).await.unwrap();
+    let (guard, seen) = hub(&w, host.node_id, facts);
+    h.service.edge_dispatcher = w.service.edge_dispatcher.clone();
+    h.service.edge_resolver = w.service.edge_resolver.clone();
+    (h, w, host.node_id, guard, seen)
+}
+
+/// `cmd.run` for the host `target` names.
+fn run_on(target: Value) -> Value {
+    json!({ "command": "uptime", "args": ["-p"], "target": target })
+}
+
+/// A tool a host is named for waits for its person as
+/// `aegis.edge.fleet.invoke` does, by id and by selector; the card names the
+/// host, and a yes sends the call there once.
+#[tokio::test]
+async fn a_tool_sent_to_a_named_host_waits_for_its_person() {
+    use crate::application::tool_invocation_service::approval_gate_tests::pending_id;
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    for by_selector in [false, true] {
+        let (h, w, node, guard, seen) = gated_host_world().await;
+        let target = if by_selector {
+            json!({ "edge_selector": { "tools": ["cmd.run"] } })
+        } else {
+            json!({ "edge_node_id": node.to_string() })
+        };
+        let id = pending_id(h.call_as(h.execution, "cmd.run", run_on(target)).await);
+        assert!(w.inner.lock().is_empty(), "the host was sent an unasked call");
+
+        let card = h.rows().await.remove(0);
+        assert!(card.summary.contains(&node.to_string()), "{}", card.summary);
+        assert!(card.summary.contains("\"host\":\"edge\""), "{}", card.summary);
+        assert!(card.summary.contains("uptime"), "{}", card.summary);
+        assert_eq!(
+            card.arguments["target"],
+            json!({ "edge_node_id": node.to_string(), "host": "edge" }),
+            "a yes is for the one host the card names"
+        );
+
+        h.decide(id, ToolApprovalDecision::Once).await.unwrap();
+        drop(guard);
+        let calls = seen.await.unwrap();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "cmd.run");
+        assert_eq!(calls[0].2["command"], "uptime");
+    }
+}
+
+/// With no approval store there is no one to ask, so nothing is sent.
+#[tokio::test]
+async fn a_tool_sent_to_a_named_host_is_refused_with_no_approval_store() {
+    let (mut h, _w, node, guard, seen) = gated_host_world().await;
+    h.service.tool_approval_service = None;
+    let refused = h
+        .call_as(
+            h.execution,
+            "cmd.run",
+            run_on(json!({ "edge_node_id": node.to_string() })),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(SealSessionError::ConfigurationError(_))),
+        "{refused:?}"
+    );
+    drop(guard);
+    assert!(seen.await.unwrap().is_empty());
+}
+
+/// Another workspace's host is refused before anyone is asked.
+#[tokio::test]
+async fn another_workspaces_host_is_refused_before_anyone_is_asked() {
+    let (h, w, _node, _guard, _seen) = gated_host_world().await;
+    let theirs = edge(&tenant(BOB), &["cmd.run"]);
+    w.edges.upsert(&theirs).await.unwrap();
+    let refused = h
+        .call_as(
+            h.execution,
+            "cmd.run",
+            run_on(json!({ "edge_node_id": theirs.node_id.to_string() })),
+        )
+        .await;
+    assert!(
+        format!("{refused:?}").contains("is not in your tenant"),
+        "{refused:?}"
+    );
+    assert!(h.rows().await.is_empty(), "a person was asked about it");
+}
+
+/// "Always" for a tool on one host is warned of before it is granted, and
+/// holds for that host alone.
+#[tokio::test]
+async fn a_standing_allow_for_a_host_is_warned_of_and_holds_for_that_host_alone() {
+    use crate::application::tool_approval_service::ToolApprovalError;
+    use crate::application::tool_invocation_service::approval_gate_tests::{pending_id, USER};
+    use crate::domain::tool_approval::ToolApprovalDecision;
+    let (h, w, node, _guard, _seen) = gated_host_world().await;
+    let other = edge(&h.tenant, &["cmd.run"]);
+    w.edges.upsert(&other).await.unwrap();
+    let (_other_guard, _other_seen) = hub(&w, other.node_id, facts);
+    let on = |node: NodeId| run_on(json!({ "edge_node_id": node.to_string() }));
+
+    let id = pending_id(h.call_as(h.execution, "cmd.run", on(node)).await);
+    let unwarned = h
+        .approvals
+        .decide_acknowledging(
+            id,
+            &h.tenant,
+            USER,
+            ToolApprovalDecision::Always,
+            false,
+            &h.service,
+        )
+        .await;
+    assert!(
+        matches!(unwarned, Err(ToolApprovalError::StandingAllowWarning(_))),
+        "{unwarned:?}"
+    );
+    h.approvals
+        .decide_acknowledging(
+            id,
+            &h.tenant,
+            USER,
+            ToolApprovalDecision::Always,
+            true,
+            &h.service,
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.inner.lock().len(), 1);
+
+    let again = h.call_as(h.execution, "cmd.run", on(node)).await;
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(w.inner.lock().len(), 2, "the allowed host was not reached");
+    pending_id(h.call_as(h.execution, "cmd.run", on(other.node_id)).await);
+    assert_eq!(w.inner.lock().len(), 2, "another host was reached unasked");
+}
+
+/// A standing "never" ends a call to a host with no question: one for the
+/// tool, one for `aegis.edge.fleet.invoke`, and one for the tool on this very
+/// host, also beside an "always" for that host. One for another host does not
+/// count here, and an "always" for either tool still asks.
+#[tokio::test]
+async fn a_standing_refusal_ends_a_call_to_a_host_and_a_standing_allow_still_asks() {
+    use crate::application::tool_invocation_service::approval_gate_tests::USER;
+    use crate::domain::tool_approval::{
+        ToolApprovalPolicy, ToolApprovalPolicyEffect as Effect, ToolApprovalPolicyId,
+        ToolApprovalRepository,
+    };
+    const FLEET: &str = "aegis.edge.fleet.invoke";
+    let elsewhere = NodeId::new().to_string();
+    for (choices, answer) in [
+        (vec![("cmd.run", "", Effect::Deny)], "auto_denied"),
+        (vec![(FLEET, "", Effect::Deny)], "auto_denied"),
+        (vec![("cmd.run", "here", Effect::Deny)], "auto_denied"),
+        (
+            vec![("cmd.run", "here", Effect::Allow), (FLEET, "", Effect::Deny)],
+            "auto_denied",
+        ),
+        (
+            vec![("cmd.run", elsewhere.as_str(), Effect::Deny)],
+            "approval_pending",
+        ),
+        (
+            vec![("cmd.run", "", Effect::Allow), (FLEET, "", Effect::Allow)],
+            "approval_pending",
+        ),
+    ] {
+        let (h, w, node, _guard, _seen) = gated_host_world().await;
+        for (tool, host, effect) in &choices {
+            h.repo
+                .insert_policy(&ToolApprovalPolicy {
+                    id: ToolApprovalPolicyId::new(),
+                    tenant_id: h.tenant.clone(),
+                    user_sub: USER.to_string(),
+                    tool_name: tool.to_string(),
+                    binding_id: match *host {
+                        "" => None,
+                        "here" => Some(node.to_string()),
+                        other => Some(other.to_string()),
+                    },
+                    profile_id: None,
+                    effect: *effect,
+                    created_at: chrono::Utc::now(),
+                    created_by: USER.to_string(),
+                    revoked_at: None,
+                })
+                .await
+                .unwrap();
+        }
+        let answered = h
+            .call_as(
+                h.execution,
+                "cmd.run",
+                run_on(json!({ "edge_node_id": node.to_string() })),
+            )
+            .await;
+        let Ok(ToolInvocationResult::Direct(said)) = &answered else {
+            panic!("{choices:?}: {answered:?}");
+        };
+        assert_eq!(said["status"], answer, "{choices:?}");
+        assert!(w.inner.lock().is_empty(), "{choices:?}: the host was reached");
+    }
+}
+
+/// A profile whose list is `0`, over no connection.
+struct ToolsOnly(Vec<&'static str>);
+
+#[async_trait]
+impl crate::application::profile_service::RunProfiles for ToolsOnly {
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+    {
+        Ok(serde_json::Map::new())
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        _: Option<&str>,
+        _: uuid::Uuid,
+    ) -> Result<
+        crate::application::profile_service::ProfileAdmission,
+        crate::application::profile_service::ProfileError,
+    > {
+        use crate::domain::profile::{ToolAllowList, ToolPattern};
+        Ok(crate::application::profile_service::ProfileAdmission {
+            tools: ToolAllowList(
+                self.0
+                    .iter()
+                    .map(|tool| ToolPattern::parse(tool).unwrap())
+                    .collect(),
+            ),
+            families: Vec::new(),
+        })
+    }
+}
+
+/// A run's profile that does not hold `aegis.edge.fleet.invoke` sends no
+/// tool to a host; one that holds it asks its person.
+#[tokio::test]
+async fn a_profile_sends_a_tool_to_a_host_only_with_the_fleet_tool_in_its_list() {
+    for (tools, asked) in [
+        (vec!["aegis.agent.list"], 0),
+        (vec!["aegis.edge.fleet.invoke"], 1),
+    ] {
+        let (mut h, w, node, _guard, _seen) = gated_host_world().await;
+        h.service = h.service.with_profiles(Arc::new(ToolsOnly(tools)));
+        let answer = h
+            .call_as(
+                h.profiled_execution,
+                "cmd.run",
+                run_on(json!({ "edge_node_id": node.to_string() })),
+            )
+            .await;
+        assert_eq!(answer.is_ok(), asked == 1, "{answer:?}");
+        assert_eq!(h.rows().await.len(), asked);
+        assert!(w.inner.lock().is_empty());
+    }
+}
+
+/// A fleet tool is the controller's, whatever `target` it names: no host is
+/// written into its call, and it is asked for as its own tool.
+#[tokio::test]
+async fn a_fleet_tools_target_names_no_host_for_the_gate() {
+    let (h, _w, node, _guard, _seen) = gated_host_world().await;
+    for tool in [
+        "aegis.edge.fleet.list",
+        "aegis.edge.fleet.invoke",
+        "aegis.edge.fleet.cancel",
+    ] {
+        let sent = json!({ "target": { "edge_node_id": node.to_string() } });
+        let mut args = sent.clone();
+        let on_host = h
+            .service
+            .pin_host(tool, &mut args, &h.tenant, h.execution)
+            .await;
+        assert!(matches!(on_host, Ok(None)), "{tool}: {on_host:?}");
+        assert_eq!(args, sent, "{tool}");
+    }
+}
+
+/// A tool no host is named for asks no one, as before.
+#[tokio::test]
+async fn a_tool_with_no_host_named_asks_no_one() {
+    let (h, w, _node, _guard, _seen) = gated_host_world().await;
+    let _ = h
+        .call_as(h.execution, "cmd.run", json!({ "command": "uptime" }))
+        .await;
+    assert!(h.rows().await.is_empty());
+    assert!(w.inner.lock().is_empty());
+}
+
 #[tokio::test]
 async fn a_call_routed_to_one_edge_attests_its_caller() {
     let w = world();

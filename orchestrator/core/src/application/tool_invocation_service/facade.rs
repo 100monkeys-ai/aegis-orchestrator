@@ -2555,6 +2555,33 @@ impl ToolInvocationService {
             ));
         }
 
+        // --- The host the call names (AEGIS ADR-117 §D; aegis-architecture
+        // ITEM-513) ---
+        // A call sent to a host runs its tool there as
+        // `aegis.edge.fleet.invoke` does, so the profile and the gate below
+        // treat it as one.
+        let on_host = match self
+            .pin_host(
+                &tool_name,
+                &mut args,
+                &tenant_scope.authenticated_tenant,
+                execution_id,
+            )
+            .await
+        {
+            Ok(on_host) => on_host,
+            Err(e) => {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    e.to_string(),
+                );
+                return Err(e);
+            }
+        };
+        let sent_to_host = on_host.is_some();
+
         // --- The run's profile (AEGIS ADR-140 D7) ---
         // After the security context allowed the call and before the mail
         // tools' mailbox admission and the gate: a governed tool the
@@ -2595,7 +2622,7 @@ impl ToolInvocationService {
         let added_by_escalation = tenant_scope.is_escalated()
             && crate::domain::aegis_presets::added_by_escalation(&tool_name);
         for (profile, person, in_run) in &checks {
-            if let Err(refused) = self
+            let mut admitted = self
                 .admit_by_profile(
                     tenant_id,
                     person.as_deref(),
@@ -2604,8 +2631,20 @@ impl ToolInvocationService {
                     execution_id,
                     call_contexts,
                 )
-                .await
-            {
+                .await;
+            if admitted.is_ok() && sent_to_host {
+                admitted = self
+                    .admit_by_profile(
+                        tenant_id,
+                        person.as_deref(),
+                        *profile,
+                        super::host_calls::FLEET_INVOKE,
+                        execution_id,
+                        call_contexts,
+                    )
+                    .await;
+            }
+            if let Err(refused) = admitted {
                 if added_by_escalation
                     && !*in_run
                     && matches!(refused, ProfileRefusal::NotAdmitted(_))
@@ -3033,13 +3072,22 @@ impl ToolInvocationService {
             own_contract.binding_argument = Some("_own_mcp_binding".to_string());
             own_contract.approval_summary = None;
         }
+        // A call sent to a host also ends at a standing refusal of the tool
+        // itself, given for no host, and of the fleet tool.
+        let mut refused_with = Vec::new();
+        if let Some(contract) = on_host {
+            refused_with.push((tool_name.clone(), own_contract.binding_of(&args)));
+            refused_with.push((super::host_calls::FLEET_INVOKE.to_string(), None));
+            own_contract = contract;
+        }
+        let asks_its_person = sent_to_host
+            || own_handover.is_some()
+            || self.tool_router.requires_approval(&tool_name);
 
         let mut auto_allowed = None;
         // A gated call with no approval store has no one to ask: it is
         // refused, never run (security-audits/017).
-        if self.tool_approval_service.is_none()
-            && (self.tool_router.requires_approval(&tool_name) || own_handover.is_some())
-        {
+        if self.tool_approval_service.is_none() && asks_its_person {
             let sentence = crate::application::tool_approval_service::no_approval_store(&tool_name);
             self.publish_invocation_failed(
                 invocation_id,
@@ -3050,7 +3098,7 @@ impl ToolInvocationService {
             return Err(SealSessionError::ConfigurationError(sentence));
         }
         if let Some(approvals) = &self.tool_approval_service {
-            if self.tool_router.requires_approval(&tool_name) || own_handover.is_some() {
+            if asks_its_person {
                 use crate::application::tool_approval_service::{
                     GateOutcome, GatedCall, ToolApprovalError,
                 };
@@ -3077,12 +3125,13 @@ impl ToolInvocationService {
                     _ => None,
                 };
                 let mut run_approval = self
-                    .approval_of_agent_call(
+                    .run_approval_of_call(
                         tenant_id,
                         execution_id,
                         &tool_name,
                         &args,
                         tenant_scope.workload.is_some(),
+                        sent_to_host,
                     )
                     .await;
                 // An App's connection is the agent's own choice here, and no
@@ -3094,24 +3143,23 @@ impl ToolInvocationService {
                         run.approval = crate::domain::workflow::StepApproval::Ask;
                     }
                 }
-                let gated = approvals
-                    .gate(GatedCall {
-                        workload: tenant_scope.workload.as_ref(),
-                        tenant_id,
-                        user_sub: caller_identity.map(|id| id.sub.as_str()),
-                        execution_id,
-                        agent_id: *agent_id,
-                        tool_name: &tool_name,
-                        arguments: &args,
-                        security_context_name: &security_context.name,
-                        conversation_id,
-                        profile_id: run_chain.primary(),
-                        contexts,
-                        contract: own_contract.clone(),
-                        profile_bounds: run_chain.bounds(),
-                        run_approval,
-                    })
-                    .await;
+                let call = GatedCall {
+                    workload: tenant_scope.workload.as_ref(),
+                    tenant_id,
+                    user_sub: caller_identity.map(|id| id.sub.as_str()),
+                    execution_id,
+                    agent_id: *agent_id,
+                    tool_name: &tool_name,
+                    arguments: &args,
+                    security_context_name: &security_context.name,
+                    conversation_id,
+                    profile_id: run_chain.primary(),
+                    contexts,
+                    contract: own_contract.clone(),
+                    profile_bounds: run_chain.bounds(),
+                    run_approval,
+                };
+                let gated = approvals.gate_with_refusals_of(call, &refused_with).await;
                 match gated {
                     Ok(GateOutcome::Proceed { approval_id }) => auto_allowed = Some(approval_id),
                     Ok(GateOutcome::Pending { result } | GateOutcome::Denied { result }) => {
@@ -5779,49 +5827,15 @@ impl ToolInvocationService {
 
         let tenant = &tenant_scope.authenticated_tenant;
 
-        // Step 1 — explicit node id.
-        let target = args.get("target");
-        let explicit_node = target
-            .and_then(|t| t.get("edge_node_id"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| crate::domain::shared_kernel::NodeId::from_string(s).ok());
+        // Steps 1 and 2 — the host the call names, by its id or a selector.
+        let named = match Self::host_named_by(resolver, tenant, args).await {
+            Some(Ok(node)) => Some(node),
+            Some(Err(e)) => return Some(Err(e)),
+            None => None,
+        };
 
-        // Step 2 — selector.
-        let explicit_selector = target.and_then(|t| t.get("edge_selector")).cloned();
-
-        let resolved_node: Option<crate::domain::shared_kernel::NodeId> = if let Some(n) =
-            explicit_node
-        {
-            Some(n)
-        } else if let Some(sel_value) = explicit_selector {
-            let sel: crate::domain::edge::EdgeSelector = match serde_json::from_value(sel_value) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Some(Err(SealSessionError::MalformedPayload(format!(
-                        "edge_selector parse: {e}"
-                    ))));
-                }
-            };
-            match resolver
-                .resolve(tenant, &crate::domain::edge::EdgeTarget::Selector(sel))
-                .await
-            {
-                Ok(nodes) if nodes.len() == 1 => Some(nodes[0]),
-                Ok(_) => {
-                    let message = "edge_selector matched multiple nodes; use \
-                         aegis.edge.fleet.invoke for fan-out (\
-                         MultiTargetRequiresFleetTool)";
-                    return Some(Err(SealSessionError::InternalError(message.to_string())
-                        .answered(
-                            crate::domain::seal_session::CallerAnswer::InvalidArguments(format!(
-                                "Invalid tool arguments: {message}"
-                            )),
-                        )));
-                }
-                Err(e) => {
-                    return Some(Err(edge_refusal("edge resolve", e)));
-                }
-            }
+        let resolved_node: Option<crate::domain::shared_kernel::NodeId> = if named.is_some() {
+            named
         } else {
             // Step 3 — implicit single-edge tenant for executor=="edge" tools.
             let advertises_edge = self.tool_advertises_edge_executor(tool_name).await;
@@ -6264,7 +6278,10 @@ impl ToolInvocationService {
 /// 2026-10-04, R5): each names only the caller's own edges, groups and
 /// selectors. What the inner loop and the log see is `"<context>: <error>"`,
 /// as before.
-fn edge_refusal(context: &str, e: crate::domain::edge::EdgeRouterError) -> SealSessionError {
+pub(super) fn edge_refusal(
+    context: &str,
+    e: crate::domain::edge::EdgeRouterError,
+) -> SealSessionError {
     use crate::domain::edge::EdgeRouterError;
     use crate::domain::seal_session::CallerAnswer;
     let answer = match &e {

@@ -25,6 +25,7 @@ mod gateway;
 #[cfg(test)]
 mod goal_tests;
 mod goals;
+mod host_calls;
 mod host_state_compare;
 mod host_states;
 mod identity;

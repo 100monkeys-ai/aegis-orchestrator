@@ -419,6 +419,18 @@ impl ToolApprovalService {
 
     /// The gate (ADR-126 D2), for a call of a gated tool.
     pub async fn gate(&self, call: GatedCall<'_>) -> Result<GateOutcome, ToolApprovalError> {
+        self.gate_with_refusals_of(call, &[]).await
+    }
+
+    /// [`Self::gate`] for a call that does what other gated calls do too: a
+    /// standing refusal of any of `others`, each a tool and its binding, ends
+    /// it as one of its own does, whatever its own standing choice says. A
+    /// standing allow of theirs is not its allow.
+    pub async fn gate_with_refusals_of(
+        &self,
+        call: GatedCall<'_>,
+        others: &[(String, Option<String>)],
+    ) -> Result<GateOutcome, ToolApprovalError> {
         let user_sub = call
             .user_sub
             .filter(|s| !s.is_empty())
@@ -453,6 +465,24 @@ impl ToolApprovalService {
                 .await?;
             if policy.is_some() {
                 break;
+            }
+        }
+        if call.run_approval.is_none() && call.workload.is_none() {
+            for (tool_name, binding_id) in others {
+                for tool_name in self.former_names.spellings(tool_name) {
+                    let refusal = self
+                        .repo
+                        .find_active_policy(
+                            call.tenant_id,
+                            user_sub,
+                            &tool_name,
+                            binding_id.as_deref(),
+                            call.profile_id,
+                        )
+                        .await?
+                        .filter(|p| p.effect == ToolApprovalPolicyEffect::Deny);
+                    policy = refusal.or(policy);
+                }
             }
         }
         // AEGIS ADR-139 N9: the schedule whose run made the call, from the
@@ -843,10 +873,7 @@ impl ToolApprovalService {
         if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
             && !acknowledged_warning
         {
-            if let Some(warning) = crate::domain::tool_approval::standing_allow_warning(
-                &request.tool_name,
-                request.profile_id.is_some(),
-            ) {
+            if let Some(warning) = request.standing_allow_warning() {
                 return Err(ToolApprovalError::StandingAllowWarning(warning));
             }
         }

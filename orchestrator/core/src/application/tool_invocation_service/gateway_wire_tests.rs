@@ -1084,7 +1084,8 @@ async fn a_cli_tool_call_names_the_runs_security_context() {
 
 /// **A call that names a machine goes to it and never to the gateway**
 /// (DEC-53 clause 8), although the gateway offers a tool of the same name:
-/// the same call without the machine reaches the gateway.
+/// the same call without the machine reaches the gateway. The call to the
+/// machine waits for its person first, as a fleet command does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_that_names_a_machine_never_reaches_the_gateway() {
     let stub = StubGateway::new(
@@ -1092,7 +1093,12 @@ async fn a_call_that_names_a_machine_never_reaches_the_gateway() {
         Answer::Result("deployed".to_string()),
     );
     let (url, _shutdown) = serve_plaintext(stub.clone()).await;
-    let mut h = harness(Setup::gateway(&url)).await;
+    let approvals = approval_store();
+    let mut h = harness(Setup {
+        approvals: Some(approvals.0.clone()),
+        ..Setup::gateway(&url)
+    })
+    .await;
     h.mount_workspace(h.execution);
     let (service, machine, guard, calls) =
         crate::application::tool_invocation_service::tests::edge_hub_tools::with_a_connected_machine(
@@ -1101,15 +1107,18 @@ async fn a_call_that_names_a_machine_never_reaches_the_gateway() {
         .await;
     h.service = service;
 
-    let answer = h
+    let held = h
         .call_with(
             h.execution,
             "ext.deploy",
             json!({"subcommand": "pages", "target": {"edge_node_id": machine}}),
         )
         .await
-        .expect("answered by the machine");
-    assert_eq!(answer["ok"], true, "{answer}");
+        .expect("the call waits for its person");
+    assert_eq!(held["status"], "approval_pending", "{held}");
+    let row = the_stored_row(&approvals.1, &h.tenant).await;
+    let decided = approve_once(&h, &approvals, &row).await;
+    assert_eq!(decided.error, None, "the approved call failed");
     {
         let received = stub.received.lock().unwrap();
         assert!(received.workflows.is_empty(), "a workflow was invoked");
@@ -1127,6 +1136,46 @@ async fn a_call_that_names_a_machine_never_reaches_the_gateway() {
     assert_eq!(calls.len(), 1, "only the call that named the machine");
     assert_eq!(calls[0].0, "ext.deploy");
     assert_eq!(calls[0].1, CONTEXT, "under the run's own context");
+}
+
+/// An agent of a narrowed run sends nothing to a machine (AEGIS ADR-169), so
+/// its person is not asked about a call that a yes could not send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_runs_call_to_a_machine_is_refused_before_anyone_is_asked() {
+    use crate::domain::tool_approval::{RequestPage, ToolApprovalRepository};
+    let stub = StubGateway::new(vec![], Answer::Result(String::new()));
+    let (url, _shutdown) = serve_plaintext(stub).await;
+    let approvals = approval_store();
+    let mut h = harness(Setup {
+        approvals: Some(approvals.0.clone()),
+        workflow_id: Some(uuid::Uuid::new_v4()),
+        run_network: Some(json!({ "egress": [] })),
+        ..Setup::gateway(&url)
+    })
+    .await;
+    let (service, machine, guard, calls) =
+        crate::application::tool_invocation_service::tests::edge_hub_tools::with_a_connected_machine(
+            h.service, USER,
+        )
+        .await;
+    h.service = service;
+
+    let refused = h
+        .call_with(
+            h.execution,
+            "cmd.run",
+            json!({"command": "uptime", "target": {"edge_node_id": machine}}),
+        )
+        .await;
+    assert!(format!("{refused:?}").contains("narrowed"), "{refused:?}");
+    let asked = approvals
+        .1
+        .list_requests(None, RequestPage::ALL)
+        .await
+        .unwrap();
+    assert!(asked.is_empty(), "a person was asked about it");
+    drop(guard);
+    assert!(calls.await.unwrap().is_empty(), "the machine was reached");
 }
 
 // ---------------------------------------------------------------------------

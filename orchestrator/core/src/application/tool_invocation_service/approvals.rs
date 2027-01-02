@@ -392,10 +392,7 @@ impl ToolInvocationService {
             "decided_at": request.decided_at,
             "result": request.result,
             "error": request.error,
-            "standing_allow_warning": crate::domain::tool_approval::standing_allow_warning(
-                &request.tool_name,
-                request.profile_id.is_some(),
-            ),
+            "standing_allow_warning": request.standing_allow_warning(),
         })))
     }
 }

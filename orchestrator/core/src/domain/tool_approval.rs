@@ -41,6 +41,10 @@ pub const INFRASTRUCTURE_WARNED_TOOLS: [&str; 3] = [
 /// state at its provider. The request of each keeps the apply's whole report.
 pub const STATE_APPLY_TOOLS: [&str; 2] = ["aegis.host_state.apply", "aegis.provider_state.apply"];
 
+/// Where a call sent to an enrolled host names it, as a path into its
+/// arguments: the call runs its tool on that host (AEGIS ADR-117 §D).
+pub const HOST_OF_A_CALL: &str = "/target/edge_node_id";
+
 /// The tools whose standing allow lets workload identity change with no one
 /// asked: which outside workloads may act in the workspace, under which
 /// profile, reading which secrets (AEGIS ADR-164 W2, as its Update of
@@ -527,6 +531,21 @@ impl ToolApprovalRequest {
             || self.is_team_secret_change()
     }
 
+    /// The warning shown before a standing allow is granted on this request:
+    /// its tool's ([`standing_allow_warning`]), else that of a call sent to
+    /// an enrolled host, whose allow is for that host.
+    pub fn standing_allow_warning(&self) -> Option<String> {
+        let in_profile = self.profile_id.is_some();
+        standing_allow_warning(&self.tool_name, in_profile).or_else(|| {
+            self.arguments.pointer(HOST_OF_A_CALL)?.as_str()?;
+            let scope = if in_profile { " in this profile" } else { "" };
+            Some(format!(
+                "This lets every future {} call{scope} to this host run there without asking you, from your conversations, connected clients and agent sessions. Workflow runs follow their manifest, not this choice. It runs on a real machine. We strongly advise approving each call.",
+                self.tool_name
+            ))
+        })
+    }
+
     /// Whether `user_sub` in `tenant_id` is this request's user.
     pub fn belongs_to(&self, tenant_id: &TenantId, user_sub: &str) -> bool {
         &self.tenant_id == tenant_id && self.user_sub == user_sub
@@ -561,8 +580,9 @@ pub struct ToolApprovalPolicy {
 /// and no argument name of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalContract {
-    /// The argument naming the credential binding the call acts through; a
-    /// policy is keyed on its value.
+    /// The argument naming the credential binding the call acts through, or,
+    /// starting with `/`, the path of one inside another; a policy is keyed
+    /// on its value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_argument: Option<String>,
     /// The arguments a user reads before answering, in this order.
@@ -588,8 +608,12 @@ impl ApprovalContract {
     /// argument, when a string; none when the tool declares no binding.
     pub fn binding_of(&self, arguments: &Value) -> Option<String> {
         let name = self.binding_argument.as_deref()?;
-        arguments
-            .get(name)
+        let value = if name.starts_with('/') {
+            arguments.pointer(name)
+        } else {
+            arguments.get(name)
+        };
+        value
             .and_then(Value::as_str)
             .map(str::to_string)
     }

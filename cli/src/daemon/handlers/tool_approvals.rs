@@ -271,10 +271,7 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         // Whether the workspace's approvers answer it, whoever asked: a
         // surface lists such a request to them (zaru ITEM-2579).
         "answered_by_approvers": request.is_answered_by_approvers(),
-        "standing_allow_warning": aegis_orchestrator_core::domain::tool_approval::standing_allow_warning(
-            &request.tool_name,
-            request.profile_id.is_some(),
-        ),
+        "standing_allow_warning": request.standing_allow_warning(),
     })
 }
 
