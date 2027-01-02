@@ -60,6 +60,9 @@ pub struct WorkerLifecycle {
     enrolment_token: String,
     runs_here: RunsHere,
     host_cpu: HostCpu,
+    /// Whether an operator's drain of this node stands, as the controller
+    /// last said.
+    drain_orders: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl WorkerLifecycle {
@@ -88,7 +91,15 @@ impl WorkerLifecycle {
             enrolment_token,
             runs_here,
             host_cpu: HostCpu::default(),
+            drain_orders: Arc::new(tokio::sync::watch::channel(false).0),
         }
+    }
+
+    /// Tell `orders` of each drain the controller orders and of its end, and
+    /// report this node as they say.
+    pub fn obeys_drains(mut self, orders: Arc<tokio::sync::watch::Sender<bool>>) -> Self {
+        self.drain_orders = orders;
+        self
     }
 
     /// Run the full worker lifecycle until shutdown is signalled.
@@ -188,7 +199,8 @@ impl WorkerLifecycle {
                     }
 
                     let cpu = self.host_cpu.used_percent().unwrap_or(f64::NAN);
-                    match self.client.heartbeat(cpu, (self.runs_here)()).await {
+                    let draining = *self.drain_orders.borrow();
+                    match self.client.heartbeat(cpu, (self.runs_here)(), draining).await {
                         Ok(commands) => {
                             for cmd in commands {
                                 self.process_command(cmd).await;
@@ -239,7 +251,7 @@ impl WorkerLifecycle {
                     drain = drain_cmd.drain,
                     "Received Drain command from controller"
                 );
-                // TODO: Signal the daemon to stop accepting new executions.
+                self.drain_orders.send_replace(drain_cmd.drain);
             }
             Some(Command::PushConfig(config_cmd)) => {
                 tracing::info!(

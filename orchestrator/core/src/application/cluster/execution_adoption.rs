@@ -154,8 +154,8 @@ mod tests {
     use crate::domain::agent::AgentId;
     use crate::domain::cluster::NodeId;
     use crate::domain::cluster_membership::{
-        ClusterDutyName, DutyEpoch, LeaseSuperseded, NodeIncarnation, NodeJoin, NodeLease,
-        NodeLeaseRepository,
+        ClusterDutyName, DutyEpoch, LeaseRenewal, LeaseSuperseded, NodeIncarnation, NodeJoin,
+        NodeLease, NodeLeaseRepository,
     };
     use crate::domain::execution::{Execution, ExecutionId, ExecutionInput};
     use crate::domain::tenant::TenantId;
@@ -175,7 +175,7 @@ mod tests {
             &self,
             _: NodeProcess,
             _: Duration,
-        ) -> anyhow::Result<Result<chrono::DateTime<Utc>, LeaseSuperseded>> {
+        ) -> anyhow::Result<Result<LeaseRenewal, LeaseSuperseded>> {
             unreachable!()
         }
         async fn leases(&self) -> anyhow::Result<Vec<NodeLease>> {

@@ -51,15 +51,18 @@ WHERE node_id = $1
 /// Every node a step could go to, with what is taken of it. With `$1` set,
 /// that node alone: a node outside a cluster has no row in `cluster_nodes`.
 /// A node whose lease ran out less than ten minutes ago still counts, as one
-/// that takes no step now, and so does one that cannot run a container. A live worker that has not said what it lends is
+/// that takes no step now, and so does one that cannot run a container. A
+/// node an operator drains takes none, and keeps those it has. A live worker that has not said what it lends is
 /// answered with no amounts. A controller and the relay run no steps.
 pub const MEMBERS_SQL: &str = r#"
 WITH nodes AS (
-    SELECT $1::uuid AS node_id, true AS takes_steps
+    SELECT $1::uuid AS node_id, true AS takes_steps,
+           false AS drained
     WHERE $1::uuid IS NOT NULL
     UNION ALL
     SELECT n.node_id,
-           n.status = 'active' AND n.lease_expires_at > now() AS takes_steps
+           n.status = 'active' AND n.lease_expires_at > now() AS takes_steps,
+           n.status = 'draining' AND n.lease_expires_at > now() AS drained
     FROM cluster_nodes n
     WHERE $1::uuid IS NULL
       AND n.lease_expires_at > now() - interval '10 minutes'
@@ -76,6 +79,7 @@ WITH nodes AS (
 )
 SELECT nodes.node_id,
        nodes.takes_steps AND COALESCE(l.takes_steps, true) AS takes_steps,
+       nodes.drained AND COALESCE(l.takes_steps, true) AS drained,
        l.cpu_millis                  AS lent_cpu_millis,
        l.memory_bytes                AS lent_memory_bytes,
        COALESCE(l.short_of_disk, false) AS short_of_disk,
@@ -344,6 +348,7 @@ impl PgStepRoomRepository {
                     row.try_get("taken_memory_bytes")?,
                 ),
                 takes_steps,
+                drained: row.try_get("drained")?,
                 short_of_disk: row.try_get("short_of_disk")?,
             });
         }
@@ -397,7 +402,7 @@ impl StepRoomRepository for PgStepRoomRepository {
         if let Some(member) = servers
             .members
             .iter()
-            .find(|m| Some(m.node_id.0) == has && m.takes_steps)
+            .find(|m| Some(m.node_id.0) == has && (m.takes_steps || m.drained))
         {
             let choice = Choice::On(member.node_id);
             tx.commit().await?;

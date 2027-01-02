@@ -81,6 +81,18 @@ pub(crate) struct DatabaseReadiness {
     /// What this node's host needs to run a container; judged only in a
     /// cluster, where another node can take the requests.
     run_host: OnceLock<Arc<RunHost>>,
+    /// Whether an operator's drain of this node stands.
+    drain_orders: OnceLock<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// The reason a node is unfit for. A drained one goes on with what only it
+/// can run, and the Temporal worker beside it learns here that its host cannot,
+/// so what the host lost is named before the drain.
+fn why_unfit(cluster: Option<&'static str>, host: Option<&'static str>) -> Option<&'static str> {
+    match cluster {
+        Some("draining") => host.or(cluster),
+        _ => cluster.or(host),
+    }
 }
 
 impl DatabaseReadiness {
@@ -92,7 +104,13 @@ impl DatabaseReadiness {
             last: Mutex::new(None),
             peers: OnceLock::new(),
             run_host: OnceLock::new(),
+            drain_orders: OnceLock::new(),
         }
+    }
+
+    /// Answer that this node is drained while `orders` says so.
+    pub(crate) fn follow_drain_orders(&self, orders: tokio::sync::watch::Receiver<bool>) {
+        let _ = self.drain_orders.set(orders);
     }
 
     /// Judge this node by `peers` from now on.
@@ -110,7 +128,14 @@ impl DatabaseReadiness {
     /// is never unfit.
     pub(crate) fn unfit(&self) -> Option<&'static str> {
         let peers = self.peers.get().and_then(|peers| peers.unfit());
-        peers.or_else(|| self.run_host.get().and_then(|host| host.unfit()))
+        let drained = self
+            .drain_orders
+            .get()
+            .is_some_and(|ordered| *ordered.borrow());
+        why_unfit(
+            peers.or(drained.then_some("draining")),
+            self.run_host.get().and_then(|host| host.unfit()),
+        )
     }
 
     /// True when no database is configured. With one configured: false when
@@ -211,6 +236,23 @@ mod tests {
     use sqlx::postgres::{PgPool, PgPoolOptions};
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The Temporal worker beside a drained node goes on with what only this
+    /// node can run, so a lost container engine is named also then.
+    #[test]
+    fn a_drained_node_names_what_its_host_lost() {
+        use super::why_unfit;
+        assert_eq!(why_unfit(Some("draining"), None), Some("draining"));
+        assert_eq!(
+            why_unfit(Some("draining"), Some("podman_unreachable")),
+            Some("podman_unreachable")
+        );
+        assert_eq!(
+            why_unfit(Some("fenced"), Some("podman_unreachable")),
+            Some("fenced")
+        );
+        assert_eq!(why_unfit(None, None), None);
+    }
 
     /// The test's PostgreSQL; in CI it must be set.
     fn postgres_url() -> Option<String> {

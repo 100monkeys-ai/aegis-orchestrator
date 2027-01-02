@@ -2807,7 +2807,7 @@ mod worker_token_refresh {
 
         admit(&mut worker, &key).await;
         assert!(!is_given_work(&controller, node_id).await, "attested only");
-        worker.heartbeat(0.0, 0).await.expect("a heartbeat");
+        worker.heartbeat(0.0, 0, false).await.expect("a heartbeat");
         refresh(&mut worker).await;
         assert!(
             !is_given_work(&controller, node_id).await,

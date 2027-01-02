@@ -706,6 +706,7 @@ spec:
                     lends: room(lends_gib, 8_000),
                     taken: room(taken_gib, 0),
                     takes_steps: true,
+                    drained: false,
                     short_of_disk: false,
                 }],
                 ..Default::default()

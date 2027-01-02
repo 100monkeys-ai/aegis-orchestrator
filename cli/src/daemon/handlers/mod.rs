@@ -54,6 +54,9 @@ pub(crate) mod llm;
 pub(crate) mod machine_read;
 pub(crate) mod mcp_connections;
 pub(crate) mod network_grants;
+pub(crate) mod node_drain;
+#[cfg(test)]
+mod node_drain_tests;
 pub(crate) mod observability;
 #[cfg(test)]
 mod observability_tests;

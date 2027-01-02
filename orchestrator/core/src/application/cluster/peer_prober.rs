@@ -224,7 +224,7 @@ impl PeerProber {
     /// (ADR-152 D6, D9.2):
     ///
     /// - `fenced`: a peer fenced it or a newer process replaced it;
-    /// - `draining`: it is stopping;
+    /// - `draining`: it is stopping, or an operator drains it;
     /// - `database_unreachable_from_this_node`: its lease has run out, and
     ///   for a whole lease more its rounds found a peer that still renews;
     /// - `secret_store_unusable_on_this_node`: its own secret store has been
@@ -327,7 +327,7 @@ mod tests {
     use super::*;
     use crate::application::cluster::membership::tests::{join_request, FakeLeases};
     use crate::application::cluster::membership::LeaseTiming;
-    use crate::domain::cluster_membership::{LeaseSuperseded, NodeJoin};
+    use crate::domain::cluster_membership::{LeaseRenewal, LeaseSuperseded, NodeJoin};
 
     /// Peers with leases as the test sets them.
     struct Leases(Mutex<Vec<NodeLease>>);
@@ -341,7 +341,7 @@ mod tests {
             &self,
             _: NodeProcess,
             _: Duration,
-        ) -> anyhow::Result<Result<DateTime<Utc>, LeaseSuperseded>> {
+        ) -> anyhow::Result<Result<LeaseRenewal, LeaseSuperseded>> {
             unreachable!()
         }
         async fn leases(&self) -> anyhow::Result<Vec<NodeLease>> {

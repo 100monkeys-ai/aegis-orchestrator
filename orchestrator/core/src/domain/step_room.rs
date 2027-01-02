@@ -233,15 +233,21 @@ pub struct Member {
     /// out a moment ago or that cannot run a container does not, and still counts for what the largest
     /// server could hold: a core that restarts comes back.
     pub takes_steps: bool,
+    /// Whether an operator drains it and it can still run a container. It
+    /// then goes on with the states that have room there, and with those that
+    /// may run on no other server (ADR-152, Update `node-drain-2027-01-01`).
+    pub drained: bool,
     /// Whether less of its disk is free than it keeps free of steps. It is
     /// given no new state then, and the states already there go on.
     pub short_of_disk: bool,
 }
 
 impl Member {
-    /// Whether a state that has no room yet may be given room on it now.
-    fn takes_a_step_now(&self) -> bool {
-        self.takes_steps && !self.short_of_disk
+    /// Whether a state that has no room yet, and may run on `only` alone if
+    /// it is named, may be given room on it now.
+    fn takes_a_step_now(&self, only: Option<NodeId>) -> bool {
+        let takes = self.takes_steps || (self.drained && only == Some(self.node_id));
+        takes && !self.short_of_disk
     }
 }
 
@@ -334,7 +340,7 @@ fn admits(only: Option<NodeId>, member: &Member) -> bool {
 fn roomiest(free: &[(&Member, Room)], ask: &Room, only: Option<NodeId>) -> Option<usize> {
     free.iter()
         .enumerate()
-        .filter(|(_, (m, free))| m.takes_a_step_now() && admits(only, m) && free.holds(ask))
+        .filter(|(_, (m, free))| m.takes_a_step_now(only) && admits(only, m) && free.holds(ask))
         .max_by(|(_, (a, x)), (_, (b, y))| {
             by_room(x)
                 .cmp(&by_room(y))
@@ -457,7 +463,7 @@ impl Servers {
             None => Choice::Full {
                 most_free: free
                     .iter()
-                    .filter(|(m, _)| m.takes_a_step_now() && admits(only, m))
+                    .filter(|(m, _)| m.takes_a_step_now(only) && admits(only, m))
                     .map(|(_, free)| *free)
                     .max_by_key(by_room)
                     .unwrap_or_default(),
@@ -704,7 +710,7 @@ pub trait StepRoomRepository: Send + Sync {
     /// Take room for `ask`, or a place among the waiting. Two asks are never
     /// given the same room, whichever members they come through. Asked again
     /// by a state that has its room, the answer is the same server while it
-    /// takes steps.
+    /// takes steps or is drained.
     async fn take(&self, ask: &StepAsk) -> anyhow::Result<Found>;
     /// What `state` of `run` took, and the server it is on; `None` when it
     /// has no room.
@@ -740,6 +746,7 @@ mod tests {
             lends,
             taken,
             takes_steps: true,
+            drained: false,
             short_of_disk: false,
         }
     }

@@ -179,17 +179,24 @@ impl NodeClusterClient {
     }
 
     /// Send a periodic heartbeat to the controller: the percentage of its CPUs
-    /// in use, not a number when that is not known, and its runs at work.
+    /// in use, not a number when that is not known, its runs at work, and
+    /// whether it obeys a drain.
     ///
     /// Returns any pending commands the controller wants this node to execute.
     pub async fn heartbeat(
         &mut self,
         cpu_utilization: f64,
         active_executions: u32,
+        draining: bool,
     ) -> Result<Vec<NodeCommand>> {
+        let status = if draining {
+            NodeStatus::Draining
+        } else {
+            NodeStatus::Active
+        };
         let inner = NodeHeartbeatInner {
             node_id: self.node_id.0.to_string(),
-            status: NodeStatus::Active.into(),
+            status: status.into(),
             active_executions,
             available_memory_gb: 0,
             cpu_utilization_percent: cpu_utilization as f32,

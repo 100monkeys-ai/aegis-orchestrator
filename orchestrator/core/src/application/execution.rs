@@ -981,6 +981,10 @@ pub struct StandardExecutionService {
     /// Set when this node begins to drain (ADR-152 D5.9): no new execution
     /// starts here; children of runs in flight still do.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether an operator's drain of this node stands (ADR-152, Update
+    /// `node-drain-2027-01-01`). Apart from `draining`: its end does not
+    /// bring back a node that is stopping, and it ends no run.
+    drain_orders: Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>>,
     /// Self-reference used by judge validators to spawn child executions (ADR-016, ADR-039).
     /// Set once at composition root via `set_child_execution_service()`.
     child_executor: std::sync::OnceLock<Arc<dyn ExecutionService>>,
@@ -1293,6 +1297,23 @@ impl StandardExecutionService {
         self.runs_here().len()
     }
 
+    /// Start no new execution here while `orders` says that an operator's
+    /// drain of this node stands. The runs that go on are left to finish.
+    pub fn follow_drain_orders(&self, orders: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        self.drain_orders
+            .set(orders)
+            .map_err(|_| anyhow!("the drain orders are already followed"))
+    }
+
+    /// Whether this node is stopping, or drained by an operator.
+    fn takes_no_new_work(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .drain_orders
+                .get()
+                .is_some_and(|ordered| *ordered.borrow())
+    }
+
     /// Drain this node (ADR-152 D5.9): from now on no new execution starts
     /// here ([`NodeDraining`]), but for the children and the judges of work
     /// already begun; the runs this process supervises or is still starting
@@ -1385,7 +1406,7 @@ impl StandardExecutionService {
     /// ADR-152 D5.3: start a new execution on a peer when this node is full
     /// or draining. A failed forward starts it here under the id it was sent
     /// with: a peer that did claim it then fences this node's claim, so it
-    /// never runs twice.
+    /// never runs twice. A draining node refuses it then ([`NodeDraining`]).
     async fn place_on_peer(
         &self,
         agent_id: AgentId,
@@ -1396,7 +1417,7 @@ impl StandardExecutionService {
         let Some(placement) = self.cluster_placement.get() else {
             return Placed::Here(None);
         };
-        let draining = self.draining.load(std::sync::atomic::Ordering::SeqCst);
+        let draining = self.takes_no_new_work();
         let peer = match placement.choose(draining).await {
             Ok(Some(peer)) => peer,
             Ok(None) => return Placed::Here(None),
@@ -1924,6 +1945,7 @@ impl StandardExecutionService {
             cluster_cancel: Arc::new(std::sync::OnceLock::new()),
             cluster_placement: Arc::new(std::sync::OnceLock::new()),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            drain_orders: Arc::new(std::sync::OnceLock::new()),
             child_executor: std::sync::OnceLock::new(),
             context_bindings: std::sync::OnceLock::new(),
             run_profiles: std::sync::OnceLock::new(),
@@ -12379,6 +12401,51 @@ mod tests {
         );
     }
 
+    /// ADR-152, Update `node-drain-2027-01-01`: a drain an operator ordered
+    /// refuses new work, ends no run that goes on, and is over when it is
+    /// ended; a stop that began meanwhile is not.
+    #[tokio::test]
+    async fn an_ordered_drain_refuses_new_work_and_ends_no_run() {
+        let service = drain_service(Arc::new(InMemoryExecutionRepository::new()));
+        let (orders, ordered) = tokio::sync::watch::channel(true);
+        service.follow_drain_orders(ordered).unwrap();
+        let going_on = CancellationToken::new();
+        service
+            .cancellation_tokens
+            .insert(ExecutionId::new(), going_on.clone());
+        let refused = |service: &StandardExecutionService| {
+            let start = service.start_execution(
+                AgentId::new(),
+                ExecutionInput {
+                    intent: Some("work".to_string()),
+                    input: serde_json::json!({ "tenant_id": "zaru-consumer" }),
+                    workspace_volume_id: None,
+                    workspace_volume_mount_path: None,
+                    workspace_remote_path: None,
+                    workflow_execution_id: None,
+                    attachments: Vec::new(),
+                },
+                "aegis-system-operator".to_string(),
+                None,
+            );
+            futures::executor::block_on(start)
+                .expect_err("no such agent")
+                .downcast_ref::<NodeDraining>()
+                .is_some()
+        };
+        assert!(refused(&service), "drained");
+        assert!(!going_on.is_cancelled(), "the drain ended a run");
+
+        orders.send_replace(false);
+        assert!(!refused(&service), "the drain is ended");
+
+        service.cancellation_tokens.clear();
+        service.drain(std::time::Duration::ZERO).await;
+        orders.send_replace(true);
+        orders.send_replace(false);
+        assert!(refused(&service), "it is stopping");
+    }
+
     /// A judge belongs to work this node has begun, and its mark is this
     /// process's, so a draining node still starts it, as it starts a child.
     #[tokio::test]
@@ -14396,7 +14463,7 @@ impl StandardExecutionService {
         let execution_id = imported_id.unwrap_or_default();
         // A judge is part of work this node has begun, as a child run is.
         let judge = crate::application::dispatch_capability::starting_a_judge();
-        let draining = || !judge && self.draining.load(std::sync::atomic::Ordering::SeqCst);
+        let draining = || !judge && self.takes_no_new_work();
         if draining() {
             return Err(anyhow!(NodeDraining));
         }

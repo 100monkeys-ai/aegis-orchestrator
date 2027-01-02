@@ -14,6 +14,7 @@ pub mod grpc_server;
 pub mod host_cpu;
 pub mod membership_repo;
 pub mod node_config_versions_repo;
+pub mod node_drain_repo;
 pub mod node_envelope;
 pub mod node_registry_repo;
 pub mod overview;
@@ -32,6 +33,7 @@ pub use grpc_client::NodeClusterClient;
 pub use grpc_server::NodeClusterServiceHandler;
 pub use membership_repo::{PgClusterDutyRepository, PgNodeLeaseRepository, PgPlacementRepository};
 pub use node_config_versions_repo::PgNodeConfigVersions;
+pub use node_drain_repo::PgNodeDrainRepository;
 pub use node_envelope::{
     ClusterNodeKeys, EdgeDaemonKeys, EnvelopeError, NodeEnvelopeVerifier, NodeKeys,
 };

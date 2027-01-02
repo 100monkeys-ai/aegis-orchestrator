@@ -2808,6 +2808,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     let execution_service = execution_service_builder.shared();
     execution_ownership.on_fenced(execution_service.fence_handler())?;
+    // An operator's drain of this node (AEGIS ADR-152, Update
+    // `node-drain-2027-01-01`): a member has heard of it at its join and hears
+    // of it with each renewal, a separate worker in the answers to its
+    // heartbeats.
+    let drain_orders = joined_cluster
+        .as_ref()
+        .map(|joined| joined.membership.drain_orders())
+        .unwrap_or_else(|| Arc::new(tokio::sync::watch::channel(false).0));
+    execution_service.follow_drain_orders(drain_orders.subscribe())?;
     // Wire the self-reference so judge agents can be spawned as child executions (ADR-016).
     execution_service.set_child_execution_service(execution_service.clone());
 
@@ -6785,6 +6794,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     // at once instead of after their leases run out.
     let duty_runner = duty_runner.spawn();
 
+    // /health/ready answers 503 while an operator's drain stands.
+    database_readiness.follow_drain_orders(drain_orders.subscribe());
+
     // ─── Worker lifecycle task (ADR-059) ─────────────────────────────────────
     // When the node's cluster role is Worker or Hybrid AND a controller
     // endpoint is configured, spawn a background task that performs
@@ -6936,7 +6948,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                                             u32::try_from(runs.runs_here_count())
                                                 .unwrap_or(u32::MAX)
                                         }),
-                                    );
+                                    )
+                                    .obeys_drains(drain_orders.clone());
 
                                     let (shutdown_tx, shutdown_rx) =
                                         tokio::sync::watch::channel(false);

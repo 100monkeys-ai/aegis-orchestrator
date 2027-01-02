@@ -38,6 +38,8 @@ use proto::node_cluster_service_server::{NodeClusterService, NodeClusterServiceS
 struct Controller {
     calls: Arc<Mutex<Vec<&'static str>>>,
     heartbeats: Arc<Mutex<Vec<proto::NodeHeartbeatInner>>>,
+    /// What each next heartbeat is answered with, the last one first.
+    orders: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Controller {
@@ -107,8 +109,16 @@ impl NodeClusterService for Controller {
         let envelope = r.into_inner().envelope.expect("a sealed heartbeat");
         let inner = proto::NodeHeartbeatInner::decode(&envelope.payload[..]).expect("a heartbeat");
         self.heartbeats.lock().push(inner);
+        let drain = self.orders.lock().pop();
         Ok(Response::new(proto::NodeHeartbeatResponse {
-            pending_commands: vec![],
+            pending_commands: drain
+                .map(|drain| proto::NodeCommand {
+                    command: Some(proto::node_command::Command::Drain(proto::DrainCommand {
+                        drain,
+                    })),
+                })
+                .into_iter()
+                .collect(),
         }))
     }
     async fn deregister_node(
@@ -209,6 +219,57 @@ impl NodeClusterService for Controller {
     ) -> Result<Response<proto::CancelFleetCommandResponse>, Status> {
         Err(Status::unimplemented("cancel_fleet_command"))
     }
+}
+
+/// AEGIS ADR-152, Update `node-drain-2027-01-01`, O4: the worker obeys each
+/// order and says so in its next heartbeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_obeys_a_drain_and_its_end_and_reports_itself_so() {
+    let controller = Controller::default();
+    *controller.orders.lock() = vec![false, true];
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+    let address = listener.local_addr().expect("its address");
+    tokio::spawn(
+        Server::builder()
+            .add_service(NodeClusterServiceServer::new(controller.clone()))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[5; 32]));
+    let node_id = NodeId(Uuid::new_v4());
+    let (orders, mut ordered) = tokio::sync::watch::channel(false);
+    let worker = WorkerLifecycle::new(
+        NodeClusterClient::new(format!("http://{address}"), key.clone(), node_id),
+        node_id,
+        proto::NodeRole::Worker as i32,
+        proto::NodeCapabilities::default(),
+        "127.0.0.1:50057".to_string(),
+        Duration::from_millis(20),
+        Duration::ZERO,
+        key,
+        "admission-token".to_string(),
+        Arc::new(|| 1),
+    )
+    .obeys_drains(Arc::new(orders));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(worker.run(stopped));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        ordered.wait_for(|drain| *drain).await.expect("the drain");
+        ordered.wait_for(|drain| !*drain).await.expect("its end");
+        while controller.heartbeats.lock().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker obeys");
+    stop.send(true).expect("the worker is running");
+    running.await.expect("no panic").expect("a clean stop");
+
+    let told: Vec<_> = controller.heartbeats.lock()[..3]
+        .iter()
+        .map(|beat| beat.status())
+        .collect();
+    use proto::NodeStatus::{Active, Draining};
+    assert_eq!(told, [Active, Draining, Active]);
 }
 
 /// The token is due for a refresh on every heartbeat, because its margin is

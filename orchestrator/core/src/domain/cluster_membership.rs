@@ -48,7 +48,8 @@ pub struct NodeProcess {
 pub enum MemberState {
     /// Renewing its lease and doing its work.
     Active,
-    /// Finishing its work before it exits; takes no new work.
+    /// Finishing its work, before it exits or because an operator drains it;
+    /// takes no new work.
     Draining,
     /// Holds nothing: fenced by a peer, superseded by a newer incarnation,
     /// or unable to renew its lease within the lease's life.
@@ -130,6 +131,65 @@ pub struct LeaseSuperseded {
     pub incarnation: NodeIncarnation,
 }
 
+/// What a renewal answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseRenewal {
+    /// By the database clock.
+    pub renewed_at: DateTime<Utc>,
+    /// Whether an operator's drain of this node stands.
+    pub drain_ordered: bool,
+}
+
+/// An operator's drain of a node (ADR-152, Update `node-drain-2027-01-01`):
+/// it stands until an operator ends it, whatever the node does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainOrder {
+    pub ordered_by: String,
+    pub ordered_at: DateTime<Utc>,
+}
+
+/// What an order of a drain, or its end, did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainAct {
+    Changed,
+    /// It was so already: nothing is written.
+    Unchanged,
+    UnknownNode,
+    /// No other live, active node that runs work would remain.
+    LastNode,
+}
+
+/// What an operator sees of a node's drain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainView {
+    pub order: Option<DrainOrder>,
+    /// The unfinished runs on the node.
+    pub runs: i64,
+    /// The workflow states that have room there.
+    pub states: i64,
+    /// The edge hosts connected through it, which stay until it stops.
+    pub edge_streams: i64,
+    /// Whether another node lends room to workflow states now.
+    pub others_lend_room: bool,
+}
+
+impl DrainView {
+    /// Nothing that a drain waits for is left on the node.
+    pub fn is_empty(&self) -> bool {
+        self.runs == 0 && self.states == 0
+    }
+}
+
+/// The drains operators have ordered. Each act that changes something writes
+/// its `admin_audit_log` row in the same transaction.
+#[async_trait::async_trait]
+pub trait NodeDrainRepository: Send + Sync {
+    async fn order(&self, node: NodeId, operator: &str) -> anyhow::Result<DrainAct>;
+    async fn end(&self, node: NodeId, operator: &str) -> anyhow::Result<DrainAct>;
+    /// `None` for a node nobody knows.
+    async fn view(&self, node: NodeId) -> anyhow::Result<Option<DrainView>>;
+}
+
 /// Membership leases in `cluster_nodes` (ADR-152 D1).
 #[async_trait::async_trait]
 pub trait NodeLeaseRepository: Send + Sync {
@@ -144,7 +204,7 @@ pub trait NodeLeaseRepository: Send + Sync {
         &self,
         process: NodeProcess,
         ttl: Duration,
-    ) -> anyhow::Result<Result<DateTime<Utc>, LeaseSuperseded>>;
+    ) -> anyhow::Result<Result<LeaseRenewal, LeaseSuperseded>>;
 
     /// Every node's lease, judged live or not by the database clock.
     async fn leases(&self) -> anyhow::Result<Vec<NodeLease>>;

@@ -18,7 +18,8 @@
 //!   incarnation), or while the local lease has run out (the database has
 //!   been unreachable for a whole lease; a renewal that succeeds again
 //!   inside the grace makes it active again). A fenced node holds no duty.
-//! - **Draining** once the node has begun to drain.
+//! - **Draining** once the node has begun to stop, and while an operator's
+//!   drain of it stands, which each renewal answers.
 //! - **Active** otherwise.
 //!
 //! Fenced by a peer or superseded are final for the incarnation: it stops
@@ -93,14 +94,15 @@ struct Inner {
     last_renewed_at: Option<DateTime<Utc>>,
     fenced_by_peer: bool,
     superseded: bool,
+    /// The process is stopping.
     draining: bool,
 }
 
 impl Inner {
-    fn state(&self, now: Instant) -> MemberState {
+    fn state(&self, now: Instant, drain_ordered: bool) -> MemberState {
         if self.fenced_by_peer || self.superseded || now >= self.lease_deadline {
             MemberState::Fenced
-        } else if self.draining {
+        } else if self.draining || drain_ordered {
             MemberState::Draining
         } else {
             MemberState::Active
@@ -115,11 +117,14 @@ pub struct NodeMembership {
     timing: LeaseTiming,
     inner: Mutex<Inner>,
     state: watch::Sender<MemberState>,
+    /// Whether an operator's drain of this node stands, as last heard.
+    drain_orders: Arc<watch::Sender<bool>>,
 }
 
 impl NodeMembership {
     /// Join the cluster: one statement gives this process its incarnation
-    /// and its first lease.
+    /// and its first lease. The first renewal follows at once, so that the
+    /// node knows of an operator's drain before it takes any work.
     pub async fn join(
         repo: Arc<dyn NodeLeaseRepository>,
         join: NodeJoin,
@@ -138,7 +143,7 @@ impl NodeMembership {
             lease_ttl_secs = timing.ttl.as_secs_f64(),
             "Joined the cluster"
         );
-        Ok(Arc::new(Self {
+        let joined = Arc::new(Self {
             process: NodeProcess {
                 node_id: join.node_id,
                 incarnation,
@@ -153,7 +158,31 @@ impl NodeMembership {
                 draining: false,
             }),
             state,
-        }))
+            drain_orders: Arc::new(watch::channel(false).0),
+        });
+        match joined.renew_once().await {
+            RenewOutcome::Renewed => Ok(joined),
+            outcome => anyhow::bail!(
+                "the cluster did not say whether this node is drained ({outcome:?})"
+            ),
+        }
+    }
+
+    /// Whether an operator's drain of this node stands. What follows it
+    /// starts nothing new while it does.
+    pub fn drain_orders(&self) -> Arc<watch::Sender<bool>> {
+        self.drain_orders.clone()
+    }
+
+    fn hear_drain(&self, ordered: bool) {
+        self.drain_orders.send_if_modified(|standing| {
+            if *standing == ordered {
+                return false;
+            }
+            tracing::info!(ordered, "An operator's drain of this node changed");
+            *standing = ordered;
+            true
+        });
     }
 
     pub fn process(&self) -> NodeProcess {
@@ -170,7 +199,8 @@ impl NodeMembership {
 
     /// This process's state now.
     pub fn state(&self) -> MemberState {
-        let state = self.lock().state(Instant::now());
+        let drain_ordered = *self.drain_orders.borrow();
+        let state = self.lock().state(Instant::now(), drain_ordered);
         self.publish(state);
         state
     }
@@ -211,7 +241,8 @@ impl NodeMembership {
         true
     }
 
-    /// Begin draining: the node takes no new work (ADR-152 D5.9).
+    /// Begin to stop: the node takes no new work (ADR-152 D5.9), and no end
+    /// of an operator's drain changes that.
     pub fn start_drain(&self) {
         self.lock().draining = true;
         self.state();
@@ -227,10 +258,13 @@ impl NodeMembership {
         }
         let sent = Instant::now();
         let outcome = match self.repo.renew(self.process, self.timing.ttl).await {
-            Ok(Ok(renewed_at)) => {
-                let mut inner = self.lock();
-                inner.lease_deadline = sent + self.timing.ttl;
-                inner.last_renewed_at = Some(renewed_at);
+            Ok(Ok(renewal)) => {
+                {
+                    let mut inner = self.lock();
+                    inner.lease_deadline = sent + self.timing.ttl;
+                    inner.last_renewed_at = Some(renewal.renewed_at);
+                }
+                self.hear_drain(renewal.drain_ordered);
                 metrics::histogram!("aegis_cluster_lease_renewal_seconds")
                     .record(sent.elapsed().as_secs_f64());
                 RenewOutcome::Renewed
@@ -303,7 +337,7 @@ impl NodeMembership {
 pub(crate) mod tests {
     use super::*;
     use crate::domain::cluster::NodeId;
-    use crate::domain::cluster_membership::{LeaseSuperseded, NodeLease};
+    use crate::domain::cluster_membership::{LeaseRenewal, LeaseSuperseded, NodeLease};
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
     /// A lease store whose database can be made unreachable, and whose row
@@ -312,6 +346,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeLeases {
         pub(crate) incarnation: AtomicI64,
         pub(crate) unreachable: AtomicBool,
+        pub(crate) drain_ordered: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -325,7 +360,7 @@ pub(crate) mod tests {
             &self,
             process: NodeProcess,
             _: Duration,
-        ) -> anyhow::Result<Result<DateTime<Utc>, LeaseSuperseded>> {
+        ) -> anyhow::Result<Result<LeaseRenewal, LeaseSuperseded>> {
             if self.unreachable.load(Ordering::SeqCst) {
                 anyhow::bail!("connection refused");
             }
@@ -335,7 +370,10 @@ pub(crate) mod tests {
                     incarnation: process.incarnation,
                 }));
             }
-            Ok(Ok(Utc::now()))
+            Ok(Ok(LeaseRenewal {
+                renewed_at: Utc::now(),
+                drain_ordered: self.drain_ordered.load(Ordering::SeqCst),
+            }))
         }
         async fn leases(&self) -> anyhow::Result<Vec<NodeLease>> {
             Ok(vec![])
@@ -417,6 +455,36 @@ pub(crate) mod tests {
         assert_eq!(me.renew_once().await, RenewOutcome::Stopped);
         watch.changed().await.unwrap();
         assert_eq!(*watch.borrow(), MemberState::Fenced);
+    }
+
+    /// ADR-152, Update `node-drain-2027-01-01`: an operator's drain is heard
+    /// at the start and with each renewal, and its end brings the node back,
+    /// but for one that is stopping.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordered_drain_lasts_until_it_is_ended() {
+        let leases = Arc::new(FakeLeases::default());
+        leases.drain_ordered.store(true, Ordering::SeqCst);
+        let me = NodeMembership::join(leases.clone(), join_request(NodeId::new()), timing())
+            .await
+            .unwrap();
+        let orders = me.drain_orders();
+        assert_eq!(me.state(), MemberState::Draining, "before its first renewal");
+        assert!(*orders.borrow());
+
+        leases.unreachable.store(true, Ordering::SeqCst);
+        me.renew_once().await;
+        assert!(*orders.borrow(), "a silent database ends no drain");
+        leases.unreachable.store(false, Ordering::SeqCst);
+
+        leases.drain_ordered.store(false, Ordering::SeqCst);
+        me.renew_once().await;
+        assert_eq!(me.state(), MemberState::Active);
+        assert!(!*orders.borrow());
+
+        me.start_drain();
+        me.renew_once().await;
+        assert_eq!(me.state(), MemberState::Draining, "it is stopping");
+        assert!(!*orders.borrow());
     }
 
     #[tokio::test(start_paused = true)]

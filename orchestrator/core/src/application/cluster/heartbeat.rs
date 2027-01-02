@@ -46,14 +46,20 @@ impl HeartbeatUseCase {
             .record_heartbeat(&req.node_id, snapshot)
             .await?;
 
-        // 2. The single-node Phase 1 baseline has no command queue; only synthesize a drain
-        // command when the repository already marks the peer as draining.
+        // 2. There is no command queue: a node is told of an operator's drain,
+        // and of its end, for as long as it reports that it has not obeyed.
         let mut pending_commands = Vec::new();
 
         if let Some(peer) = self.cluster_repo.find_peer(&req.node_id).await? {
-            if peer.status == NodePeerStatus::Draining && req.status == NodePeerStatus::Active {
-                // Controller wants to drain, but node still thinks it's active
-                pending_commands.push(NodeCommand::Drain(true));
+            let obeys = req.status == NodePeerStatus::Draining;
+            match peer.status {
+                NodePeerStatus::Draining if !obeys => {
+                    pending_commands.push(NodeCommand::Drain(true));
+                }
+                NodePeerStatus::Active if obeys => {
+                    pending_commands.push(NodeCommand::Drain(false));
+                }
+                _ => {}
             }
         }
 

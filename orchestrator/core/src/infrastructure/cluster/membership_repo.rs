@@ -12,25 +12,28 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPool;
 use sqlx::Row;
 
 use crate::domain::cluster::NodeId;
 use crate::domain::cluster_membership::{
-    ClusterDutyName, ClusterDutyRepository, DutyEpoch, LeaseSuperseded, NodeIncarnation, NodeJoin,
-    NodeLease, NodeLeaseRepository, NodeProcess,
+    ClusterDutyName, ClusterDutyRepository, DutyEpoch, LeaseRenewal, LeaseSuperseded,
+    NodeIncarnation, NodeJoin, NodeLease, NodeLeaseRepository, NodeProcess,
 };
 
 /// Insert this node's row, or increment the incarnation of the row it has;
-/// either way grant the first lease. A process starting is active.
+/// either way grant the first lease. A process starting is active, and
+/// draining while an operator's drain of its node stands.
 pub const JOIN_SQL: &str = r#"
 INSERT INTO cluster_nodes (
     node_id, role, public_key, grpc_address, status, vrack_address,
     incarnation, lease_expires_at, last_renewed_at, last_heartbeat_at,
     max_executions, display_name
 ) VALUES (
-    $1, $2, $3, $4, 'active', $5,
+    $1, $2, $3, $4,
+    CASE WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
+         THEN 'draining' ELSE 'active' END,
+    $5,
     1, now() + make_interval(secs => $6), now(), now(),
     $7, $8
 )
@@ -39,7 +42,7 @@ ON CONFLICT (node_id) DO UPDATE SET
     public_key        = EXCLUDED.public_key,
     grpc_address      = EXCLUDED.grpc_address,
     vrack_address     = EXCLUDED.vrack_address,
-    status            = 'active',
+    status            = EXCLUDED.status,
     incarnation       = cluster_nodes.incarnation + 1,
     lease_expires_at  = EXCLUDED.lease_expires_at,
     last_renewed_at   = EXCLUDED.last_renewed_at,
@@ -51,15 +54,20 @@ RETURNING incarnation
 
 /// Extend this process's lease. A renewal is proof the node reaches the
 /// database, so a node the health sweep marked unhealthy is active again;
-/// a draining node stays draining.
+/// a node is draining exactly while an operator's drain of it stands.
 pub const RENEW_SQL: &str = r#"
 UPDATE cluster_nodes SET
     lease_expires_at  = now() + make_interval(secs => $3),
     last_renewed_at   = now(),
     last_heartbeat_at = now(),
-    status            = CASE WHEN status = 'unhealthy' THEN 'active' ELSE status END
+    status            = CASE
+        WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) THEN 'draining'
+        WHEN status IN ('unhealthy', 'draining') THEN 'active'
+        ELSE status
+    END
 WHERE node_id = $1 AND incarnation = $2
-RETURNING last_renewed_at
+RETURNING last_renewed_at,
+          EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) AS drain_ordered
 "#;
 
 /// Every node's lease, judged by the database clock. Edge daemons live in
@@ -161,16 +169,22 @@ impl NodeLeaseRepository for PgNodeLeaseRepository {
         &self,
         process: NodeProcess,
         ttl: Duration,
-    ) -> anyhow::Result<Result<DateTime<Utc>, LeaseSuperseded>> {
-        let renewed: Option<DateTime<Utc>> = sqlx::query_scalar(RENEW_SQL)
+    ) -> anyhow::Result<Result<LeaseRenewal, LeaseSuperseded>> {
+        let Some(row) = sqlx::query(RENEW_SQL)
             .bind(process.node_id.0)
             .bind(process.incarnation.0)
             .bind(seconds(ttl))
             .fetch_optional(&self.pool)
-            .await?;
-        Ok(renewed.ok_or(LeaseSuperseded {
-            node_id: process.node_id,
-            incarnation: process.incarnation,
+            .await?
+        else {
+            return Ok(Err(LeaseSuperseded {
+                node_id: process.node_id,
+                incarnation: process.incarnation,
+            }));
+        };
+        Ok(Ok(LeaseRenewal {
+            renewed_at: row.try_get("last_renewed_at")?,
+            drain_ordered: row.try_get("drain_ordered")?,
         }))
     }
 

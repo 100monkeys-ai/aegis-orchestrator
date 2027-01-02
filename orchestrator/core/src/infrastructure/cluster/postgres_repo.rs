@@ -73,7 +73,12 @@ impl NodeClusterRepository for PgNodeClusterRepository {
                 node_id, role, public_key, grpc_address, status,
                 gpu_count, vram_gb, cpu_cores, available_mem_gb,
                 supported_runtimes, tags, registered_at, last_heartbeat_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ) VALUES (
+                $1, $2, $3, $4,
+                CASE WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1)
+                     THEN 'draining' ELSE $5 END,
+                $6, $7, $8, $9, $10, $11, $12, $13
+            )
             ON CONFLICT (node_id) DO UPDATE SET
                 role = EXCLUDED.role,
                 public_key = EXCLUDED.public_key,
@@ -157,7 +162,12 @@ impl NodeClusterRepository for PgNodeClusterRepository {
             SET last_heartbeat_at = NOW(),
                 cpu_utilization_percent = $2,
                 gpu_utilization_percent = $3,
-                active_executions = $4
+                active_executions = $4,
+                status = CASE
+                    WHEN EXISTS (SELECT 1 FROM node_drains d WHERE d.node_id = $1) THEN 'draining'
+                    WHEN status = 'draining' THEN 'active'
+                    ELSE status
+                END
             WHERE node_id = $1
             "#,
         )

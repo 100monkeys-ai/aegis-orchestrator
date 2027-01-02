@@ -447,6 +447,23 @@ pub(crate) fn create_router(
         },
     ));
 
+    // A node's drain, for operators to order, see and end (AEGIS ADR-152,
+    // clause 21), over its own narrow state.
+    let router = router.merge(crate::daemon::handlers::node_drain::node_drain_router(
+        crate::daemon::handlers::node_drain::NodeDrainState {
+            drains: app_state.db_pool.clone().map(|pool| {
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::cluster::PgNodeDrainRepository::new(
+                        pool,
+                    ),
+                )
+                    as Arc<
+                        dyn aegis_orchestrator_core::domain::cluster_membership::NodeDrainRepository,
+                    >
+            }),
+        },
+    ));
+
     // The configuration file a node started with, for operators to read
     // (AEGIS ADR-073, clause 7).
     let router = router.merge(crate::daemon::handlers::admin_node_file::routes(&app_state));
@@ -1084,6 +1101,17 @@ mod tests {
         assert!(
             src.contains("admin_nodes::admin_nodes_router("),
             "the node registry is not routed"
+        );
+    }
+
+    /// AEGIS ADR-152, clause 21: a node's drain is mounted on the daemon.
+    #[test]
+    fn operators_drain_a_node() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            src.contains("node_drain::node_drain_router("),
+            "a node's drain is not routed"
         );
     }
 
