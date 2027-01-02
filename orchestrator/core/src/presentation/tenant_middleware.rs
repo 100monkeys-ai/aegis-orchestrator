@@ -2448,6 +2448,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// AEGIS ADR-100 D3: a service account naming a tenant that does not
+    /// exist, a team's among them, is let through to that tenant like any
+    /// other. No answer here says whether the tenant exists.
+    #[tokio::test]
+    async fn a_service_account_naming_an_unknown_tenant_is_not_told_so() {
+        for unknown in ["u-nobody".to_string(), format!("t-{}", uuid::Uuid::new_v4())] {
+            let state = state_with_repos(
+                Arc::new(InMemoryTeamRepo::default()),
+                Arc::new(InMemoryMembershipRepo::default()),
+            );
+            let app = build_app(state, Some(service_account_identity()));
+
+            let req = HttpRequest::builder()
+                .uri("/v1/agents")
+                .header("x-tenant-id", &unknown)
+                .body(Body::empty())
+                .unwrap();
+            let (status, body) = call(app, req).await;
+            assert_eq!(status, StatusCode::OK, "{unknown}: {body}");
+            assert_eq!(body, unknown);
+        }
+    }
+
     #[tokio::test]
     async fn operator_with_x_aegis_tenant_still_overrides() {
         // Regression guard: the admin cross-tenant path must still function.

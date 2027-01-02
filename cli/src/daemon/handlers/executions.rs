@@ -1775,6 +1775,32 @@ mod tests {
         assert_eq!(status, 404, "body: {body}");
     }
 
+    /// AEGIS ADR-100 D3: a service account naming a tenant that does not
+    /// exist finds nothing there, and is answered as for a tenant that exists
+    /// and holds no such execution.
+    #[tokio::test]
+    async fn an_unknown_tenant_looks_empty_to_a_service_account() {
+        let repo = Arc::new(InMemoryExecutionRepository::new());
+        let (tenant, id) = owner_execution(&repo).await;
+        let unknown = "u-nobody";
+
+        let of_unknown = get_status(repo.clone(), service_account(), id, Some(unknown)).await;
+        let not_in_known = get_status(
+            repo.clone(),
+            service_account(),
+            ExecutionId::new(),
+            Some(tenant.as_str()),
+        )
+        .await;
+        assert_eq!(of_unknown.0, 404, "body: {}", of_unknown.1);
+        assert_eq!(of_unknown, not_in_known);
+
+        let acting = super::tenant_id_from_request(Some(&service_account()), Some(unknown));
+        assert_eq!(acting.as_str(), unknown);
+        let listed = repo.find_recent_for_tenant(&acting, 20, 0).await.unwrap();
+        assert!(listed.is_empty(), "{} executions", listed.len());
+    }
+
     /// A user naming another user's tenant is refused by the tenant
     /// middleware (`forbidden_tenant_switch`), as on every delegated route.
     #[tokio::test]

@@ -7035,6 +7035,128 @@ mod tests {
         }
     }
 
+    /// AEGIS ADR-100 D4: `ExecuteAgent` acts in the tenant `x-tenant-id` names
+    /// for a service account, and for no one else.
+    mod execute_agent_tenant {
+        use super::cortex_proxy_tenant_isolation::{tenant_a_identity, StaticIdentityProvider};
+        use super::*;
+        use crate::domain::iam::{
+            AegisRole, IamError, IdentityKind, IdentityProvider, IdentityRealm, UserIdentity,
+            ValidatedIdentityToken, ZaruTier,
+        };
+
+        /// [`StaticIdentityProvider`] whose token carries `agent:execute`.
+        struct MayExecute(StaticIdentityProvider);
+
+        #[async_trait]
+        impl IdentityProvider for MayExecute {
+            async fn validate_token(
+                &self,
+                raw_jwt: &str,
+            ) -> std::result::Result<ValidatedIdentityToken, IamError> {
+                let mut token = self.0.validate_token(raw_jwt).await?;
+                token.raw_claims = serde_json::json!({ "scope": "agent:execute" });
+                Ok(token)
+            }
+
+            fn resolve_tier(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<ZaruTier, IamError> {
+                self.0.resolve_tier(token)
+            }
+
+            fn resolve_role(
+                &self,
+                token: &ValidatedIdentityToken,
+            ) -> std::result::Result<AegisRole, IamError> {
+                self.0.resolve_role(token)
+            }
+
+            fn known_realms(&self) -> Vec<IdentityRealm> {
+                self.0.known_realms()
+            }
+        }
+
+        /// `caller` executes `my-agent`, which only tenant A has, naming
+        /// tenant A in `x-tenant-id`: the refusal's code, if refused, and
+        /// each agent read with the tenant it was read in.
+        async fn execute_naming_tenant_a(
+            caller: UserIdentity,
+        ) -> (Option<tonic::Code>, Vec<(String, String)>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let agents = Arc::new(NoopAgentLifecycleService {
+                judges: vec![(
+                    TenantId::from_realm_slug("tenant-a").expect("tenant slug"),
+                    "my-agent".to_string(),
+                    AgentId::new(),
+                )],
+                reads: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(MayExecute(StaticIdentityProvider { identity: caller })),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth)
+                .with_agent_service(agents.clone());
+
+            let mut request = Request::new(ExecuteAgentRequest {
+                agent_id: "my-agent".to_string(),
+                input: "go".to_string(),
+                ..Default::default()
+            });
+            let metadata = request.metadata_mut();
+            metadata.insert("authorization", "Bearer test-token".parse().unwrap());
+            metadata.insert("x-tenant-id", "tenant-a".parse().unwrap());
+
+            let refused = service
+                .execute_agent(request)
+                .await
+                .err()
+                .map(|status| status.code());
+            let reads = agents.reads.lock().unwrap().clone();
+            (refused, reads)
+        }
+
+        #[tokio::test]
+        async fn the_worker_executes_an_agent_of_the_tenant_it_names() {
+            let worker = UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            };
+            let (refused, reads) = execute_naming_tenant_a(worker).await;
+            assert_eq!(refused, None);
+            assert_eq!(
+                reads,
+                vec![("tenant-a".to_string(), "my-agent".to_string())]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_person_naming_another_tenant_stays_in_their_own() {
+            let own = TenantId::for_consumer_user("user-a-sub").expect("consumer tenant");
+            let (refused, reads) = execute_naming_tenant_a(tenant_a_identity()).await;
+            assert_eq!(refused, Some(tonic::Code::NotFound));
+            assert_eq!(reads, vec![(own.to_string(), "my-agent".to_string())]);
+        }
+    }
+
     /// security-audits/016 structural guard: auth on the AegisRuntime service
     /// is per method, not a layer, so a handler that forgets to call
     /// `self.authorize` runs with no token check at all. This reads the
